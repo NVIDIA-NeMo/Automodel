@@ -587,6 +587,7 @@ class _MultiStorageClientBinReader(_BinReader):
     """Read ``.bin`` data via NVIDIA's :mod:`multi_storage_client`."""
 
     def __init__(self, bin_path: str, object_storage_config: ObjectStorageConfig) -> None:
+        del object_storage_config
         if not HAS_MSC:
             raise ImportError(
                 "multi_storage_client is required to read msc:// datasets. "

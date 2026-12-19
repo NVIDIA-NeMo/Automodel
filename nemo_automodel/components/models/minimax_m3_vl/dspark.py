@@ -106,6 +106,7 @@ class _ReleasedDraftMetadataExporter:
         v4_compatible: bool,
     ) -> None:
         """Write ``config.json`` and the tokenizer the recipe passes, if any."""
+        del original_model_path, v4_compatible
         with open(os.path.join(hf_metadata_dir, "config.json"), "w", encoding="utf-8") as f:
             json.dump(self._released.exported_config, f, indent=2)
         if tokenizer is not None:
@@ -404,6 +405,7 @@ class MiniMaxM3DSparkModel(nn.Module):
         self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
     ) -> _ReleasedDraftMetadataExporter | None:
         """Return the released-config writer, or None to use the generated config."""
+        del original_model_path, tokenizer
         return None if self.released is None else _ReleasedDraftMetadataExporter(self.released)
 
     def initialize_embeddings_and_head(

@@ -210,6 +210,7 @@ class MoEFSDPSyncMixin:
             _PipelineStageBase.backward_maybe_with_nosync method.
             This method only applies optimizations for non-PP cases.
         """
+        del pp_enabled
         if not self.backend.enable_fsdp_optimizations:
             return
 
@@ -232,6 +233,7 @@ class MoEFSDPSyncMixin:
             _PipelineStageBase.backward_maybe_with_nosync method.
             This method only applies optimizations for non-PP cases.
         """
+        del pp_enabled
         if not self.backend.enable_fsdp_optimizations:
             return
 

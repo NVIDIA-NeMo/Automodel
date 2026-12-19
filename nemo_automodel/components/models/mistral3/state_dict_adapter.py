@@ -281,7 +281,7 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert a model-native state dict to HF (on-disk) layout.
 
@@ -412,9 +412,10 @@ class Mistral3FP8StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: "DeviceMesh" | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert an HF-format (possibly FP8) state dict to model-native format."""
+        del device_mesh
         native: dict[str, Any] = {}
         dequantized = 0
         dropped_scales = 0

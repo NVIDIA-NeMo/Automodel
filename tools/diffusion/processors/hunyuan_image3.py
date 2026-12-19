@@ -66,6 +66,7 @@ class HunyuanImage3Processor(BaseModelProcessor):
 
     def target_resolution(self, width: int, height: int, bucket: Dict[str, Any]) -> tuple[int, int]:
         """Snap to the release's resolution group; the generic bucket's resolution is not used."""
+        del bucket
         return self._prompt_tokenizer.target_size(width, height)
 
     def encode_image(self, image_tensor: torch.Tensor, models: Dict[str, Any], device: str) -> torch.Tensor:
@@ -81,15 +82,18 @@ class HunyuanImage3Processor(BaseModelProcessor):
 
     def encode_text(self, prompt: str, models: Dict[str, Any], device: str) -> Dict[str, Any]:
         # The token sequence depends on the bucket resolution; get_cache_data builds it from metadata["prompt"].
+        del device, models, prompt
         return {}
 
     def verify_latent(self, latent: torch.Tensor, models: Dict[str, Any], device: str) -> bool:
+        del device, models
         channels = int(self._config.vae["latent_channels"])
         return bool(torch.isfinite(latent).all()) and latent.ndim == 3 and latent.shape[0] == channels
 
     def get_cache_data(
         self, latent: torch.Tensor, text_encodings: Dict[str, Any], metadata: Dict[str, Any]
     ) -> Dict[str, Any]:
+        del text_encodings
         width, height = (int(v) for v in metadata["bucket_resolution"])
         tokens = self._prompt_tokenizer(metadata["prompt"], height, width)
         if tuple(latent.shape[-2:]) != (height // 16, width // 16):

@@ -617,7 +617,6 @@ def save_encoder_pretrained(model: nn.Module, save_directory: str, **kwargs) -> 
         original_model_path = str(model_reference) if model_reference and os.path.isdir(str(model_reference)) else None
     if export_config is not None:
         from nemo_automodel._transformers.sentence_transformer_export import (
-            _save_generated_sentence_transformer_assets,
             _validate_sentence_transformer_export,
         )
 
@@ -654,6 +653,8 @@ def save_encoder_pretrained(model: nn.Module, save_directory: str, **kwargs) -> 
         )
     if export_config is None:
         return
+    from nemo_automodel._transformers.sentence_transformer_export import _save_generated_sentence_transformer_assets
+
     _save_generated_sentence_transformer_assets(model, export_config, original_model_path, save_directory, tokenizer)
 
 
@@ -986,7 +987,7 @@ class BiEncoderModel(nn.Module):
     def forward(
         self,
         input_dict: Mapping[str, Any] | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> torch.Tensor | None:
         """Encode tokenized inputs while preserving PyTorch module hook semantics.
 

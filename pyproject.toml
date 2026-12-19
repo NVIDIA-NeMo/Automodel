@@ -546,6 +546,9 @@ line-ending = "auto"
 select = [
     "F541", # f-string without any placeholders
     "F841", # local variable assigned but never used
+    "F811", # redefinition of an unused name
+    "ARG001", # unused function argument
+    "ARG002", # unused method argument
     "F401", # imported but unused
     "E741", # ambiguous variable name
     "F821", # undefined name

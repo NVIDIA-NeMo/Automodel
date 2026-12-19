@@ -76,7 +76,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         self,
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         """Rename model FQNs to published Hugging Face FQNs.
 
@@ -101,7 +101,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: "DeviceMesh | None" = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, Any]:
         """Rename published Hugging Face FQNs back to model FQNs.
 
@@ -114,6 +114,7 @@ class Gemma4UnifiedStateDictAdapter(StateDictAdapter):
         Returns:
             A new model-keyed mapping whose tensor values alias the inputs.
         """
+        del device_mesh
         return _rename_state_dict(hf_state_dict, _MODEL_KEY_RENAMES)
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:

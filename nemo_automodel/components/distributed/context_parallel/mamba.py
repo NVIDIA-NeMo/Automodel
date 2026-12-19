@@ -86,6 +86,7 @@ def _all_to_all_cp2hp(
     Returns:
         Tensor of shape ``[B, L_global, H / cp_size]`` (BSHD) or ``[T, H / cp_size]`` (THD).
     """
+    del batch_size
     is_2d = input_.dim() == 2
     if is_2d:
         input_ = input_.unsqueeze(0)
@@ -136,6 +137,7 @@ def _all_to_all_hp2cp(
         Tensor of shape ``[B, L_local, H]`` (BSHD) or ``[T, H]`` (THD)
         where ``L_local = L_global / cp_size`` and ``H = H_local * cp_size``.
     """
+    del batch_size
     is_2d = input_.dim() == 2
     if is_2d:
         input_ = input_.unsqueeze(0)

@@ -125,6 +125,7 @@ class TrainCrossEncoderRecipe(TrainBiEncoderRecipe):
         modality_loss_buffers=None,
     ):
         """Forward and backward pass for a single micro-batch."""
+        del modality_loss_buffers
         batch = {
             k: v.to(self.dist_env.device, non_blocking=True) if isinstance(v, torch.Tensor) else v
             for k, v in batch.items()

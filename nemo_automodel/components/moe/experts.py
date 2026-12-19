@@ -974,9 +974,11 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         )
 
         # EP variable-length all-gather
+        ep_group = None
+        gathered_lens = ()
+        local_num_tokens = x.size(0)
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
-            local_num_tokens = x.size(0)
 
             x, weights, indices, token_mask, gathered_lens = self._gather_ep_inputs(
                 x, token_mask, weights, indices, ep_group=ep_group, ep_size=ep_size
@@ -1048,6 +1050,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         post_expert_output,
     ):
         """Per-expert loop forward path using gather/scatter."""
+        del n_local_experts
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
@@ -2314,7 +2317,7 @@ class GroupedExpertsTE(nn.Module):
             value = value.to_local()
         self._set_stacked_bias(self.down_linear, value)
 
-    def state_dict(self, *args, destination=None, prefix="", keep_vars=False, **kwargs) -> Dict[str, Any]:
+    def state_dict(self, *_args, destination=None, prefix="", keep_vars=False, **_kwargs) -> Dict[str, Any]:
         """
         Return state dict with stacked tensors in DeepEP format.
 
@@ -2368,6 +2371,7 @@ class GroupedExpertsTE(nn.Module):
         - gate_and_up_projs: [num_local_experts, dim, moe_inter_dim * 2]
         - down_projs: [num_local_experts, moe_inter_dim, dim]
         """
+        del local_metadata, strict, unexpected_keys, error_msgs
         gate_up_key = f"{prefix}gate_and_up_projs"
         down_key = f"{prefix}down_projs"
 
@@ -2659,6 +2663,7 @@ class GroupedExpertsTE(nn.Module):
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         """Initialize weights using reset_parameters()"""
+        del init_std, buffer_device
         self.gate_up_linear.reset_parameters()
         self.down_linear.reset_parameters()
 

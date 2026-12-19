@@ -413,7 +413,7 @@ def pack_features_for_thd(features: list[dict], *, ignore_index: int = -100) -> 
     }
 
 
-def packed_sequence_thd_collater_vlm(examples, processor=None, **kwargs):
+def packed_sequence_thd_collater_vlm(examples, processor=None, **_kwargs):
     """THD collater adapter for the VLM recipe's ``(examples, processor)`` call convention.
 
     ``recipes/vlm/finetune.py:build_dataloader`` invokes the configured collate as
@@ -429,6 +429,7 @@ def packed_sequence_thd_collater_vlm(examples, processor=None, **kwargs):
     Returns:
         dict: THD-format batch (see :func:`packed_sequence_thd_collater`).
     """
+    del processor
     return packed_sequence_thd_collater(examples)
 
 

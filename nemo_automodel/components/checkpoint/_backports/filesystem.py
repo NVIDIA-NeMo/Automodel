@@ -279,6 +279,8 @@ class _StorageWriterTransforms:
         # close() to make it a noop, and it gets closed once all files
         # are appended.
 
+        del write_item
+
         class NoCloseWriter(io.IOBase):
             def __init__(self, raw: io.IOBase):
                 self.raw = raw
@@ -692,8 +694,8 @@ class _FileSystemWriter(StorageWriter):
         overwrite: bool = True,
         _extensions: Sequence[StreamTransformExtension] | None = None,
         serialization_format: SerializationFormat = SerializationFormat.TORCH_SAVE,
-        *args: Any,
-        **kwargs: Any,
+        *_args: Any,
+        **_kwargs: Any,
     ) -> None:
         """
         Initialize the writer pointing to `path`.
@@ -895,6 +897,7 @@ class _StorageReaderTransforms:
         transform_descriptors: Sequence[str],
         raw_stream: IO[bytes],
     ) -> IO[bytes]:
+        del read_item
         extensions = self.extension_registry.from_descriptor_list(transform_descriptors)
         transform_from = raw_stream
         for ex in extensions:
@@ -995,6 +998,7 @@ class FileSystemReader(StorageReader):
         return metadata
 
     def set_up_storage_reader(self, metadata: Metadata, is_coordinator: bool) -> None:
+        del is_coordinator
         self.storage_data = metadata.storage_data
         assert self.storage_data is not None
 

@@ -465,6 +465,7 @@ class Step5Attention(nn.Module):
         Returns:
             Tensor of shape [batch, local_sequence, hidden].
         """
+        del padding_mask
         batch, sequence = hidden.shape[:2]
         groups, heads, dim = self.num_kv_heads, self.heads_per_group, self.head_dim
         # Interleaved group layout: [group, query_heads + key_head + value_head, dim].

@@ -63,6 +63,7 @@ def build_unpacked_dataset(
           labels:        Sequence(int64)
           position_ids:  Sequence(int64)
     """
+    del tokenizer
     random.seed(seed)
     vocab = make_vocab(vocab_size)
     eos_id = vocab["<eos>"]

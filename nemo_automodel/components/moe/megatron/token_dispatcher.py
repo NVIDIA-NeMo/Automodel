@@ -1334,6 +1334,7 @@ class MoEFlexTokenDispatcher:
             Flattened hidden states with shape [tokens, hidden] and routing probabilities with
             shape [tokens, top_k] for DeepEP or [tokens, experts] for HybridEP.
         """
+        del num_local_tokens
         self.hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
 
@@ -1373,6 +1374,8 @@ class MoEFlexTokenDispatcher:
         # Initialize metadata
         probs = self._initialize_metadata(num_local_tokens=num_local_tokens, probs=probs)
 
+        if isinstance(self._comm_manager, _HybridEPManager):
+            raise ValueError("HybridEP requires routing metadata")
         self._comm_manager.setup_metadata(num_local_tokens=num_local_tokens, probs=probs)
         return hidden_states, self._comm_manager.token_probs
 
@@ -1386,6 +1389,7 @@ class MoEFlexTokenDispatcher:
         """
         Performs all-to-all communication to dispatch tokens across expert parallel ranks.
         """
+        del probs
         return (
             self._comm_manager.dispatch(hidden_states, async_finish, allocate_on_comm_stream),
             self._comm_manager.dispatched_probs,

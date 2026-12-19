@@ -110,7 +110,7 @@ class HyMT2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """On-disk Hy-MT2 HF -> native: filter MTP, rename, then merge experts."""
         renamed: dict[str, Any] = {}

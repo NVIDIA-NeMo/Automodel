@@ -54,7 +54,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed.tensor import DTensor
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
-from transformers.generation import GenerationMixin
+from transformers.generation.utils import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from typing_extensions import Unpack
@@ -1769,6 +1769,7 @@ class DoryForCausalLM(
         Raises:
             ValueError: For packed (THD) input without ``backend.attn="te"``, or without ``position_ids``.
         """
+        del return_dict
         is_thd = kwargs.get("qkv_format") == "thd"
         if is_thd and self.backend.attn != "te":
             # Without TE attention the packs are not flattened and would fail later with a shape error.

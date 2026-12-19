@@ -115,6 +115,7 @@ def apply_rotary_pos_emb(
     position_ids: torch.Tensor | None = None,
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    del position_ids
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
@@ -137,7 +138,7 @@ def eager_attention_forward(
     scaling: float,
     dropout: float = 0.0,
     sinks: torch.Tensor | None = None,
-    **kwargs: Any,
+    **_kwargs: Any,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     key_states = repeat_kv(key, module.num_key_value_groups)
     value_states = repeat_kv(value, module.num_key_value_groups)
@@ -412,6 +413,7 @@ class MiMoV2DecoderLayer(nn.Module):
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        del padding_mask
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states = self.self_attn(

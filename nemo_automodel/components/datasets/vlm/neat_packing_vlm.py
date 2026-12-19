@@ -438,6 +438,7 @@ def _build_packed_vlm_sample(
     sequence_alignment: int = 1,
 ) -> dict:
     """Concatenate shifted VLM samples, including per-document alignment padding."""
+    del pack_size
     if has_mrope and sequence_alignment > 1:
         raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 

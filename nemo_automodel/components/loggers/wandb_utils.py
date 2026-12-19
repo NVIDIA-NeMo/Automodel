@@ -103,7 +103,7 @@ def suppress_wandb_log_messages() -> None:
     logging.getLogger("wandb").setLevel(logging.CRITICAL)
 
     # (2) monkey‐patch any of the internal "_footer…" functions to no‐ops
-    def _suppress_footer(*args: Any, **kwargs: Any) -> None:
+    def _suppress_footer(*_args: Any, **_kwargs: Any) -> None:
         return None
 
     # Depending on your wandb version these lives under sdk.internal.file_pusher

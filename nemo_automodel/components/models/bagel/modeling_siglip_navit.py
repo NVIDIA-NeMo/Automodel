@@ -46,12 +46,12 @@ from __future__ import annotations
 import numpy as np
 import torch
 from torch import nn
+from transformers.activations import ACT2FN
+from transformers.modeling_utils import PreTrainedModel
 
 # The stock HF SigLIP vision config is a drop-in base; we subclass only to
 # add the ``rope`` flag that the NaViT variant needs.
-from transformers import SiglipVisionConfig as _HFSiglipVisionConfig
-from transformers.activations import ACT2FN
-from transformers.modeling_utils import PreTrainedModel
+from transformers.models.siglip.configuration_siglip import SiglipVisionConfig as _HFSiglipVisionConfig
 
 from nemo_automodel.shared.import_utils import safe_import_from
 
@@ -310,7 +310,7 @@ class SiglipFlashAttention2(SiglipAttention):
         sin_h: torch.Tensor | None = None,
         cos_w: torch.Tensor | None = None,
         sin_w: torch.Tensor | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         total_q_len, _ = hidden_states.size()
 

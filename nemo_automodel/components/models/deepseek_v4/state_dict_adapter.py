@@ -267,7 +267,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert HF checkpoint to internal format.
 
@@ -757,6 +757,7 @@ class DeepSeekV4StateDictAdapter(StateDictAdapter):
         Returns:
             HF module path with the original outer namespace preserved.
         """
+        del v4_compatible
         return ".".join(_PEFT_MODULES_TO_HF.get(part, part) for part in name.split("."))
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:

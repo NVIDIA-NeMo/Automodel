@@ -507,7 +507,7 @@ class FlintStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, torch.Tensor]:
         """Validate and consume HF weights, joining only the owned expert rows.
 

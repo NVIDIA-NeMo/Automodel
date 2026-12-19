@@ -283,7 +283,7 @@ class MimoV2ImageProcessor(BaseImageProcessor):
         min_pixels: int | None = None,
         max_pixels: int | None = None,
         return_tensors: str | None = "pt",
-        **kwargs,
+        **_kwargs,
     ) -> BatchFeature:
         """Preprocess images into MiMo-V2 vision-tower inputs.
 
@@ -305,6 +305,7 @@ class MimoV2ImageProcessor(BaseImageProcessor):
             ``image_grid_thw`` of shape [num_images, 3] (int64, ``[t, h, w]``
             per image in patch units).
         """
+        del return_tensors
         if isinstance(images, (Image.Image, str)):
             images = [images]
         flat_images = []

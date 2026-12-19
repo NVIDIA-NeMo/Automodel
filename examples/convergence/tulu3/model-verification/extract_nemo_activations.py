@@ -162,6 +162,7 @@ def main():
 
             def make_hook(layer_key):
                 def hook_fn(module, input, output):
+                    del input, module
                     if isinstance(output, tuple):
                         hidden = output[0]
                     else:

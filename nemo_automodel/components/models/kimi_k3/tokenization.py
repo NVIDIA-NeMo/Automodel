@@ -366,7 +366,7 @@ class TikTokenTokenizer(PreTrainedTokenizer):
     def get_vocab(self) -> Dict[str, int]:
         return self.encoder
 
-    def _tokenize(self, text: str, **kwargs) -> List[str]:
+    def _tokenize(self, text: str, **_kwargs) -> List[str]:
         return [self.decoder[t] for t in self.encode(text)]
 
     def _convert_token_to_id(self, token: str) -> int:

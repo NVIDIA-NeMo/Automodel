@@ -112,25 +112,15 @@ class Ernie4_5Attention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        if len(x.shape) == 2:
-            qkv_format = "thd"
-            num_tokens = x.shape[0]
-        else:
-            qkv_format = "bshd"
-            batch_size, seq_len, _ = x.shape
+        qkv_format = "thd" if len(x.shape) == 2 else "bshd"
 
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        else:
-            q = q.view(batch_size, seq_len, self.num_heads, self.head_dim)
-            k = k.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-            v = v.view(batch_size, seq_len, self.num_kv_heads, self.head_dim)
+        q = q.view(*x.shape[:-1], self.num_heads, self.head_dim)
+        k = k.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
+        v = v.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
 
         cos, sin = position_embeddings
         q, k = apply_rotary_pos_emb(q, k, cos, sin)

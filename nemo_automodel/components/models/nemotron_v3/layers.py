@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import math
+from typing import cast
 
 import torch
 import torch.nn.functional as F
@@ -105,18 +106,16 @@ class NemotronV3Attention(nn.Module):
     ) -> torch.Tensor:
         if hidden_states.dim() == 2:
             qkv_format = "thd"
-            num_tokens = hidden_states.shape[0]
         else:
             qkv_format = "bshd"
-            bsz, seqlen, _ = hidden_states.size()
 
         q, k, v = self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states)
 
         # Inference path: KV cache with SDPA
         if past_key_values is not None:
-            q = q.view(bsz, seqlen, self.num_attention_heads, self.head_dim).transpose(1, 2)
-            k = k.view(bsz, seqlen, self.num_key_value_heads, self.head_dim).transpose(1, 2)
-            v = v.view(bsz, seqlen, self.num_key_value_heads, self.head_dim).transpose(1, 2)
+            q = q.view(*hidden_states.shape[:-1], self.num_attention_heads, self.head_dim).transpose(1, 2)
+            k = k.view(*hidden_states.shape[:-1], self.num_key_value_heads, self.head_dim).transpose(1, 2)
+            v = v.view(*hidden_states.shape[:-1], self.num_key_value_heads, self.head_dim).transpose(1, 2)
             if layer_idx is not None:
                 k, v = past_key_values.update(k, v, layer_idx)
             is_causal = attention_mask is None and q.shape[2] > 1 and q.shape[2] == k.shape[2]
@@ -130,18 +129,13 @@ class NemotronV3Attention(nn.Module):
                 enable_gqa=self.num_key_value_heads != self.num_attention_heads,
             )
             output = output.transpose(1, 2).contiguous()
-            output = output.view(bsz, seqlen, self.num_attention_heads * self.head_dim)
+            output = output.view(*hidden_states.shape[:-1], self.num_attention_heads * self.head_dim)
             return self.o_proj(output)
 
         # Training path: backend-aware attention (TE or SDPA)
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_attention_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_key_value_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_key_value_heads, self.head_dim)
-        else:
-            q = q.view(bsz, seqlen, self.num_attention_heads, self.head_dim)
-            k = k.view(bsz, seqlen, self.num_key_value_heads, self.head_dim)
-            v = v.view(bsz, seqlen, self.num_key_value_heads, self.head_dim)
+        q = q.view(*hidden_states.shape[:-1], self.num_attention_heads, self.head_dim)
+        k = k.view(*hidden_states.shape[:-1], self.num_key_value_heads, self.head_dim)
+        v = v.view(*hidden_states.shape[:-1], self.num_key_value_heads, self.head_dim)
 
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, **attn_kwargs
@@ -872,12 +866,16 @@ class NemotronV3Block(nn.Module):
             )
         elif self.block_type == "mlp":
             # MLP uses existing init_weights, then apply rescaling
-            self.mixer.init_weights(buffer_device=buffer_device, init_std=init_std)
+            from nemo_automodel.components.moe.layers import MLP
+
+            cast(MLP, self.mixer).init_weights(buffer_device=buffer_device, init_std=init_std)
             if rescale_prenorm_residual:
                 self.mixer.down_proj.weight /= math.sqrt(num_hidden_layers)
         elif self.block_type == "moe":
             # MoE: use existing init_weights for base initialization
-            self.mixer.init_weights(buffer_device=buffer_device, init_std=init_std)
+            from nemo_automodel.components.moe.layers import MoE
+
+            cast(MoE, self.mixer).init_weights(buffer_device=buffer_device, init_std=init_std)
 
             # Override gate weight with normal (not trunc_normal) for backward compat
             if hasattr(self.mixer.gate, "weight"):

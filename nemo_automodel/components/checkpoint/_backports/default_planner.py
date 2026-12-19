@@ -110,6 +110,7 @@ class DefaultSavePlanner(SavePlanner):
         storage_meta: StorageMeta | None = None,
         is_coordinator: bool = False,
     ) -> None:
+        del storage_meta
         if self.flatten_state_dict:
             state_dict, self.mappings = flatten_state_dict(state_dict)
         if self.flatten_sharded_tensors:
@@ -500,6 +501,7 @@ def create_default_local_save_plan(state_dict: dict[str, Any], is_coordinator: b
 
     On the coordinator rank, produce writes for all values.
     """
+    del is_coordinator
     requests = []
     for fqn, obj in state_dict.items():
         # Since DTensor supports submesh, adding extra check to ensure _create_write_items()
@@ -603,6 +605,7 @@ def _check_box_bounds(outer_box_size: torch.Size, inner_box: ChunkStorageMetadat
 
 
 def _validate_global_plan(global_plan: list[SavePlan], metadata: Metadata) -> bool:
+    del global_plan
     all_good = True
     for key, value in metadata.state_dict_metadata.items():
         if isinstance(value, BytesStorageMetadata):

@@ -544,6 +544,7 @@ class DeepseekV41DSparkBackbone(nn.Module):
             dtype=torch.float32,
         )
         pre_mix[..., 0] = 1
+        stage_output = None
         for layer in self.mtp:
             stage_output = layer(
                 hidden_states,
@@ -558,6 +559,8 @@ class DeepseekV41DSparkBackbone(nn.Module):
             hidden_states = stage_output.streams
             pre_mix = stage_output.pre_mix
             target_hidden_states = stage_output.target_hidden_states
+        if stage_output is None:
+            raise RuntimeError("DSpark requires at least one stage")
         if stage_output.normalized_hidden_states is None:
             raise RuntimeError("The final DSpark stage did not produce output states")
         return DeepseekV41DSparkBackboneOutput(

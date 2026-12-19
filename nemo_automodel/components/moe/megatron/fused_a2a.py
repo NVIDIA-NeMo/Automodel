@@ -805,8 +805,8 @@ class HybridEPDispatch(torch.autograd.Function):
             with shape [local_experts]; and an opaque combine handle.
         """
         first_call = _hybrid_ep_buffer is None
+        t_first = time.perf_counter() if first_call else None
         if first_call:
-            t_first = time.perf_counter()
             seq_len, hidden_dim = x.shape[-2:]
             if max_tokens_per_rank is not None:
                 # Size the buffer for the largest micro-batch up front: HybridEP's runtime
@@ -879,7 +879,7 @@ class HybridEPDispatch(torch.autograd.Function):
         ctx.handle = handle
         ctx.pad_multiple = pad_multiple
         ctx.fuse_permute = fuse_permute
-        if first_call:
+        if t_first is not None:
             # One-time cost: buffer allocation + handle exchange + nvcc JIT of the preprocessing /
             # dispatch / combine kernels (HybridEP compiles per process, so every job pays it).
             torch.cuda.synchronize(x.device)

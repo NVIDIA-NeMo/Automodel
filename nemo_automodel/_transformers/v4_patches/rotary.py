@@ -30,7 +30,7 @@ def _to_local(t):
 
 
 @torch.no_grad()
-def _safe_rope_forward(self, x, position_ids, **kwargs):
+def _safe_rope_forward(self, x, position_ids, **_kwargs):
     """Drop-in replacement matching Nemotron-Flash-1B's native rotary forward.
 
     Mirrors ``modeling_nemotron_flash.LlamaRotaryEmbedding.forward`` verbatim

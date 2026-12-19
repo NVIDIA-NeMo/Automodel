@@ -175,6 +175,7 @@ class MDLMCrossEntropyLoss(nn.Module):
         Returns:
             :class:`DLLMLossOutput` where ``total_loss == dllm_loss``.
         """
+        del loss_mask_ar, num_ar_tokens, causal_logits, noisy_input_ids
         token_nll = _compute_per_token_nll(logits, target_ids)  # [B, L]
         del logits
 
@@ -626,6 +627,7 @@ class BlockDiffusionCrossEntropyLoss(nn.Module):
         Returns:
             :class:`DLLMLossOutput` where ``total_loss == dllm_loss`` (no AR).
         """
+        del p_mask, loss_mask_ar, num_ar_tokens, causal_logits, noisy_input_ids
         token_nll = _compute_per_token_nll(logits, target_ids)  # [B, L]
         del logits
 
@@ -699,6 +701,7 @@ class HybridDiffusionLLMLoss(nn.Module):
             :class:`DLLMLossOutput` with combined ``total_loss`` and the pure
             (alpha-weighted) diffusion loss exposed as ``dllm_loss``.
         """
+        del noisy_input_ids
         input_ids_len = target_ids.shape[1]
 
         # Legacy path: split concatenated logits when causal_logits not passed

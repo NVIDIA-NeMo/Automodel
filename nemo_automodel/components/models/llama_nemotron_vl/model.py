@@ -115,6 +115,7 @@ class LlamaNemotronVLConfig(PretrainedConfig):
         **kwargs,
     ):
         # Retain the legacy argument position for compatibility, but do not serialize it.
+        del vocab_size
         if bidirectional_attention is True:
             logger.warning(
                 "Ignoring legacy bidirectional_attention; configure text attention with llm_config.is_causal."
@@ -559,10 +560,6 @@ class LlamaNemotronVLModel(PreTrainedModel):
                 f"Please use transformers <=4.53.x or >=4.56.0."
             )
 
-    def get_decoder(self) -> PreTrainedModel:
-        """Return the language model used as the retrieval text tower."""
-        return self.language_model
-
     def _embed_batch(self, inputs: Dict[str, Any], pool_type: str | None = None):
         """
         Encodes the inputs into a tensor of embeddings.
@@ -634,6 +631,7 @@ class LlamaNemotronVLModel(PreTrainedModel):
         num_patches_list: List[torch.Tensor] | None = None,
         run_dummy_vision: bool | None = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
+        del num_patches_list
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         # Get text embeddings
@@ -752,7 +750,7 @@ class LlamaNemotronVLModel(PreTrainedModel):
     def get_output_embeddings(self):
         return self.language_model.get_output_embeddings()
 
-    def build_collator(self, processor=None, **kwargs):
+    def build_collator(self, processor=None, **_kwargs):
         return processor or self.processor
 
     def post_loss(self, loss, inputs):

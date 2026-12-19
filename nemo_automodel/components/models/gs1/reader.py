@@ -163,6 +163,7 @@ class GS1ReaderConfig(DecisionReaderConfig[GS1Read]):
 
     def prepare(self, model_path: str, revision: str | None) -> None:
         """Check the checkpoint code's dependency and patch Transformers before the checkpoint code loads."""
+        del revision, model_path
         available, _ = safe_import("typesafe_sdk")
         if not available:
             raise RuntimeError("GS1 checkpoint code requires typesafe-sdk==0.7.0; install it with uv")

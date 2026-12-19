@@ -77,7 +77,7 @@ class Glm4MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         # Detect whether HF checkpoints use the "model." prefix
         for key in hf_state_dict.keys():

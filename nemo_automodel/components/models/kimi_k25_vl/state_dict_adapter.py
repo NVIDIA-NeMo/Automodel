@@ -48,6 +48,7 @@ def dequantize_int4(
         device: Target device for computation
     """
 
+    del weight_shape, group_size
     is_packed_dtensor = hasattr(weight_packed, "device_mesh")
     is_scale_dtensor = hasattr(weight_scale, "device_mesh")
 

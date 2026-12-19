@@ -202,6 +202,7 @@ def fully_shard_optimizer(
     wheel's own ``__init__`` logic) on the current distributed params right before
     deferred sharding so the separate sequence matches the combined entry point.
     """
+    del preproc_state_dict_for_dcp_ckpt
     if not isinstance(model, MegatronFSDP):
         return optimizer
     if not HAS_MEGATRON_FSDP:

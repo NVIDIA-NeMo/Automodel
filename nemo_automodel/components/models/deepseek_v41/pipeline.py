@@ -70,6 +70,7 @@ class DeepseekV41PipelineMixin:
         complete-module-list contract. This hook augments framework-generated
         splits; it does not choose or move layer boundaries.
         """
+        del text_model
         stages = [list(modules) for modules in module_names_per_stage]
         for modules in stages:
             if self.model.engram_hash is not None:

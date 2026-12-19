@@ -38,6 +38,7 @@ class ReplicatedWithGradAllReduce(ParallelStyle):
 
     def _apply(self, module: torch.nn.Module, device_mesh: DeviceMesh) -> torch.nn.Module:
         """Mark a replicated module whose ranks compute disjoint gradient contributions."""
+        del device_mesh
         mark_tp_replica_gradient_reduction(module, "sum")
         return module
 
@@ -123,6 +124,7 @@ class ColwiseParallelLora(ColwiseParallel):
 
         # Register forward hook on lora_A to all-gather its low rank output
         def lora_a_output_hook(module, input, output):
+            del input, module
             if isinstance(output, DTensor):
                 if any(isinstance(p, Shard) for p in output.placements):
                     output = output.redistribute(device_mesh=output.device_mesh, placements=[Replicate()])
@@ -162,6 +164,7 @@ class RowwiseParallelLora(RowwiseParallel):
         # subsequent submodule calls would clash (e.g. trying to re-distribute
         # lora_B.weight from Replicate() -> Shard(1)).  Return early if the weight
         # is already a DTensor -- the parent call handled it.
+        del name
         if isinstance(getattr(module, "weight", None), DTensor):
             return
         _distribute_param(module, "weight", device_mesh, self.src_data_rank, [Shard(1)])
@@ -189,6 +192,7 @@ class SequenceParallelLora(SequenceParallel):
     """Sequence parallel style that replicates LoRA module parameters."""
 
     def _replicate_module_fn(self, name: str, module: nn.Module, device_mesh: DeviceMesh):
+        del name
         for p_name, param in module.named_parameters():
             # simple replication with fixed ones_ init from LayerNorm/RMSNorm, which allow
             # us to simply just use from_local

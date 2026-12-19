@@ -134,7 +134,7 @@ class HYV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert the on-disk Tencent state dict to native format.
 

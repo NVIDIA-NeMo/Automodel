@@ -418,6 +418,7 @@ class Qwen3DFlash2DecoderLayer(Qwen3DFlashDecoderLayer):
         Returns:
             Tensor of shape [batch, draft, hidden].
         """
+        del position_ids
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         hidden_states, attention_dynamic = self.attention_conv.prepare(hidden_states, conv_block_size)

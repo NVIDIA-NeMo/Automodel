@@ -373,6 +373,7 @@ def _download_model_weights(
     **kwargs: Any,
 ) -> None:
     """Download weights at the config's resolved commit, retaining Hub options."""
+    del hf_config
     if not os.path.isdir(pretrained_model_name_or_path):
         # is_offline_mode() covers every value the Hub honors (HF_HUB_OFFLINE=true, TRANSFORMERS_OFFLINE=1).
         if is_offline_mode() or os.environ.get("HF_HUB_OFFLINE", "0") == "1":
@@ -422,6 +423,7 @@ def _prepopulate_remote_code_cache(hf_config, pretrained_model_name_or_path, kwa
     dir under ``FirstRankPerNode`` so the closure is complete before any rank reads it.
     Best-effort: any failure falls through to HF's own (un-serialized) resolution.
     """
+    del kwargs
     if not pretrained_model_name_or_path or not os.path.isdir(str(pretrained_model_name_or_path)):
         return
     auto_map = getattr(hf_config, "auto_map", None)

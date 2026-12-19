@@ -149,6 +149,7 @@ def build_flex_qsa_mask(
     Returns:
         The block mask, the ``[B, S_q]`` has-routes marker, and the extents it was built for.
     """
+    del device
     if selected_token_ids.ndim != 3:
         raise ValueError(f"selected_token_ids must be [B, S_q, K]; got {tuple(selected_token_ids.shape)}")
     batch_size, query_length, _ = selected_token_ids.shape
@@ -162,6 +163,7 @@ def build_flex_qsa_mask(
         # FlexAttention pads Q/KV to block multiples and probes the padded
         # coordinates; clamp the lookup and gate on in-range indices so the
         # padding region can never alias real membership entries.
+        del h
         in_range = (q_idx < query_length) & (kv_idx < kv_length)
         safe_q = torch.clamp(q_idx, max=query_length - 1)
         safe_kv = torch.clamp(kv_idx, max=kv_length - 1)

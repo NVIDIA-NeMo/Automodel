@@ -131,12 +131,14 @@ class DummyTimer(TimerBase):
         """
         Dummy timer start.
         """
+        del barrier
         return
 
     def stop(self, barrier: bool = False) -> None:
         """
         Dummy timer stop.
         """
+        del barrier
         return
 
     def reset(self) -> None:
@@ -149,6 +151,7 @@ class DummyTimer(TimerBase):
         """
         Dummy timer elapsed time.
         """
+        del barrier, reset
         raise Exception(
             "dummy timer should not be used to calculate elapsed time, check if timer's log_level <= self._log_level."
         )

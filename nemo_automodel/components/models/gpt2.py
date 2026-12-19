@@ -171,7 +171,7 @@ class GPT2LMHeadModel(nn.Module):
     def initialize_weights(self):
         self._init_weights()
 
-    def forward(self, input_ids: torch.LongTensor, **kwargs) -> torch.Tensor:  # (B, T) → (B, T, V)
+    def forward(self, input_ids: torch.LongTensor, **_kwargs) -> torch.Tensor:  # (B, T) → (B, T, V)
         batch_size, seq_len = input_ids.shape
 
         if seq_len > self.wpe.num_embeddings:
@@ -224,6 +224,7 @@ def build_gpt2_model(
     """
 
     # Map legacy *n_ctx* to *n_positions* if provided.
+    del bos_token_id, eos_token_id, attn_implementation
     if n_ctx is not None and n_ctx != n_positions:
         n_positions = n_ctx
 

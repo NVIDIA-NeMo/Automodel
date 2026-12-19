@@ -482,7 +482,7 @@ class Ernie5_5StateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, torch.Tensor],
         device_mesh: DeviceMesh | None = None,
-        **kwargs: str | bool | None,
+        **_kwargs: str | bool | None,
     ) -> dict[str, torch.Tensor]:
         """Return the native state for tensors in the released layout, closing a load session if one is open.
 

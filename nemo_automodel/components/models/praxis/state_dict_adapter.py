@@ -119,7 +119,7 @@ class PraxisStateDictAdapter(StateDictAdapter):
         self.shared_expert_inter_dim = shared_expert_inter_dim
 
     def from_hf(
-        self, hf_state_dict: dict[str, Tensor], device_mesh: DeviceMesh | None = None, **kwargs
+        self, hf_state_dict: dict[str, Tensor], device_mesh: DeviceMesh | None = None, **_kwargs
     ) -> dict[str, Tensor]:
         """Map checkpoint tensors to module tensors.
 
@@ -130,6 +130,7 @@ class PraxisStateDictAdapter(StateDictAdapter):
             Tensors keyed by module names. Shared-expert weights are new contiguous tensors; every
             other tensor is passed through.
         """
+        del device_mesh
         out: dict[str, Tensor] = {}
         for key, value in hf_state_dict.items():
             parts = _split_key(key)
@@ -154,7 +155,9 @@ class PraxisStateDictAdapter(StateDictAdapter):
                 out[tower + table.get(leaf, leaf)] = value
         return out
 
-    def to_hf(self, state_dict: dict[str, Tensor], exclude_key_regex: str | None = None, **kwargs) -> dict[str, Tensor]:
+    def to_hf(
+        self, state_dict: dict[str, Tensor], exclude_key_regex: str | None = None, **_kwargs
+    ) -> dict[str, Tensor]:
         """Map module tensors back to checkpoint tensors (the inverse of :meth:`from_hf`).
 
         Args:
@@ -195,6 +198,6 @@ class PraxisStateDictAdapter(StateDictAdapter):
             ).contiguous()
         return out
 
-    def convert_single_tensor_to_hf(self, fqn: str, tensor: Tensor, **kwargs) -> list[tuple[str, Tensor]]:
+    def convert_single_tensor_to_hf(self, fqn: str, tensor: Tensor, **_kwargs) -> list[tuple[str, Tensor]]:
         """Convert one module tensor to its checkpoint tensor(s); see :meth:`to_hf`."""
         return list(self.to_hf({fqn: tensor}).items())

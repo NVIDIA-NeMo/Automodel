@@ -373,6 +373,7 @@ class FusedAdamConfig(OptimizerConfig):
         Returns:
             TE FusedAdam holding ``params`` in the given order and groups.
         """
+        del foreach
         from transformer_engine.pytorch.optimizers import FusedAdam
 
         master_weight_dtype = dtype_from_str(self.master_weight_dtype)
@@ -408,6 +409,7 @@ class FlashAdamWConfig(OptimizerConfig):
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
     ) -> torch.optim.Optimizer:
+        del foreach
         from flashoptim import FlashAdamW
 
         # FlashAdamW forwards params unchanged to torch's Optimizer, including
@@ -576,6 +578,7 @@ class _DionConfigBase(OptimizerConfig):
         device_mesh: DeviceMesh | None = None,
         is_peft: bool = False,
     ) -> list[torch.optim.Optimizer]:
+        del is_peft
         optimizers: list[torch.optim.Optimizer] = []
         for part in getattr(model, "parts", [model]):
             param_groups, mesh = build_dion_optimizer(self, part, device_mesh=device_mesh)

@@ -58,9 +58,10 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
         self._uses_model_prefix = True
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
+        self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **_kwargs
     ) -> dict[str, Any]:
         """Rename native keys to HF keys. Tensors passed through as-is (no comms)."""
+        del quantization
         hf_state_dict = {}
         for fqn, tensor in state_dict.items():
             for key, value in self.convert_single_tensor_to_hf(fqn, tensor, exclude_key_regex=exclude_key_regex):
@@ -71,7 +72,7 @@ class Qwen3VLMoeStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Rename HF keys to native keys.
 

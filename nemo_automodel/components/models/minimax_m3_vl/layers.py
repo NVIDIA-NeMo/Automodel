@@ -143,6 +143,7 @@ class MiniMaxM3MLP(nn.Module):
         return self.down_proj(swiglu_oai(self.gate_proj(x), self.up_proj(x), self.alpha, self.limit))
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
+        del buffer_device
         for linear in (self.gate_proj, self.up_proj, self.down_proj):
             nn.init.trunc_normal_(linear.weight, mean=0.0, std=init_std)
 
@@ -448,6 +449,7 @@ class MiniMaxM3Indexer(nn.Module):
         )
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
+        del buffer_device
         nn.init.trunc_normal_(self.index_q_proj.weight, mean=0.0, std=init_std)
         nn.init.trunc_normal_(self.index_k_proj.weight, mean=0.0, std=init_std)
         self.index_q_norm.reset_parameters()
@@ -668,13 +670,14 @@ class MiniMaxM3MSAAttention(MiniMaxM3Attention):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         msa: MSAMicrobatch,
-        **attn_kwargs: Any,
+        **_attn_kwargs: Any,
     ) -> torch.Tensor:
         """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to output[batch, sequence, hidden].
 
         Both are packed to [tokens, ...] by ``msa`` and the output unpacked with zero padding rows.
         ``attention_mask`` and ``attn_kwargs`` are ignored: document isolation travels in ``msa``.
         """
+        del attention_mask
         x, freqs_cis = msa.pack(x), msa.pack(freqs_cis)
         q, k, v = self._project_qkv(x)
         with torch.no_grad():

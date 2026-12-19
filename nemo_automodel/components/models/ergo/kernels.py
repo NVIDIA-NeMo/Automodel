@@ -119,6 +119,7 @@ if HAVE_TRITON:
             acc += tl.sum(x * x, axis=1)
         rstd = tl.rsqrt(acc / width + eps)
         tl.store(rstd_ptr + row, rstd, mask=row_ok)
+        weight_row = tl.zeros([BLOCK_R], dtype=tl.int64)
         if HAS_GROUP:
             weight_row = tl.load(group_ptr + row, mask=row_ok, other=0).to(tl.int64) * stride_weight
         for start in range(0, width, BLOCK_C):
@@ -179,6 +180,7 @@ if HAVE_TRITON:
         row_ok = row < rows
         x_row = (row // inner) * stride_outer + (row % inner) * stride_inner
         rstd = tl.load(rstd_ptr + row, mask=row_ok, other=0.0)
+        weight_row = tl.zeros([BLOCK_R], dtype=tl.int64)
         if HAS_GROUP:
             weight_row = tl.load(group_ptr + row, mask=row_ok, other=0).to(tl.int64) * stride_weight
         dot = tl.zeros([BLOCK_R], dtype=tl.float32)

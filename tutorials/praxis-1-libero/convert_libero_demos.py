@@ -69,6 +69,7 @@ def sha256_of(path: Path) -> str:
 
 def render_check(session: LiberoSession, demo: h5py.Group, small: LiberoSession) -> dict:
     """Compare a 128x128 render of the recorded first state with the frames stored in the dataset."""
+    del session
     small.reset()
     obs = small.set_state(demo["states"][0])
     out = {}

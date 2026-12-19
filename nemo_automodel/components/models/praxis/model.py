@@ -141,6 +141,7 @@ class CheckpointConfigExporter:
         self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
     ) -> None:
         """Check that the source config exists before any rank writes."""
+        del original_model_path, tokenizer
         if not self._config_path.is_file():
             raise FileNotFoundError(f"{self._config_path} is missing")
 
@@ -153,6 +154,7 @@ class CheckpointConfigExporter:
         v4_compatible: bool,
     ) -> None:
         """Copy the source ``config.json`` into ``hf_metadata_dir``."""
+        del tokenizer, original_model_path, v4_compatible
         shutil.copyfile(self._config_path, Path(hf_metadata_dir) / "config.json")
 
 
@@ -252,6 +254,7 @@ class PraxisPolicy(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self, *, tokenizer: PreTrainedTokenizerBase | ProcessorMixin | None, original_model_path: str | None
     ) -> CheckpointConfigExporter:
         """The checkpointer's metadata hook: the consolidated directory carries the source checkpoint's config."""
+        del original_model_path, tokenizer
         if self.pretrained_path is None:
             raise ValueError("the model has no pretrained_path; build it with PraxisPolicy.from_pretrained")
         return CheckpointConfigExporter(self.pretrained_path / "config.json")

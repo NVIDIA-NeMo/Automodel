@@ -695,6 +695,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
             Model-owned CP sharder. Its local token tensors have shape
             [batch, padded_global_sequence / cp_size], in global position order.
         """
+        del num_chunks, batch
         ratios = self.config.text_config.compress_ratios[: self.config.text_config.num_hidden_layers]
         return {
             "cp_sharder": ContextParallelSharder(

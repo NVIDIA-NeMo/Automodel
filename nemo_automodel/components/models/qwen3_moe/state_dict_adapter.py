@@ -126,7 +126,7 @@ class Qwen3MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert HF checkpoint to native format, handling ParamWrapper LoRA keys.
 

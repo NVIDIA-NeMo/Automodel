@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import nullcontext
+from typing import cast
 
 import torch
 from torch.nn.parallel import DistributedDataParallel
@@ -190,7 +191,8 @@ class TrainEagle1Recipe(SpecDecodeRecipeBase):
         # so architecture-specific defaults like attention_bias and head_dim
         # flow into the draft.
         draft_config_obj = type(target_config).from_dict(draft_config)
-        self.draft_model = draft_spec.draft_cls(draft_config_obj).to(device=self.device, dtype=self.compute_dtype)
+        draft_module = draft_spec.draft_cls(draft_config_obj)
+        self.draft_model = cast(torch.nn.Module, draft_module).to(device=self.device, dtype=self.compute_dtype)
         self.draft_model.copy_embeddings_from_target(self.target_wrapper.get_input_embeddings())
         if recipe_cfg.get("freeze_embeddings", True):
             self.draft_model.freeze_embeddings()

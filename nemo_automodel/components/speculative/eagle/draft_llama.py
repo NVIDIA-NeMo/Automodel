@@ -1085,6 +1085,7 @@ class LlamaEagle3DraftModel(_PeagleDraftMixin, PreTrainedModel):
         HF-API parity but ignored -- recompute is always non-reentrant, the only
         mode compatible with the non-tensor ``block_mask``.
         """
+        del gradient_checkpointing_kwargs
         self.gradient_checkpointing = True
 
     def gradient_checkpointing_disable(self) -> None:

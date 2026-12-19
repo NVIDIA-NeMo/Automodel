@@ -103,6 +103,7 @@ class D1OmniModel(HFCheckpointingMixin, PreTrainedModel):
         Returns:
             Sequence feature extractor and the released float32 marker head.
         """
+        del examples
         return D1OmniTextReadout(self)
 
     def encode_images(self, images: list[Any]) -> torch.Tensor:

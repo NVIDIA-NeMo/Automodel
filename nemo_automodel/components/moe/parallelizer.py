@@ -670,7 +670,8 @@ def router_save_checkpoint_policy(
             return len(args) >= 2 and any(args[1].shape == (n, hidden_size) for n in expert_counts)
         return False
 
-    def _custom_policy(ctx, func, *args, **kwargs):
+    def _custom_policy(ctx, func, *args, **_kwargs):
+        del ctx
         if func == aten.topk.default or _is_router_projection(func, args):
             return CheckpointPolicy.MUST_SAVE
         return CheckpointPolicy.PREFER_RECOMPUTE

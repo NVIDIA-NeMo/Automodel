@@ -108,6 +108,7 @@ class StateDictAdapter(ABC):
             An iterator of dependency-complete load parts, or ``None`` when the adapter does not support this path.
             Across all parts, ``model_keys`` must cover ``model_state_dict`` exactly once.
         """
+        del model_state_dict, device_mesh
         return None
 
     @abstractmethod
@@ -189,6 +190,7 @@ class StateDictAdapter(ABC):
         Returns:
             The name in HuggingFace layout. Defaults to the name unchanged.
         """
+        del v4_compatible
         return name
 
     def map_peft_target_modules_to_hf(self, name: str, *, v4_compatible: bool = False) -> list[str]:

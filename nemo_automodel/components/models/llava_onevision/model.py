@@ -248,8 +248,9 @@ class LLaVAOneVision1_5_Model(nn.Module):
         image_grid_thw: torch.LongTensor | None = None,
         video_grid_thw: torch.LongTensor | None = None,
         use_cache: bool | None = None,
-        **kwargs,
+        **_kwargs,
     ):
+        del video_grid_thw
         if inputs_embeds is None:
             inputs_embeds = self.get_input_embeddings()(input_ids)
 
@@ -376,7 +377,7 @@ class LLaVAOneVision1_5_ForConditionalGeneration(HFCheckpointingMixin, nn.Module
         video_grid_thw: torch.LongTensor | None = None,
         output_hidden_states: bool | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
-        **kwargs,
+        **_kwargs,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         output_hidden_states = (
             output_hidden_states

@@ -105,6 +105,7 @@ class Inkling2FlexAttention(nn.Module):
             Returns:
                 Scalar Boolean indicating an allowed query/key pair.
             """
+            del h
             allowed = (qi < sequence) & (ki < key_sequence) & (ki <= qi + query_offset)
             allowed = allowed & valid[b, qi.clamp(max=sequence - 1)] & key_valid[b, ki.clamp(max=key_sequence - 1)]
             if positions is not None and key_positions is not None:

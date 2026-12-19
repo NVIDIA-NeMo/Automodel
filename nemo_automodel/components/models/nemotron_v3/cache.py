@@ -76,6 +76,7 @@ class NemotronHybridCache:
         cache_kwargs: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Attention KV cache: append new K/V and return accumulated tensors."""
+        del cache_kwargs
         if len(self.key_cache) <= layer_idx:
             # Fill skipped layers with empty lists
             for _ in range(len(self.key_cache), layer_idx):

@@ -78,6 +78,7 @@ try:
 
     HAVE_CUT_CROSS_ENTROPY = True
 except ImportError:  # pragma: no cover
+    tl_utils = None
     HAVE_CUT_CROSS_ENTROPY = False  # pragma: no cover
 
 

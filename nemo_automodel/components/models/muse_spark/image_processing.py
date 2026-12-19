@@ -331,6 +331,7 @@ class MuseSparkImageProcessor(BaseImageProcessor):
             for frame in frame_list
         ]
         clips = []
+        grid_height = grid_width = 0
         for offset in range(0, len(normalized), self.patch_temporal):
             patch, grid_height, grid_width = _patchify(
                 torch.stack(normalized[offset : offset + self.patch_temporal]),

@@ -97,6 +97,7 @@ class TrainJetSpecRecipe(TrainDFlashRecipe):
 
     def _log_extra_train_metrics(self, epoch_idx: int) -> None:
         """Log the JetSpec acceptance-length proxy (tau) for the most recent step."""
+        del epoch_idx
         m = getattr(self, "_last_jetspec_metrics", None)
         if m is None:
             return

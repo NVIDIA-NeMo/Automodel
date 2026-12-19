@@ -95,6 +95,7 @@ class _AliasLoader(importlib.abc.Loader):
         self._real_name = real_name
 
     def create_module(self, spec):
+        del spec
         return None
 
     def exec_module(self, module):
@@ -112,6 +113,7 @@ class _ModelsAliasFinder(importlib.abc.MetaPathFinder):
     """
 
     def find_spec(self, fullname, path, target=None):
+        del target, path
         if fullname == _MODELS_ALIAS:
             return importlib.machinery.ModuleSpec(
                 fullname,

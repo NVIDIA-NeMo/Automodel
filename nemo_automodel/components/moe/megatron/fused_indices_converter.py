@@ -28,8 +28,6 @@ try:
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
-
-if not HAVE_TRITON:
     triton = MagicMock()
     triton.jit = null_decorator
     triton.autotune = null_decorator
@@ -84,6 +82,7 @@ def _indices_to_multihot_kernel(
             ]
     """
     # Prepare the [0, topk) row
+    _ = BLOCK_SIZE
     topk_row = tl.arange(0, topk_next_power_of_2)
     topk_row = tl.where(topk_row < topk, topk_row, -1)
     topk_row_mask = topk_row != -1
@@ -157,6 +156,7 @@ def _multihot_to_indices_kernel(
             ]
     """
     # Prepare the [0, topk) row
+    _ = BLOCK_SIZE
     topk_row = tl.arange(0, topk_next_power_of_2)
     topk_row = tl.where(topk_row < topk, topk_row, -1)
     topk_row_mask = topk_row != -1

@@ -123,6 +123,7 @@ class NemoRunLauncher(Launcher):
         Returns:
             Process exit code (0 = success).
         """
+        del config_path
         try:
             import nemo_run as run
         except ImportError:

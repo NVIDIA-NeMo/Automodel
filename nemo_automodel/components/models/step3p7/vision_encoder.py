@@ -165,6 +165,7 @@ class EncoderVisionAttention(nn.Module):
         rope_theta_rescale_factor: float = 1.0,
         rope_freqs_for: Literal["lang", "pixel", "constant"] = "lang",
     ):
+        del rope_freqs_for
         super().__init__()
         if hidden_size % num_heads != 0:
             raise ValueError(f"hidden_size ({hidden_size}) must be divisible by num_heads ({num_heads}).")
@@ -395,6 +396,7 @@ class StepRoboticsVisionEncoder(nn.Module):
             return self.positional_embedding[None, ...]
 
         pos_embed = self.positional_embedding
+        cls_token_embed = None
         if self.use_cls_token:
             cls_token_embed, pos_embed = pos_embed[:1], pos_embed[1:]
 
@@ -404,7 +406,7 @@ class StepRoboticsVisionEncoder(nn.Module):
         pos_embed = F.interpolate(pos_embed, size=(grid_h, grid_w), mode="bilinear", align_corners=False)
         pos_embed = pos_embed.permute(0, 2, 3, 1).reshape(-1, self.hidden_size)
 
-        if self.use_cls_token:
+        if cls_token_embed is not None:
             pos_embed = torch.cat([cls_token_embed, pos_embed], dim=0)
 
         return pos_embed[None, ...]

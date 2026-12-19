@@ -385,6 +385,7 @@ class GroupedExpertsLoRA(GroupedExperts):
             [tokens, hidden], on x's device. Operands have x's dtype/device.
             Slots are reduced by forward after EP combine. No input is mutated.
         """
+        del n_local_experts
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )

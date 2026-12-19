@@ -168,7 +168,7 @@ class ErgoTokenizer(PreTrainedTokenizer):
         """Return SentencePiece's vocabulary plus any explicitly added tokens."""
         return {self.sp_model.id_to_piece(i): i for i in range(self.vocab_size)} | self.added_tokens_encoder
 
-    def tokenize(self, text: str, **kwargs: Any) -> list[str]:
+    def tokenize(self, text: str, **_kwargs: Any) -> list[str]:
         """Encode ordinary text without HF's special-token string matching."""
         return self.sp_model.encode(text, out_type=str)
 
@@ -185,7 +185,7 @@ class ErgoTokenizer(PreTrainedTokenizer):
         """Decode ordinary SentencePiece pieces."""
         return self.sp_model.decode(tokens)
 
-    def _decode(self, token_ids: list[int], skip_special_tokens: bool = False, **kwargs: Any) -> str:
+    def _decode(self, token_ids: list[int], skip_special_tokens: bool = False, **_kwargs: Any) -> str:
         # SentencePiece hides CONTROL IDs even when skip_special_tokens=False.
         if skip_special_tokens:
             token_ids = [i for i in token_ids if i not in self.all_special_ids]

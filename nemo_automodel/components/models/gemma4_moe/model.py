@@ -137,19 +137,22 @@ class _Gemma4KVShareHolder:
     def __init__(self) -> None:
         self.shared_layers: dict = {}
 
-    def get_seq_length(self, *args, **kwargs) -> int:
+    def get_seq_length(self, *_args, **_kwargs) -> int:
         return 0
 
     def get_mask_sizes(self, query_length: int, layer_idx=None) -> tuple[int, int]:
         # (kv_length, kv_offset): no cache -> kv spans the current query, zero offset.
+        del layer_idx
         return query_length, 0
 
     def get_query_offset(self, layer_idx=None) -> int:
         # No cache -> queries start at position 0. transformers >=5.15 calls this
         # unguarded from _preprocess_mask_arguments (is_sliding stays hasattr-guarded).
+        del layer_idx
         return 0
 
-    def update(self, key_states, value_states, layer_idx, *args, **kwargs):
+    def update(self, key_states, value_states, layer_idx, *_args, **_kwargs):
+        del layer_idx
         return key_states, value_states
 
 
@@ -275,6 +278,7 @@ class Gemma4Gate(nn.Module):
         # the linear, scaling, and softmax in fp32 — mirroring the fp32 routing
         # the standard MoE Gate enforces via gate_precision. Weights are cast
         # back to the input dtype for the downstream expert computation.
+        del cp_mesh, token_mask
         input_dtype = x.dtype
 
         # Applying self.scale before the root is a cosmetic swap to match HF's
@@ -617,6 +621,7 @@ def _build_packed_gemma4_causal_mask_mapping(
         from torch.nn.attention.flex_attention import create_block_mask
 
         def _full_mask_mod(batch_idx, head_idx, q_idx, kv_idx):
+            del head_idx
             q_pack_id = packed_seq_ids[batch_idx, q_idx]
             kv_pack_id = packed_seq_ids[batch_idx, kv_idx]
             allowed = (q_pack_id == kv_pack_id) & (q_pack_id > 0) & (kv_idx <= q_idx)
@@ -636,6 +641,7 @@ def _build_packed_gemma4_causal_mask_mapping(
             Returns:
                 Scalar boolean tensor indicating whether the edge is allowed.
             """
+            del head_idx
             q_pack_id = packed_seq_ids[batch_idx, q_idx]
             kv_pack_id = packed_seq_ids[batch_idx, kv_idx]
             same_doc = (q_pack_id == kv_pack_id) & (q_pack_id > 0)
@@ -784,6 +790,7 @@ class Gemma4MoETextModelBackend(nn.Module):
         cp_enabled: bool = False,
         **kwargs: Any,
     ) -> BaseModelOutputWithPast:
+        del pixel_values
         if past_key_values is not None or use_cache:
             raise NotImplementedError("KV cache not supported for the Gemma4 MoE backend.")
 

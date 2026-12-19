@@ -130,6 +130,7 @@ def make_squad_dataset(
           to the loss (answers only).
     """
 
+    del fp8
     if limit_dataset_samples is not None:
         assert isinstance(limit_dataset_samples, int), "Expected limit_dataset_samples to be an int"
         if not "[" in split:

@@ -121,6 +121,7 @@ def main():
         def make_hook(name):
             def hook_fn(module, input, output):
                 # Most decoder layers return (hidden_states, ...) or a tuple
+                del input, module
                 if isinstance(output, tuple):
                     hidden = output[0]
                 else:

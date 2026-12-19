@@ -1096,6 +1096,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
         """
+        del eps
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::l2norm_bwd", mutates_args=())
@@ -1127,6 +1128,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``[rows, D]`` like ``y``.
         """
+        del rnorm, dy2
         return torch.empty_like(y)
 
     def _l2norm_setup(
@@ -1142,6 +1144,7 @@ if HAVE_TRITON:
         Returns:
             None. The tensors are saved on ``ctx`` (no copies).
         """
+        del inputs
         ctx.save_for_backward(output[0], output[1])
 
     def _l2norm_backward(
@@ -1195,6 +1198,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
         """
+        del eps, s2
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::scaled_l2norm_bwd", mutates_args=())
@@ -1241,6 +1245,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``(like x2, like s2)``.
         """
+        del need_scale, rnorm, dy2
         return torch.empty_like(x2), torch.empty_like(s2)
 
     def _scaled_l2norm_setup(
@@ -1314,6 +1319,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``[rows, D]`` like ``a2``.
         """
+        del eps, lr, b2
         return torch.empty_like(a2)
 
     @torch.library.custom_op(f"{_LIB}::slerp_bwd", mutates_args=())
@@ -1361,6 +1367,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``(like a2, like b2, like lr)``.
         """
+        del need_lr, eps, dy2
         return torch.empty_like(a2), torch.empty_like(b2), torch.empty_like(lr)
 
     def _slerp_setup(
@@ -1376,6 +1383,7 @@ if HAVE_TRITON:
         Returns:
             None. The tensors are saved on ``ctx`` (no copies).
         """
+        del output
         a2, b2, lr, eps = inputs
         ctx.save_for_backward(a2, b2, lr)
         ctx.eps = eps
@@ -1434,6 +1442,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``([rows, D] like x2, fp32 [rows])``, the real op's output metadata.
         """
+        del eps, s1, g2
         return torch.empty_like(x2), x2.new_empty(x2.shape[0], dtype=torch.float32)
 
     @torch.library.custom_op(f"{_LIB}::gated_l2norm_bwd", mutates_args=())
@@ -1495,6 +1504,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``(like x2, contiguous like g2, like s1)``.
         """
+        del need_scale, rnorm, dy2
         return torch.empty_like(x2), torch.empty(g2.shape, dtype=g2.dtype, device=g2.device), torch.empty_like(s1)
 
     def _gated_setup(
@@ -1565,6 +1575,7 @@ if HAVE_TRITON:
         Returns:
             Empty contiguous ``[rows, F]`` in ``g2``'s dtype.
         """
+        del su32, sg32, u2
         return torch.empty(g2.shape, dtype=g2.dtype, device=g2.device)
 
     @torch.library.custom_op(f"{_LIB}::swiglu_bwd", mutates_args=())
@@ -1621,6 +1632,7 @@ if HAVE_TRITON:
         Returns:
             Empty ``(contiguous like g2, contiguous like u2, like sg32, like su32)``.
         """
+        del dy2, need_sg, need_su
         return (
             torch.empty(g2.shape, dtype=g2.dtype, device=g2.device),
             torch.empty(u2.shape, dtype=u2.dtype, device=u2.device),
@@ -1643,6 +1655,7 @@ if HAVE_TRITON:
         Returns:
             None. The tensors are saved on ``ctx`` (no copies).
         """
+        del output
         ctx.save_for_backward(*inputs)
 
     def _swiglu_backward_op(ctx: _FourTensorOpContext, dy: torch.Tensor) -> tuple[torch.Tensor | None, ...]:

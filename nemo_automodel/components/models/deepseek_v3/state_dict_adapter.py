@@ -176,7 +176,7 @@ class DeepSeekV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert HF checkpoint to native format.
         - Dequantize FP8 tensors if scale_inv buffers are provided

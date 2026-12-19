@@ -190,7 +190,7 @@ def _build_teacher_model_with_pp(
     # Mutable outer list so the closure and recipe can exchange a per-step list.
     teacher_logits_capture = [None]
 
-    def _teacher_capture_loss_fn(logits, target, **kwargs):
+    def _teacher_capture_loss_fn(logits, target, **_kwargs):
         """Capture one teacher PP microbatch.
 
         Args:
@@ -205,6 +205,7 @@ def _build_teacher_model_with_pp(
         Returns:
             Scalar zero tensor on the same dtype and device as ``logits``.
         """
+        del target
         if teacher_logits_capture[0] is None:
             teacher_logits_capture[0] = []
         teacher_logits_capture[0].append(logits.detach().clone())
@@ -453,7 +454,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         """
         recipe_ref = self
 
-        def pp_kd_loss_fn(logits, target, **kwargs):
+        def pp_kd_loss_fn(logits, target, **_kwargs):
             """Combine CE and KD for one student PP microbatch.
 
             Args:
@@ -685,6 +686,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
         with train_ctx(), sync_ctx, ExitStack() as student_ctx:
             # No grad for teacher forward.
+            teacher_logits = separate_teacher_logits
             if separate_teacher_logits is None:
                 with (
                     ScopedModuleOffloading(self.teacher_model, enabled=self._offload_teacher_model),
@@ -693,8 +695,6 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
                     teacher_batch = filter_forward_kwargs(self.teacher_model, batch)
                     teacher_logits = self.teacher_model(**teacher_batch)
                     teacher_logits = getattr(teacher_logits, "logits", teacher_logits).detach().clone()
-            else:
-                teacher_logits = separate_teacher_logits
 
             # The student runs under its TE quantization; the full-precision teacher above does not.
             student_ctx.enter_context(te_ctx)
@@ -773,6 +773,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         Transported teacher logits have shape ``[batch, sequence, vocab]`` and
         are split into ``[microbatch, sequence, vocab]`` pipeline tensors.
         """
+        del idx, num_batches
         separate_teacher_logits = (
             self._get_separate_teacher_logits(batch) if getattr(self, "separate_meshes", False) else None
         )

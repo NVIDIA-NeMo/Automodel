@@ -209,7 +209,7 @@ class BagelStateDictAdapter(StateDictAdapter):
         *,
         stage: Any | None = None,
         strict: bool = True,
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> dict[str, "torch.Tensor"]:
         """Convert an HF-layout BAGEL state dict to the NeMo module-tree layout.
 
@@ -232,6 +232,7 @@ class BagelStateDictAdapter(StateDictAdapter):
             KeyError: When ``strict=True`` and one or more input keys match
                 no UND/GEN/VAE pattern.
         """
+        del device_mesh
         stage = _normalize_stage(stage if stage is not None else self.stage)
         buckets = _partition({self._strip_nemo_root(k): v for k, v in hf_state_dict.items()})
 
@@ -304,7 +305,7 @@ class BagelStateDictAdapter(StateDictAdapter):
         self,
         fqn: str,
         tensor: "torch.Tensor",
-        **kwargs: Any,
+        **_kwargs: Any,
     ) -> list[tuple[str, "torch.Tensor"]]:
         """Return ``[(hf_fqn, tensor)]`` for a single NeMo tensor."""
         if "._extra_state" in fqn:

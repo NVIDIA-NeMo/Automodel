@@ -89,6 +89,7 @@ class Block(nn.Module):
         position_ids: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
+        del position_ids
         if attention_mask is not None and padding_mask is None:
             padding_mask = attention_mask.bool().logical_not()
 
@@ -104,6 +105,8 @@ class Block(nn.Module):
                 freqs_cis=freqs_cis,
                 **attn_kwargs,
             )
+        else:
+            raise ValueError("Unsupported Qwen3 Next attention type")
         x = x + attn_out
 
         mlp_out = self._mlp(x=self.post_attention_layernorm(x), padding_mask=padding_mask)

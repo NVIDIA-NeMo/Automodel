@@ -11,13 +11,13 @@ from typing import Any, Dict, List, Literal, Tuple, Union
 import requests
 import torch
 from PIL import Image
+from PIL.Image import Resampling as PILImageResampling
 from transformers import BatchEncoding, PretrainedConfig, ProcessorMixin
 from transformers.image_processing_base import BatchFeature
 from transformers.image_processing_utils_fast import BaseImageProcessorFast, divide_to_patches
 from transformers.image_utils import (
     ChannelDimension,
     ImageInput,
-    PILImageResampling,
     SizeDict,
     get_image_size,
     make_list_of_images,
@@ -63,6 +63,7 @@ class Conversation:
 
 def get_conv_template(name: str) -> Conversation:
     """Initialize a conversation instance with default configuration."""
+    del name
     return Conversation(
         stop_token_ids=[128259, 128001],
     )
@@ -244,7 +245,7 @@ class LlamaNemotronVLImageProcessor(BaseImageProcessorFast):
         image_std: Union[float, List[float]] | None = None,
         resample: Union[PILImageResampling, int] | None = None,
         return_tensors: Union[str, TensorType] | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> BatchFeature:
         image_size = image_size if image_size is not None else self.image_size
         max_num_tiles = max_num_tiles if max_num_tiles is not None else self.max_num_tiles
@@ -312,8 +313,9 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         norm_type: str = "siglip",
         system_message: str = "",
         padding: Union[bool, str] = True,
-        **kwargs,
+        **_kwargs,
     ):
+        del config
         tokenizer.padding_side = "left"
         tokenizer.model_input_names = tokenizer.model_input_names + ["pixel_values"]
         self.tokenizer = tokenizer
@@ -350,7 +352,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         text_kwargs: Dict[str, Any] | None = None,
         images_kwargs: Dict[str, Any] | None = None,
         common_kwargs: Dict[str, Any] | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> Dict[str, Any]:
         """Process text and/or image inputs into model-ready features.
         This method provides compatibility with the standard HuggingFace processor interface
@@ -368,6 +370,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         Returns:
             Dict with "input_ids", "attention_mask", and optionally "pixel_values".
         """
+        del images_kwargs
         text_kwargs = text_kwargs or {}
         common_kwargs = common_kwargs or {}
         tokenizer_kwargs = {**common_kwargs, **text_kwargs}
@@ -409,7 +412,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         padding: bool | str | None = None,
         truncation: bool = True,
         pixel_values_layout: Literal["per_image", "flat_tiles"] = "flat_tiles",
-        **kwargs,
+        **_kwargs,
     ) -> Dict[str, Any]:
         """Process documents into model inputs with tokenized text and pixel values.
         Args:
@@ -575,7 +578,7 @@ class LlamaNemotronVLProcessor(ProcessorMixin):
         return_tensors: Literal["pt", "np"] = "pt",
         padding: bool | str | None = None,
         truncation: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> BatchEncoding:
         """Process queries into model inputs with tokenized text.
         Args:

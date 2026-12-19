@@ -106,6 +106,7 @@ class TrainDominoRecipe(TrainDFlashRecipe):
 
     def _log_extra_train_metrics(self, epoch_idx: int) -> None:
         """Log the Domino-specific diagnostics for the most recent step (rank-0 local)."""
+        del epoch_idx
         m = getattr(self, "_last_domino_metrics", None)
         if m is None:
             return

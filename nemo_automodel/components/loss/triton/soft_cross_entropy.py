@@ -31,8 +31,6 @@ try:
     HAVE_TRITON = True
 except ImportError:
     HAVE_TRITON = False
-
-if not HAVE_TRITON:
     triton = MagicMock()
     triton.jit = null_decorator
     triton.autotune = null_decorator

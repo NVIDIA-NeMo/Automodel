@@ -442,6 +442,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             The six released projections for the fused ``qkvr`` and the released ``wo_ud``, matching the
             adapter tensors ``to_hf`` writes. Grouped experts keep their native name, as their tensors do.
         """
+        del v4_compatible
         match = re.fullmatch(r"layers\.(\d+)\.attn\.(qkvr|wo_ud)", name)
         if match is None:
             return [name]
@@ -526,6 +527,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             destinations alias model storage except for the staging above; loading canonicalizes
             omitted projection padding to zero.
         """
+        del device_mesh
         if kwargs:
             raise TypeError(f"Unsupported Inkling2 adapter options: {sorted(kwargs)}")
         if v4_compatible or legacy_paramwrapper_layout:
@@ -621,6 +623,7 @@ class Inkling2StateDictAdapter(StateDictAdapter):
             through ``view_loaded_native_keys`` instead; full-dict expert decoding and projection
             concatenation allocate.
         """
+        del device_mesh
         if kwargs:
             raise TypeError(f"Unsupported Inkling2 adapter options: {sorted(kwargs)}")
         if hf_state_dict and all(key.startswith(_PEFT_PREFIX) for key in hf_state_dict):

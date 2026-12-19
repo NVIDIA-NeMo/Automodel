@@ -105,6 +105,7 @@ def build_packed_dataset(
     """
     Dataset builder.
     """
+    del tokenizer
     random.seed(seed)
     vocab = make_vocab(vocab_size)
     current, examples = [], []

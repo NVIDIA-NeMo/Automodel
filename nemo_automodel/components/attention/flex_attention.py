@@ -136,6 +136,7 @@ class FlexAttention(torch.nn.Module):
 
         def sliding_mod(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
             # causal within window
+            del h, b
             keep = (kv_idx <= q_idx) & (q_idx - kv_idx < window)
             return keep
 
@@ -144,6 +145,7 @@ class FlexAttention(torch.nn.Module):
     @staticmethod
     def _get_causal_mask_mod() -> _mask_mod_signature:
         def causal_mask(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
+            del h, b
             return q_idx >= kv_idx
 
         return causal_mask
@@ -160,6 +162,7 @@ class FlexAttention(torch.nn.Module):
         def block_causal_mask(
             b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor
         ) -> torch.Tensor:
+            del h
             return (seq_idx[b, q_idx] == seq_idx[b, kv_idx]) & (q_idx >= kv_idx)
 
         return block_causal_mask

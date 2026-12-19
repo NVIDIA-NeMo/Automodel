@@ -36,6 +36,9 @@ class TestAnnotationPolicy(unittest.TestCase):
         (self.root / "src").mkdir()
         for script in ("check_annotation_policy.py", "check_types.py"):
             shutil.copyfile(_ROOT / "tools" / script, self.root / "tools" / script)
+        (self.root / "torch").mkdir()
+        (self.root / "torch/__init__.py").touch()
+        (self.root / "torch/distributed.py").write_text("def is_available(): return True\n")
         self.configure()
 
     def configure(self, exceptions: str = "") -> None:
@@ -239,6 +242,23 @@ class TestAnnotationPolicy(unittest.TestCase):
                 result = self.run_policy(f"def f(x: {annotation}) -> None: pass", "check_types.py")
                 self.assertEqual(result.returncode, expected, result.stderr)
                 self.assertEqual(json.loads((self.root / "ty-args.json").read_text()), ["check", "--verbose", "src"])
+
+    def test_global_rules_outside_annotation_scope(self) -> None:
+        (self.root / "ty.toml").write_text(
+            '[src]\ninclude = ["src"]\n[rules]\nmissing-argument = "error"\nunused-ignore-comment = "error"\n'
+            '[[overrides]]\ninclude = ["src/example.py"]\n[overrides.rules]\ninvalid-assignment = "error"\n'
+        )
+        source = "def required(value: int) -> None: pass\n"
+        other = self.root / "src/other.py"
+        valid = "from src.example import required\ndef untyped(x): return x\ny: int = 'a'  # ty: ignore[invalid-assignment]\n"
+        other.write_text(valid + "required(1)\n")
+        result = self.run_policy(source, "check_types.py")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        other.write_text(valid + "required()\n")
+        result = self.run_policy(source, "check_types.py")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("other.py", result.stderr)
+        self.assertIn("missing-argument", result.stderr)
 
     def test_combined_command_rejects_missing_signatures(self) -> None:
         (self.root / "ty.toml").write_text('[[overrides]]\ninclude = ["src/**"]\n')

@@ -106,25 +106,15 @@ class Glm4MoeAttention(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        if len(x.shape) == 2:
-            qkv_format = "thd"
-            num_tokens = x.shape[0]
-        else:
-            qkv_format = "bshd"
-            bsz, seqlen, _ = x.size()
+        qkv_format = "thd" if len(x.shape) == 2 else "bshd"
 
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        else:
-            q = q.view(bsz, seqlen, self.num_heads, self.head_dim)
-            k = k.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
-            v = v.view(bsz, seqlen, self.num_kv_heads, self.head_dim)
+        q = q.view(*x.shape[:-1], self.num_heads, self.head_dim)
+        k = k.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
+        v = v.view(*x.shape[:-1], self.num_kv_heads, self.head_dim)
 
         # Optional per-head RMSNorm
         if self.use_qk_norm:
@@ -155,6 +145,7 @@ class Glm4MoeAttention(nn.Module):
         return out
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
+        del buffer_device
         linear_list = [self.q_proj, self.k_proj, self.v_proj, self.o_proj]
         for linear in linear_list:
             nn.init.trunc_normal_(linear.weight, mean=0.0, std=init_std)

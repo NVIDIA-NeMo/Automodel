@@ -129,6 +129,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         if (pixel_values_videos is None) != (video_grid_thw is None):
             raise ValueError("Qwen3-VL video pixel_values_videos and video_grid_thw must be provided together")
 
+        image_embeds = video_embeds = None
         image_mask = None
         video_mask = None
         deepstack_image_embeds = None
@@ -168,7 +169,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
             video_embeds = video_output.pooler_output
             deepstack_video_embeds = video_output.deepstack_features or []
 
-        if has_images:
+        if image_embeds is not None:
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self.model.get_placeholder_mask(
                 input_ids,
@@ -177,7 +178,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
-        if has_videos:
+        if video_embeds is not None:
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.model.get_placeholder_mask(
                 input_ids,

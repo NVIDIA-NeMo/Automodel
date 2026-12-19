@@ -184,22 +184,14 @@ class MLA(nn.Module):
         attention_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ):
-        if len(x.shape) == 2:
-            qkv_format = "thd"
-            num_tokens = x.shape[0]
-        else:
-            qkv_format = "bshd"
-            bsz, local_seq_len, _ = x.size()
+        qkv_format = "thd" if len(x.shape) == 2 else "bshd"
 
         if self.q_lora_rank is None:
             q = self.q_proj(x)
         else:
             q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(x)))
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.n_heads, self.qk_head_dim)
-        else:
-            q = q.view(bsz, local_seq_len, self.n_heads, self.qk_head_dim)
+        q = q.view(*x.shape[:-1], self.n_heads, self.qk_head_dim)
 
         q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
@@ -233,11 +225,11 @@ class MLA(nn.Module):
 
         kv = self.kv_b_proj(kv)
         if qkv_format == "thd":
-            kv = kv.view(num_tokens, self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
-            k_pe = k_pe.unsqueeze(1).expand([num_tokens, self.n_heads, self.qk_rope_head_dim])
+            kv = kv.view(x.shape[0], self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
+            k_pe = k_pe.unsqueeze(1).expand([x.shape[0], self.n_heads, self.qk_rope_head_dim])
         else:
-            kv = kv.view(bsz, local_seq_len, self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
-            k_pe = k_pe.unsqueeze(2).expand([bsz, local_seq_len, self.n_heads, self.qk_rope_head_dim])
+            kv = kv.view(*x.shape[:-1], self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
+            k_pe = k_pe.unsqueeze(2).expand([*x.shape[:-1], self.n_heads, self.qk_rope_head_dim])
 
         k_nope, v = torch.split(kv, [self.qk_nope_head_dim, self.v_head_dim], dim=-1)
         k = torch.cat([k_nope, k_pe], dim=-1)
@@ -254,6 +246,7 @@ class MLA(nn.Module):
         return x
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
+        del buffer_device
         linear_list = [
             self.kv_a_proj_with_mqa,
             self.kv_b_proj,

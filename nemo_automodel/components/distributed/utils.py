@@ -17,6 +17,7 @@ import logging
 import types
 from contextlib import AbstractContextManager, ContextDecorator, nullcontext
 from datetime import datetime, timedelta
+from typing import Literal
 
 import torch
 import torch.distributed
@@ -161,7 +162,7 @@ class FirstRankPerNode(ContextDecorator):
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
         exc_tb: types.TracebackType | None,
-    ) -> bool:
+    ) -> Literal[False]:
         """
         Tear down the context.
 

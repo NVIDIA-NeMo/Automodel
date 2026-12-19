@@ -303,14 +303,13 @@ class MistralLarge4StateDictAdapter(StateDictAdapter):
                     tensors.update({source_key: weight, scale_key: scale})
                     temporary.update((source_key, scale_key))
                     decodes.append(partial(_decode_into, weight, scale, destination))
+                    del weight, scale
                 else:
                     tensors[source_key] = destination
             yield CheckpointLoadPart(
                 tensors, frozenset({model_key}), frozenset(temporary), partial(_finish_decodes, decodes)
             )
             del tensors, decodes, sources
-            if temporary:
-                del weight, scale
 
     def from_hf(
         self, hf_state_dict: dict[str, torch.Tensor], device_mesh: DeviceMesh | None = None

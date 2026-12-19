@@ -458,7 +458,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         state_dict: dict[str, Any],
         exclude_key_regex: str | None = None,
         quantization: bool = False,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Rename native keys to HF keys and transpose expert tensors."""
         mtp_expert_hf_layout = self._get_mtp_expert_hf_layout()
@@ -478,7 +478,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: Optional["DeviceMesh"] = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Rename HF keys to native keys and transpose expert tensors.
 

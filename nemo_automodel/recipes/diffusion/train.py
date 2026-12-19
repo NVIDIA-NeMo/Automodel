@@ -389,6 +389,7 @@ def build_diffusion_pipeline(
         ValueError: If both fsdp_cfg and ddp_cfg are provided.
         ValueError: If finetune_mode is False and pipeline_spec is not provided.
     """
+    del cpu_offload
     logging.info("[INFO] Building NeMoAutoDiffusionPipeline with a resolved mesh context...")
 
     if not dist.is_initialized():
@@ -1209,6 +1210,8 @@ class TrainDiffusionRecipe(BaseRecipe):
 
                 log_every = self.step_scheduler.log_remote_every_steps
                 should_log = log_every and log_every > 0 and global_step % log_every == 0
+                throughput_metrics = {}
+                memory_metrics = {}
                 if should_log:
                     elapsed_seconds, perf_window_end_time = self._elapsed_seconds_since(perf_window_start_time)
                     perf_window_global_samples = self._count_global_samples(perf_window_local_samples)

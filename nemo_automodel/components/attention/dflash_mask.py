@@ -178,6 +178,7 @@ def build_dflash_mask_mod(
     doc_aware = ctx_doc_id is not None
 
     def dflash_mask_mod(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
+        del h
         q_block = q_idx // block_size
         safe_q_block = q_block.clamp(max=N - 1)
         anchor = anchor_positions[b, safe_q_block]

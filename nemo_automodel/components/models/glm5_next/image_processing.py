@@ -8,10 +8,11 @@ from __future__ import annotations
 import math
 
 import torch
+from PIL.Image import Resampling as PILImageResampling
 from transformers.image_processing_backends import TorchvisionBackend
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_transforms import group_images_by_shape, reorder_images
-from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, PILImageResampling, SizeDict
+from transformers.image_utils import OPENAI_CLIP_MEAN, OPENAI_CLIP_STD, SizeDict
 from transformers.processing_utils import ImagesKwargs
 
 from nemo_automodel.shared.import_utils import safe_import

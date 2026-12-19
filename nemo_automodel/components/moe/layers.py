@@ -613,29 +613,29 @@ class Gate(nn.Module):
             weights = weights.to(dtype=original_dtype)
             original_scores = original_scores.to(dtype=original_dtype)
 
+        aux_loss = None
         if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or self._track_load_balance:
             expert_load = self._compute_expert_load(indices, token_mask)
 
-        if self._track_load_balance:
-            self._last_expert_load = expert_load.detach()
+            if self._track_load_balance:
+                self._last_expert_load = expert_load.detach()
 
-        if self.bias_update_factor > 0 and self.training:
-            if self._cumulative_expert_load is None:
-                self._cumulative_expert_load = expert_load.detach()
-            else:
-                # Out-of-place add: under activation checkpointing this gate forward is
-                # recomputed in backward, and an in-place op on non-checkpointed module
-                # state trips torch's guard ("aten.add_.Tensor ... not found in storage").
-                # The bias update uses sign(avg - load), so the recompute double-count is a no-op.
-                self._cumulative_expert_load = self._cumulative_expert_load + expert_load.detach()
+            if self.bias_update_factor > 0 and self.training:
+                if self._cumulative_expert_load is None:
+                    self._cumulative_expert_load = expert_load.detach()
+                else:
+                    # Out-of-place add: under activation checkpointing this gate forward is
+                    # recomputed in backward, and an in-place op on non-checkpointed module
+                    # state trips torch's guard ("aten.add_.Tensor ... not found in storage").
+                    # The bias update uses sign(avg - load), so the recompute double-count is a no-op.
+                    self._cumulative_expert_load = self._cumulative_expert_load + expert_load.detach()
 
-        aux_loss = None
-        if self.aux_loss_coeff > 0 and self.training:
-            aux_loss = self._compute_aux_loss(original_scores, expert_load, token_mask, cp_mesh)
-            # Scale the aux_loss by the number of tokens.
-            # Training scales all gradients by 1/(number of tokens).
-            # To correct this scaling, we need to scale the aux_loss by number of tokens here.
-            weights = MoEAuxLossAutoScaler.apply(weights, self.aux_loss_coeff * aux_loss)
+            if self.aux_loss_coeff > 0 and self.training:
+                aux_loss = self._compute_aux_loss(original_scores, expert_load, token_mask, cp_mesh)
+                # Scale the aux_loss by the number of tokens.
+                # Training scales all gradients by 1/(number of tokens).
+                # To correct this scaling, we need to scale the aux_loss by number of tokens here.
+                weights = MoEAuxLossAutoScaler.apply(weights, self.aux_loss_coeff * aux_loss)
 
         if self._track_load_balance and aux_loss is not None:
             self._last_aux_loss = aux_loss.detach()

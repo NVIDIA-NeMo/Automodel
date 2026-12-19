@@ -222,7 +222,7 @@ class HunyuanVideoProcessor(BaseVideoProcessor):
         num_frames: int | None = None,
         resize_mode: str = "bilinear",
         center_crop: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> Tuple[torch.Tensor, np.ndarray]:
         """
         Load video from file and preprocess with 4n+1 frame handling.
@@ -271,7 +271,7 @@ class HunyuanVideoProcessor(BaseVideoProcessor):
         models: Dict[str, Any],
         device: str,
         deterministic: bool = True,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         """
         Encode video tensor to latent space using HunyuanVideo VAE.

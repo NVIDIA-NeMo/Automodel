@@ -239,6 +239,7 @@ def _compute_default_rope_parameters(
     seq_len: int | None = None,
 ) -> Tuple[torch.Tensor, float]:
     """Local "default" RoPE init — transformers 5.x dropped it from ROPE_INIT_FUNCTIONS."""
+    del seq_len
     rope_params = _extract_rope_config(config)
     base = rope_params.get("rope_theta", 10000.0)
     dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
@@ -328,6 +329,7 @@ def apply_rotary_pos_emb(
     fused: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Apply Rotary Position Embedding to query and key tensors."""
+    del position_ids
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
     if fused:

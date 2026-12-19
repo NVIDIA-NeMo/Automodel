@@ -600,6 +600,7 @@ def shard_batch_contiguous(
         model's own attention, so no CP context manager is needed.
     """
     # --- normalize: mask -> padding_mask, primary tensor, position_ids, labels
+    del tp_mesh
     convert_attention_mask_to_padding_mask(batch)
 
     has_inputs_embeds = "inputs_embeds" in batch
@@ -848,6 +849,7 @@ def shard_batch_load_balanced(
         installs the SDPA-kernel + ``context_parallel`` context for the forward.
     """
     # Call-time import avoids a cycle: utils imports this module's strategy helpers.
+    del tp_mesh, padding_token_id
     from nemo_automodel.components.distributed.context_parallel.utils import (  # noqa: PLC0415
         _shard_grad_buffer_for_cp,
         create_context_parallel_ctx,
@@ -982,6 +984,7 @@ def shard_batch_aux_only(
         The layout's ``padded_seq_len`` is what the model must pad its primary
         stream to before sharding.
     """
+    del tp_mesh, padding_token_id
     from nemo_automodel.components.distributed.context_parallel.utils import (  # noqa: PLC0415
         create_context_parallel_ctx,
         get_train_context,

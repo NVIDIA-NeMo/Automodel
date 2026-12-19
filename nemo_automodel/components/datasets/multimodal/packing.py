@@ -464,6 +464,8 @@ class PackedDataset(torch.utils.data.IterableDataset):
         curr_rope_id = 0
         sample_lens = 0
 
+        curr_split_len = 0
+        timestep = float("-inf")
         for item in sequence_plan:
             split_start = item.get("split_start", True)
             if split_start:

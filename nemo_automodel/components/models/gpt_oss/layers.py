@@ -166,23 +166,16 @@ class GptOssAttention(nn.Module):
                 if x.shape[0] != 1:
                     raise ValueError("GPT-OSS THD attention expects a singleton batch dimension before flattening.")
                 x = x.squeeze(0)
-            num_tokens = x.shape[0]
         else:
             qkv_format = "bshd"
-            bsz, seqlen, _ = x.size()
 
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
 
-        if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_attention_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_key_value_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_key_value_heads, self.head_dim)
-        else:
-            q = q.view(bsz, seqlen, self.num_attention_heads, self.head_dim)
-            k = k.view(bsz, seqlen, self.num_key_value_heads, self.head_dim)
-            v = v.view(bsz, seqlen, self.num_key_value_heads, self.head_dim)
+        q = q.view(*x.shape[:-1], self.num_attention_heads, self.head_dim)
+        k = k.view(*x.shape[:-1], self.num_key_value_heads, self.head_dim)
+        v = v.view(*x.shape[:-1], self.num_key_value_heads, self.head_dim)
 
         # Apply rotary positional embeddings
         q, k = apply_rotary_emb_qk(

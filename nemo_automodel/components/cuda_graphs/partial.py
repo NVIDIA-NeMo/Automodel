@@ -578,26 +578,27 @@ class _PartialGraphEntry:
                     None,
                 )
                 if match is None:
-                    valid = False
+                    variant_index = None
                     tensors = ()
                     reason = "; ".join(
                         f"variant {index}: {variant_reason}"
                         for index, (_variant_valid, variant_reason, _variant_tensors) in enumerate(validation_results)
                     )
                 else:
-                    valid = True
+                    reason = ""
                     variant_index, tensors = match
             except Exception as error:  # a changed dynamic call must stay correct via eager fallback
-                valid, reason, tensors = False, f"call canonicalization failed: {error}", ()
+                variant_index = None
+                reason, tensors = f"call canonicalization failed: {error}", ()
 
-            if valid and self.target.training != self._captured_training:
-                valid, reason = False, "training mode changed"
-            if valid and isinstance(adapters[variant_index], _ExplicitParameterCallAdapter):
+            if variant_index is not None and self.target.training != self._captured_training:
+                variant_index, reason = None, "training mode changed"
+            if variant_index is not None and isinstance(adapters[variant_index], _ExplicitParameterCallAdapter):
                 try:
                     tensors = adapters[variant_index].replay_inputs(tensors)
                 except Exception as error:
-                    valid, reason = False, f"explicit parameter inputs unavailable: {error}"
-            if valid:
+                    variant_index, reason = None, f"explicit parameter inputs unavailable: {error}"
+            if variant_index is not None:
                 self.replay_count += 1
                 if not self._logged_replay:
                     logger.info("Partial CUDA graph replay active for %s", self.name)

@@ -212,6 +212,7 @@ class _FusedAdamStep:
             args: Positional arguments of ``step``, the optimizer first.
             kwargs: Keyword arguments of ``step``.
         """
+        del kwargs, args
         held, self._held = self._held, []
         for group_index, group in enumerate(optimizer.param_groups):
             weights = [weight for index, weight, _ in held if index == group_index]

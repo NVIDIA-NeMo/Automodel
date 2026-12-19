@@ -621,7 +621,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         self,
         load_directory: str,
         checkpointer: "Checkpointer" | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> None:
         """Load weights from the two-subdir layout written by ``save_pretrained``.
 

@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 from transformers.cache_utils import Cache, DynamicCache
-from transformers.generation import GenerationMixin
+from transformers.generation.utils import GenerationMixin
 from transformers.masking_utils import (
     create_causal_mask,
     create_recurrent_attention_mask,
@@ -445,7 +445,7 @@ class Lfm3ForCausalLM(HFCheckpointingMixin, Lfm3PreTrainedModel, GenerationMixin
         self.post_init()
         self.tie_weights()
 
-    def tie_weights(self, **kwargs: bool | set[str] | None) -> None:
+    def tie_weights(self, **_kwargs: bool | set[str] | None) -> None:
         """Share the vocabulary head with the token embeddings when the config asks for it."""
         if self.config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight

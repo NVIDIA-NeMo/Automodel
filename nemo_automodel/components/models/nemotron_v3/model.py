@@ -19,7 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig, NemotronHConfig
-from transformers.generation import GenerationMixin
+from transformers.generation.utils import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel._transformers.model_capabilities import ModelCapabilities
@@ -578,6 +578,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
             gradient_checkpointing_kwargs: Accepted for HF API compatibility;
                 currently unused (NO_REENTRANT wrapping is always used).
         """
+        del gradient_checkpointing_kwargs
         from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
             CheckpointImpl,
             checkpoint_wrapper,
@@ -870,6 +871,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
                 embeddings have shape [batch, sequence, hidden], and logits
                 have shape [batch, sequence, vocab].
         """
+        del return_dict
         is_pp_stage = self._is_pipeline_parallel_stage()
         if is_pp_stage and not compute_mtp:
             raise ValueError("compute_mtp=False is only supported off-PP")
@@ -1199,7 +1201,7 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         past_key_values: Any | None = None,
         cache_position: torch.LongTensor | None = None,
         use_cache: bool | None = True,
-        **kwargs,
+        **_kwargs,
     ) -> dict:
         """Prepare model inputs for each generation step.
 

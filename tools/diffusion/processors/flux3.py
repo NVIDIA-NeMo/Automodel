@@ -225,6 +225,7 @@ class Flux3Processor(BaseModelProcessor):
         Returns:
             True if shape and numerical checks pass
         """
+        del device
         expected_channels = models["vae"].config.latent_channels * 4
         if latent.ndim != 3:
             logger.warning("[FLUX.3] verify_latent: expected 3D tensor, got %dD", latent.ndim)

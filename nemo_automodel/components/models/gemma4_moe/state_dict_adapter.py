@@ -84,7 +84,7 @@ class Gemma4MoEStateDictAdapter(StateDictAdapter):
         self,
         hf_state_dict: dict[str, Any],
         device_mesh: DeviceMesh | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> dict[str, Any]:
         """Convert Hugging Face Gemma4 weights into native model layout.
 

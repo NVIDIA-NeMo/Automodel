@@ -50,6 +50,7 @@ class MistralLarge4Parallelizer(ModelParallelizer):
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """Shared KV and index selections are explicit immutable block inputs."""
+        del model
         return True
 
     def _fully_shard_module(

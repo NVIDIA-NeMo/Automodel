@@ -180,4 +180,5 @@ class ModelAdapter(ABC, Generic[_InputT]):
             extra losses (default). ``step()`` adds the sum to the primary
             average loss and logs each entry by name.
         """
+        del inputs
         return None

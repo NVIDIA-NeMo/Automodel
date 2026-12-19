@@ -454,6 +454,7 @@ def ffpa_mask(
         ``attention_mask``.
     """
     # Vision / audio sub-encoders share this registry but need 4D float masks.
+    del dtype
     cfg = kwargs.get("config")
     model_type = getattr(cfg, "model_type", "") or ""
     if "vision" in model_type or "audio" in model_type:

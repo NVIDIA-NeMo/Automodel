@@ -98,6 +98,7 @@ class ErgoParallelizer(ModelParallelizer):
         ``feed_forward``. Whole-block replay preserves that single owner and
         also recomputes the FP32 normalization/residual operations.
         """
+        del model
         return True
 
     def _fully_shard_module(

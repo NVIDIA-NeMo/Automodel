@@ -170,6 +170,7 @@ class DistributedSignalHandler:
         self.released = False
 
         def handler(signum: int, frame: Any | None) -> None:
+            del frame
             logging.info("Received signal {}, initiating graceful stop".format(signum))
             self._signal_received = True
 

@@ -997,6 +997,7 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
         confidence_head_alpha = self._resolve_confidence_head_alpha(recipe_cfg)
         markov_rank = int(recipe_cfg.get("markov_rank", 256))
 
+        draft_config_obj = None
         draft_model = None
         if isinstance(target_config, ModelOwnedDSparkProvider):
             margs = _DraftArgs(
@@ -1065,6 +1066,8 @@ class TrainDSparkRecipe(SpecDecodeRecipeBase):
             draft_config_obj._attn_implementation = attention_backend
 
         if draft_model is None:
+            if draft_config_obj is None:
+                raise ValueError("A draft model or draft configuration is required")
             draft_cls = resolve_dspark_draft_spec(architectures).draft_cls
             draft_model = draft_cls(draft_config_obj)
         self.draft_model = draft_model.to(device=self.device)

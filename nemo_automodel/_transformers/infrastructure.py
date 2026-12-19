@@ -419,7 +419,7 @@ def parallelize_for_pp(
     *,
     mesh_context: MeshContext | None = None,
     reapply_trainability: Callable[[torch.nn.Module], None] | None = None,
-    **kwargs,
+    **_kwargs,
 ) -> torch.nn.Module:
     """Adapt pipeline/EP call sites to the model parallelizer contract.
 

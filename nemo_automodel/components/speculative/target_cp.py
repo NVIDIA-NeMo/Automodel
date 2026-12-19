@@ -208,7 +208,7 @@ def attach_cp_kv_gather_hooks(model: torch.nn.Module, cp_mesh) -> None:
 
     @torch._dynamo.disable
     def _cp_gather_sdpa(
-        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False, **kwargs
+        query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False, **_kwargs
     ):
         # The K/V all-gather needs a live cp process group. Without one (a unit test
         # exercising the surrounding logic; real CP always has one) fall back to plain
@@ -267,10 +267,12 @@ def attach_cp_kv_gather_hooks(model: torch.nn.Module, cp_mesh) -> None:
             return _original_sdpa(query, k_full, v_full, attn_mask=mask, dropout_p=0.0, is_causal=False, scale=scale)
 
     def _pre_hook(module, args, kwargs):
+        del module
         F_module.scaled_dot_product_attention = _cp_gather_sdpa
         return args, kwargs
 
     def _post_hook(module, inputs, output):
+        del output, inputs, module
         F_module.scaled_dot_product_attention = _original_sdpa
 
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper

@@ -168,7 +168,7 @@ class DeepseekV32Indexer(nn.Module):
         q_resid: torch.Tensor,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
-        **attn_kwargs: Any,
+        **_attn_kwargs: Any,
     ) -> torch.Tensor:
         """Compute top-k indices for sparse attention.
 
@@ -186,9 +186,8 @@ class DeepseekV32Indexer(nn.Module):
         """
         if len(x.shape) == 2:
             qkv_format = "thd"
-            num_tokens = x.shape[0]
             bsz = 1
-            seq_len = num_tokens
+            seq_len = x.shape[0]
         else:
             qkv_format = "bshd"
             bsz, seq_len, _ = x.size()
@@ -196,7 +195,7 @@ class DeepseekV32Indexer(nn.Module):
         # Project Q from q_lora residual
         q = self.wq_b(q_resid)
         if qkv_format == "thd":
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
+            q = q.view(x.shape[0], self.num_heads, self.head_dim)
         else:
             q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
 
@@ -227,7 +226,7 @@ class DeepseekV32Indexer(nn.Module):
 
         # Expand K to all heads
         if qkv_format == "thd":
-            k = k.unsqueeze(1).expand(num_tokens, self.num_heads, self.head_dim)
+            k = k.unsqueeze(1).expand(x.shape[0], self.num_heads, self.head_dim)
         else:
             k = k.unsqueeze(2).expand(bsz, seq_len, self.num_heads, self.head_dim)
 
@@ -474,9 +473,8 @@ class DeepseekV32MLA(nn.Module):
     ):
         if len(x.shape) == 2:
             qkv_format = "thd"
-            num_tokens = x.shape[0]
             bsz = 1
-            seq_len = num_tokens
+            seq_len = x.shape[0]
         else:
             qkv_format = "bshd"
             bsz, seq_len, _ = x.size()
@@ -519,7 +517,7 @@ class DeepseekV32MLA(nn.Module):
         q = self.q_b_proj(q_resid)
 
         if qkv_format == "thd":
-            q = q.view(num_tokens, self.n_heads, self.qk_head_dim)
+            q = q.view(seq_len, self.n_heads, self.qk_head_dim)
         else:
             q = q.view(bsz, seq_len, self.n_heads, self.qk_head_dim)
 
@@ -544,8 +542,8 @@ class DeepseekV32MLA(nn.Module):
 
         kv = self.kv_b_proj(kv)
         if qkv_format == "thd":
-            kv = kv.view(num_tokens, self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
-            k_pe = k_pe.unsqueeze(1).expand([num_tokens, self.n_heads, self.qk_rope_head_dim])
+            kv = kv.view(seq_len, self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
+            k_pe = k_pe.unsqueeze(1).expand([seq_len, self.n_heads, self.qk_rope_head_dim])
         else:
             kv = kv.view(bsz, seq_len, self.n_heads, self.qk_nope_head_dim + self.v_head_dim)
             k_pe = k_pe.unsqueeze(2).expand([bsz, seq_len, self.n_heads, self.qk_rope_head_dim])

@@ -61,7 +61,7 @@ class NemotronForDecision(PreTrainedModel):
         supports_pp: bool = False
         supports_ep: bool = False
 
-    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **kwargs: Any) -> None:
+    def __init__(self, config: Ministral3Config, *, logits_dtype: torch.dtype | None = None, **_kwargs: Any) -> None:
         """Build the encoder and head.
 
         Args:

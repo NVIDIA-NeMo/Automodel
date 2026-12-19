@@ -397,6 +397,7 @@ def build_dataloader(
     Returns:
         The instantiated DataLoader and processor.
     """
+    del cfg_model
     warnings.warn(
         "build_dataloader is deprecated; resolve RecipeConfig.vlm_dataloader and call its build() method",
         DeprecationWarning,
@@ -818,6 +819,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         pbar = self._make_progress_bar()
         log_data = None
+        val_loss = {}
         last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:

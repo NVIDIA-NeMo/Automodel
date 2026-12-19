@@ -376,6 +376,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         )
         with sync_ctx, train_ctx():
             # Teacher forward (no grad) — free intermediates immediately.
+            teacher_logits = separate_teacher_logits
             if separate_teacher_logits is None:
                 with (
                     ScopedModuleOffloading(self.teacher_model, enabled=self._offload_teacher_model),
@@ -385,8 +386,6 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
                     teacher_out = self.teacher_model(**teacher_batch)
                     teacher_logits = getattr(teacher_out, "logits", teacher_out).detach().clone()
                     del teacher_out, teacher_batch
-            else:
-                teacher_logits = separate_teacher_logits
 
             # Student forward.
             student_batch = dict(batch)

@@ -216,6 +216,7 @@ def make_xlam_dataset(
       - assistant: emits tool_calls with serialized arguments
       - tools: OpenAI function schema derived from the dataset tool specs
     """
+    del fp8
     if limit_dataset_samples is not None:
         assert isinstance(limit_dataset_samples, int), "Expected limit_dataset_samples to be an int"
         if "[" not in split:

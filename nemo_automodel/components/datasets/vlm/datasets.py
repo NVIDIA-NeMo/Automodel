@@ -75,7 +75,7 @@ class RdrDatasetConfig:
         return make_rdr_dataset(path_or_dataset=self.path_or_dataset, split=self.split)
 
 
-def make_rdr_dataset(path_or_dataset="quintend/rdr-items", split="train", **kwargs):
+def make_rdr_dataset(path_or_dataset="quintend/rdr-items", split="train", **_kwargs):
     """Load and preprocess the RDR dataset for image-to-text fine-tuning.
 
     Args:
@@ -133,7 +133,7 @@ def make_cord_v2_dataset(
     path_or_dataset="naver-clova-ix/cord-v2",
     split="train",
     limit_dataset_samples: int | None = None,
-    **kwargs,
+    **_kwargs,
 ):
     """Load and preprocess the CORD-V2 dataset for image-to-text fine-tuning."""
     if limit_dataset_samples is not None:
@@ -199,7 +199,7 @@ def make_medpix_dataset(
     *,
     revision: str | None = None,
     seed: int | None = None,
-    **kwargs,
+    **_kwargs,
 ) -> Dataset:
     """Load and preprocess the MedPix dataset for image-to-text fine-tuning.
 
@@ -262,7 +262,7 @@ class LlavaOnevisionDatasetConfig:
 def make_llava_onevision_dataset(
     path_or_dataset="liuhaotian/LLaVA-Instruct-150K",
     split="train",
-    **kwargs,
+    **_kwargs,
 ):
     """Load and preprocess the LLaVA-Instruct-150K dataset for LLaVA-OneVision-1.5.
 
@@ -460,7 +460,7 @@ def make_tulu3_magicoder_text_mix_dataset(
 def make_tulu3_dataset(
     path_or_dataset: str = "allenai/tulu-3-sft-mixture",
     split: str = "train",
-    **kwargs,
+    **_kwargs,
 ):
     """Load ``allenai/tulu-3-sft-mixture`` directly from the HF Hub as text-only conversations.
 
@@ -546,7 +546,7 @@ def make_spider_dataset(
     split: str = "train",
     schema_dataset: str = "richardr1126/spider-schema",
     limit_dataset_samples: int | None = None,
-    **kwargs,
+    **_kwargs,
 ):
     """Load Spider (``xlangai/spider``) as text-only conversations for cross-domain text-to-SQL.
 
@@ -601,7 +601,7 @@ class UnimmChatDatasetConfig:
         return make_unimm_chat_dataset(path_or_dataset=self.path_or_dataset, split=self.split)
 
 
-def make_unimm_chat_dataset(path_or_dataset="Yirany/UniMM-Chat", split="train", **kwargs):
+def make_unimm_chat_dataset(path_or_dataset="Yirany/UniMM-Chat", split="train", **_kwargs):
     """Load and preprocess the UniMM-Chat dataset for image-to-text fine-tuning."""
     dataset = load_dataset(path_or_dataset, split=split)
     image_placeholder_pattern = re.compile(r"<image\s*>", re.IGNORECASE)
@@ -675,7 +675,7 @@ def make_shopify_product_catalogue_dataset(
     path_or_dataset="Shopify/product-catalogue",
     split="train",
     limit_dataset_samples: int | None = None,
-    **kwargs,
+    **_kwargs,
 ) -> Dataset:
     """Load the Shopify product-catalogue dataset for image-to-text fine-tuning.
 
@@ -1204,7 +1204,7 @@ def make_meta_dataset(
     shard_data=False,
     rank=None,
     world_size=None,
-    **kwargs,
+    **_kwargs,
 ):
     """Load datasets defined in a meta JSON file and convert to Automodel conversation format.
 
@@ -1255,6 +1255,7 @@ def make_meta_dataset(
         list[dict]: Combined list of examples in Automodel conversation format.
     """
     # Resolve sharding parameters
+    del split
     if shard_data:
         if rank is None or world_size is None:
             import torch.distributed as dist

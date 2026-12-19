@@ -317,7 +317,6 @@ def make_magi_attn_func(softmax_scale: float | None = None):  # pragma: no cover
 
         bshd = q.dim() == 4
         if bshd:
-            b = q.shape[0]
             qf, kf, vf = (rearrange(e, "b s nh hd -> (b s) nh hd") for e in (q, k, v))
         else:
             qf, kf, vf = q, k, v
@@ -331,7 +330,7 @@ def make_magi_attn_func(softmax_scale: float | None = None):  # pragma: no cover
             key = get_most_recent_key(cp_group)
             o = calc_attn(qf, kf, vf, key, softmax_scale=softmax_scale)[0].to(dtype)
             if bshd:
-                o = rearrange(o, "(b s) nh hd -> b s nh hd", b=b)
+                o = rearrange(o, "(b s) nh hd -> b s nh hd", b=q.shape[0])
             return o
         # Resolve the mask, preferring per-call args over module-global state:
         #   1. explicit ``magi_attn_spec`` (arbitrary AttnSlice mask, e.g. prefix tree)
@@ -376,7 +375,7 @@ def make_magi_attn_func(softmax_scale: float | None = None):  # pragma: no cover
             )
         o = calc_attn(qf, kf, vf, key, softmax_scale=softmax_scale)[0].to(dtype)
         if bshd:
-            o = rearrange(o, "(b s) nh hd -> b s nh hd", b=b)
+            o = rearrange(o, "(b s) nh hd -> b s nh hd", b=q.shape[0])
         return o
 
     return magi_attn_func

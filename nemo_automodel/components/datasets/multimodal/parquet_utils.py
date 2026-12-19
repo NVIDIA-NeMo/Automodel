@@ -110,6 +110,8 @@ def init_arrow_pf_fs(parquet_file_path):
     import pyarrow.fs as pf
 
     if parquet_file_path.startswith("hdfs://"):
+        if not hasattr(pf, "HadoopFileSystem"):
+            raise ImportError("HDFS paths require a PyArrow build with Hadoop support")
         fs = pf.HadoopFileSystem(
             host=get_hdfs_host(),
             port=0,

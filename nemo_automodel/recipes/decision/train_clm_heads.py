@@ -407,6 +407,7 @@ class TrainCLMHeadsRecipe(BaseRecipe):
             for epoch in range(1, epochs + 1):
                 heads.train()
                 random.shuffle(train_records)
+                row = None
                 for b in range(0, len(train_records), batch_size):
                     batch = train_records[b : b + batch_size]
                     logits, questions = self._forward(heads, batch)
@@ -445,6 +446,8 @@ class TrainCLMHeadsRecipe(BaseRecipe):
                     row.update({k: v.item() for k, v in metrics.items()})
                     row["lr"] = optimizers[0].param_groups[0]["lr"]
                     log.write(json.dumps(row) + "\n")
+                if row is None:
+                    raise ValueError("Training requires at least one batch")
                 score = val_score(heads)
                 logger.info("[%s] epoch %d loss=%.4f val %s=%s", self.tag, epoch, row["loss"], metric, score)
                 log.write(json.dumps({"epoch": epoch, f"val_{metric}": score}) + "\n")

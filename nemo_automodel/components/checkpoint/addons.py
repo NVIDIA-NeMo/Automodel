@@ -247,6 +247,7 @@ class ConsolidatedHFAddon:
         Raises:
             ValueError: If ``hf_metadata_dir`` is ``None``.
         """
+        del model_path, consolidated_path, peft_config, legacy_paramwrapper_layout, exported_tensor_names
         if hf_metadata_dir is None:
             raise ValueError("ConsolidatedHFAddon.pre_save requires hf_metadata_dir")
         model_part = model_state.model[0]  # ModelState already converts to list if needed
@@ -384,6 +385,7 @@ class PeftAddon:
         Raises:
             ValueError: If ``peft_config`` is ``None``.
         """
+        del consolidated_path, hf_metadata_dir, fqn_to_file_index_mapping, fqn_to_dtype_mapping
         if peft_config is None:
             raise ValueError("PeftAddon.pre_save requires peft_config")
         hf_peft_config = _get_hf_peft_config(peft_config, model_state, v4_compatible=v4_compatible)

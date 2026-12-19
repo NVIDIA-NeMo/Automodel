@@ -56,6 +56,7 @@ def init_dist(local_rank: int, num_local_ranks: int):
     # Set device
 
     # NOTES: you may rewrite this function with your own cluster settings
+    del num_local_ranks
     ip = os.getenv("MASTER_ADDR", "127.0.0.1")
     port = int(os.getenv("MASTER_PORT", "8361"))
     world_size = int(os.getenv("WORLD_SIZE", 1))
@@ -83,6 +84,7 @@ def init_dist(local_rank: int, num_local_ranks: int):
 
 def init_dist_under_torchrun(local_rank: int, num_local_ranks: int):
     # torchrun already sets RANK, WORLD_SIZE, MASTER_ADDR, MASTER_PORT
+    del num_local_ranks
     dist.init_process_group(backend="nccl", device_id=torch.device(f"cuda:{local_rank}"))
 
     torch.set_default_dtype(torch.bfloat16)

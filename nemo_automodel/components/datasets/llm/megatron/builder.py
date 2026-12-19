@@ -114,22 +114,19 @@ class BlendedDataset(torch.utils.data.Dataset):
 
         path_to_cache = self.config.path_to_cache
 
-        if path_to_cache:
-            get_path_to = lambda suffix: os.path.join(
-                path_to_cache,
-                f"{self.unique_description_hash}-{type(self).__name__}-{self.split.name}-{suffix}",
+        get_path_to = lambda suffix: os.path.join(
+            path_to_cache or "",
+            f"{self.unique_description_hash}-{type(self).__name__}-{self.split.name}-{suffix}",
+        )
+        path_to_description = get_path_to("description.txt")
+        path_to_dataset_index = get_path_to("dataset_index.npy")
+        path_to_dataset_sample_index = get_path_to("dataset_sample_index.npy")
+        cache_hit = bool(path_to_cache) and all(
+            map(
+                os.path.isfile,
+                [path_to_description, path_to_dataset_index, path_to_dataset_sample_index],
             )
-            path_to_description = get_path_to("description.txt")
-            path_to_dataset_index = get_path_to("dataset_index.npy")
-            path_to_dataset_sample_index = get_path_to("dataset_sample_index.npy")
-            cache_hit = all(
-                map(
-                    os.path.isfile,
-                    [path_to_description, path_to_dataset_index, path_to_dataset_sample_index],
-                )
-            )
-        else:
-            cache_hit = False
+        )
 
         if not path_to_cache or (not cache_hit and torch.distributed.get_rank() == 0):
             logger.info(f"Build and save the {type(self).__name__} indices")
@@ -324,6 +321,7 @@ class BlendedMegatronDatasetBuilder:
             # Build the mid-level datasets
             if weights is None:
                 # Build only one "epoch"
+                sizes_per_dataset_target = None
                 sizes_per_dataset_buffer = [[None for split in Split] for prefix in prefixes]
             else:
                 # The number of samples we plan to use per dataset
@@ -348,7 +346,7 @@ class BlendedMegatronDatasetBuilder:
             for i in range(len(Split)):
                 if split[i] is not None:
                     weights_i = weights
-                    if weights_i is not None and self.sizes[i] is not None:
+                    if sizes_per_dataset_target is not None and self.sizes[i] is not None:
                         # Blend according to client-specified weights and client-specified size
                         size_per_dataset = list(zip(*sizes_per_dataset_target))[i]
                         size_i = sum(size_per_dataset)
@@ -406,6 +404,7 @@ class BlendedMegatronDatasetBuilder:
                         continue
                     # Build mid-level datasets
                     if weights is None:
+                        sizes_per_dataset_target = None
                         sizes_per_dataset_buffer = [[None for split in Split] for prefix in prefixes]
                     else:
                         # The number of samples we plan to use per dataset
@@ -421,7 +420,7 @@ class BlendedMegatronDatasetBuilder:
                     )[i]
 
                     # Build top-level dataset
-                    if weights is not None and self.sizes[i] is not None:
+                    if sizes_per_dataset_target is not None and self.sizes[i] is not None:
                         # Blend according to client-specified weights and client-specified size
                         size_per_dataset = list(zip(*sizes_per_dataset_target))[i]
                         size = sum(size_per_dataset)

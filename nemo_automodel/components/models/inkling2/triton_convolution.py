@@ -35,8 +35,6 @@ try:
     HAVE_TRITON = True
 except ImportError:  # pragma: no cover - exercised only where Triton is absent
     HAVE_TRITON = False
-
-if not HAVE_TRITON:  # pragma: no cover
     triton = MagicMock()
     triton.jit = null_decorator
     tl = MagicMock()

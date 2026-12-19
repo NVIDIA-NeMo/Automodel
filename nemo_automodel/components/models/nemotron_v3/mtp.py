@@ -246,6 +246,7 @@ def build_nemotron_v3_mtp(
         )
 
     def factory(*, global_idx, depth, sublayer_idx, block_type, has_fusion, has_final_norm):
+        del sublayer_idx, depth
         return NemotronV3MTPSublayer(
             config,
             layer_idx=base_layer_idx + global_idx,

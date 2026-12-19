@@ -64,6 +64,7 @@ def _fp32_logits_fake(input: torch.Tensor, weight: torch.Tensor, bias: torch.Ten
     Returns:
         Empty FP32 tensor of shape [..., vocab] on input's device.
     """
+    del bias
     return input.new_empty((*input.shape[:-1], weight.shape[0]), dtype=torch.float32)
 
 
@@ -83,6 +84,7 @@ def _fp32_logits_sharding(input, weight, bias):
         Supported output/input placements on each mesh axis: everything replicated, or the vocabulary sharded,
         with input replicated and weight and bias sharded on dim 0.
     """
+    del weight
     strategies = [(Replicate(), Replicate(), Replicate()), (Shard(input.ndim - 1), Replicate(), Shard(0))]
     # Each is (logits, input, weight); the bias [vocab] is placed like the weight's vocabulary axis.
     return [([out], [inp, w, None if bias is None else w]) for out, inp, w in strategies]
@@ -96,6 +98,7 @@ def _fp32_logits_setup_context(ctx, inputs, output):
         inputs: Tuple of input [..., hidden], weight [vocab, hidden], and bias [vocab] or None.
         output: FP32 logits of shape [..., vocab]; unused.
     """
+    del output
     ctx.save_for_backward(*inputs)
 
 
@@ -136,6 +139,7 @@ def _fp32_logits_flops(input_shape, weight_shape, bias_shape, out_shape):
     Returns:
         Two FLOPs per multiply-accumulate: 2 * input elements * vocab.
     """
+    del out_shape, bias_shape
     return 2 * math.prod(input_shape) * weight_shape[0]
 
 

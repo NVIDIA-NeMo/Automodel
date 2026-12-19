@@ -154,6 +154,8 @@ def split_experts_weights_dtensor_aware(weight: torch.Tensor, n_experts: int) ->
 
     # Check if weight is a DTensor to preserve placements
     is_weight_dtensor = is_dtensor(weight)
+    new_device_mesh = None
+    new_placements_template = ()
     if is_weight_dtensor:
         device_mesh = weight.device_mesh
         original_placements = weight.placements

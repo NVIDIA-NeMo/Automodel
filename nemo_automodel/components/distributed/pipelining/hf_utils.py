@@ -96,6 +96,7 @@ def _build_or_reuse_pp_causal_mask(module, inputs_embeds, attention_mask, cache_
         are not mutated.
     """
     # An ``attention_mask`` that is already a mask-mapping dict is used as-is.
+    del cache_position
     if isinstance(attention_mask, dict):
         return attention_mask
 
@@ -301,6 +302,7 @@ def create_pipeline_forward_causal_lm() -> Callable:
         ``[B, S', V]`` when this stage owns ``lm_head`` (``S'`` = ``S`` sliced by
         ``logits_to_keep``); else hidden states ``[B, S, H]`` for the next stage.
         """
+        del labels
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -364,7 +366,7 @@ def create_pipeline_forward_gemma4_text() -> Callable:
         inputs_embeds: torch.FloatTensor | None = None,
         cache_position: torch.LongTensor | None = None,
         padding_mask: torch.Tensor | None = None,
-        **kwargs,
+        **_kwargs,
     ) -> torch.Tensor:
         """Run retained decoder layers with native or model-prepared masks.
 
