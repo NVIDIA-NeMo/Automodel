@@ -23,6 +23,9 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import TokenizersBackend
 from transformers.utils import is_mistral_common_available
 
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
@@ -232,6 +235,48 @@ def test_setup_with_attn_implementation(attn_impl):
 def test_setup_forwards_explicit_remote_code_flag():
     mock_auto = _run_setup_and_capture_from_pretrained({"trust_remote_code": True})
     assert mock_auto.from_pretrained.call_args.kwargs["trust_remote_code"] is True
+
+
+def test_mining_loads_local_tokenizers_backend_and_records_choice(tmp_path):
+    tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "query": 1}, unk_token="[UNK]"))
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"unk_token": "[UNK]"}))
+    recipe = _make_recipe({"tokenizer_name_or_path": str(tmp_path), "tokenizer_backend": "tokenizers"})
+    recipe._extract_mining_params()
+    recipe._configure_tokenizer()
+
+    assert isinstance(recipe.tokenizer, TokenizersBackend)
+    assert recipe.tokenizer("query")["input_ids"] == [1]
+    assert recipe._get_mining_args_dict()["tokenizer_backend"] == "tokenizers"
+
+
+@pytest.mark.parametrize("backend", [None, "nemo_auto", "nemo_wrapped_auto", "transformers_auto", "tokenizers"])
+def test_configure_tokenizer_selects_backend(backend):
+    recipe = _make_recipe({"tokenizer_backend": backend} if backend is not None else {})
+    recipe._extract_mining_params()
+    with patch(
+        "nemo_automodel.recipes.retrieval.mine_hard_negatives.NeMoAutoTokenizer.from_pretrained",
+        return_value=MagicMock(pad_token="<pad>"),
+    ) as loader:
+        recipe._configure_tokenizer()
+    if backend is None:
+        assert "tokenizer_backend" not in loader.call_args.kwargs
+    else:
+        assert loader.call_args.kwargs["tokenizer_backend"] == backend
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        ({"tokenizer_backend": "invalid"}, "tokenizer_backend must be one of"),
+        ({"tokenizer_backend": "tokenizers", "tokenizer_force_default": True}, "cannot be combined"),
+    ],
+)
+def test_configure_tokenizer_rejects_invalid_backend(settings, message):
+    recipe = _make_recipe(settings)
+    recipe._extract_mining_params()
+    with pytest.raises(ValueError, match=message):
+        recipe._configure_tokenizer()
 
 
 def test_configure_tokenizer_forwards_explicit_force_default_and_remote_code():
@@ -855,15 +900,22 @@ def test_load_cached_chunk_rejects_shape_mismatch(tmp_path):
     assert recipe._load_cached_chunk(cache_path, expected_size=1) is None
 
 
-@pytest.mark.parametrize("setting", ["tokenizer_force_default", "trust_remote_code"])
-def test_cache_rejects_changed_loading_policy(tmp_path, setting, monkeypatch):
+@pytest.mark.parametrize(
+    "setting, before, after",
+    [
+        ("tokenizer_force_default", False, True),
+        ("trust_remote_code", False, True),
+        ("tokenizer_backend", "transformers_auto", "tokenizers"),
+    ],
+)
+def test_cache_rejects_changed_loading_policy(tmp_path, setting, before, after, monkeypatch):
     recipe = _make_cache_ready_recipe(tmp_path)
-    monkeypatch.setattr(recipe, setting, False)
+    monkeypatch.setattr(recipe, setting, before)
     embeddings = np.ones((1, 2), dtype=np.float32)
     recipe._save_embeddings_to_cache(embeddings, embeddings)
     assert recipe._load_embeddings_from_cache()[0] is not None
 
-    monkeypatch.setattr(recipe, setting, True)
+    monkeypatch.setattr(recipe, setting, after)
 
     assert recipe._load_embeddings_from_cache() == (None, None)
 

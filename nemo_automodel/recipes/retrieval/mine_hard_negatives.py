@@ -82,6 +82,7 @@ MINING_DEFAULTS = {
     # Attention implementation for model loading
     "attn_implementation": None,  # None = use model default; "sdpa", "flash_attention_2", "eager"
     "trust_remote_code": False,
+    "tokenizer_backend": None,
     "tokenizer_force_default": False,
     # Optional checkpoint inference config; saved preprocessing settings are used.
     # Legacy text-only behavior is unchanged when omitted.
@@ -111,6 +112,7 @@ class _EmbeddingCacheFingerprint(TypedDict):
     add_bos_token: bool | None
     add_eos_token: bool | None
     attn_implementation: str | None
+    tokenizer_backend: str | None
     tokenizer_force_default: bool
     trust_remote_code: bool
     pooling: str | None
@@ -272,6 +274,7 @@ class MineHardNegativesRecipe:
         self.add_eos_token = None
         self.attn_implementation = None
         self.trust_remote_code = None
+        self.tokenizer_backend = None
         self.tokenizer_force_default = None
 
         # Model and tokenizer (populated in setup)
@@ -425,6 +428,7 @@ class MineHardNegativesRecipe:
         # Attention implementation for model loading
         self.attn_implementation = self._get_mining_param("attn_implementation")
         self.trust_remote_code = self._get_mining_param("trust_remote_code")
+        self.tokenizer_backend = self._get_mining_param("tokenizer_backend")
         self.tokenizer_force_default = self._get_mining_param("tokenizer_force_default")
 
         # Prefix and length parameters for embedding generation
@@ -476,6 +480,8 @@ class MineHardNegativesRecipe:
             tokenizer_kwargs["add_eos_token"] = self.add_eos_token
 
         # Load tokenizer
+        if self.tokenizer_backend is not None:
+            tokenizer_kwargs["tokenizer_backend"] = self.tokenizer_backend
         if self.tokenizer_force_default:
             tokenizer_kwargs["force_default"] = True
         if self.trust_remote_code:
@@ -1172,6 +1178,7 @@ class MineHardNegativesRecipe:
             "add_bos_token": self.add_bos_token,
             "add_eos_token": self.add_eos_token,
             "attn_implementation": self.attn_implementation,
+            "tokenizer_backend": self.tokenizer_backend,
             "tokenizer_force_default": self.tokenizer_force_default,
             "trust_remote_code": self.trust_remote_code,
             "pooling": self._get_model_pooling(),
@@ -1676,6 +1683,7 @@ class MineHardNegativesRecipe:
                 passage_max_length=self.passage_max_length,
                 add_bos_token=self.add_bos_token,
                 add_eos_token=self.add_eos_token,
+                tokenizer_backend=self.tokenizer_backend,
                 tokenizer_force_default=self.tokenizer_force_default,
                 tokenizer_name_or_path=str(self.tokenizer_name_or_path),
             )

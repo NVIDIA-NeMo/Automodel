@@ -52,6 +52,10 @@ mining:
   # Tokenizer path - defaults to model_name_or_path if not specified
   # tokenizer_name_or_path: /path/to/tokenizer
 
+  # For text mining, match the tokenizer backend used during training.
+  # Options: nemo_auto (default), nemo_wrapped_auto, transformers_auto, tokenizers.
+  # tokenizer_backend: tokenizers
+
   # Optional attention implementation for model loading: sdpa, eager, or flash_attention_2.
   # attn_implementation: sdpa
 

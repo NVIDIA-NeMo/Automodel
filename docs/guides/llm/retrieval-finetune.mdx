@@ -702,6 +702,10 @@ Match these mining settings to training:
 
 - Set `query_prefix` and `passage_prefix` to the same text used for training. Include the trailing space in mining
   prefixes because the miner concatenates prefixes directly, while `BiEncoderCollator` inserts the space.
+- For text mining, set `mining.tokenizer_backend` to match the training setting `tokenizer.tokenizer_backend`.
+  For example, set `tokenizer_backend: tokenizers` under `mining` for the Ministral 3 bi-encoder recipe.
+  If you omit the setting, NeMo AutoModel selects the backend automatically. The legacy option
+  `tokenizer_force_default: true` selects `nemo_wrapped_auto` and conflicts with any other explicit backend.
 - Match `query_max_length`, `passage_max_length`, `add_bos_token`, and `add_eos_token` to the training tokenizer and
   truncation behavior.
 - Set `use_negatives_from_file: true` to keep supplied negatives first. The miner removes known positives and
