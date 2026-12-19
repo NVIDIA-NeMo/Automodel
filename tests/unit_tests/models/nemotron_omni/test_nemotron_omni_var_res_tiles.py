@@ -15,12 +15,15 @@ hands `forward()` a *list* of per-image tensors instead of a dense
 mocked so these tests stay CPU-only and don't need RADIO weights.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.nn as nn
+from PIL import Image
 
+from nemo_automodel.components.datasets.vlm import collate_fns
 from nemo_automodel.components.models.nemotron_omni.model import (
     NemotronOmniForConditionalGeneration,
     VisionProjector,
@@ -324,3 +327,170 @@ def test_extract_feature_list_projects_once_with_output_and_gradient_parity() ->
     for actual_input, expected_input in zip(actual_inputs, expected_inputs):
         torch.testing.assert_close(actual_input.grad, expected_input.grad, atol=2e-6, rtol=2e-5)
     assert projector.call_count == 1, "Per-image projector calls desynchronize FSDP when DP image counts differ"
+
+
+# ---------------------------------------------------------------------------
+# Mixed image + video in one sample
+# ---------------------------------------------------------------------------
+
+
+def test_extract_feature_routes_packed_video_entry_in_order():
+    """A 5-D entry among the images is a packed video: its frame groups come from
+    the video patch embedder and join the images in the one projector call, so
+    the per-entry order is kept and ranks with different media stay in step."""
+    model = _make_model_stub()
+
+    # The weight-heavy temporal encoder is covered on its own; stub its raw
+    # features here and record what it receives so we can assert routing.
+    video_calls: list[tuple[int, ...]] = []
+
+    def fake_raw_video(frames: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Stand-in for the video patch embedder; `frames` is [frames, C, H, W]."""
+        video_calls.append(tuple(frames.shape))
+        # (groups, patches, c_feat) on a (4, 8) patch grid, BF16 like the real encoder.
+        return torch.full((2, 4 * 8, 16), 99.0, dtype=torch.bfloat16), (4, 8)
+
+    model._extract_raw_video_features = fake_raw_video
+    projector_calls: list[int] = []
+
+    def count_projector_call(module: nn.Module, args: tuple) -> None:
+        """Count projector forwards; `args[0]` is the packed features [1, patches, c_feat]."""
+        projector_calls.append(1)
+
+    model.vision_projector.register_forward_pre_hook(count_projector_call)
+
+    img_a = torch.zeros(3, 8, 8)
+    video = torch.zeros(1, 4, 3, 8, 16)  # (1, frames, C, H, W)
+    img_b = torch.zeros(3, 16, 8)
+    out = model.extract_feature([img_a, video, img_b])
+
+    assert isinstance(out, list) and len(out) == 3
+    # The video entry was unwrapped to (frames, C, H, W) and sent to the video embedder.
+    assert video_calls == [(4, 3, 8, 16)]
+    assert tuple(out[1].shape) == (2, _num_tokens(8, 16), 64)
+    # The images went through the real (stub) vision tower, in order; the video did not.
+    assert model.vision_model.received_shapes == [(1, 8, 8), (1, 16, 8)]
+    assert tuple(out[0].shape) == (1, _num_tokens(8, 8), 64)
+    assert tuple(out[2].shape) == (1, _num_tokens(16, 8), 64)
+    assert projector_calls == [1], "Per-entry projector calls desynchronize FSDP when DP media counts differ"
+
+
+def test_extract_feature_rejects_a_video_entry_holding_several_videos():
+    """A 5-D entry is ONE video: a leading dimension above 1 would drop the other videos' frames."""
+    model = _make_model_stub()
+    with pytest.raises(ValueError, match=r"\[1, frames, C, H, W\]; got \(2, 4, 3, 8, 16\)"):
+        model.extract_feature([torch.zeros(3, 8, 8), torch.zeros(2, 4, 3, 8, 16)])
+
+
+def test_forward_mixed_image_video_scatters_in_placeholder_order():
+    """forward() handles a pixel_values list that mixes images and a packed video:
+    image and video features fill the img_context slots in placeholder order."""
+    img, txt = 18, 5
+    model = _make_model_stub(img_token_id=img, hidden=64)
+
+    vid_marker = 99.0
+    n_video_tokens = 2 * _num_tokens(8, 8)  # two frame groups on a (4, 4) patch grid
+
+    def fake_raw_video(frames: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Stand-in for the video patch embedder; `frames` is [frames, C, H, W]."""
+        return torch.full((2, 4 * 4, 16), vid_marker, dtype=torch.bfloat16), (4, 4)
+
+    model._extract_raw_video_features = fake_raw_video
+
+    img_a, img_b = (8, 8), (16, 8)
+    na, nb = _num_tokens(*img_a), _num_tokens(*img_b)
+    n_img_tokens = na + n_video_tokens + nb  # placeholder order: img_a, video, img_b
+
+    seq = n_img_tokens + 4
+    input_ids = torch.full((1, seq), txt, dtype=torch.long)
+    input_ids[0, 1 : 1 + n_img_tokens] = img
+    assert int((input_ids == img).sum()) == n_img_tokens
+
+    pixel_values = [torch.zeros(3, *img_a), torch.zeros(1, 4, 3, 8, 8), torch.zeros(3, *img_b)]
+    image_flags = torch.ones(3, 1, dtype=torch.long)
+
+    text_mask = input_ids != img
+    pre_scatter = model.language_model.get_input_embeddings()(input_ids)
+    expected_text = pre_scatter[text_mask].clone()
+
+    model(input_ids=input_ids, pixel_values=pixel_values, image_flags=image_flags)
+
+    final = model.language_model.captured_inputs_embeds
+    assert final is not None and final.shape == (1, seq, 64)
+    torch.testing.assert_close(final[text_mask], expected_text.to(final.dtype))
+    # img_context slots, in order: img_a features, then the video's, then img_b's.
+    expected_img = torch.cat(
+        [
+            torch.full((na * 64,), _marker(*img_a)),
+            torch.full((n_video_tokens * 64,), vid_marker),
+            torch.full((nb * 64,), _marker(*img_b)),
+        ]
+    )
+    torch.testing.assert_close(final[~text_mask].flatten().float(), expected_img)
+
+
+def test_collate_batch_of_mixed_image_video_sample_feeds_forward(monkeypatch):
+    """nemotron_omni_collate_fn's batch for an [image, video, image] sample goes straight into
+    forward(): image and video features fill the img_context slots in placeholder order."""
+    img, txt = 18, 5
+    model = _make_model_stub(img_token_id=img, hidden=64)
+
+    vid_marker = 99.0
+    n_video_tokens = 2 * _num_tokens(8, 8)  # two frame groups on a (4, 4) patch grid
+    model._extract_raw_video_features = lambda frames: (
+        torch.full((2, 4 * 4, 16), vid_marker, dtype=torch.bfloat16),
+        (4, 4),
+    )
+
+    class Processor:
+        """Expands each placeholder to as many img_context tokens as the model stub makes for it."""
+
+        image_token, video_token, pad_token_id = "<image>", "<video>", 0
+
+        def __init__(self):
+            self.tokenizer = self
+
+        def convert_tokens_to_ids(self, token):
+            return img
+
+        def apply_chat_template(self, conversation, tokenize=False):
+            return "".join(message["content"] for message in conversation)
+
+        def __call__(self, *, text, return_tensors, images=(), videos=None):
+            images_left = iter(images)
+            ids = [txt]
+            for part in re.split(r"(<image>|<video>)", text):
+                if part == self.image_token:
+                    image = next(images_left)
+                    ids += [img] * _num_tokens(image.height, image.width)
+                elif part == self.video_token:
+                    ids += [img] * n_video_tokens
+            ids += [txt, txt]
+            out = {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
+            if images:
+                out["pixel_values"] = [torch.zeros(3, image.height, image.width) for image in images]
+            if videos is not None:
+                out["pixel_values_videos"] = torch.zeros(len(videos), 3, 8, 8)
+            return out
+
+    monkeypatch.setattr(collate_fns, "build_labels", lambda ids, conv, p: torch.zeros_like(ids))
+    content = [
+        {"type": "image", "image": Image.new("RGB", (8, 8))},
+        {"type": "video", "video": [Image.new("RGB", (8, 8))] * 4},
+        {"type": "image", "image": Image.new("RGB", (8, 16))},  # 8 wide, 16 tall
+        {"type": "text", "text": "what changed?"},
+    ]
+    example = {"conversation": [{"role": "user", "content": content}, {"role": "assistant", "content": "ok"}]}
+    batch = collate_fns.nemotron_omni_collate_fn([example], Processor())
+
+    model(input_ids=batch["input_ids"], pixel_values=batch["pixel_values"], image_flags=batch["image_flags"])
+
+    final = model.language_model.captured_inputs_embeds
+    expected_img = torch.cat(
+        [
+            torch.full((_num_tokens(8, 8) * 64,), _marker(8, 8)),
+            torch.full((n_video_tokens * 64,), vid_marker),
+            torch.full((_num_tokens(16, 8) * 64,), _marker(16, 8)),
+        ]
+    )
+    torch.testing.assert_close(final[batch["input_ids"] == img].flatten().float(), expected_img)

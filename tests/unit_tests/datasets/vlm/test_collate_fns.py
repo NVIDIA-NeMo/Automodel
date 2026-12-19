@@ -824,6 +824,98 @@ def test_nemotron_omni_collate_equal_resolution_images_in_one_sample_still_stack
     assert batch["image_flags"].shape == (2, 1)
 
 
+class DummyNemotronOmniVideoProcessor(DummyNemotronOmniProcessor):
+    """return_tensors=None variant that returns, per sample, a list of image tensors shaped like
+    their images and the video's frames as one [frames, 3, 4, 4] tensor filled with 9.
+    ``tensors_per_image`` above 1 stands for a processor that tiles each image."""
+
+    def __init__(self, tensors_per_image=1):
+        super().__init__()
+        self.tensors_per_image = tensors_per_image
+
+    def __call__(self, *, text, return_tensors, **kwargs):
+        assert return_tensors is None
+        out = {"input_ids": [[1, 7, 2]], "attention_mask": [[1, 1, 1]]}
+        images = kwargs.get("images", [])
+        if images:
+            out["pixel_values"] = [
+                torch.zeros(3, img.height, img.width) for img in images for _ in range(self.tensors_per_image)
+            ]
+        if "videos" in kwargs:
+            out["pixel_values_videos"] = torch.full((len(kwargs["videos"]), 3, 4, 4), 9.0)
+        return out
+
+
+def _nemotron_omni_media_example(*kinds):
+    """One sample whose user turn holds the given media in order: each "image" is 4 wide and
+    2 rows taller than the one before it, and "video" is a two-frame clip."""
+    from PIL import Image as PILImage
+
+    content = []
+    for k, kind in enumerate(kinds):
+        if kind == "image":
+            content.append({"type": "image", "image": PILImage.new("RGB", (4, 4 + 2 * k))})
+        else:
+            content.append({"type": "video", "video": [PILImage.new("RGB", (4, 4))] * 2})
+    content.append({"type": "text", "text": "describe"})
+    return {"conversation": [{"role": "user", "content": content}, {"role": "assistant", "content": "done"}]}
+
+
+def test_nemotron_omni_collate_packs_a_video_among_its_samples_images(collate_mod, monkeypatch):
+    """Images and a video in one sample both expand to the image-context token, so the video
+    rides in pixel_values as a [1, frames, C, H, W] entry at its placeholder position."""
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(
+        [_nemotron_omni_media_example("image", "video", "image")], processor=DummyNemotronOmniVideoProcessor()
+    )
+
+    assert "pixel_values_videos" not in batch
+    assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(3, 4, 4), (1, 2, 3, 4, 4), (3, 8, 4)]
+    assert torch.all(batch["pixel_values"][1] == 9)
+    assert all(pv.dtype == torch.bfloat16 for pv in batch["pixel_values"])
+    assert batch["image_flags"].shape == (3, 1)
+
+
+def test_nemotron_omni_collate_packs_videos_across_samples(collate_mod, monkeypatch):
+    """A video in one sample and images in another also share the image-context token, so the
+    batch's media are packed in sample order."""
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(
+        [_nemotron_omni_media_example("video"), _nemotron_omni_media_example("image")],
+        processor=DummyNemotronOmniVideoProcessor(),
+    )
+
+    assert "pixel_values_videos" not in batch
+    assert [tuple(pv.shape) for pv in batch["pixel_values"]] == [(1, 2, 3, 4, 4), (3, 4, 4)]
+    assert batch["image_flags"].shape == (2, 1)
+
+
+def test_nemotron_omni_collate_video_only_batch_keeps_pixel_values_videos(collate_mod, monkeypatch):
+    """Regression: a batch with videos and no images is unchanged by the packing."""
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    batch = collate_mod.nemotron_omni_collate_fn(
+        [_nemotron_omni_media_example("video")], processor=DummyNemotronOmniVideoProcessor()
+    )
+
+    assert "pixel_values" not in batch and "image_flags" not in batch
+    assert batch["pixel_values_videos"].shape == (2, 3, 4, 4)
+    assert batch["pixel_values_videos"].dtype == torch.bfloat16
+
+
+def test_nemotron_omni_collate_rejects_tiled_images_beside_a_video(collate_mod, monkeypatch):
+    """With more image tensors than images, the video's position among them is unknown."""
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
+
+    with pytest.raises(ValueError, match="Sample 0 has 1 images but the processor returned 2 image tensors"):
+        collate_mod.nemotron_omni_collate_fn(
+            [_nemotron_omni_media_example("image", "video")],
+            processor=DummyNemotronOmniVideoProcessor(tensors_per_image=2),
+        )
+
+
 def test_qwen25_collate_shapes(collate_mod, monkeypatch):
     processor = DummyQwen25Processor()
     batch = collate_mod.qwen2_5_collate_fn([{"conversation": CONVERSATION}], processor)

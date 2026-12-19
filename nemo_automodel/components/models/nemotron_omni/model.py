@@ -729,11 +729,18 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 batch mixes resolutions and cannot be stacked. The collate fn
                 (`nemotron_omni_collate_fn`) emits the list form whenever the
                 dataset is variable-resolution and `local_batch_size > 1`.
+                A list entry of shape [1, frames, C, H, W] is one video at its
+                placeholder position among the images.
 
         Returns:
             Vision embeddings [num_tiles, num_tokens, llm_hidden_size], or, for
             list input, one such tensor per list element. Each element keeps its
-            own `num_tokens` because that depends on the image resolution.
+            own `num_tokens` because that depends on the image resolution. A
+            video entry gives [groups, num_tokens, llm_hidden_size], as
+            `extract_video_feature` does.
+
+        Raises:
+            ValueError: If a video entry's leading dimension is not 1.
         """
         # Force vision model to eval mode for deterministic spectral reparam.
         # RADIO uses spectral reparameterization with power iteration that is
@@ -751,8 +758,19 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 tile_counts: list[int] = []
                 token_counts: list[int] = []
                 for pixels in pixel_values:
-                    pixels = pixels[None] if pixels.dim() == 3 else pixels
-                    features, (height, width) = self._extract_raw_vision_features(pixels)
+                    if pixels.dim() == 5:
+                        # A video at its placeholder position among the images. Images
+                        # and videos both expand to `img_context_token_id`, so a mixed
+                        # sample carries them in one ordered list; the video's frame
+                        # groups join the images' tiles in the single projector call.
+                        if pixels.shape[0] != 1:
+                            raise ValueError(
+                                f"A video entry in pixel_values must be [1, frames, C, H, W]; got {tuple(pixels.shape)}."
+                            )
+                        features, (height, width) = self._extract_raw_video_features(pixels[0])
+                    else:
+                        pixels = pixels[None] if pixels.dim() == 3 else pixels
+                        features, (height, width) = self._extract_raw_vision_features(pixels)
                     tiles = features.shape[0]
                     raw_features.append(features.reshape(1, -1, features.shape[-1]))
                     patch_grids.extend([(height, width)] * tiles)
@@ -922,6 +940,25 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             ceil(frames / video_temporal_patch_dim) and image_tokens is the
             spatial patch count after pixel shuffle.
         """
+        vit_embeds, patch_grid = self._extract_raw_video_features(pixel_values_videos)
+        return self.vision_projector(vit_embeds, patch_grid_shapes=[patch_grid], ps_version=self.ps_version)
+
+    def _extract_raw_video_features(self, pixel_values_videos: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Encode consecutive frame groups before projector-owned normalization.
+
+        Args:
+            pixel_values_videos: Tensor of shape [frames, channels, height, width].
+                Frames belong to one video and share a spatial grid. The final
+                frame is repeated to complete a temporal group when necessary.
+
+        Returns:
+            BF16 features [groups, patches, vision_hidden], where groups is
+            ceil(frames / video_temporal_patch_dim), and their (height, width)
+            grid in patches.
+
+        Raises:
+            ValueError: If the model config has no `video_temporal_patch_size`.
+        """
         if self.video_temporal_patch_dim is None:
             raise ValueError("Video encoding requires video_temporal_patch_size in the model config.")
         pixel_values_videos = pixel_values_videos.to(dtype=next(self.vision_model.parameters()).dtype)
@@ -957,10 +994,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         finally:
             self.vision_model.train(was_training)
 
-        vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-        return self.vision_projector(
-            vit_embeds, patch_grid_shapes=[(H // patch_size, W // patch_size)], ps_version=self.ps_version
-        )
+        return vit_embeds.to(dtype=torch.bfloat16), (H // patch_size, W // patch_size)
 
     def extract_sound_feature(
         self,

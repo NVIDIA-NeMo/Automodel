@@ -1997,6 +1997,16 @@ def nemotron_omni_collate_fn(
     Defers ``<image>``/``<video>``/``<audio>`` placeholder expansion to the processor;
     the collate only gathers media into processor kwargs, pads, builds labels, and
     stacks tensors.
+
+    Images and videos both expand to the image-context token, so a batch that holds
+    both returns each video inside ``pixel_values`` as a ``[1, frames, C, H, W]``
+    entry at its placeholder position among the images, and no
+    ``pixel_values_videos``. A batch with videos only keeps ``pixel_values_videos``.
+
+    Raises:
+        ValueError: If a sample holds images and a video but the processor returns a
+            different number of image tensors than the sample has images, so the
+            video's position among them is unknown.
     """
     import numpy as np
     from transformers.video_utils import VideoMetadata
@@ -2030,11 +2040,13 @@ def nemotron_omni_collate_fn(
 
     all_images: List[List[Any]] = []
     all_videos: List[Tuple[List[Any], VideoMetadata | None] | None] = []
+    images_before_video: List[int] = []
     texts: List[str] = []
 
     for conversation in conversations:
         conv_images: List[Any] = []
         conv_video: Tuple[List[Any], VideoMetadata | None] | None = None
+        conv_images_before_video = 0
         text_conversation = []
         for message in conversation:
             content = message.get("content")
@@ -2087,6 +2099,7 @@ def nemotron_omni_collate_fn(
                         if conv_video is not None:
                             raise NotImplementedError("Only 1 video per sample is supported")
                         conv_video = (frames, metadata)
+                        conv_images_before_video = len(conv_images)
                         text_parts.append(video_token)
                     elif t == "text":
                         text_parts.append(item.get("text", ""))
@@ -2101,6 +2114,7 @@ def nemotron_omni_collate_fn(
 
         all_images.append(conv_images)
         all_videos.append(conv_video)
+        images_before_video.append(conv_images_before_video)
         text = tokenizer.apply_chat_template(text_conversation, tokenize=False)
         texts.append(text)
 
@@ -2200,23 +2214,40 @@ def nemotron_omni_collate_fn(
         "attention_mask": torch.stack(padded_attention_masks),
     }
 
+    def _sample_items(pv: torch.Tensor | List[torch.Tensor]) -> List[torch.Tensor]:
+        """One sample's images, or its video's frames, as a list of per-item tensors."""
+        if isinstance(pv, torch.Tensor):
+            return list(pv.unbind(0)) if pv.dim() == 4 else [pv]
+        return list(pv)
+
     def _flatten_pv(per_sample_dict: Dict[int, Any]) -> List[torch.Tensor]:
         flat: List[torch.Tensor] = []
         for i in range(len(padded_input_ids)):
             pv = per_sample_dict.get(i)
-            if pv is None:
-                continue
-            if isinstance(pv, torch.Tensor):
-                if pv.dim() == 4:
-                    for k in range(pv.shape[0]):
-                        flat.append(pv[k])
-                else:
-                    flat.append(pv)
-            else:
-                flat.extend(pv)
+            if pv is not None:
+                flat.extend(_sample_items(pv))
         return flat
 
     flat_images = _flatten_pv(sample_pixel_values)
+    flat_video_frames = _flatten_pv(sample_pixel_values_videos)
+    if flat_images and flat_video_frames:
+        # The model cannot tell image features from video features by token, so it reads
+        # a batch holding both from one ordered pixel_values list: each video is a
+        # [1, frames, C, H, W] entry at its placeholder position among its sample's
+        # images, and extract_feature encodes that entry with the video embedder.
+        flat_images = []
+        for i in range(len(padded_input_ids)):
+            media = _sample_items(sample_pixel_values[i]) if i in sample_pixel_values else []
+            if i in sample_pixel_values_videos:
+                if len(media) != len(all_images[i]):
+                    raise ValueError(
+                        f"Sample {i} has {len(all_images[i])} images but the processor returned "
+                        f"{len(media)} image tensors, so its video cannot be placed among them."
+                    )
+                video = torch.stack(_sample_items(sample_pixel_values_videos[i])).unsqueeze(0)
+                media.insert(images_before_video[i], video)
+            flat_images.extend(media)
+        flat_video_frames = []
     if flat_images:
         if all(t.shape == flat_images[0].shape for t in flat_images):
             result["pixel_values"] = torch.stack(flat_images).to(torch.bfloat16)
@@ -2225,7 +2256,6 @@ def nemotron_omni_collate_fn(
             result["pixel_values"] = [t.to(torch.bfloat16) for t in flat_images]
         result["image_flags"] = torch.ones(len(flat_images), 1, dtype=torch.long)
 
-    flat_video_frames = _flatten_pv(sample_pixel_values_videos)
     if flat_video_frames:
         if all(t.shape == flat_video_frames[0].shape for t in flat_video_frames):
             result["pixel_values_videos"] = torch.stack(flat_video_frames).to(torch.bfloat16)
