@@ -153,6 +153,14 @@ def _patch_attention(obj, sdpa_method=None):
     return obj
 
 
+# Keyword arguments for Liger's ``_apply_liger_kernel_to_instance``, by ``config.model_type``.
+# falcon_h1: the pinned Liger (0.6.5) replaces ``FalconH1ForCausalLM.forward`` with one that leaves out
+# ``lm_head_multiplier``, so the logits are 1 / lm_head_multiplier times too large (linkedin/Liger-Kernel#1477,
+# fixed in 0.8.5). Keep the Transformers forward and Liger's other kernels.
+# The LLM, VLM and KD recipes pass no labels to the forward, so Liger's fused-loss forward saved no memory here.
+_LIGER_INSTANCE_KWARGS = {"falcon_h1": {"fused_linear_cross_entropy": False}}
+
+
 def _patch_liger_kernel(model):
     """
     Patches a model with liger-kernel and sdpa_kernel
@@ -192,7 +200,8 @@ def _patch_liger_kernel(model):
             model_owned_patch(liger_kernel_trf)
             logger.info("Applied model-owned Liger kernel patch")
         else:
-            liger_kernel_trf._apply_liger_kernel_to_instance(model=model)
+            model_type = getattr(getattr(model, "config", None), "model_type", None)
+            liger_kernel_trf._apply_liger_kernel_to_instance(model=model, **_LIGER_INSTANCE_KWARGS.get(model_type, {}))
             logger.info("Applied liger-kernel to model")
         return model
     except Exception:
