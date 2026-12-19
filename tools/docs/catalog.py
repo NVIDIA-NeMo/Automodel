@@ -194,6 +194,7 @@ PROVIDER_ORGS = {
     "microsoft": "microsoft",
     "MiniMaxAI": "MiniMaxAI",
     "mistralai": "mistralai",
+    "mlx-community": "mlx-community",
     "moonshotai": "moonshotai",
     "nanbeige": "Nanbeige",
     "nvidia": "nvidia",
