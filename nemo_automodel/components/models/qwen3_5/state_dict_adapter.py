@@ -80,8 +80,7 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        exclude_key_regex = kwargs.get("exclude_key_regex")
+    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs: Any) -> dict[str, Any]:
         hf_state_dict: dict[str, Any] = {}
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
