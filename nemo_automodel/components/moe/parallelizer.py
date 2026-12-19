@@ -332,32 +332,37 @@ def _resolve_moe_tp_plan(
 
 
 class ExpertParallel(ParallelStyle):
-    """
-    ExpertParallel class is used to shard the MoE parameters on the EP mesh.
-    Dim `0` of each parameter is sharded since that is the expert dimension.
+    """Shard grouped weights by expert and optionally by intermediate feature.
 
     Args:
-        max_num_local_experts: Largest per-rank expert count over the MoE layers of this process (see
-            :func:`max_local_experts_per_rank`), handed to the token dispatcher; ``None`` for this layer's own.
+        max_num_local_experts: Largest per-rank expert count over the local MoE layers, used to size
+            the token dispatcher. Defaults to this layer's count.
+        ep_etp_mesh: Joint weight mesh when expert tensor parallelism is enabled. The mesh passed to
+            PyTorch's parallelize_module remains the one-dimensional EP mesh.
     """
 
-    def __init__(self, max_num_local_experts: int | None = None) -> None:
+    def __init__(self, max_num_local_experts: int | None = None, *, ep_etp_mesh: DeviceMesh | None = None) -> None:
         super().__init__()
         self.max_num_local_experts = max_num_local_experts
+        self.ep_etp_mesh = ep_etp_mesh
 
-    def _partition_fn(self, name, module, device_mesh):
-        # shard on the expert dimension
-        assert device_mesh.ndim == 1
+    def _partition_fn(self, name: str, module: nn.Module, device_mesh: DeviceMesh) -> None:
+        mesh = self.ep_etp_mesh if self.ep_etp_mesh is not None else device_mesh
+        for param_name, param in module.named_parameters(recurse=False):
+            weight = param
+            placements = [Shard(0)]
+            if self.ep_etp_mesh is not None:
+                # Split F in [E,H,2,F] so each rank gets matching gate and up columns.
+                if param_name == "gate_and_up_projs" and module.is_gated:
+                    weight = param.detach().unflatten(-1, (2, -1))
+                placements.append(Shard(1 if param_name == "down_projs" else weight.ndim - 1))
 
-        for name, param in module.named_parameters(recurse=False):
             # Pass requires_grad at construction: nn.Parameter defaults to
             # requires_grad=True, which raises for non-floating dtypes (e.g. the
             # int8 / e8m0 packed tensors of mxfp4-resident experts) before a
             # later assignment could fix it.
-            dist_param = nn.Parameter(
-                distribute_tensor(param, device_mesh, [Shard(0)]), requires_grad=param.requires_grad
-            )
-            module.register_parameter(name, dist_param)
+            tensor = distribute_tensor(weight, mesh, placements)
+            module.register_parameter(param_name, nn.Parameter(tensor, requires_grad=param.requires_grad))
 
         if isinstance(module, GroupedExpertsDeepEP):
             module.init_token_dispatcher(ep_mesh=device_mesh, max_num_local_experts=self.max_num_local_experts)
@@ -365,11 +370,7 @@ class ExpertParallel(ParallelStyle):
             module.init_token_dispatcher(ep_mesh=device_mesh)
 
     def _apply(self, module: nn.Module, device_mesh: DeviceMesh) -> nn.Module:
-        return distribute_module(
-            module,
-            device_mesh,
-            self._partition_fn,
-        )
+        return distribute_module(module, device_mesh, self._partition_fn)
 
 
 def _iter_moe_blocks(model_wrapper: nn.Module, backbone: nn.Module):
@@ -423,36 +424,6 @@ def max_local_experts_per_rank(moe_modules: Iterable[MoE], ep_size: int) -> int:
     )
 
 
-def _apply_etp(
-    experts: GroupedExperts | GroupedExpertsDeepEP,
-    mesh: DeviceMesh,
-    max_num_local_experts: int | None,
-) -> None:
-    """Shard experts over [ep, etp], keeping the gate and up slices paired."""
-    if experts.expert_bias or experts.config.expert_activation == "quick_geglu":
-        raise ValueError("ETP requires bias-free experts with non-interleaved projections")
-    if experts.config.moe_inter_dim % mesh["etp"].size():
-        raise ValueError("moe_inter_dim must be divisible by etp_size")
-    if {name for name, _ in experts.named_parameters()} != {"gate_and_up_projs", "down_projs"}:
-        raise ValueError("ETP requires native grouped expert weights without adapters")
-
-    def shard(weight: torch.Tensor, axis: int) -> nn.Parameter:
-        tensor = distribute_tensor(weight.detach(), mesh, [Shard(0), Shard(axis)])
-        return nn.Parameter(tensor, requires_grad=weight.requires_grad)
-
-    # [E,H,2,F] keeps each DTensor shard contiguous in logical coordinates. A plain
-    # Shard(2) on [E,H,2*F] would assign gate and up to different ranks.
-    up = experts.gate_and_up_projs
-    if experts.is_gated:
-        up = up.unflatten(-1, (2, -1))
-    experts.gate_and_up_projs = shard(up, up.ndim - 1)
-    experts.down_projs = shard(experts.down_projs, 1)
-    # Keep ownership on EP. Only dispatch/combine spans every width shard.
-    experts.dispatch_mesh = mesh._flatten()
-    if isinstance(experts, GroupedExpertsDeepEP):
-        experts.init_token_dispatcher(mesh["ep"], max_num_local_experts)
-
-
 def apply_ep_to_moe(
     moe_module: MoE,
     ep_mesh: DeviceMesh,
@@ -472,29 +443,36 @@ def apply_ep_to_moe(
         max_num_local_experts: Largest per-rank expert count over the MoE layers of this process, from
             :func:`max_local_experts_per_rank`; ``None`` sizes the dispatcher for this layer alone.
     """
+    experts = moe_module.experts
+    ep_etp_mesh = None
     if moe_mesh is not None and "etp" in moe_mesh.mesh_dim_names:
-        if not isinstance(moe_module.experts, (GroupedExperts, GroupedExpertsDeepEP)):
+        if not isinstance(experts, (GroupedExperts, GroupedExpertsDeepEP)):
             raise ValueError("ETP requires native grouped experts (experts='torch_mm')")
-        _apply_etp(moe_module.experts, moe_mesh["ep", "etp"], max_num_local_experts)
-        return
+        if experts.expert_bias or experts.config.expert_activation == "quick_geglu":
+            raise ValueError("ETP requires bias-free experts with non-interleaved projections")
+        if experts.config.moe_inter_dim % moe_mesh["etp"].size():
+            raise ValueError("moe_inter_dim must be divisible by etp_size")
+        if {name for name, _ in experts.named_parameters()} != {"gate_and_up_projs", "down_projs"}:
+            raise ValueError("ETP requires native grouped expert weights without adapters")
+        ep_etp_mesh = moe_mesh["ep", "etp"]
+        experts.dispatch_mesh = ep_etp_mesh._flatten()
+
     # GroupedExpertsTEGroupedLinear uses TE's GroupedLinear which creates
     # local experts directly. It doesn't support DTensor wrapping, so we
     # skip distribute_module entirely and just initialize token dispatcher.
-    if isinstance(moe_module.experts, GroupedExpertsTE):
-        moe_module.experts.init_token_dispatcher(
-            ep_mesh=ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts
-        )
+    if isinstance(experts, GroupedExpertsTE):
+        experts.init_token_dispatcher(ep_mesh=ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts)
         # TE creates rank-local parameters for the experts owned by this EP
         # rank. A combined MoE mesh may fold physical TP peers into EP, so
         # these plain tensors are different expert shards, not TP replicas.
         from nemo_automodel.components.distributed.tp_replicas import exclude_from_tp_replica_sync
 
-        exclude_from_tp_replica_sync(moe_module.experts)
+        exclude_from_tp_replica_sync(experts)
     else:
         parallelize_module(
-            module=moe_module.experts,
+            module=experts,
             device_mesh=ep_mesh,
-            parallelize_plan=ExpertParallel(max_num_local_experts),
+            parallelize_plan=ExpertParallel(max_num_local_experts, ep_etp_mesh=ep_etp_mesh),
         )
 
 

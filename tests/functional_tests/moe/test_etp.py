@@ -72,6 +72,12 @@ def _check_experts(rank: int, rendezvous: str) -> None:
         with pytest.raises(ValueError, match="moe_inter_dim"):
             apply_ep_to_moe(MoE(invalid, backend), mesh["ep"], moe_mesh=mesh)
 
+        frozen = MoE(make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=12, expert_activation="swiglu"), backend)
+        frozen.experts.gate_and_up_projs.requires_grad_(False)
+        apply_ep_to_moe(frozen, mesh["ep"], moe_mesh=mesh)
+        assert not frozen.experts.gate_and_up_projs.requires_grad
+        assert frozen.experts.down_projs.requires_grad
+
         for activation in ("swiglu", "relu2"):
             cfg = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=12, expert_activation=activation)
             cfg.n_activated_experts = 2
