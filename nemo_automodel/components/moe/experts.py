@@ -319,16 +319,27 @@ def _permute_tokens_for_grouped_mm(
 ):
     """Permute tokens by expert assignment and compute offs for torch._grouped_mm.
 
-    Takes the raw router outputs and produces sorted token IDs, routing weights,
-    tokens_per_expert counts, and cumulative offsets ready for grouped GEMM.
+    Args:
+        indices: Tensor of shape ``[tokens, topk]`` holding global expert IDs.
+        weights: Tensor of shape ``[tokens, topk]`` holding routing weights.
+        token_mask: Boolean tensor of shape ``[tokens]`` marking valid tokens.
+        n_local_experts: Number of experts owned by this rank.
+        experts_start_idx: First global expert ID owned by this rank.
+        return_slot_ids: Whether to also return flattened ``[tokens * topk]``
+            slot indices.
 
     Returns:
-        sorted_token_ids: Token indices sorted by expert assignment.
-        sorted_slot_ids: When requested, flattened ``[token, top-k]`` assignment
-            indices in the same order.
-        sorted_weights: Routing weights in the same sorted order.
-        tokens_per_expert: Count of tokens per local expert.
-        offs: Cumulative token counts (int32) for torch._grouped_mm.
+        sorted_token_ids: Tensor of shape ``[local_assignments]`` with token
+            indices sorted by local expert assignment.
+        sorted_slot_ids: Tensor of shape ``[local_assignments]`` with flattened
+            ``[tokens * topk]`` slot indices (included only when
+            ``return_slot_ids=True``).
+        sorted_weights: Float32 tensor of shape ``[local_assignments]`` with
+            routing weights in the same sorted order.
+        tokens_per_expert: Int64 tensor of shape ``[n_local_experts]`` with token
+            counts per local expert.
+        offs: Int32 tensor of shape ``[n_local_experts]`` with cumulative token
+            offsets for ``torch._grouped_mm``.
     """
     num_tokens, topk = indices.shape
     experts_end_idx = experts_start_idx + n_local_experts
@@ -341,24 +352,29 @@ def _permute_tokens_for_grouped_mm(
     flat_weights = weights.float().view(-1)
     token_ids = torch.arange(num_tokens, device=indices.device).unsqueeze(1).expand(-1, topk).reshape(-1)
 
-    # Filter to local experts
+    # Materialize the local selection once with a single nonzero + index_select
+    # instead of multiple boolean-mask reads (each triggering an internal nonzero D2H sync).
     local_mask = (flat_indices >= experts_start_idx) & (flat_indices < experts_end_idx)
-    local_expert_ids = flat_indices[local_mask] - experts_start_idx
-    local_token_ids = token_ids[local_mask]
-    local_weights = flat_weights[local_mask]
+    local_selection = local_mask.nonzero(as_tuple=False).squeeze(1)
+    local_expert_ids = flat_indices.index_select(0, local_selection) - experts_start_idx
+    local_token_ids = token_ids.index_select(0, local_selection)
+    local_weights = flat_weights.index_select(0, local_selection)
 
     # Sort by expert to group tokens contiguously
     sort_order = local_expert_ids.argsort(stable=True)
-    sorted_expert_ids = local_expert_ids[sort_order]
-    sorted_token_ids = local_token_ids[sort_order]
-    sorted_weights = local_weights[sort_order]
+    sorted_expert_ids = local_expert_ids.index_select(0, sort_order)
+    sorted_token_ids = local_token_ids.index_select(0, sort_order)
+    sorted_weights = local_weights.index_select(0, sort_order)
 
-    # Compute tokens_per_expert and offs
-    tokens_per_expert = torch.bincount(sorted_expert_ids, minlength=n_local_experts)
-    offs = tokens_per_expert.cumsum(dim=0).to(torch.int32)
+    # Fixed-shape int32 scatter_add_ avoids torch.bincount's internal max D2H sync.
+    counts_index = sorted_expert_ids.to(torch.int64)
+    tokens_per_expert_i32 = torch.zeros(n_local_experts, dtype=torch.int32, device=counts_index.device)
+    tokens_per_expert_i32.scatter_add_(0, counts_index, torch.ones_like(counts_index, dtype=torch.int32))
+    tokens_per_expert = tokens_per_expert_i32.to(torch.int64)
+    offs = tokens_per_expert_i32.cumsum(dim=0, dtype=torch.int32)
 
     if return_slot_ids:
-        sorted_slot_ids = local_mask.nonzero(as_tuple=True)[0][sort_order]
+        sorted_slot_ids = local_selection.index_select(0, sort_order)
         return sorted_token_ids, sorted_slot_ids, sorted_weights, tokens_per_expert, offs
     return sorted_token_ids, sorted_weights, tokens_per_expert, offs
 

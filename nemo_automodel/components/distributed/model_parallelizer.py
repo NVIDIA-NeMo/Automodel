@@ -271,6 +271,7 @@ def _parallelize_moe(
             else moe.reshard_after_forward
         )
         enable_async_tensor_parallel = strategy_config.enable_async_tensor_parallel
+        enable_fsdp2_prefetch = strategy_config.enable_fsdp2_prefetch and not mesh_context.pp_enabled
         activation_checkpointing_scope = strategy_config.activation_checkpointing_scope
         frozen_multimodal_sharding = strategy_config.multimodal.frozen_sharding
     else:
@@ -280,6 +281,7 @@ def _parallelize_moe(
         offload_policy = None
         reshard_after_forward = moe.reshard_after_forward
         enable_async_tensor_parallel = False
+        enable_fsdp2_prefetch = False
         activation_checkpointing_scope = "all"
         frozen_multimodal_sharding = "root"
 
@@ -299,6 +301,7 @@ def _parallelize_moe(
         sequence_parallel=sequence_parallel,
         enable_async_tensor_parallel=enable_async_tensor_parallel,
         frozen_multimodal_sharding=frozen_multimodal_sharding,
+        enable_fsdp2_prefetch=enable_fsdp2_prefetch,
         reapply_trainability=mesh_context.reapply_trainability,
         model_parallelizer=parallelizer if parallelizer._customizes_moe_fsdp else None,
         **mesh_context.parallelize_axis_kwargs(),

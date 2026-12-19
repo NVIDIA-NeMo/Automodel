@@ -120,12 +120,15 @@ def test_reuses_packed_metadata_across_checkpointed_moe_layers(monkeypatch):
 
 
 @pytest.mark.parametrize("model_type", [Qwen3_5MoeForCausalLM, Qwen3_5MoeForConditionalGeneration])
-def test_packed_te_is_rejected_before_installing_hooks(model_type):
+def test_packed_te_selects_document_ids_and_validates(model_type):
     # Validation depends on the declared model interface, not optional TE kernels.
     model = model_type.__new__(model_type)
     torch.nn.Module.__init__(model)
-    with pytest.raises(ValueError, match="full-attention blocks do not gather/scatter"):
-        configure_packing("te", model=model)
-    assert not model._forward_pre_hooks
-    model.validate_packed_attention_backend("sdpa")
-    model.validate_packed_attention_backend("fa4")
+    model.backend = BackendConfig(attn="te")
+    capabilities = configure_packing("te", model=model)
+    assert capabilities.packed_mask_type == "document_ids"
+    assert capabilities.return_packed_sequence_metadata is True
+    assert model.packed_mask_type == "document_ids"
+
+    model.backend = BackendConfig(attn="sdpa")
+    assert model.packed_mask_type == "block_causal"

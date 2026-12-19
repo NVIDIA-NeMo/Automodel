@@ -34,6 +34,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding, position_ids_to_freqs_cis
+from nemo_automodel.components.models.qwen3_5.layers import Qwen3_5FusedRMSNorm, Qwen3_5FusedRMSNormGated
 from nemo_automodel.components.models.qwen3_next.layers import (
     Qwen3NextAttention,
     Qwen3NextFp32GatedDeltaNet,
@@ -47,6 +48,31 @@ from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
+def derive_padding_mask_from_attention_mask(attention_mask: torch.Tensor) -> torch.Tensor:
+    """Derive a boolean padding mask (``True`` = padded) from a 1D, 2D, or 4D mask.
+
+    Args:
+        attention_mask: Validity, indexed document, or 4D block-causal mask of
+            shape ``[sequence]``, ``[batch, sequence]``, or
+            ``[batch, heads, sequence, sequence]``.
+
+    Returns:
+        Boolean padding mask with ``True`` at padded positions, of shape
+        ``[sequence]`` or ``[batch, sequence]``.
+    """
+    if attention_mask.ndim <= 2:
+        # 1D/2D mask (standard or indexed packing mask): invert directly.
+        return attention_mask.bool().logical_not()
+    # 4D mask [B, 1, S, S] (e.g. from the sdpa packing collater):
+    # extract per-token padding from the diagonal (a token is padded
+    # if it cannot attend to itself). Float additive masks encode valid
+    # tokens as 0.0 and masked tokens as negative values (e.g. -inf).
+    diag = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1)
+    if attention_mask.is_floating_point():
+        return diag < 0
+    return diag.bool().logical_not()
+
+
 class Block(nn.Module):
     def __init__(self, layer_idx: int, config: Qwen3NextConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
@@ -54,7 +80,7 @@ class Block(nn.Module):
         if self.layer_type == "linear_attention":
             # fp32-aware GatedDeltaNet: keeps the intrinsically-fp32 A_log/dt_bias decay
             # gate in fp32 under FSDP mixed precision (see Qwen3NextFp32GatedDeltaNet).
-            self.linear_attn = Qwen3NextFp32GatedDeltaNet(config, layer_idx)
+            self.linear_attn = Qwen3NextFp32GatedDeltaNet(config, layer_idx, rms_norm=backend.rms_norm)
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3NextAttention(config, layer_idx, backend)
 
@@ -75,9 +101,52 @@ class Block(nn.Module):
                 dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
             )
 
-        self.input_layernorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = Qwen3NextRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+        )
+        self.post_attention_layernorm = Qwen3NextRMSNorm(
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+        )
         self.layer_idx = layer_idx
+        if backend.compile_norm:
+            self.install_fused_norms(config)
+
+    def install_fused_norms(self, config: Qwen3NextConfig) -> None:
+        """Replace this block's norms by the fused norms of the dense Qwen3.5 block.
+
+        They hold the same parameters and compute the same fp32 chains, as one compiled kernel on
+        CUDA, and wait for an in-flight tensor-parallel collective before the kernel reads it.
+
+        Args:
+            config: Model config giving the hidden size and the norm epsilon.
+        """
+        input_norm = Qwen3_5FusedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        input_norm.weight = self.input_layernorm.weight
+        self.input_layernorm = input_norm
+
+        post_norm = Qwen3_5FusedRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        post_norm.weight = self.post_attention_layernorm.weight
+        self.post_attention_layernorm = post_norm
+
+        if self.layer_type == "linear_attention":
+            gated = Qwen3_5FusedRMSNormGated(
+                self.linear_attn.norm.weight.shape[0],
+                eps=self.linear_attn.norm.variance_epsilon,
+            )
+            gated.weight = self.linear_attn.norm.weight
+            self.linear_attn.norm = gated
+        elif self.layer_type == "full_attention":
+            q_norm = Qwen3_5FusedRMSNorm(self.self_attn.head_dim, eps=config.rms_norm_eps)
+            q_norm.weight = self.self_attn.q_norm.weight
+            self.self_attn.q_norm = q_norm
+
+            k_norm = Qwen3_5FusedRMSNorm(self.self_attn.head_dim, eps=config.rms_norm_eps)
+            k_norm.weight = self.self_attn.k_norm.weight
+            self.self_attn.k_norm = k_norm
 
     def forward(
         self,
@@ -87,10 +156,28 @@ class Block(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        derive_padding_mask: bool = True,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
-        if attention_mask is not None and padding_mask is None:
-            padding_mask = attention_mask.bool().logical_not()
+        """Run one Qwen3-Next decoder block.
+
+        Args:
+            x: Hidden states of shape [batch, sequence, hidden] or [tokens, hidden].
+            freqs_cis: Rotary frequencies of shape [batch, sequence, rotary_dim] or [tokens, rotary_dim].
+            attention_mask: Optional validity/document mask of shape [batch, sequence] or
+                4D block-causal mask of shape [batch, 1, sequence, sequence].
+            padding_mask: Optional boolean padding mask of shape [batch, sequence].
+            position_ids: Optional token positions of shape [batch, sequence] or [axes, batch, sequence].
+            derive_padding_mask: Whether to derive ``padding_mask`` from ``attention_mask``
+                when ``padding_mask`` is ``None``. Callers that intentionally pass
+                ``padding_mask=None`` for unpadded packed inputs set this to ``False``.
+            **attn_kwargs: Additional backend-specific attention arguments.
+
+        Returns:
+            Hidden states with the same shape and dtype as ``x``.
+        """
+        if derive_padding_mask and attention_mask is not None and padding_mask is None:
+            padding_mask = derive_padding_mask_from_attention_mask(attention_mask)
 
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(

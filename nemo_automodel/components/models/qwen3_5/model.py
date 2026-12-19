@@ -70,7 +70,6 @@ from nemo_automodel.components.models.common.mtp import (
 )
 from nemo_automodel.components.models.common.packing import (
     PackedMaskType,
-    flatten_packed_sequence_metadata,
     is_indexed_packed_mask,
 )
 from nemo_automodel.components.models.common.tie_word_embeddings import (
@@ -88,11 +87,12 @@ from nemo_automodel.components.models.qwen3_5.packing import (
     GatedDeltaPackedMetadata,
     HostTensor,
     prepare_gated_delta_packed_metadata,
+    resolve_te_packed_metadata,
 )
 from nemo_automodel.components.models.qwen3_5.parallelization import PARALLELIZER
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareGatedDeltaNet
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextAttention, Qwen3NextRMSNorm
-from nemo_automodel.components.models.qwen3_next.model import Block
+from nemo_automodel.components.models.qwen3_next.model import Block, derive_padding_mask_from_attention_mask
 from nemo_automodel.components.moe.layers import MoEConfig
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -575,18 +575,35 @@ class Qwen3_5DenseBlock(Block):
             attn_kwargs = dict(attn_kwargs)
             attn_kwargs.pop("seq_index", None)
             padded_x = None
+            unpadded_view = False
             indices = attn_kwargs.get("packed_token_indices")
-            if self.self_attn.backend.attn == "te" and indices is not None:
+            if self.self_attn.backend.attn == "te" and (indices is not None or packed_gdn_metadata is not None):
                 # NEAT batches stay BSHD between blocks, but TE consumes the
                 # unpadded THD stream with one causal segment per document.
+                indices, cu_seqlens = resolve_te_packed_metadata(
+                    packed_gdn_metadata,
+                    packed_token_indices=indices,
+                    cu_seqlens=attn_kwargs.get("cu_seqlens"),
+                    batch_size=x.shape[0],
+                    sequence_length=x.shape[1],
+                    device=x.device,
+                )
+                attn_kwargs["packed_token_indices"] = indices
+                attn_kwargs["cu_seqlens"] = cu_seqlens
                 padded_x = x
-                x = x.flatten(0, 1)[indices]
-                freqs_cis = freqs_cis.flatten(0, 1)[indices]
+                if indices.numel() == x.shape[0] * x.shape[1]:
+                    unpadded_view = True
+                    x = x.reshape(-1, x.shape[-1])
+                    freqs_cis = freqs_cis.reshape(-1, freqs_cis.shape[-1])
+                else:
+                    x = x.flatten(0, 1).index_select(0, indices)
+                    freqs_cis = freqs_cis.flatten(0, 1).index_select(0, indices)
                 attention_mask = None
                 padding_mask = None
-            # Mirrors the inherited ``Block.forward`` so the residual add can fuse into the MLP norm.
-            if attention_mask is not None and padding_mask is None:
-                padding_mask = attention_mask.bool().logical_not()
+            elif packed_gdn_metadata is not None and not packed_gdn_metadata.has_padding:
+                padding_mask = None
+            elif attention_mask is not None and padding_mask is None:
+                padding_mask = derive_padding_mask_from_attention_mask(attention_mask)
             attn_out = self.self_attn(
                 x=self.input_layernorm(x),
                 attention_mask=attention_mask,
@@ -595,7 +612,10 @@ class Qwen3_5DenseBlock(Block):
             )
             output = self._post_attention(x, attn_out, padding_mask)
             if padded_x is not None:
-                output = padded_x.flatten(0, 1).index_copy(0, indices, output).view_as(padded_x)
+                if unpadded_view:
+                    output = output.reshape_as(padded_x)
+                else:
+                    output = padded_x.flatten(0, 1).index_copy(0, indices, output).view_as(padded_x)
             return output
 
         linear_attn_mask = attention_mask
@@ -616,7 +636,11 @@ class Qwen3_5DenseBlock(Block):
         if packed_gdn_metadata is not None:
             linear_attn_mask = packed_gdn_metadata.document_ids
 
-        if linear_attn_mask is not None and padding_mask is None:
+        if (
+            linear_attn_mask is not None
+            and padding_mask is None
+            and (packed_gdn_metadata is None or packed_gdn_metadata.has_padding)
+        ):
             padding_mask = linear_attn_mask.bool().logical_not()
 
         normed_x = self.input_layernorm(x)
@@ -628,6 +652,7 @@ class Qwen3_5DenseBlock(Block):
             cu_seqlens=packed_gdn_metadata.cu_seqlens if packed_gdn_metadata is not None else None,
             cu_seqlens_cpu=packed_gdn_metadata.cu_seqlens_cpu if packed_gdn_metadata is not None else None,
             indices=packed_gdn_metadata.indices if packed_gdn_metadata is not None else None,
+            conv_seq_idx=packed_gdn_metadata.conv_seq_idx if packed_gdn_metadata is not None else None,
         )
         return self._post_attention(x, attn_out, padding_mask)
 
@@ -772,29 +797,7 @@ class Qwen3_5DenseTextBackbone(nn.Module):
             attention_mask = None
             padding_mask = None
 
-        if padding_mask is None and attention_mask is not None:
-            if attention_mask.ndim <= 2:
-                padding_mask = attention_mask.bool().logical_not()
-            else:
-                padding_mask = attention_mask[:, 0].diagonal(dim1=-2, dim2=-1).bool().logical_not()
-
         hidden_states = inputs_embeds
-        if self.backend.attn == "te" and attn_kwargs.get("packed_token_indices") is not None:
-            # Flatten after microbatch splitting and vision splicing, once for
-            # all decoder blocks. TE requires int32 cumulative lengths.
-            if not isinstance(attn_kwargs.get("cu_seqlens"), torch.Tensor):
-                raise ValueError("Packed Qwen3.5 TE attention requires cu_seqlens alongside packed_token_indices.")
-            indices, cu_seqlens = flatten_packed_sequence_metadata(
-                attn_kwargs["packed_token_indices"],
-                attn_kwargs["cu_seqlens"],
-                batch_size=hidden_states.shape[0],
-                sequence_length=hidden_states.shape[1],
-            )
-            attn_kwargs["packed_token_indices"] = indices
-            attn_kwargs["cu_seqlens"] = cu_seqlens.to(torch.int32)
-        cos, sin = self.rotary_emb(hidden_states, position_ids)
-        head_dim = cos.shape[-1] // 2
-        freqs_cis = torch.cat((cos[..., :head_dim], sin[..., :head_dim]), dim=-1)
         from nemo_automodel.components.distributed.blockdiag_cp import current_blockdiag_cp_state
 
         packed_gdn_metadata = None
@@ -809,6 +812,28 @@ class Qwen3_5DenseTextBackbone(nn.Module):
                 packed_token_indices=attn_kwargs.get("packed_token_indices"),
                 cu_seqlens=attn_kwargs.get("cu_seqlens"),
             )
+        if self.backend.attn == "te" and attn_kwargs.get("packed_token_indices") is not None:
+            # Flatten after microbatch splitting and vision splicing, once for
+            # all decoder blocks. TE requires int64 indices and int32 cumulative
+            # lengths on the compute device.
+            indices, cu_seqlens = resolve_te_packed_metadata(
+                packed_gdn_metadata,
+                packed_token_indices=attn_kwargs.get("packed_token_indices"),
+                cu_seqlens=attn_kwargs.get("cu_seqlens"),
+                batch_size=hidden_states.shape[0],
+                sequence_length=hidden_states.shape[1],
+                device=inputs_embeds.device,
+            )
+            attn_kwargs["packed_token_indices"] = indices
+            attn_kwargs["cu_seqlens"] = cu_seqlens
+        if padding_mask is None and attention_mask is not None:
+            if packed_gdn_metadata is not None and not packed_gdn_metadata.has_padding:
+                padding_mask = None
+            else:
+                padding_mask = derive_padding_mask_from_attention_mask(attention_mask)
+        cos, sin = self.rotary_emb(hidden_states, position_ids)
+        head_dim = cos.shape[-1] // 2
+        freqs_cis = torch.cat((cos[..., :head_dim], sin[..., :head_dim]), dim=-1)
 
         for decoder_layer in self.layers.values():
             hidden_states = decoder_layer(
