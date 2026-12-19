@@ -58,14 +58,15 @@ def test_loss_and_gradients(chunk_len, reduction, train_hidden, train_weight):
 
 @pytest.mark.parametrize("empty", [False, True])
 @pytest.mark.parametrize("normalizer", [0, 9])
-def test_weighted_and_empty_loss(empty, normalizer):
+@pytest.mark.parametrize("precompute_grads", [False, True])
+def test_weighted_and_empty_loss(empty, normalizer, precompute_grads):
     torch.manual_seed(9)
     hidden = torch.randn(11, 7, requires_grad=True)
     weight = torch.randn(13, 7, requires_grad=True)
     labels = torch.full((11,), -7) if empty else torch.arange(11)
     labels[1:5] = -7  # A completely ignored chunk.
     loss_weights = torch.linspace(0.25, 2, 11)
-    actual = ChunkedCrossEntropy(3, compile=False, ignore_index=-7)(
+    actual = ChunkedCrossEntropy(3, compile=False, ignore_index=-7, precompute_grads=precompute_grads)(
         hidden,
         labels,
         weight,
@@ -81,6 +82,70 @@ def test_weighted_and_empty_loss(empty, normalizer):
     expected_grads = torch.autograd.grad(expected * 2.3, (hidden, weight))
     for a, b in zip(actual_grads, expected_grads):
         torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-6)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("train_hidden,train_weight", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("all_ignored", [False, True])
+def test_precomputed_sum_matches_dense(dtype, train_hidden, train_weight, all_ignored):
+    torch.manual_seed(17)
+    hidden = torch.randn(2, 8, 5, dtype=dtype).transpose(0, 1).requires_grad_(train_hidden)
+    weight = torch.randn(17, 5, dtype=dtype, requires_grad=train_weight)
+    labels = torch.randint(17, hidden.shape[:-1])
+    labels[1::2] = -7
+    mask = torch.ones_like(labels)
+    mask[0, 0] = 0  # Seven supervised rows, a final chunk of one.
+    if all_ignored:
+        mask.zero_()
+    loss_fn = ChunkedCEConfig(chunk_len=3, compile=False, ignore_index=-7, precompute_grads=True).build()
+    actual = loss_fn(hidden, labels, weight, mask=mask, num_label_tokens=11)
+    dense = (
+        F.cross_entropy(
+            F.linear(hidden, weight).flatten(0, 1).float(),
+            labels.masked_fill(mask == 0, -7).flatten(),
+            reduction="sum",
+            ignore_index=-7,
+        )
+        / 11
+    )
+    torch.testing.assert_close(actual, dense)
+    inputs = [tensor for tensor in (hidden, weight) if tensor.requires_grad]
+    actual_grads = torch.autograd.grad(actual * 1.7, inputs)
+    expected_grads = torch.autograd.grad(dense * 1.7, inputs)
+    for grad, expected in zip(actual_grads, expected_grads):
+        # Scaling the summed gradients after the tile GEMMs changes BF16 rounding.
+        if dtype == torch.bfloat16:
+            torch.testing.assert_close(grad.float(), expected.float(), atol=0.002, rtol=0.02)
+        else:
+            torch.testing.assert_close(grad, expected)
+
+
+@pytest.mark.cpu_only
+def test_precomputed_sum_projects_only_supervised_rows_once():
+    from nemo_automodel.components.models.common.lm_head import LMHead
+
+    class RecordingHead(LMHead):
+        def project(self, hidden, weight):
+            rows.append(hidden.shape[0])
+            return super().project(hidden, weight)
+
+    rows = []
+    head = RecordingHead(4, 7, logit_softcapping=2.0)
+    hidden = torch.randn(11, 4, requires_grad=True)
+    labels = torch.tensor([0, -100, 1, 2, -100, -100, 3, 4, -100, 5, 6])
+    loss = ChunkedCrossEntropy(3, compile=False, precompute_grads=True)(hidden, labels, head.weight, lm_head=head)
+    torch.testing.assert_close(loss, F.cross_entropy(head(hidden), labels, reduction="sum"))
+    assert rows == [3, 3, 1, 11]
+    loss.backward()
+    assert rows == [3, 3, 1, 11]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("reduction", ["mean", "none"])
+def test_precomputed_grads_requires_sum(reduction):
+    with pytest.raises(ValueError, match="requires reduction='sum'"):
+        ChunkedCrossEntropy(reduction=reduction, precompute_grads=True)
 
 
 @pytest.mark.parametrize("chunk_len", [-3, 0])
@@ -129,13 +194,14 @@ def test_saves_no_vocabulary_activations():
     loss.backward()
 
 
-def test_double_backward_rejected():
+@pytest.mark.parametrize("precompute_grads", [False, True])
+def test_double_backward_rejected(precompute_grads):
     hidden = torch.randn(4, 7, requires_grad=True)
     weight = torch.randn(13, 7, requires_grad=True)
     labels = torch.arange(4)
     upstream = torch.ones((), requires_grad=True)
     grad = torch.autograd.grad(
-        ChunkedCrossEntropy(2, compile=False)(hidden, labels, weight) * upstream,
+        ChunkedCrossEntropy(2, compile=False, precompute_grads=precompute_grads)(hidden, labels, weight) * upstream,
         hidden,
         create_graph=True,
     )[0]
@@ -143,7 +209,8 @@ def test_double_backward_rejected():
         torch.autograd.grad(grad.sum(), hidden)
 
 
-def test_profiler_has_no_full_vocabulary_allocation():
+@pytest.mark.parametrize("precompute_grads", [False, True])
+def test_profiler_has_no_full_vocabulary_allocation(precompute_grads):
     from torch.profiler import ProfilerActivity, profile
 
     # CPU profiler makes the allocation-shape contract runnable without a GPU.
@@ -152,7 +219,7 @@ def test_profiler_has_no_full_vocabulary_allocation():
     weight = torch.randn(vocab, hidden_dim, requires_grad=True)
     labels = torch.randint(vocab, (tokens,))
     with profile(activities=[ProfilerActivity.CPU], profile_memory=True, record_shapes=True) as prof:
-        ChunkedCrossEntropy(8, compile=False)(hidden, labels, weight).backward()
+        ChunkedCrossEntropy(8, compile=False, precompute_grads=precompute_grads)(hidden, labels, weight).backward()
     assert max(event.cpu_memory_usage for event in prof.events()) < tokens * vocab * 4
 
 
