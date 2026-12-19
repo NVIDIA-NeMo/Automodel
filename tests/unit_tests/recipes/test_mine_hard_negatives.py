@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
+from transformers.utils import is_mistral_common_available
 
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config
 from nemo_automodel.recipes.retrieval.mine_hard_negatives import (
@@ -1412,3 +1413,92 @@ def test_interrupted_refresh_cannot_authorize_mixed_cache_generations(tmp_path, 
         recipe._generate_embeddings()
     recipe.questions = ["what is nvlink?"]
     assert recipe._load_embeddings_from_cache() == (None, None)
+
+
+# ---------------------------------------------------------------------------
+# _encode_texts — tokenizer keyword compatibility
+# ---------------------------------------------------------------------------
+
+
+class _RecordingEncoder:
+    def __init__(self):
+        self.batches = []
+
+    def encode(self, inputs):
+        """Record a padded batch and return one embedding per text.
+
+        Args:
+            inputs: Mapping from tokenizer field name to a Tensor of shape [batch, sequence], right-padded.
+
+        Returns:
+            Tensor of shape [batch, 1] holding each text's unpadded token count.
+        """
+        self.batches.append({name: tensor.clone() for name, tensor in inputs.items()})
+        return inputs["attention_mask"].sum(dim=1, keepdim=True).float()
+
+
+class _TokenizerWithTokenTypeIds:
+    """Word-level tokenizer that emits token type IDs unless the caller disables them."""
+
+    pad_token_id = 0
+    model_input_names = ["input_ids", "token_type_ids", "attention_mask"]
+
+    def __call__(self, texts, max_length=None, truncation=False, padding=False, return_token_type_ids=None):
+        input_ids = []
+        for text in texts:
+            ids = [i + 1 for i, _ in enumerate(text.split())]
+            input_ids.append(ids[:max_length] if truncation else ids)
+        encoded = {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+        if return_token_type_ids is not False:
+            encoded["token_type_ids"] = [[0] * len(ids) for ids in input_ids]
+        return encoded
+
+    def pad(self, features, padding="longest", return_tensors=None):
+        max_len = max(len(feature["input_ids"]) for feature in features)
+        return {
+            name: torch.tensor([list(f[name]) + [self.pad_token_id] * (max_len - len(f[name])) for f in features])
+            for name in features[0]
+        }
+
+
+def _make_encoding_recipe(tokenizer):
+    recipe = _make_recipe()
+    recipe.tokenizer = tokenizer
+    recipe.model = _RecordingEncoder()
+    recipe.dist_env = SimpleNamespace(device="cpu")
+    return recipe
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("tokenizer_file", ["mistral_instruct_tokenizer_240323.model.v3", "tekken_240911.json"])
+@pytest.mark.skipif(not is_mistral_common_available(), reason="requires Transformers' optional Mistral backend")
+def test_encode_texts_with_mistral_common(tokenizer_file):
+    # Mistral's backend is optional; the tokenizers are bundled with mistral-common.
+    import mistral_common
+    from transformers import MistralCommonBackend
+
+    tokenizer = MistralCommonBackend(Path(mistral_common.__file__).parent / "data" / tokenizer_file)
+    tokenizer.pad_token = tokenizer.eos_token
+    recipe = _make_encoding_recipe(tokenizer)
+    texts = ["what is alpha", "a longer question about the beta release", "gamma"]
+
+    embeddings = recipe._encode_texts(texts, batch_size=2, max_length=6, prefix="query: ")
+
+    rows = [
+        (batch["input_ids"][row], batch["attention_mask"][row])
+        for batch in recipe.model.batches
+        for row in range(batch["input_ids"].shape[0])
+    ]
+    expected = [tokenizer("query: " + text, max_length=6, truncation=True)["input_ids"] for text in texts]
+    assert [ids[mask.bool()].tolist() for ids, mask in rows] == expected
+    np.testing.assert_array_equal(embeddings, [[len(ids)] for ids in expected])
+
+
+@pytest.mark.cpu_only
+def test_encode_texts_disables_advertised_token_type_ids():
+    recipe = _make_encoding_recipe(_TokenizerWithTokenTypeIds())
+
+    embeddings = recipe._encode_texts(["one two three", "four five"], batch_size=2, max_length=8)
+
+    assert [set(batch) for batch in recipe.model.batches] == [{"input_ids", "attention_mask"}]
+    np.testing.assert_array_equal(embeddings, [[3.0], [2.0]])

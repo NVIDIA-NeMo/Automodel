@@ -283,10 +283,10 @@ def select_qsa_token_ids(
                     sparse_queries = index_queries[batch_idx, query_start + sparse_start : query_end].float()
                     with torch.autocast(device_type=device.type, enabled=False):
                         scores = torch.einsum("qhd,pd->qhp", sparse_queries, keys)
-                    scores = torch.relu(scores).sum(dim=1) / score_scale
+                    scores = scores.relu_().sum(dim=1).div_(score_scale)
                     block_ids = torch.arange(available_blocks, device=device)
                     sparse_visible = visible_blocks[sparse_start:]
-                    scores = scores.masked_fill(block_ids.unsqueeze(0) >= sparse_visible.unsqueeze(1), -torch.inf)
+                    scores.masked_fill_(block_ids.unsqueeze(0) >= sparse_visible.unsqueeze(1), -torch.inf)
                     sparse_top_blocks = torch.topk(scores, k=block_budget, dim=-1).indices
                     top_blocks = torch.cat([top_blocks[:sparse_start], sparse_top_blocks], dim=0)
                     valid_blocks = torch.cat(

@@ -686,6 +686,10 @@ class BackendConfig:
             flash_attn.cute package; models without an FA4 path reject it.
             For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
             document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
+        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron Shortcut GDP mixers). "torch" is
+            the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla" selects
+            flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
+            BF16 CUDA tensors.
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -806,6 +810,13 @@ class BackendConfig:
             so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
             cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
+        compile_nvfp4_dequant: torch.compile the dequantization of NVFP4-resident expert weights
+            (``peft.expert_weight_format: nvfp4``; ``GroupedExperts`` / ``GroupedExpertsDeepEP``) that the
+            grouped GEMMs run in every forward and backward pass: on CUDA the gather, scaling, cast and
+            write are one fused kernel instead of the eager loop's five passes and a copy. Static shapes
+            over fixed-size pieces, so the number of compilations does not grow with the weight shapes; a
+            weight stack under 2**21 blocks of 16 values keeps the loop. Same lazy once-per-process
+            pattern as ``compile_situ``; numerics are bitwise-identical to eager.
         cp_query_layout: Which global query positions each context-parallel rank owns for models
             whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
             rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
@@ -824,6 +835,7 @@ class BackendConfig:
     """
 
     attn: AttentionBackend = "te" if HAVE_TE and torch.cuda.is_available() else "sdpa"
+    gated_delta_product: Literal["torch", "fla", "cudnn"] = "torch"
     sparse_attn: Literal["generic", "msa"] = "generic"
     linear: Literal["torch", "te", "quack"] = "te" if HAVE_TE and torch.cuda.is_available() else "torch"
     rms_norm: Literal["torch", "torch_fp32", "te", "quack"] = "torch_fp32"
@@ -911,6 +923,10 @@ class BackendConfig:
     # all MoE expert modules), same lazy once-per-process pattern as compile_situ. Numerics
     # are allclose to eager, not bitwise-identical. Default False.
     compile_router_weight: bool = False
+    # When True, torch.compile the on-the-fly dequantization of NVFP4-resident expert weights
+    # (peft.expert_weight_format: nvfp4) on CUDA, same lazy once-per-process pattern as compile_situ.
+    # Numerics are bitwise-identical to eager. Default False.
+    compile_nvfp4_dequant: bool = False
     # Model-owned CP (GLM-5.x DSA): "contiguous" query shard per rank, or "head_tail" (rank r keeps
     # chunks r and 2cp-1-r of 2cp) to balance the indexer's causal work. Default "contiguous".
     cp_query_layout: Literal["contiguous", "head_tail"] = "contiguous"
@@ -931,6 +947,10 @@ class BackendConfig:
                 "metadata would go stale and corrupt expert dispatch."
             )
 
+        if self.gated_delta_product not in ("torch", "fla", "cudnn"):
+            raise ValueError(
+                f"Unsupported gated_delta_product={self.gated_delta_product!r}; expected 'torch', 'fla' or 'cudnn'."
+            )
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
         if self.cp_query_layout not in ("contiguous", "head_tail"):
