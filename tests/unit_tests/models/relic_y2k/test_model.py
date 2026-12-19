@@ -15,6 +15,7 @@
 """Relic-Y2K checkpoint routing, numerical parity and mixed attention."""
 
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import pytest
@@ -38,11 +39,15 @@ pytestmark = pytest.mark.cpu_only
 _REFERENCE = Path(__file__).parent / "fixtures/reference.safetensors"
 
 
+def _tiny_config() -> Qwen3Config:
+    with TemporaryDirectory() as directory, safe_open(_REFERENCE, framework="pt") as f:
+        (Path(directory) / "config.json").write_text(f.metadata()["config"])
+        return AutoConfig.from_pretrained(directory, trust_remote_code=False, attn_implementation="sdpa")
+
+
 @pytest.fixture
-def config(tmp_path: Path) -> Qwen3Config:
-    with safe_open(_REFERENCE, framework="pt") as f:
-        (tmp_path / "config.json").write_text(f.metadata()["config"])
-    return AutoConfig.from_pretrained(tmp_path, trust_remote_code=False, attn_implementation="sdpa")
+def config() -> Qwen3Config:
+    return _tiny_config()
 
 
 def _model(config: Qwen3Config) -> Y2kSwaForCausalLM:
