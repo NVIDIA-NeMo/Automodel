@@ -807,8 +807,10 @@ class BackendConfig:
             communication of the routed path; numerics unchanged. Default False.
         compile_router_weight: torch.compile the fp32 router-weight multiply applied to
             expert outputs (``GroupedExperts`` / ``GroupedExpertsDeepEP`` / ``GroupedExpertsTE``, all MoE models),
-            so each pass is one fused kernel instead of the eager per-chunk cast/multiply/
-            cast/slice-assign loop. Same lazy once-per-process pattern as ``compile_situ``;
+            so each pass is one fused kernel instead of the eager fp32 cast/multiply/cast
+            kernels (per chunk on large dispatches), for dispatches above the chunk threshold
+            or of at least 8M elements; smaller ones keep the eager multiply, which launches
+            faster. Same lazy once-per-process pattern as ``compile_situ``;
             numerics are allclose to eager but not bitwise-identical.
         compile_nvfp4_dequant: torch.compile the dequantization of NVFP4-resident expert weights
             (``peft.expert_weight_format: nvfp4``; ``GroupedExperts`` / ``GroupedExpertsDeepEP``) that the
