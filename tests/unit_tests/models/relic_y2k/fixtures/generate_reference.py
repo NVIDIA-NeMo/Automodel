@@ -57,7 +57,7 @@ CONFIG = {
 def main(snapshot: Path) -> None:
     """Run General Reasoning's implementation in isolation and save the reference tensors."""
     digest = hashlib.sha256((snapshot / "modeling_relic.py").read_bytes()).hexdigest()
-    if digest != "5f1b18b1061d7e1f7b6a05f7db306ed19e9a44eddad96e2cf85715fabc775a37":
+    if digest != "5f1b18b1061d7e1f7b6a05f7db306ed19e9a44eddad96e2cf85715fabc775a37":  # pragma: allowlist secret
         raise ValueError("Unexpected modeling_relic.py revision")
     torch.manual_seed(19)
     config = Qwen3Config(**CONFIG)
