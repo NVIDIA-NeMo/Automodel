@@ -24,7 +24,9 @@ attends only to its own tokens. The loss excludes user prompts, assistant header
 Training runs for 100 optimizer steps with one 2,048-token pack per GPU and eight packs per global batch.
 Transformer Engine uses cumulative sequence lengths to separate conversations in both local and global attention.
 The recipe evaluates every 10 steps and saves a distributed checkpoint at step 100.
-FSDP2 uses BF16 for computation and FP32 for gradient reduction. Fused AdamW updates the FP32 master weights.
+Both recipes use BF16 for model computation and FP32 for gradient reduction. Transformer Engine
+`FusedAdam` runs in AdamW mode with FP32 gradients and FP32 first and second moments.
+It updates the FP32 parameter shards held by FSDP2 directly, so `master_weights: false` avoids a duplicate copy.
 
 ### Train at 128K with context parallelism
 
