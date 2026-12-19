@@ -20,10 +20,11 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
+from nemo_automodel.components.models.beam.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_moe.state_dict_adapter import Qwen3MoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
+from nemo_automodel.components.moe.nvfp4_state_dict import CheckpointTensorSpec, ModelOptNVFP4StateDictMixin
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.beam.config import BeamConfig
@@ -53,8 +54,8 @@ class BeamStateDictAdapter(ModelOptNVFP4StateDictMixin, Qwen3MoeStateDictAdapter
     ``to_hf`` therefore writes the per-expert layout that ``transformers`` itself produces with
     ``save_pretrained``, not the stacked in-memory layout.
 
-    With ``set_expert_storage_format("nvfp4")`` (selected by ``apply_nvfp4_to_moe_experts`` for experts built
-    on meta) the routed experts are instead mapped onto the packed parameters of ``NVFP4ExpertStorageMixin``
+    With ``set_expert_storage_format("nvfp4")`` (selected when the model built packed experts for an NVFP4
+    checkpoint) the routed experts are instead mapped onto the packed parameters of ``NVFP4ExpertStorageMixin``
     without ever materializing them in floating point. A ModelOpt NVFP4 export stores each expert projection
     as ``weight`` (``uint8`` fp4-e2m1 codes, two per byte, [out, in / 2]), ``weight_scale`` (``float8_e4m3fn``,
     one per 16 columns, [out, in / 16]) and ``weight_scale_2`` (``float32`` per-tensor scale, 0-dim); the
@@ -86,6 +87,13 @@ class BeamStateDictAdapter(ModelOptNVFP4StateDictMixin, Qwen3MoeStateDictAdapter
         super().__init__(config, moe_config, backend, dtype)
         self.expert_storage_format = "bf16"
         self.set_expert_storage_format(expert_storage_format)
+
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
+        """Return the packed expert tensors of the layers the checkpoint's quantization config makes NVFP4."""
+        expected: dict[str, CheckpointTensorSpec] = {}
+        for layer in nvfp4_expert_layers(self.config):
+            expected.update(self._modelopt_nvfp4_expert_tensors(f"model.layers.{layer}.mlp.experts"))
+        return expected
 
     # ------------------------------------------------------------------
     # to_hf: grouped packed parameters -> per-expert ModelOpt tensors
