@@ -12,17 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Full-parameter fine-tuning on one node with eight 80 GB GPUs.
-#   automodel examples/llm_finetune/relic_y2k/relic_y2k_20b_hellaswag.yaml --nproc-per-node 8
+# Full-parameter SFT on 8 x H100 80 GB. Each rank receives one 2,048-token THD pack per step.
+# The seeded shuffle precedes both splits. Skip conversations that do not fit instead of truncating them.
+#   automodel examples/llm_finetune/relic_y2k/relic_y2k_20b_tulu3_packed.yaml --nproc-per-node 8
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   global_batch_size: 8
   local_batch_size: 1
-  ckpt_every_steps: 50
-  val_every_steps: 50
-  max_steps: 50
+  ckpt_every_steps: 100
+  val_every_steps: 10
+  max_steps: 100
+  num_epochs: 1
 
 dist_env:
   backend: nccl
@@ -44,14 +46,14 @@ model:
     use_cache: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: sdpa
+    attn: te
     linear: torch
     rms_norm: torch
     rope_fusion: false
 
 checkpoint:
   enabled: true
-  checkpoint_dir: checkpoints/relic_y2k_20b_hellaswag/
+  checkpoint_dir: checkpoints/relic_y2k_20b_tulu3_packed/
   model_save_format: torch_save
   save_consolidated: false
 
@@ -71,27 +73,33 @@ loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
 
 dataset:
-  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: rowan/hellaswag
-  split: train
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: "train[128:8320]"
+  shuffle_seed: 42
+  mask_generation_prompt: true
 
 packed_sequence:
-  packed_sequence_size: 0
+  packing_strategy: thd
+  packed_sequence_size: 2048
+  max_packs: 800
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
   shuffle: false
 
 validation_dataset:
-  _target_: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
-  path_or_dataset: rowan/hellaswag
-  split: validation
-  limit_dataset_samples: 64
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: "train[:128]"
+  shuffle_seed: 42
+  mask_generation_prompt: true
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  shuffle: false
 
 optimizer:
   _target_: torch.optim.AdamW

@@ -1,23 +1,45 @@
 ---
 title: "Relic-Y2K-20B-Chat-bf16"
-description: "Fine-tune Relic-Y2K-20B-Chat-bf16 on HellaSwag with NeMo AutoModel using eight GPUs, PyTorch SDPA, FSDP2, and the released BF16 checkpoint."
+description: "Fine-tune Relic-Y2K-20B-Chat-bf16 on packed Tulu 3 conversations with NeMo AutoModel, FSDP2, and Transformer Engine attention on eight GPUs."
 slug: model-coverage/large-language-models/mlx-community/Relic-Y2K-20B-Chat-bf16
 ---
 
 NeMo AutoModel loads the [MLX Community BF16 checkpoint](https://huggingface.co/mlx-community/Relic-Y2K-20B-Chat-bf16)
-through its native `Y2kSwaForCausalLM` architecture.
+through its native `Y2kSwaForCausalLM` architecture. This text-only model accepts tokenized conversations.
 
-## Fine-tune on HellaSwag
+## Fine-tune on packed Tulu 3 conversations
 
-From the repository root, launch the [full-parameter recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/relic_y2k/relic_y2k_20b_hellaswag.yaml)
+From the repository root, launch the [2K full-parameter recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/relic_y2k/relic_y2k_20b_tulu3_packed.yaml)
 on a node with eight 80 GB GPUs.
 
 ```bash
-automodel examples/llm_finetune/relic_y2k/relic_y2k_20b_hellaswag.yaml --nproc-per-node 8
+automodel examples/llm_finetune/relic_y2k/relic_y2k_20b_tulu3_packed.yaml --nproc-per-node 8
 ```
 
-The recipe runs 50 optimizer steps with one example per GPU and eight examples per global batch.
+The recipe shuffles [Tulu 3 SFT](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) with seed 42,
+reserves the first 128 conversations for validation and draws training packs from the next 8,192.
+It skips conversations longer than the pack capacity. Each conversation starts at position zero and
+attends only to its own tokens. The loss excludes user prompts, assistant headers and padding.
+
+Training runs for 100 optimizer steps with one 2,048-token pack per GPU and eight packs per global batch.
+Transformer Engine uses cumulative sequence lengths to separate conversations in both local and global attention.
+The recipe evaluates every 10 steps and saves a distributed checkpoint at step 100.
 FSDP2 uses BF16 for computation and FP32 for gradient reduction. Fused AdamW updates the FP32 master weights.
+
+### Train at 128K with context parallelism
+
+The [128K recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/relic_y2k/relic_y2k_20b_tulu3_packed_128k_cp8.yaml)
+splits one 131,072-token pack across eight GPUs with context parallelism (CP8). Each GPU processes 16,384
+tokens per step. The pack can contain multiple conversations, each with its own position IDs and causal mask.
+
+```bash
+automodel examples/llm_finetune/relic_y2k/relic_y2k_20b_tulu3_packed_128k_cp8.yaml --nproc-per-node 8
+```
+
+This recipe uses the same shuffle seed and validation split. It draws from the next 24,576 conversations
+to build 100 packs. Transformer Engine gathers keys and values for the 1,024-token sliding windows and uses
+point-to-point communication for full attention. Chunked cross-entropy limits the memory used by the vocabulary
+projection. Training runs for 100 steps with validation every 10 steps.
 
 ## Model Reference
 

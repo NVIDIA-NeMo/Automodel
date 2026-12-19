@@ -24,6 +24,8 @@ from safetensors.torch import load_file, save_file
 from transformers import AutoConfig, Qwen3Config
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from nemo_automodel._transformers.capabilities import ModelSupports
+from nemo_automodel._transformers.model_capabilities import query_capabilities
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
@@ -53,6 +55,8 @@ def test_checkpoint_dispatch_and_untied_policy(config: Qwen3Config) -> None:
     assert type(config) is Qwen3Config
     assert ModelRegistry.get_model_cls_from_model_arch(config.architectures[0]) is Y2kSwaForCausalLM
     model = _model(config)
+    assert query_capabilities(config).supports_cp
+    assert not ModelSupports(model).supports_cp  # SDPA does not provide the packed CP path.
     assert model.lm_head.weight is not model.model.embed_tokens.weight
     assert config.rope_parameters["rope_theta"] == 1_000_000
     assert [layer.self_attn.sliding_window for layer in model.model.layers] == [4, None]

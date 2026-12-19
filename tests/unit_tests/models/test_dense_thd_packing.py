@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU parity coverage for dense Llama/Qwen2 packed THD execution."""
+"""CPU parity coverage for dense models with packed THD execution."""
 
 from __future__ import annotations
 
@@ -312,3 +312,77 @@ def test_bshd_mask_call_matches_transformers_5_12_signature(model_kind, monkeypa
     ).logits
 
     assert logits.shape == (1, input_ids.shape[1], model.config.vocab_size)
+
+
+def test_relic_packed_documents_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long conversation must produce its standalone logits and gradients after a masked prefix."""
+    from unittest.mock import Mock
+
+    from nemo_automodel._transformers.capabilities import ModelSupports
+    from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+    from nemo_automodel.components.datasets.utils import packed_sequence_thd_collater
+    from nemo_automodel.components.distributed.thd_utils import process_input_for_thd
+    from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+    from nemo_automodel.components.models.qwen3 import model as qwen3
+    from nemo_automodel.components.models.relic_y2k import Y2kSwaForCausalLM
+
+    torch.manual_seed(42)
+    monkeypatch.setattr(qwen3, "initialize_attn_module_and_func", _reference_te_factory)
+    config = Qwen3Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        layer_types=["sliding_attention", "full_attention"],
+        use_sliding_window=True,
+        sliding_window=1024,
+        rope_local_base_freq=10_000,
+        rope_theta=1_000_000,
+        tie_word_embeddings=False,
+        use_cache=False,
+        attn_implementation="sdpa",
+    )
+    backend = BackendConfig(attn="te", linear="torch", rms_norm="torch_fp32", rope_fusion=False)
+    model = Y2kSwaForCausalLM(config, backend=backend).train()
+    support = ModelSupports(model, mesh=Mock(cp_size=8))
+    assert support.supports_cp and support.supports_cp_with_sequence_packing
+    prefix = [24, 25, 26, 27, 28]
+    tokens = torch.arange(1027).remainder(24)
+    # Shift within the conversation. Supervise only its response, including queries on both sides of 1024.
+    labels = tokens[1:].clone()
+    labels[:1000] = -100
+    documents = [
+        {"input_ids": prefix, "labels": [-100] * len(prefix)},
+        {"input_ids": tokens[:-1].tolist(), "labels": labels.tolist()},
+    ]
+    pack = pack_dataset(documents, split=None, packed_sequence_size=1040, padding_idx=29)[0]
+    batch = process_input_for_thd(packed_sequence_thd_collater([pack]))
+    packed_labels = batch.pop("labels")
+    start, stop = len(prefix), len(prefix) + len(labels)
+    assert batch["position_ids"][start:stop].tolist() == list(range(len(labels)))
+    assert packed_labels.tolist() == [-100] * start + labels.tolist() + [-100] * (1040 - stop)
+
+    standalone = model(tokens[:-1].unsqueeze(0)).logits[0]
+    expected = F.cross_entropy(standalone, labels)
+    expected.backward()
+    gradients = {name: param.grad.clone() for name, param in model.named_parameters()}
+    model.zero_grad(set_to_none=True)
+
+    packed = model(**batch).logits[0]
+    torch.testing.assert_close(packed[start:stop], standalone, rtol=0, atol=1e-5)
+    loss = MaskedCrossEntropy()(packed, packed_labels, num_label_tokens=int((labels != -100).sum()))
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, gradients[name], rtol=0, atol=1e-5, msg=name)
+    # These untied embedding rows occur only in the prefix and padding.
+    assert torch.count_nonzero(model.model.embed_tokens.weight.grad[24:]) == 0
+
+    with torch.no_grad():
+        batch["input_ids"][:start] = 30
+        batch["input_ids"][stop:] = 31
+        changed = model(**batch).logits[0]
+    torch.testing.assert_close(changed[start:stop], packed[start:stop], rtol=0, atol=0)

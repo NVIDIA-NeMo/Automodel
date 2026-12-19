@@ -89,10 +89,10 @@ class Y2kSwaForCausalLM(Qwen3ForCausalLM):
 
     @dataclass(frozen=True)
     class ModelCapabilities:
-        """Parallelism validated with the Relic-Y2K fine-tuning recipe."""
+        """Context parallelism is validated with packed THD and Transformer Engine attention."""
 
         supports_tp: bool = False
-        supports_cp: bool = False
+        supports_cp: bool = True
         supports_pp: bool = False
         supports_ep: bool = False
 
