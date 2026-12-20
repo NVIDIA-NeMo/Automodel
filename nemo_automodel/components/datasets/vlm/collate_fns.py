@@ -14,7 +14,7 @@
 import logging
 import random
 from collections.abc import Callable
-from functools import partial
+from functools import cache, partial
 from typing import Any, Dict, List, Protocol, Sequence, Tuple, runtime_checkable
 from unittest.mock import MagicMock
 
@@ -1356,6 +1356,14 @@ def _drop_overlong_samples(conversations, processor, max_length):
     return filtered, kept_indices
 
 
+@cache
+def _warn_data_augment_needs_pretokenization() -> None:
+    logger.warning(
+        "Samples have data_augment set, but default_collate_fn does not augment images; "
+        "enable pretokenization (PreTokenizedDatasetWrapper) to apply it."
+    )
+
+
 def default_collate_fn(
     examples: Sequence[Dict[str, Any]],
     processor,
@@ -1390,6 +1398,8 @@ def default_collate_fn(
         whose tensor elements preserve their processor-defined shapes; image lists
         commonly contain tensors of shape [channels, height, width].
     """
+    if any(example.get("data_augment") for example in examples):
+        _warn_data_augment_needs_pretokenization()
     conversations = _ensure_rgb([example["conversation"] for example in examples], preserve_alpha=preserve_alpha)
 
     # Optionally drop overlong samples before processing

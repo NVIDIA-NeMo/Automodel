@@ -1255,6 +1255,9 @@ def make_meta_dataset(
         - tags (dict): Tag mapping (role_tag, content_tag, user_tag, assistant_tag, system_tag).
         - media_dir (str): Directory prefix for media files.
         - sample_ratio (float): Sampling ratio (0.0 to 1.0, default 1.0).
+        - data_augment (bool): Randomly resize this source's images before tokenization,
+          as the processor defines (default False). Processors without image augmentation
+          ignore it. Applied by ``PreTokenizedDatasetWrapper``, which packing uses.
 
     A record's image entries are paths or ``{"path": ..., **extra}`` objects whose extra
     keys are copied onto the image's content item. An entry may state the image's size
@@ -1341,6 +1344,9 @@ def make_meta_dataset(
         tags = ds_config.get("tags", {})
         media_dir = ds_config.get("media_dir")
         sample_ratio = ds_config.get("sample_ratio", 1.0)
+        data_augment = ds_config.get("data_augment", False)
+        if not isinstance(data_augment, bool):
+            raise ValueError(f"Dataset '{ds_name}': 'data_augment' must be a boolean")
 
         is_jsonl = file_name.endswith(".jsonl")
         do_shard = shard_data and world_size > 1
@@ -1402,6 +1408,9 @@ def make_meta_dataset(
             _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
             for example in raw_data
         ]
+        if data_augment:
+            for example in examples:
+                example["data_augment"] = True
         t_convert = time.monotonic() - t_convert_start
 
         t_total = time.monotonic() - t_start
@@ -1663,6 +1672,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
             inject_fake_image,
             mask_fake_vision_tokens_single,
         )
+        from nemo_automodel.components.datasets.vlm.image_augment import attach_image_augment_seeds
 
         for attempt in range(self.max_retries):
             try:
@@ -1676,6 +1686,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 )
                 conversation = example["conversation"]
                 _report_recorded_size_mismatch(idx, conversation)
+                if example.get("data_augment"):
+                    conversation = attach_image_augment_seeds(conversation, idx, self.processor)
 
                 # Inject fake image into pure-text samples for FSDP/Zero3.
                 mask_fake = False

@@ -45,6 +45,7 @@ from PIL import Image
 
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.fake_image import _conversation_has_media, inject_fake_image
+from nemo_automodel.components.datasets.vlm.image_augment import attach_image_augment_seeds
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
@@ -947,6 +948,8 @@ def neat_pack_dataset_vlm(
             example = ds_raw[i]
             if token_counter is not None:
                 conversation = example["conversation"]
+                if example.get("data_augment"):
+                    conversation = attach_image_augment_seeds(conversation, i, processor)
                 if inject_fake_images and not _conversation_has_media(conversation):
                     conversation, _ = inject_fake_image(conversation, processor)
                 total_tokens, media_tokens = token_counter(conversation)
