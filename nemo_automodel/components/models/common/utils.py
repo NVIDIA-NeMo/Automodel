@@ -812,11 +812,12 @@ class BackendConfig:
             numerics are allclose to eager but not bitwise-identical.
         compile_nvfp4_dequant: torch.compile the dequantization of NVFP4-resident expert weights
             (``peft.expert_weight_format: nvfp4``; ``GroupedExperts`` / ``GroupedExpertsDeepEP``) that the
-            grouped GEMMs run in every forward and backward pass: on CUDA the gather, scaling, cast and
-            write are one fused kernel instead of the eager loop's five passes and a copy. Static shapes
-            over fixed-size pieces, so the number of compilations does not grow with the weight shapes; a
-            weight stack under 2**21 blocks of 16 values keeps the loop. Same lazy once-per-process
-            pattern as ``compile_situ``; numerics are bitwise-identical to eager.
+            grouped GEMMs run in every forward and backward pass: on CUDA the decoding, scaling, cast and
+            write are one fused kernel that writes two values at a time, instead of the eager loop's five
+            passes and a copy. Static shapes, for the first four weight shapes of the process; a weight stack of
+            a further shape or under 2**25 values keeps the loop, as does an output dtype that is not 16 bits
+            wide. Same lazy once-per-process pattern as ``compile_situ``; numerics are bitwise-identical to
+            eager, but for the sign bit of a NaN.
         cp_query_layout: Which global query positions each context-parallel rank owns for models
             whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
             rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut

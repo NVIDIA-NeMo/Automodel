@@ -202,72 +202,45 @@ def _packed_like_a_checkpoint(
     return packed.to(device), scales.to(device), global_scale.to(device)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_block_function_matches_the_loop_bit_for_bit(dtype):
-    """``_dequant_blocks`` in eager PyTorch writes the bits of the loop in ``dequantize_nvfp4``."""
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
+    """``_dequant_rows`` in eager PyTorch gives the bits of the loop in ``dequantize_nvfp4``."""
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=torch.device("cpu"))
+    global_scale[1] *= -1.0
+    global_scale[2] = 1e-38  # products below the normal numbers
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    table = nvfp4_module._FP4_BYTE_TABLE.to(torch.float32)
-    scale = scales.to(torch.float32) * global_scale.unsqueeze(-1)
-    out = torch.empty(24, K, dtype=dtype)
-    nvfp4_module._dequant_blocks(
-        table, packed.reshape(-1, NVFP4_BLOCK_SIZE // 2), scale.reshape(-1), out.view(-1, NVFP4_BLOCK_SIZE)
-    )
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
+    out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
 
-    assert torch.equal(out, expected)
-
-
-@pytest.mark.parametrize(
-    ("counts", "used"),
-    [
-        ((192,), {192}),
-        ((64, 8), {64}),
-        ((100, 37), {100}),
-        ((150, 50, 1), {150, 50}),
-        ((180, 16), {180, 16}),
-        ((37,), {37}),
-    ],
-)
-def test_pieces_match_the_loop_bit_for_bit(monkeypatch, counts, used):
-    """Pieces that do not follow the rows, the last overlapping the one before, give the bits of the loop."""
-    packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=torch.device("cpu"))
-    expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
-    sizes = []
-
-    def eager_blocks(table: torch.Tensor, codes: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
-        assert codes.shape[0] == scale.shape[0] == out.shape[0]
-        sizes.append(out.shape[0])
-        nvfp4_module._dequant_blocks(table, codes, scale, out)
-
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", eager_blocks)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", counts)
-    out = torch.empty(24, K, dtype=torch.bfloat16)
-    nvfp4_module._dequantize_compiled(
-        packed.reshape(-1, NVFP4_BLOCK_SIZE // 2), scales.reshape(-1), global_scale, out.view(-1, NVFP4_BLOCK_SIZE)
-    )
-
-    assert torch.equal(out, expected)
-    assert set(sizes) == used
+    # The bits, so that a zero and a negative zero are told apart.
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
 def _compile_fresh(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Run ``compile_nvfp4_dequantization`` from the uncompiled state; ``monkeypatch`` undoes it after the test.
 
     Returns:
-        The list that receives the block count of every call of the compiled function.
+        The list that receives the row count of every call of the compiled function.
     """
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", nvfp4_module._dequant_blocks)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
+    monkeypatch.setattr(nvfp4_module, "_compiled_shapes", set())
+    monkeypatch.setattr(nvfp4_module, "_refused_shapes", set())
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
+    # Dynamo keeps the specializations with the code object of ``_dequant_rows``, not with the wrapper.
+    torch.compiler.reset()
     compile_nvfp4_dequantization()
-    compiled = nvfp4_module._dequant_blocks_dispatch
+    compiled = nvfp4_module._dequant_rows_dispatch
     calls: list[int] = []
 
-    def counted(table: torch.Tensor, codes: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
-        calls.append(out.shape[0])
-        compiled(table, codes, scale, out)
+    def counted(codes: torch.Tensor, *args: object) -> torch.Tensor:
+        # Only a call that ran compiled is counted: one past the recompile limit raises.
+        out = compiled(codes, *args)
+        calls.append(codes.shape[0])
+        return out
 
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", counted)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", counted)
     return calls
 
 
@@ -277,43 +250,50 @@ def _refuse(*args: object, **kwargs: object) -> None:
 
 def test_compile_nvfp4_dequantization_wraps_once(monkeypatch):
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", nvfp4_module._dequant_blocks)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
     compile_nvfp4_dequantization()
     assert nvfp4_module._DEQUANT_COMPILED is True
-    compiled = nvfp4_module._dequant_blocks_dispatch
-    assert compiled is not nvfp4_module._dequant_blocks
+    compiled = nvfp4_module._dequant_rows_dispatch
+    assert compiled is not nvfp4_module._dequant_rows
     compile_nvfp4_dequantization()
-    assert nvfp4_module._dequant_blocks_dispatch is compiled
+    assert nvfp4_module._dequant_rows_dispatch is compiled
 
 
 def test_cpu_tensors_take_the_loop(monkeypatch):
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", _refuse)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (1,))
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", _refuse)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cpu"))
     dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
 def test_the_loop_is_taken_when_not_compiled_for_small_tensors_and_for_scale_gradients_on_cuda(monkeypatch):
-    monkeypatch.setattr(nvfp4_module, "_dequant_blocks_dispatch", _refuse)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", _refuse)
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cuda"))
 
     # Before ``compile_nvfp4_dequantization``, whatever the size.
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (1,))
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
     dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
-    # After it: 4 rows of K values are 32 blocks, fewer than the smallest piece.
+    # After it: 4 rows of K values, one value under the least.
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (64, 33))
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K + 1)
     dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (1,))
-    out = dequantize_nvfp4(packed, scales, global_scale.requires_grad_(True), torch.float32)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
+    # Outputs that are not 16 bits wide, and codes whose first byte no int64 can start at.
+    dequantize_nvfp4(packed, scales, global_scale, torch.float32)
+    shifted = torch.cat([packed.new_zeros(1), packed.flatten()])[1:].view(packed.shape)
+    assert torch.equal(
+        dequantize_nvfp4(shifted, scales, global_scale, torch.bfloat16),
+        dequantize_nvfp4(packed, scales, global_scale, torch.float32).to(torch.bfloat16),
+    )
+    out = dequantize_nvfp4(packed, scales, global_scale.requires_grad_(True), torch.bfloat16)
     assert out.requires_grad
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_compiled_dequantization_matches_the_loop_bit_for_bit_on_cuda(monkeypatch, dtype):
     device = torch.device("cuda")
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=device)
@@ -321,33 +301,134 @@ def test_compiled_dequantization_matches_the_loop_bit_for_bit_on_cuda(monkeypatc
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
     calls = _compile_fresh(monkeypatch)
-    # 192 blocks in pieces of 37: five that do not follow the rows and a sixth that overlaps the fifth.
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (37,))
     out = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    assert calls == [37] * 6
+    assert calls == [24]
     assert out.dtype == dtype
-    assert torch.equal(out, expected)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-def test_compiled_dequantization_serves_many_shapes_without_recompiling_on_cuda(monkeypatch):
-    """More weight shapes than ``torch.compile`` recompiles a function for, then eager from there on."""
+def test_compiling_takes_no_pinned_host_memory_on_cuda(monkeypatch, tmp_path):
+    """Compiling saves no copy of the weight in pinned host memory."""
+    # A kernel chosen in an earlier run is not found here.
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    inputs = _packed_like_a_checkpoint(rows=4096, k=K, device=torch.device("cuda"))
+    torch.compiler.reset()
+    calls = _compile_fresh(monkeypatch)
+    torch._C._host_emptyCache()
+    before = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+    torch.cuda.empty_cache()
+    # The peak leaves no room for a copy on the GPU.
+    torch.cuda.reset_peak_memory_stats()
+
+    out = dequantize_nvfp4(*inputs, torch.bfloat16)
+
+    assert calls == [4096]
+    grown = torch.cuda.host_memory_stats()["allocated_bytes.current"] - before
+    assert grown < out.numel() * out.element_size()
+
+
+def test_only_the_first_shapes_take_the_compiled_function(monkeypatch):
+    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 8 * K)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MAX_SHAPES", 3)
+    monkeypatch.setattr(nvfp4_module, "_compiled_shapes", set())
+    monkeypatch.setattr(nvfp4_module, "_refused_shapes", {(11, K // 2, torch.bfloat16, torch.device("cuda"), False)})
+
+    class Codes:
+        """The attributes of a CUDA tensor that the decision reads."""
+
+        device = torch.device("cuda")
+
+        def __init__(self, rows: int, offset: int = 0, inference: bool = False) -> None:
+            self.shape, self.offset, self.inference = (rows, K // 2), offset, inference
+
+        def numel(self) -> int:
+            return self.shape[0] * self.shape[1]
+
+        def storage_offset(self) -> int:
+            return self.offset
+
+        def is_inference(self) -> bool:
+            return self.inference
+
+    e4m3 = torch.empty(0, dtype=torch.float8_e4m3fn)
+
+    def takes(
+        rows: int, dtype: torch.dtype = torch.bfloat16, offset: int = 0, inference: bool = False, scales=e4m3
+    ) -> bool:
+        return nvfp4_module._takes_compiled(Codes(rows, offset, inference), scales, dtype)
+
+    # A small weight, a wide output, misaligned codes, scales that are not e4m3 and a refused shape take no place.
+    assert not takes(7)
+    assert not takes(8, dtype=torch.float32)
+    assert not takes(8, offset=4)
+    assert not takes(8, scales=torch.empty(0))
+    assert not takes(11)
+    assert takes(8) and takes(9) and takes(8, inference=True)
+    assert not takes(10)
+    assert not takes(8, dtype=torch.float16)
+    assert takes(8) and takes(9)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+def test_compiled_dequantization_stays_compiled_in_both_passes_on_cuda(monkeypatch):
+    """Every shape that takes the compiled function stays compiled, in autograd's thread of the backward pass too."""
     device = torch.device("cuda")
-    shapes = [(rows, k) for k in (K, 2 * K, 4 * K) for rows in (3, 5, 6, 9)]
-    inputs = [_packed_like_a_checkpoint(rows=rows, k=k, device=device) for rows, k in shapes]
+    inputs = [_packed_like_a_checkpoint(rows=rows, k=K, device=device) for rows in range(8, 14)]
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected = [dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs]
+    outs: list[torch.Tensor] = []
+
+    class Both(torch.autograd.Function):
+        """Dequantizes every weight in the forward pass and again in the backward pass."""
+
+        @staticmethod
+        def forward(ctx: object, x: torch.Tensor) -> torch.Tensor:
+            outs.extend(dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs)
+            return x * 1
+
+        @staticmethod
+        def backward(ctx: object, grad: torch.Tensor) -> torch.Tensor:
+            outs.extend(dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs)
+            return grad
+
+    def step() -> None:
+        Both.apply(torch.ones(1, device=device, requires_grad=True)).sum().backward()
 
     calls = _compile_fresh(monkeypatch)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (21,))
-    dequantize_nvfp4(*_packed_like_a_checkpoint(rows=7, k=3 * K, device=device), torch.bfloat16)
-    with torch.compiler.set_stance("fail_on_recompile"):
-        outs = [dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs]
+    step()
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    step()
 
-    assert set(calls) == {21}
-    for out, want in zip(outs, expected, strict=True):
+    # The second step compiled nothing, and no shape met the recompile limit and went to the loop.
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+    assert nvfp4_module._refused_shapes == set()
+    assert calls == [8, 9, 10, 11] * 4
+    for out, want in zip(outs, expected * 4, strict=True):
         assert torch.equal(out, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+def test_a_shape_past_the_recompile_limit_takes_the_loop_on_cuda(monkeypatch):
+    """Past dynamo's recompile limit a weight goes to the loop, with its values, and not to eager PyTorch."""
+    device = torch.device("cuda")
+    first, second = (_packed_like_a_checkpoint(rows=rows, k=K, device=device) for rows in (8, 9))
+    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
+    expected = dequantize_nvfp4(*second, torch.bfloat16)
+
+    calls = _compile_fresh(monkeypatch)
+    # The patch is thread-local, as is the limit; both calls run in this thread.
+    with torch._dynamo.config.patch(recompile_limit=1):
+        dequantize_nvfp4(*first, torch.bfloat16)
+        out = dequantize_nvfp4(*second, torch.bfloat16)
+        again = dequantize_nvfp4(*second, torch.bfloat16)
+
+    assert calls == [8]
+    assert nvfp4_module._refused_shapes == {(9, K // 2, torch.bfloat16, first[0].device, False)}
+    assert nvfp4_module._compiled_shapes == {(8, K // 2, torch.bfloat16, first[0].device, False)}
+    assert torch.equal(out, expected) and torch.equal(again, expected)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -369,11 +450,10 @@ def test_grouped_mm_with_compiled_dequantization_matches_the_loop_on_cuda(monkey
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected_out, expected_grad = run()
     calls = _compile_fresh(monkeypatch)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_PIECE_BLOCKS", (100,))
     out, grad = run()
 
-    # 384 blocks, forward and backward: three pieces of 100 and a fourth that overlaps the third, twice.
-    assert calls == [100] * 8
+    # 48 rows, in the forward pass and in the backward pass.
+    assert calls == [48] * 2
     assert torch.equal(out, expected_out)
     assert torch.equal(grad, expected_grad)
 
