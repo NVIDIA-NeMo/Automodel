@@ -20,6 +20,7 @@ from dataclasses import dataclass
 
 import torch
 from transformers import Qwen3Config
+from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as apply_rope_in_input_dtype
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.tie_word_embeddings import (
@@ -57,6 +58,9 @@ class _Y2kSwaModel(Qwen3Model):
         local_config = copy(config)
         local_config.rope_parameters = {**rope, "rope_theta": local_theta}
         self.local_rotary_emb = Qwen2RotaryEmbedding(config=local_config, rope_fusion=backend.rope_fusion)
+        # Relic rounds both the coefficients and the products to the activation dtype.
+        for layer in self.layers:
+            layer.self_attn.rotate = apply_rope_in_input_dtype
 
     def _position_embeddings(
         self, hidden_states: torch.Tensor, position_ids: torch.Tensor, *, qkv_format: str, cp_size: int

@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import torch
@@ -34,7 +34,6 @@ from transformers.models.qwen3.modeling_qwen3 import (
     Qwen3DecoderLayer as HFQwen3DecoderLayer,
 )
 from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, eager_attention_forward
-from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb as apply_rope_in_input_dtype
 from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple
 
@@ -59,6 +58,7 @@ __all__ = ["Qwen3ForCausalLM"]
 check_model_inputs = get_check_model_inputs_decorator()
 
 
+_Rotation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 _PositionEmbeddings = tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
@@ -69,6 +69,8 @@ class Qwen3Attention(HFQwen3Attention):
         super().__init__(config=config, layer_idx=layer_idx)
         self.backend = backend
         self.rope_fusion = backend.rope_fusion
+        # Qwen3 rotates in FP32 even if FSDP casts the tables. Backbones can replace the unfused rotation.
+        self.rotate: _Rotation = apply_rotary_pos_emb
         if backend.attn == "te":
             # Ordinary BSHD inputs retain the HuggingFace attention interface.
             self._te_thd_only = True
@@ -113,10 +115,7 @@ class Qwen3Attention(HFQwen3Attention):
             Attention output shaped like ``hidden_states`` and optional BSHD
             attention weights. THD returns ``None`` for the weights.
         """
-        # Standard Qwen3 rotates in FP32. Backbones that supply low-precision
-        # coefficients also round the products before adding them.
         cos, sin = position_embeddings[:2]
-        rotate = apply_rotary_pos_emb if cos.dtype == torch.float32 else apply_rope_in_input_dtype
         is_thd = kwargs.get("qkv_format") == "thd"
         if not is_thd:
             input_shape = hidden_states.shape[:-1]
@@ -125,7 +124,7 @@ class Qwen3Attention(HFQwen3Attention):
             key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
             value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-            query_states, key_states = rotate(query_states, key_states, cos, sin)
+            query_states, key_states = self.rotate(query_states, key_states, cos, sin)
             query_states = query_states.to(value_states.dtype)
             key_states = key_states.to(value_states.dtype)
             if past_key_values is not None:
@@ -170,7 +169,7 @@ class Qwen3Attention(HFQwen3Attention):
                 cp_rank=kwargs.get("cp_rank", 0),
             )
         else:
-            query_states, key_states = rotate(query_states, key_states, cos, sin)
+            query_states, key_states = self.rotate(query_states, key_states, cos, sin)
 
         # FP32 Q/K norm weights can promote their outputs under autocast.
         query_states = query_states.to(value_states.dtype)

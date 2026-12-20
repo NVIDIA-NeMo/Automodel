@@ -314,6 +314,28 @@ def test_bshd_mask_call_matches_transformers_5_12_signature(model_kind, monkeypa
     assert logits.shape == (1, input_ids.shape[1], model.config.vocab_size)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("packed", [False, True], ids=["bshd", "thd"])
+@torch.no_grad()
+def test_qwen3_rotation_preserves_fp32_math_with_bf16_tables(packed: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FSDP2 can cast the tables at the layer boundary without changing Qwen3's rotation precision."""
+    torch.manual_seed(1234)
+    attention = _build_model("qwen3", monkeypatch).model.layers[0].self_attn.bfloat16()
+    hidden = torch.randn(16, 16, dtype=torch.bfloat16)
+    angles = torch.outer(torch.arange(16).float(), torch.tensor([1.0, 0.01])).repeat(1, 2)
+    cos, sin = angles.cos().bfloat16(), angles.sin().bfloat16()
+    kwargs = {}
+    if packed:
+        kwargs = {"qkv_format": "thd", "cu_seqlens": torch.tensor([0, 16], dtype=torch.int32)}
+    else:
+        hidden, cos, sin = hidden.unsqueeze(0), cos.unsqueeze(0), sin.unsqueeze(0)
+
+    # Hold the coefficient values fixed and vary only their storage dtype.
+    expected, _ = attention(hidden, (cos.float(), sin.float()), None, **kwargs)
+    actual, _ = attention(hidden, (cos, sin), None, **kwargs)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 def test_relic_packed_documents_are_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     """A long conversation must produce its standalone logits and gradients after a masked prefix."""
     from unittest.mock import Mock
