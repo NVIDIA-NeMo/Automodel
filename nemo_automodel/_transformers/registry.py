@@ -213,6 +213,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.mimo_v25.model", "MiMoV2ForCausalLM"),
         ),
         (
+            "LafaForCausalLM",
+            ("nemo_automodel.components.models.lafa.model", "LafaForCausalLM"),
+        ),
+        (
             "LagunaForCausalLM",
             ("nemo_automodel.components.models.laguna.model", "LagunaForCausalLM"),
         ),
