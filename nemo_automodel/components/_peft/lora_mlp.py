@@ -30,10 +30,7 @@ a pure-torch fallback is used when Triton is unavailable. The matmuls stay on cu
 """
 
 import ast
-import copy
-import functools
 import inspect
-import sys
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -569,137 +566,35 @@ def _is_silu(act_fn: Callable[[torch.Tensor], torch.Tensor] | None) -> bool:
         return False
 
 
-class _NameSubstituter(ast.NodeTransformer):
-    """Substitute local variable loads in an expression AST without mutating cached nodes."""
-
-    def __init__(self, env: dict[str, ast.expr]) -> None:
-        self._env = env
-
-    def visit_Name(self, node: ast.Name) -> ast.AST:
-        if isinstance(node.ctx, ast.Load) and node.id in self._env:
-            return copy.deepcopy(self._env[node.id])
-        return node
-
-
-def _is_self_attr_call(node: ast.AST, self_name: str, attr_name: str, arg_matcher: Callable[[ast.AST], bool]) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == self_name
-        and node.func.attr == attr_name
-        and len(node.args) == 1
-        and not node.keywords
-        and arg_matcher(node.args[0])
-    )
-
-
-def _is_standard_swiglu_expr(expr: ast.AST, self_name: str, input_name: str) -> bool:
-    """Match ``self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))`` (either mul order)."""
-    is_input = lambda n: isinstance(n, ast.Name) and n.id == input_name
-    is_gate = lambda n: _is_self_attr_call(
-        n, self_name, "act_fn", lambda inner: _is_self_attr_call(inner, self_name, "gate_proj", is_input)
-    )
-    is_up = lambda n: _is_self_attr_call(n, self_name, "up_proj", is_input)
-
-    def is_gated_mul(node: ast.AST) -> bool:
-        if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)):
-            return False
-        return (is_gate(node.left) and is_up(node.right)) or (is_up(node.left) and is_gate(node.right))
-
-    return _is_self_attr_call(expr, self_name, "down_proj", is_gated_mul)
-
-
-@functools.lru_cache(maxsize=256)
-def _has_standard_swiglu_forward(cls: type[torch.nn.Module]) -> bool:
-    """Verify ``cls.forward`` computes exactly ``self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))``.
-
-    HF-style MLPs often share the ``gate_proj``/``up_proj``/``down_proj``/``act_fn`` attribute layout
-    while adding architecture-specific math in ``forward`` (e.g. ``FalconH1MLP``'s ``mlp_multipliers``,
-    sub-norms, residual scaling, or clamping). Requiring the ``forward`` body to reduce symbolically to
-    plain SwiGLU prevents the fused wrapper from silently dropping that logic.
-    """
-    if cls.forward is torch.nn.Module.forward:
-        return False
-    try:
-        source = textwrap.dedent(inspect.getsource(cls.forward))
-        tree = ast.parse(source)
-    except (OSError, TypeError, SyntaxError):
-        return False
-
-    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.FunctionDef):
-        return False
-    func = tree.body[0]
-    args = func.args
-    if args.posonlyargs or args.vararg or args.kwonlyargs or args.kwarg or len(args.args) != 2:
-        return False
-    self_name, input_name = args.args[0].arg, args.args[1].arg
-
-    stmts = list(func.body)
-    if (
-        stmts
-        and isinstance(stmts[0], ast.Expr)
-        and isinstance(stmts[0].value, ast.Constant)
-        and isinstance(stmts[0].value.value, str)
-    ):
-        stmts = stmts[1:]
-    if not stmts:
-        return False
-
-    env: dict[str, ast.expr] = {}
-    for stmt in stmts[:-1]:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            target_id = stmt.targets[0].id
-            value = stmt.value
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-            target_id = stmt.target.id
-            value = stmt.value
-        else:
-            return False
-        if target_id == self_name:
-            return False
-        env[target_id] = _NameSubstituter(env).visit(copy.deepcopy(value))
-
-    last = stmts[-1]
-    if not (isinstance(last, ast.Return) and last.value is not None):
-        return False
-    ret_expr = _NameSubstituter(env).visit(copy.deepcopy(last.value))
-    return _is_standard_swiglu_expr(ret_expr, self_name, input_name)
-
-
-_LIGER_PLAIN_SWIGLU_CLASSES: tuple[str, ...] = (
-    "LigerSwiGLUMLP",
-    "LigerQwen3MoeSwiGLUMLP",
-    "LigerHunyuanV1SwiGLUMLP",
+# The only spellings of plain SwiGLU that are fused: the two Transformers uses and liger-kernel's SiLU-only one.
+_PLAIN_SWIGLU_FORWARDS = (
+    "down_proj = self.down_proj(self.act_fn(self.gate_proj({x})) * self.up_proj({x}))\nreturn down_proj",
+    "return self.down_proj(self.act_fn(self.gate_proj({x})) * self.up_proj({x}))",
+    "return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj({x}), self.up_proj({x})))",
 )
 
 
-def _has_custom_instance_forward(module: torch.nn.Module) -> bool:
-    """Return True if ``module`` binds a non-Liger-plain-SwiGLU ``forward`` on the instance.
+def _has_plain_swiglu_forward(module: torch.nn.Module) -> bool:
+    """Return True if the ``forward`` that ``module`` will run is one of ``_PLAIN_SWIGLU_FORWARDS``.
 
-    ``torch.nn.Module`` exposes no public API to distinguish an instance-level ``forward`` override
-    from the class method, and ``liger-kernel`` patches HF MLP instances in place by assigning a
-    bound method into ``module.__dict__["forward"]``. Reflection on ``module.__dict__`` is confined
-    to this boundary helper so Liger's plain SwiGLU patches remain eligible for fused LoRA MLP while
-    arbitrary instance overrides (and non-plain Liger patches such as ``LigerFalconH1SwiGLUMLP``)
-    are declined.
+    HF-style MLPs share the ``gate_proj``/``up_proj``/``down_proj``/``act_fn`` layout while some add math
+    in ``forward`` (``FalconH1MLP`` multipliers, sub-norms, clamps) that the fused path would silently
+    drop. No API exposes what a ``forward`` computes, so its source text is compared here, and only
+    here. ``module.forward`` is the instance-level forward when one is bound (liger-kernel binds its
+    own), so any other instance-level forward, or one without source, is declined.
     """
-    instance_forward = module.__dict__.get("forward")
-    if instance_forward is None:
+    forward = module.forward
+    if inspect.unwrap(forward) is not forward:  # ``inspect.getsource`` would read the wrapped function instead
         return False
-    func = getattr(instance_forward, "__func__", None)
-    if func is None:
-        return True
-    # Check sys.modules without importing liger_kernel so import hygiene is preserved;
-    # if liger-kernel patched this instance, its swiglu module is already imported.
-    liger_swiglu = sys.modules.get("liger_kernel.transformers.swiglu")
-    if liger_swiglu is None:
-        return True
-    for cls_name in _LIGER_PLAIN_SWIGLU_CLASSES:
-        liger_cls = getattr(liger_swiglu, cls_name, None)
-        if liger_cls is not None and func is getattr(liger_cls, "forward", None):
-            return False
-    return True
+    try:
+        func = ast.parse(textwrap.dedent(inspect.getsource(forward))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return False
+    if not isinstance(func, ast.FunctionDef) or len(func.args.args) != 2:
+        return False
+    body = func.body[1:] if ast.get_docstring(func) else func.body
+    text = "\n".join(ast.unparse(stmt) for stmt in body)
+    return text in {form.format(x=func.args.args[1].arg) for form in _PLAIN_SWIGLU_FORWARDS}
 
 
 def _is_silu_swiglu_mlp(module: torch.nn.Module) -> bool:
@@ -718,9 +613,7 @@ def _is_silu_swiglu_mlp(module: torch.nn.Module) -> bool:
     activation = getattr(module, "activation", None)
     if activation is not None:  # AutoModel native MLP carries an explicit activation tag
         return activation == "swiglu" and not getattr(module, "swiglu_limit", 0)
-    if _has_custom_instance_forward(module):
-        return False
-    return _is_silu(getattr(module, "act_fn", None)) and _has_standard_swiglu_forward(type(module))
+    return _is_silu(getattr(module, "act_fn", None)) and _has_plain_swiglu_forward(module)
 
 
 def _is_relu2_mlp(module: torch.nn.Module) -> bool:
