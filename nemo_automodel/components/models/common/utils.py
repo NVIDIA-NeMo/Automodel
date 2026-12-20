@@ -680,7 +680,9 @@ class BackendConfig:
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
             CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
             selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
-            and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
+            and CP=1. "triton" reads selected token IDs directly on SM90+ (BF16, head dimension 256,
+            up to 16 query heads per KV head), including local queries over global K/V with CP.
+            Its backward uses non-deterministic FP32 atomic adds. CPU execution retains the PyTorch
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
