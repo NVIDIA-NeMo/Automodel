@@ -38,7 +38,7 @@ from torch.nn.parallel import DistributedDataParallel
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
-from nemo_automodel.components.optim.track3 import Track3OptimizerConfig
+from nemo_automodel.components.models.track3.optimizer import Track3OptimizerConfig
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 

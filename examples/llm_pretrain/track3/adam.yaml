@@ -29,7 +29,7 @@ dataset: &fineweb
   data_dir: data/fineweb10B
 validation_dataset: *fineweb
 optimizer:
-  _target_: nemo_automodel.components.optim.track3.Track3OptimizerConfig
+  _target_: nemo_automodel.components.models.track3.optimizer.Track3OptimizerConfig
   arm: adam
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
