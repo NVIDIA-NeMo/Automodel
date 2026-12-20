@@ -44,6 +44,7 @@ from datasets import Dataset as HfDataset
 from PIL import Image
 
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
+from nemo_automodel.components.datasets.vlm.fake_image import _conversation_has_media, inject_fake_image
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
@@ -898,6 +899,8 @@ def neat_pack_dataset_vlm(
     # TODO: Clean up the processor/packing token-counting contract to replace
     # this runtime method lookup with an explicit interface.
     token_counter = getattr(processor, "estimate_packed_tokens", None)
+    # Exact counts include the fake image the wrapper adds to media-free samples.
+    inject_fake_images = bool(getattr(dataset, "inject_fake_images", False))
     # Extract processor configs for accurate media token estimation
     image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
     video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
@@ -943,7 +946,10 @@ def neat_pack_dataset_vlm(
         for i in range(N):
             example = ds_raw[i]
             if token_counter is not None:
-                total_tokens, media_tokens = token_counter(example["conversation"])
+                conversation = example["conversation"]
+                if inject_fake_images and not _conversation_has_media(conversation):
+                    conversation, _ = inject_fake_image(conversation, processor)
+                total_tokens, media_tokens = token_counter(conversation)
                 estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
             else:
                 estimate = _estimate_sample_length(
