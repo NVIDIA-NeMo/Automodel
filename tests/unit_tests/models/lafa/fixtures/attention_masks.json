@@ -1,0 +1,96 @@
+{
+  "source": "large-flow-lms src/lafa/attention.py create_packed_attention_mask (grid.*) and src/lafa/flow_model.py FlowModelWrapper._prepare_flow_input (split.*)",
+  "ref_baseline_commit": "40885e933dd2798e4589e57a8cf1883839c76f0f",
+  "torch_version": "2.10.0",
+  "numpy_version": "2.5.5",
+  "encoding": "bool [2L, 2L], True where the original mask is 0 (may attend), False where it is -inf",
+  "block_causal": false,
+  "noisy_causal": false,
+  "grid": {
+    "lengths": [
+      1,
+      3,
+      4,
+      5,
+      7,
+      8,
+      13,
+      16,
+      17,
+      32
+    ],
+    "block_sizes": [
+      1,
+      3,
+      4,
+      8
+    ]
+  },
+  "splits": {
+    "p1_a15": {
+      "conversations": [
+        {
+          "prompt_len": 1,
+          "answer_len": 15
+        }
+      ],
+      "seq_len": 16,
+      "block_size": 4
+    },
+    "p4_a12": {
+      "conversations": [
+        {
+          "prompt_len": 4,
+          "answer_len": 12
+        }
+      ],
+      "seq_len": 16,
+      "block_size": 4
+    },
+    "p8_a8": {
+      "conversations": [
+        {
+          "prompt_len": 8,
+          "answer_len": 8
+        }
+      ],
+      "seq_len": 16,
+      "block_size": 4
+    },
+    "p15_a1": {
+      "conversations": [
+        {
+          "prompt_len": 15,
+          "answer_len": 1
+        }
+      ],
+      "seq_len": 16,
+      "block_size": 4
+    },
+    "p5_a2": {
+      "conversations": [
+        {
+          "prompt_len": 5,
+          "answer_len": 2
+        }
+      ],
+      "seq_len": 8,
+      "block_size": 4
+    },
+    "mixed": {
+      "conversations": [
+        {
+          "prompt_len": 4,
+          "answer_len": 12
+        },
+        {
+          "prompt_len": 3,
+          "answer_len": 7
+        }
+      ],
+      "seq_len": 16,
+      "block_size": 4
+    }
+  },
+  "archive_sha256": "08d7ba132c9ac655d05f6801de8499d5f97e7d659ceaf53c6816c562aec4efbd"
+}
