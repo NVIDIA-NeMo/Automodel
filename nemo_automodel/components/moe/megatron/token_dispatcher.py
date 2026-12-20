@@ -386,29 +386,20 @@ class _HybridEPMetadataProcessor(nn.Module):
             token_indices with shape [tokens, top_k]. In dense mode, it is a Boolean routing map
             with shape [tokens, experts]. Probabilities have shape [tokens, experts] in both modes.
         """
-        if not self.compact_routing:
-            if self.permute_fusion:
-                return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
+        if self.permute_fusion and not self.compact_routing:
+            return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
 
-            batch_size = token_indices.shape[0]
-            routing_map = torch.zeros((batch_size, self.num_experts), dtype=torch.bool, device=token_indices.device)
-            multihot_probs = torch.zeros((batch_size, self.num_experts), dtype=torch.float, device=token_indices.device)
-            mask = token_indices != -1
-            valid_indices = token_indices[mask]
-            row_indices = torch.arange(batch_size, device=token_indices.device).repeat_interleave(mask.sum(dim=1))
-            routing_map[row_indices, valid_indices] = True
-            multihot_probs[row_indices, valid_indices] = token_probs[mask]
-            return routing_map, multihot_probs
+        shape = (token_indices.shape[0], self.num_experts)
+        valid = token_indices >= 0
+        safe_indices = token_indices.clamp_min(0).long()
+        safe_probs = token_probs.masked_fill(~valid, 0).float()
+        multihot_probs = safe_probs.new_zeros(shape).scatter_add_(1, safe_indices, safe_probs)
+        if self.compact_routing:
+            return token_indices, multihot_probs
 
-        valid = token_indices != -1
-        safe_indices = token_indices.masked_fill(~valid, 0).long()
-        safe_probs = torch.where(valid, token_probs, torch.zeros_like(token_probs)).float()
-        multihot_probs = torch.zeros(
-            (token_indices.shape[0], self.num_experts),
-            dtype=torch.float,
-            device=token_indices.device,
-        ).scatter_add(1, safe_indices, safe_probs)
-        return token_indices, multihot_probs
+        # A masked slot may share index 0 with a valid route, even one with zero probability.
+        routing_map = valid.new_zeros(shape).scatter_add_(1, safe_indices, valid)
+        return routing_map, multihot_probs
 
 
 # DeepEP's hybrid-ep metadata allgather asserts bytes_per_rank % 16 == 0 on a
@@ -1270,7 +1261,8 @@ class MoEFlexTokenDispatcher:
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(
                 num_experts=self.tp_size * self.config.num_moe_experts,
-                permute_fusion=self.config.moe_permute_fusion,
+                # With ETP, save only top-k indices for backward instead of a dense position map per shard.
+                permute_fusion=self.config.moe_permute_fusion and self.tp_size == 1,
                 compact_routing=self.config.moe_hybridep_compact_routing,
             )
         else:

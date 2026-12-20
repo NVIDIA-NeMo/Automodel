@@ -692,27 +692,52 @@ class TestIndicesToMultihot:
         assert kwargs["num_blocks_unpermute"] == 111
 
     @pytest.mark.parametrize("compact", [False, True])
-    def test_etp_preserves_local_expert_ids_and_sums_probability_gradients(self, hybrid_ep_manager, compact):
-        dispatcher = object.__new__(MoEFlexTokenDispatcher)
-        dispatcher.tp_size = 2
-        dispatcher.num_local_experts = 2
-        dispatcher._comm_manager = hybrid_ep_manager
-        dispatcher.config = SimpleNamespace(moe_hybridep_compact_routing=compact)
-        dispatcher.hybridep_metadata_processor = _HybridEPMetadataProcessor(
-            num_experts=8, permute_fusion=False, compact_routing=compact
+    @pytest.mark.parametrize("etp", [2, 4])
+    def test_etp_preserves_local_expert_ids_and_sums_probability_gradients(self, monkeypatch, compact, etp):
+        monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+        group = Mock()
+        group.size.return_value = 2 * etp
+        config = TokenDispatcherConfig(
+            moe_flex_dispatcher_backend="hybridep",
+            moe_share_token_dispatcher=False,
+            moe_permute_fusion=True,
+            moe_hybridep_compact_routing=compact,
+            num_moe_experts=4,
+            moe_router_topk=2,
         )
-        probs = torch.tensor([[0.6, 0.4], [1.0, 0.0]], requires_grad=True)
-        ids = torch.tensor([[0, 3], [1, -1]])
-        _, dense = dispatcher.dispatch_preprocess2(torch.randn(2, 4), 2, probs, ids)
+        dispatcher = MoEFlexTokenDispatcher(2, [0, 1], config, group, etp_size=etp)
+        probs = torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.1, 0.9]], requires_grad=True)
+        ids = torch.tensor([[0, 3], [0, -1], [-1, -1]], dtype=torch.int32)
 
-        expected = torch.tensor([[0.6, 0, 0.6, 0, 0, 0.4, 0, 0.4], [0, 1, 0, 1, 0, 0, 0, 0]])
+        def check_saved(tensor: torch.Tensor) -> torch.Tensor:
+            # Backward state must scale with selected slots, even when the dispatch map is dense.
+            assert tensor.numel() <= ids.numel() * etp
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda tensor: tensor):
+            _, dense = dispatcher.dispatch_preprocess2(torch.randn(3, 4), 3, probs, ids)
+
+        # Each EP rank owns two experts, repeated in adjacent ETP ranks.
+        left = torch.arange(0, 2 * etp, 2)
+        right = left + 2 * etp + 1
+        expected = torch.zeros(3, 4 * etp)
+        expected[0, left] = 0.6
+        expected[0, right] = 0.4
         torch.testing.assert_close(dense, expected)
+        manager = dispatcher._comm_manager
         if compact:
-            torch.testing.assert_close(hybrid_ep_manager.token_indices, torch.tensor([[0, 2, 5, 7], [1, 3, -1, -1]]))
+            slots = torch.full((3, 2 * etp), -1, dtype=ids.dtype)
+            slots[0] = torch.cat((left, right))
+            slots[1, :etp] = left
+            torch.testing.assert_close(manager.token_indices, slots)
         else:
-            torch.testing.assert_close(hybrid_ep_manager.routing_map, expected.bool())
-        (dense * torch.arange(8)).sum().backward()
-        torch.testing.assert_close(probs.grad, torch.tensor([[2.0, 12.0], [4.0, 0.0]]))
+            routing_map = expected.bool()
+            routing_map[1, left] = True
+            torch.testing.assert_close(manager.routing_map, routing_map)
+        dense.backward(torch.arange(1, 4 * etp + 1, dtype=dense.dtype).expand_as(dense))
+        grad_left = (left + 1).sum()
+        grad_right = (right + 1).sum()
+        torch.testing.assert_close(probs.grad, torch.tensor([[grad_left, grad_right], [grad_left, 0], [0, 0]]).float())
 
     def test_dispatch_preprocess_retains_compact_indices(self, hybrid_ep_manager):
         dispatcher = object.__new__(MoEFlexTokenDispatcher)
