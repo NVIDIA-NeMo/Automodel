@@ -13,9 +13,10 @@
 # limitations under the License.
 
 # Language-only full SFT of Qwen4-35B-A3B on Tulu-3, using 4 nodes with 8 GPUs each.
-# Each step packs multiple conversations into one 524288-token THD sequence.
-# CP32 assigns 16384 queries to each rank. Indexed Triton QSA consumes the selected
-# keys directly, avoiding a 16384 x 524288 route mask per rank. Experts use EP8.
+# Each step packs multiple conversations into one 1M (1,048,576-token) THD sequence.
+# Each conversation has its own attention boundary within the pack.
+# CP32 assigns 32768 queries to each rank. Indexed Triton QSA consumes the selected
+# keys directly, avoiding a 32768 x 1048576 route mask per rank. Experts use EP8.
 #
 # The public IDs follow the Hub defaults. To reproduce the validation run,
 # set both model and tokenizer paths to a local Qwen/Qwen4-35B-A3B snapshot
@@ -24,16 +25,16 @@
 # b14afda60f1bbebe55d5d2fa1e4df5042f97f8be.
 #
 # Shuffle conversations once before packing, preserve pack order and disable thinking.
-# This short run performs 16 updates without saving weights. To extend it, adjust
+# This short run performs 8 updates without saving weights. To extend it, adjust
 # max_steps, max_packs and lr_decay_steps together and configure checkpointing.
 #
 # Use GPUs with SM90 or newer and an AutoModel build with indexed Triton QSA.
 # From the repository root, prepare the SLURM script for 4 nodes with 8 GPUs each.
-#   cp slurm.sub qwen4_35b_a3b_tulu3_512k.sub
+#   cp slurm.sub qwen4_35b_a3b_tulu3_1m.sub
 # Set CONFIG in the copy to this YAML and configure the account, image and mounts.
 #   export NCCL_NET_PLUGIN=none
 #   export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-#   sbatch -N 4 qwen4_35b_a3b_tulu3_512k.sub
+#   sbatch -N 4 qwen4_35b_a3b_tulu3_1m.sub
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
@@ -48,11 +49,11 @@ step_scheduler:
   gc_every_steps: 10
   log_remote_every_steps: 1
   num_epochs: 1
-  max_steps: 16
+  max_steps: 8
 
 dist_env:
   backend: nccl
-  timeout_minutes: 120
+  timeout_minutes: 15
 
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
@@ -77,7 +78,7 @@ model:
 
 checkpoint:
   enabled: false
-  checkpoint_dir: checkpoints/qwen4_35b_a3b_tulu3_packed512k_cp32_ep8
+  checkpoint_dir: checkpoints/qwen4_35b_a3b_tulu3_packed1m_cp32_ep8
   model_save_format: safetensors
   save_consolidated: false
 
@@ -96,7 +97,7 @@ distributed:
 loss_fn:
   _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
   ignore_index: -100
-  # Compiled projection + CE over the supervised tokens of a rank (at most 16384 x 248320 logits, rounded
+  # Compiled projection + CE over the supervised tokens of a rank (at most 32768 x 248320 logits, rounded
   # to BF16 as the model's own LM head does).
   impl: torch_compile
 
@@ -105,7 +106,7 @@ dataset:
   path_or_dataset_id: allenai/tulu-3-sft-mixture
   split: train
   shuffle_seed: 1234
-  seq_length: 524288
+  seq_length: 1048576
   truncation: true
   padding: do_not_pad
   chat_template_kwargs:
@@ -117,9 +118,9 @@ dataset:
     trust_remote_code: false
 
 packed_sequence:
-  packed_sequence_size: 524288
+  packed_sequence_size: 1048576
   packing_strategy: thd
-  max_packs: 16  # max_steps * global_batch_size, without tokenizing the whole mixture up front
+  max_packs: 8  # max_steps * global_batch_size, without tokenizing the whole mixture up front
   num_proc: 1
 
 dataloader:
@@ -157,7 +158,7 @@ optimizer:
 lr_scheduler:
   lr_decay_style: constant
   lr_warmup_steps: 0
-  lr_decay_steps: 16
+  lr_decay_steps: 8
 
 clip_grad_norm:
   max_norm: 1.0
@@ -165,7 +166,7 @@ clip_grad_norm:
 wandb:
   enable: false
   project: qwen4-35b-a3b-sft
-  name: qwen4_35b_a3b_tulu3_packed512k_cp32_ep8
+  name: qwen4_35b_a3b_tulu3_packed1m_cp32_ep8
   dir: wandb
 
 ci:
