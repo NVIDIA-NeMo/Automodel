@@ -1,0 +1,50 @@
+---
+title: "lafa-0.5B"
+description: "Load lafa-0.5B, a block-wise flow-matching language model, with NeMo AutoModel, and convert an autoregressive Qwen checkpoint to Lafa."
+slug: model-coverage/dllm/lafa-hf/lafa-0.5B
+---
+
+[Lafa](https://github.com/lafa-gh/large-flow-lms) turns an autoregressive Qwen2 or Qwen3 model into a block-wise flow-matching language model. It corrupts each answer block in embedding space, with Gaussian noise interpolated toward the clean embeddings at a per-position flow time, and the model learns to predict the clean tokens. The released checkpoints are [`lafa-hf/lafa-0.5B`](https://huggingface.co/lafa-hf/lafa-0.5B), [`lafa-hf/lafa-7B`](https://huggingface.co/lafa-hf/lafa-7B) and [`lafa-hf/lafa-8B`](https://huggingface.co/lafa-hf/lafa-8B).
+
+## Load a Released Checkpoint
+
+The released checkpoints load through the standard NeMo AutoModel entry point, without remote code:
+
+```python
+from nemo_automodel import NeMoAutoModelForCausalLM
+
+model = NeMoAutoModelForCausalLM.from_pretrained("lafa-hf/lafa-0.5B")
+```
+
+`LafaForCausalLM` implements the training forward: it packs the clean sequence with a noised copy of it and returns the logits. The 0.5B checkpoint loads strictly, and its logits match the original implementation's. Training and sampling are not covered here.
+
+## Convert an Autoregressive Checkpoint
+
+To start from an autoregressive checkpoint instead of a released Lafa one, convert it. The converted model predicts exactly as the base model until it is trained:
+
+```bash
+uv run python -m nemo_automodel.components.models.lafa.convert \
+  --source <qwen_checkpoint_dir> --output <lafa_checkpoint_dir> --flow-config <flow_settings.json>
+```
+
+`--flow-config` is a JSON object of flow settings, for example the `flow_config` of a released Lafa `config.json`. If it leaves out `time_warp_num_bins` or `time_warp_start_step`, the converted checkpoint gets 200 and 500, the original training script's defaults.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+|---|---|
+| **Task** | Diffusion Language Modeling |
+| **Architecture** | `LafaForCausalLM` on a Qwen2 or Qwen3 backbone |
+| **Block size** | 4 |
+| **Parallelism** | FSDP2 |
+| **HF Org** | [lafa-hf](https://huggingface.co/lafa-hf) |
+
+### Released Checkpoints
+
+| Model | Backbone |
+|---|---|
+| [`lafa-hf/lafa-0.5B`](https://huggingface.co/lafa-hf/lafa-0.5B) | Qwen2.5 Instruct 0.5B |
+| [`lafa-hf/lafa-7B`](https://huggingface.co/lafa-hf/lafa-7B) | Qwen2.5 Instruct 7B |
+| [`lafa-hf/lafa-8B`](https://huggingface.co/lafa-hf/lafa-8B) | Qwen3 Base 8B |
