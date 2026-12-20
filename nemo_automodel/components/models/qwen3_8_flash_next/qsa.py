@@ -42,6 +42,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
 from nemo_automodel.components.models.qwen3_8_flash_next.cudnn_qsa import cudnn_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import FlexQSAMask, flex_sparse_gqa_attention
+from nemo_automodel.components.models.qwen3_8_flash_next.qsa_scores import _reduce_qsa_scores
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
 from nemo_automodel.shared.recompute_replay import RecomputeReplay
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -283,10 +284,7 @@ def select_qsa_token_ids(
                     sparse_queries = index_queries[batch_idx, query_start + sparse_start : query_end].float()
                     with torch.autocast(device_type=device.type, enabled=False):
                         scores = torch.einsum("qhd,pd->qhp", sparse_queries, keys)
-                    scores = scores.relu_().sum(dim=1).div_(score_scale)
-                    block_ids = torch.arange(available_blocks, device=device)
-                    sparse_visible = visible_blocks[sparse_start:]
-                    scores.masked_fill_(block_ids.unsqueeze(0) >= sparse_visible.unsqueeze(1), -torch.inf)
+                    scores = _reduce_qsa_scores(scores, visible_blocks[sparse_start:], score_scale)
                     sparse_top_blocks = torch.topk(scores, k=block_budget, dim=-1).indices
                     top_blocks = torch.cat([top_blocks[:sparse_start], sparse_top_blocks], dim=0)
                     valid_blocks = torch.cat(
