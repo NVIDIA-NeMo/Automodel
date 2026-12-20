@@ -1345,6 +1345,15 @@ class MoEFlexTokenDispatcher:
             routing_data, multihot_probs = self.hybridep_metadata_processor(token_indices, token_probs)
             self._comm_manager.token_probs = multihot_probs
             if self.config.moe_hybridep_compact_routing:
+                if self.tp_size > 1:
+                    # HybridEP counts repeated IDs twice. Deduplicate only the wire metadata;
+                    # the dense weights above retain every original slot for probability gradients.
+                    first_lane = routing_data[:, :: self.tp_size]
+                    ids, order = first_lane.sort(dim=1, stable=True)
+                    repeated = torch.zeros_like(first_lane, dtype=torch.bool)
+                    repeated.scatter_(1, order[:, 1:], ids[:, 1:] == ids[:, :-1])
+                    lanes = routing_data.unflatten(1, (first_lane.size(1), self.tp_size))
+                    routing_data = lanes.masked_fill(repeated.unsqueeze(-1), -1).flatten(1)
                 self._comm_manager.token_indices = routing_data
                 self._comm_manager.routing_map = None
             else:

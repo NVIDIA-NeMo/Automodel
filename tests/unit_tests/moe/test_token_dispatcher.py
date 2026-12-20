@@ -706,8 +706,8 @@ class TestIndicesToMultihot:
             moe_router_topk=2,
         )
         dispatcher = MoEFlexTokenDispatcher(2, [0, 1], config, group, etp_size=etp)
-        probs = torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.1, 0.9]], requires_grad=True)
-        ids = torch.tensor([[0, 3], [0, -1], [-1, -1]], dtype=torch.int32)
+        probs = torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.1, 0.9], [0.375, 0.125]], requires_grad=True)
+        ids = torch.tensor([[0, 3], [0, -1], [-1, -1], [3, 3]], dtype=torch.int32)
 
         def check_saved(tensor: torch.Tensor) -> torch.Tensor:
             # Backward state must scale with selected slots, even when the dispatch map is dense.
@@ -715,20 +715,22 @@ class TestIndicesToMultihot:
             return tensor
 
         with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda tensor: tensor):
-            _, dense = dispatcher.dispatch_preprocess2(torch.randn(3, 4), 3, probs, ids)
+            _, dense = dispatcher.dispatch_preprocess2(torch.randn(4, 4), 4, probs, ids)
 
         # Each EP rank owns two experts, repeated in adjacent ETP ranks.
         left = torch.arange(0, 2 * etp, 2)
         right = left + 2 * etp + 1
-        expected = torch.zeros(3, 4 * etp)
+        expected = torch.zeros(4, 4 * etp)
         expected[0, left] = 0.6
         expected[0, right] = 0.4
+        expected[3, right] = 0.5
         torch.testing.assert_close(dense, expected)
         manager = dispatcher._comm_manager
         if compact:
-            slots = torch.full((3, 2 * etp), -1, dtype=ids.dtype)
+            slots = torch.full((4, 2 * etp), -1, dtype=ids.dtype)
             slots[0] = torch.cat((left, right))
             slots[1, :etp] = left
+            slots[3, :etp] = right
             torch.testing.assert_close(manager.token_indices, slots)
         else:
             routing_map = expected.bool()
@@ -737,7 +739,8 @@ class TestIndicesToMultihot:
         dense.backward(torch.arange(1, 4 * etp + 1, dtype=dense.dtype).expand_as(dense))
         grad_left = (left + 1).sum()
         grad_right = (right + 1).sum()
-        torch.testing.assert_close(probs.grad, torch.tensor([[grad_left, grad_right], [grad_left, 0], [0, 0]]).float())
+        expected_grad = torch.tensor([[grad_left, grad_right], [grad_left, 0], [0, 0], [grad_right, grad_right]])
+        torch.testing.assert_close(probs.grad, expected_grad.float())
 
     def test_dispatch_preprocess_retains_compact_indices(self, hybrid_ep_manager):
         dispatcher = object.__new__(MoEFlexTokenDispatcher)
