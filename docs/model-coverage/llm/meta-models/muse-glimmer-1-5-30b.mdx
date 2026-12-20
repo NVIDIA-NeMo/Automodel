@@ -1,0 +1,27 @@
+---
+title: "Muse-Glimmer-1.5-30B"
+description: "Use NeMo AutoModel for 128K packed training on Muse-Glimmer-1.5-30B with Tulu 3, native online THD packing, and four-way context parallelism on a single GB200 node."
+slug: model-coverage/large-language-models/meta-models/Muse-Glimmer-1.5-30B
+---
+
+[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) uses the Muse Glimmer architecture with 52 language layers and 50 vision layers. The 1.5 checkpoint uses row-major image positions and pools video features before pixel shuffle.
+
+## Fine-tune on Tulu 3
+
+The single-node recipe uses four GB200 GPUs with FSDP2 and context parallelism across four ranks. ChatDataset shuffles training documents with seed 1234 before packing. Each THD pack contains 131,072 token slots and retains document boundaries and document-local positions. Local layers use a 2,048-token causal window. Global layers can attend to the full preceding context within each document.
+
+### Packed text SFT
+
+```bash
+uv run automodel examples/llm_finetune/muse_glimmer/muse_glimmer_1_5_30b_tulu3_packed128k.yaml --nproc-per-node 4
+```
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Text generation |
+| Architecture | `MuseGlimmerForConditionalGeneration` |
+| Maximum context | 1,048,576 tokens |

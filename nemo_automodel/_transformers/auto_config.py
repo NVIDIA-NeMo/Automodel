@@ -14,6 +14,7 @@
 
 """Hugging Face config loading through Transformers' native revision resolution."""
 
+import importlib
 import json
 import logging
 import os
@@ -28,7 +29,9 @@ from transformers import AutoConfig, PretrainedConfig
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from transformers.utils import CONFIG_NAME
-from transformers.utils.hub import extract_commit_hash, resolve_revision
+from transformers.utils.hub import cached_file, extract_commit_hash, resolve_revision
+
+from nemo_automodel._transformers.registry import _RELEASE_CONFIG_BUILDERS
 
 logger = logging.getLogger(__name__)
 
@@ -134,11 +137,50 @@ class NeMoAutoConfig(AutoConfig):
         kwargs = cls._pin_revision(pretrained_model_name_or_path, kwargs)
         try:
             return super().from_pretrained(pretrained_model_name_or_path, **kwargs)
-        except (ValueError, StrictDataclassClassValidationError) as exc:
+        except (ValueError, OSError, StrictDataclassClassValidationError) as exc:
             message = str(exc)
-            if "num_hidden_layers" not in message or not ("layer_types" in message or "layer types" in message):
-                raise
-            return cls._load_config_with_layer_types_fix(pretrained_model_name_or_path, **kwargs)
+            if "num_hidden_layers" in message and ("layer_types" in message or "layer types" in message):
+                return cls._load_config_with_layer_types_fix(pretrained_model_name_or_path, **kwargs)
+            with TemporaryDirectory() as directory:
+                config_path = cls._write_release_config(pretrained_model_name_or_path, kwargs, Path(directory))
+                if config_path is None:
+                    raise
+                result = super().from_pretrained(config_path, **kwargs)
+            config = result[0] if isinstance(result, tuple) else result
+            config.name_or_path = os.fspath(pretrained_model_name_or_path)
+            return result
+
+    @staticmethod
+    def _write_release_config(
+        pretrained_model_name_or_path: str | os.PathLike, kwargs: dict[str, Any], directory: Path
+    ) -> Path | None:
+        """Write the config.json of a checkpoint that has none and ships a file of ``_RELEASE_CONFIG_BUILDERS``.
+
+        The registered function of that file returns the text of the config.json.
+
+        Args:
+            pretrained_model_name_or_path: Hub repository or local directory.
+            kwargs: Loading options; the Hub ones locate the files at the same revision.
+            directory: Temporary directory to write the config.json into.
+
+        Returns:
+            The written file, or None when the checkpoint has a config.json or no registered file.
+        """
+        hub_kwargs = {
+            key: kwargs[key]
+            for key in ("revision", "cache_dir", "token", "local_files_only", "force_download", "subfolder")
+            if key in kwargs
+        }
+        hub_kwargs.update(_raise_exceptions_for_missing_entries=False, _raise_exceptions_for_connection_errors=False)
+        if cached_file(pretrained_model_name_or_path, CONFIG_NAME, **hub_kwargs) is not None:
+            return None
+        for filename, (module_path, function_name) in _RELEASE_CONFIG_BUILDERS.items():
+            release_file = cached_file(pretrained_model_name_or_path, filename, **hub_kwargs)
+            if release_file is not None:
+                config_path = directory / CONFIG_NAME
+                config_path.write_text(getattr(importlib.import_module(module_path), function_name)(Path(release_file)))
+                return config_path
+        return None
 
     @classmethod
     def _load_config_with_layer_types_fix(
@@ -204,4 +246,18 @@ class NeMoAutoConfig(AutoConfig):
             The config dictionary and unused loading options.
         """
         kwargs = cls._pin_revision(pretrained_model_name_or_path, kwargs)
-        return PretrainedConfig.get_config_dict(pretrained_model_name_or_path, **kwargs)
+        # A checkpoint without config.json reads as an empty dictionary; offline, as a file missing from the cache.
+        failure: OSError | None = None
+        try:
+            result = PretrainedConfig.get_config_dict(pretrained_model_name_or_path, **kwargs)
+            if result[0]:
+                return result
+        except OSError as error:
+            failure = error
+        with TemporaryDirectory() as directory:
+            config_path = cls._write_release_config(pretrained_model_name_or_path, kwargs, Path(directory))
+            if config_path is not None:
+                return PretrainedConfig.get_config_dict(config_path, **kwargs)
+        if failure is not None:
+            raise failure
+        return result

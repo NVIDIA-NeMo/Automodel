@@ -252,6 +252,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/llm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/llm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/llm/meta-models/muse-glimmer-30b.mdx
           - section: "Microsoft"
@@ -299,6 +301,13 @@ navigation:
                 path: ../../model-coverage/llm/mistralai/mixtral-8x7b-instruct-v0-1.mdx
               - page: "Mixtral-8x7B-v0.1"
                 path: ../../model-coverage/llm/mistralai/mixtral.mdx
+          - section: "MLX Community"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRsQAAABXRUJQVlA4TLgAAAAvE8AEAAXUbNuWLd/vGwjWvMkE7k6DaIkBvDqJSGIASy6V6O7u7vJ+//NcDR8gov8TwD+sgCr6uW81L4D9rm8CooBAT+S0viRWXMeMoc/rr+xcQZdVxaCVeWb1YbO7d7UWghZ/wl1lsPDc1y8Gs778DDRnl9fk1aZceocAs770AtRlTFnN3clXjraZJfYOTtcFOktDSbO9+dfRURFlD5sfsnkF5g0b86Yvz4+vIqDCdysKiqrqJ/5b"/></svg>'
+            slug: mlx-community
+            path: ../../model-coverage/llm/mlx-community/index.mdx
+            contents:
+              - page: "Relic-Y2K-20B-Chat-bf16"
+                path: ../../model-coverage/llm/mlx-community/relic-y2k-20b-chat-bf16.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -613,6 +622,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/vlm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/vlm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/vlm/meta-models/muse_glimmer.mdx
               - page: "Muse-Spark-open-816B-A42B"
