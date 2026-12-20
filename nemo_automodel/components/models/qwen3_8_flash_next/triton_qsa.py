@@ -54,7 +54,7 @@ if _have_triton and _have_language:
         HEAD_TILE: tl.constexpr,
         BLOCK: tl.constexpr,
         BACKWARD: tl.constexpr,
-    ):
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
         """One program owns a query and all its heads sharing one KV head.
 
         Route slots, not physical KV ranges, form the reduction axis. The

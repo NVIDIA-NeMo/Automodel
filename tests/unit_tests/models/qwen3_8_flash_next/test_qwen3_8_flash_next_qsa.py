@@ -20,6 +20,7 @@ import torch
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_8_flash_next import layers as qwen3_8_flash_next_layers
 from nemo_automodel.components.models.qwen3_8_flash_next import qsa as qwen3_8_flash_next_qsa
+from nemo_automodel.components.models.qwen3_8_flash_next import triton_qsa
 from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import (
     _membership_flat_offset,
@@ -511,11 +512,81 @@ def test_triton_qsa_rejects_invalid_inputs_before_launch() -> None:
     q = torch.empty(1, 2, 16, 256, dtype=torch.bfloat16)
     k = torch.empty(1, 3, 2, 256, dtype=q.dtype)
     ids = torch.zeros(1, 2, 3, dtype=torch.int32)
+    with pytest.raises(ValueError, match="identical K/V shapes"):
+        kernel(q, k, k[:, :2], ids)
+    with pytest.raises(ValueError, match="head_dim=256"):
+        kernel(q[..., :128], k, k, ids)
     with pytest.raises(ValueError, match="equal groups"):
         kernel(q[:, :, :15], k, k, ids)
     with pytest.raises(ValueError, match="routes"):
         kernel(q, k, k, ids[:, :1])
     with pytest.raises(TypeError, match="int32 or int64"):
         kernel(q, k, k, ids.float())
+    with pytest.raises(TypeError, match="BF16 Q/K/V"):
+        kernel(q, k, k.float(), ids)
     with pytest.raises(ValueError, match="positive scale"):
         kernel(q, k, k, ids, softmax_scale=float("nan"))
+    with pytest.raises(ValueError, match="same CUDA device"):
+        kernel(q, k, k, ids)
+
+
+def test_triton_qsa_requires_triton_and_sm90(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        q = torch.empty(1, 2, 16, 256, dtype=torch.bfloat16, device="cuda")
+        k = torch.empty(1, 3, 2, 256, dtype=q.dtype, device="cuda")
+        ids = torch.empty(1, 2, 3, dtype=torch.int32, device="cuda")
+        monkeypatch.setattr(triton_qsa, "_have_triton", False)
+        with pytest.raises(ImportError, match="requires Triton"):
+            triton_qsa.triton_sparse_gqa_attention(q, k, k, ids)
+
+        monkeypatch.setattr(triton_qsa, "_have_triton", True)
+        monkeypatch.setattr(triton_qsa, "_have_language", True)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+        with pytest.raises(RuntimeError, match="SM90 or newer"):
+            triton_qsa.triton_sparse_gqa_attention(q, k, k, ids)
+
+
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_triton_qsa_backward(monkeypatch: pytest.MonkeyPatch, deterministic: bool) -> None:
+    """Exercise the autograd boundary on CPU. GPU parity tests cover the kernel math."""
+    q = torch.zeros(1, 2, 4, 256, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.zeros(1, 3, 2, 256, dtype=q.dtype, requires_grad=True)
+    v = torch.zeros_like(k, requires_grad=True)
+    ids = torch.tensor([[[0], [1]]], dtype=torch.int32)
+    upstream = torch.arange(q.numel(), dtype=q.dtype).reshape(1, 4, 2, 256).transpose(1, 2)
+
+    def launch(saved, scale, grads=None):
+        _, _, _, routes, output, log_z = saved
+        assert scale == 0.25
+        assert output.dtype == log_z.dtype == torch.float32
+        if grads is None:
+            output.fill_(1.001)
+            log_z.fill_(2.0)
+            return
+        assert not deterministic, "Deterministic backward must fail before launching the kernel"
+        torch.testing.assert_close(routes, ids)
+        torch.testing.assert_close(output, torch.full_like(output, 1.001), rtol=0, atol=0)
+        assert (log_z == 2.0).all()
+        grad, dq, dk, dv = grads
+        assert grad.is_contiguous() and dq.dtype == q.dtype
+        assert dk.dtype == dv.dtype == torch.float32
+        assert not dk.count_nonzero() and not dv.count_nonzero()
+        dq.copy_(grad)
+        dk.fill_(3.0)
+        dv.fill_(4.0)
+
+    monkeypatch.setattr(triton_qsa, "_launch", launch)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    out = triton_qsa._IndexedQSA.apply(q, k, v, ids, 0.25)
+    torch.testing.assert_close(out, torch.ones_like(q))
+    if deterministic:
+        with pytest.raises(RuntimeError, match="non-deterministic FP32 atomic additions"):
+            torch.autograd.grad(out, (q, k, v), upstream)
+        return
+
+    dq, dk, dv = torch.autograd.grad(out, (q, k, v), upstream)
+    torch.testing.assert_close(dq, upstream)
+    torch.testing.assert_close(dk, torch.full_like(k, 3.0))
+    torch.testing.assert_close(dv, torch.full_like(v, 4.0))
