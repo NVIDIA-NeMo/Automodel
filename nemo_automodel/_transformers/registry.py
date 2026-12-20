@@ -349,6 +349,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.qwen3.model", "Qwen3ForCausalLM"),
         ),
         (
+            "Y2kSwaForCausalLM",
+            ("nemo_automodel.components.models.relic_y2k.model", "Y2kSwaForCausalLM"),
+        ),
+        (
             "Qwen2_5OmniModel",
             (
                 "nemo_automodel.components.models.qwen2_5_omni.model",

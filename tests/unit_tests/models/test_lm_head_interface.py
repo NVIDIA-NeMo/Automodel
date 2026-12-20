@@ -154,6 +154,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     )(),
     "Step3p5ForCausalLM": lambda: _registry_config("step3p5", layer_types=["full_attention"] * 2, num_hidden_layers=2),
     "Step3p7ForConditionalGeneration": lambda: _helper("tests.unit_tests.models.step3p7.test_model:small_config")(),
+    "Y2kSwaForCausalLM": lambda: _helper("tests.unit_tests.models.relic_y2k.test_model:_tiny_config")(),
 }
 
 # Constructor arguments for classes whose defaults need a checkpoint.
