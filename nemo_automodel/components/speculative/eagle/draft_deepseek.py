@@ -343,6 +343,7 @@ class DeepseekV3Eagle3DraftModel(PreTrainedModel):
 
     config_class = PretrainedConfig
     base_model_prefix = "model"
+    _supports_flash_attn = False
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)

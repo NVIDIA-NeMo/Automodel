@@ -230,7 +230,10 @@ def validate_draft_attn_implementation(
         raise ValueError(
             f"Parallel Reconsideration requires eager draft attention, got draft_attn_implementation={attn_impl!r}."
         )
-    if draft_cls is not None and not draft_cls._supports_flash_attn:
+    # _patch_legacy_flash_attn_flag replaces PreTrainedModel._supports_flash_attn with a
+    # property descriptor, so reading it on an un-overridden class returns that truthy
+    # property object rather than False; require literal True.
+    if draft_cls is not None and draft_cls._supports_flash_attn is not True:
         raise ValueError(
             f"{draft_cls.__name__} only supports eager draft attention, got draft_attn_implementation={attn_impl!r}."
         )

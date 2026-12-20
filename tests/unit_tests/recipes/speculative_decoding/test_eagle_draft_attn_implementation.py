@@ -28,6 +28,7 @@ from transformers import DeepseekV3Config, Gemma4Config, Gemma4TextConfig, Pretr
 
 import nemo_automodel.components.speculative.eagle.draft_llama as draft_llama_mod
 import nemo_automodel.recipes.speculative_decoding.train_eagle3 as mod
+from nemo_automodel._transformers.kernel_patches import _patch_legacy_flash_attn_flag
 from nemo_automodel.components.models.kimi_k3.config import KimiK3TextConfig
 from nemo_automodel.components.speculative.eagle.draft_llama import (
     _HAS_FA,
@@ -253,6 +254,7 @@ def test_recipe_setup_rejects_invalid_combinations_before_target_load(
     error: type[Exception],
     match: str,
 ) -> None:
+    _patch_legacy_flash_attn_flag()
     recipe = mod.TrainEagle3Recipe(_make_cfg(overrides))
     with (
         patch.object(mod, "initialize_distributed", return_value=_fake_dist_env()),

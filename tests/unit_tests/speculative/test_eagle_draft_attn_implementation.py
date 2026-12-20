@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from transformers import DeepseekV3Config, Gemma4TextConfig, GptOssConfig, LlamaConfig, Qwen3Config
 
 import nemo_automodel.components.speculative.eagle.draft_llama as draft_llama_mod
+from nemo_automodel._transformers.kernel_patches import _patch_legacy_flash_attn_flag
 from nemo_automodel.components.models.kimi_k3.config import KimiK3TextConfig
 from nemo_automodel.components.speculative.eagle.draft_deepseek import DeepseekV3Eagle3DraftModel
 from nemo_automodel.components.speculative.eagle.draft_gemma import Gemma4Eagle3DraftModel, gemma4_eagle4_draft_config
@@ -34,7 +35,9 @@ from nemo_automodel.components.speculative.eagle.draft_llama import (
     LlamaEagle3DraftModel,
     _FlashEagleMergedAttention,
     _load_flash_attn_func,
+    validate_draft_attn_implementation,
 )
+from nemo_automodel.components.speculative.eagle.draft_llama_v12 import LlamaEagleDraftModel
 from nemo_automodel.components.speculative.eagle.eagle4 import Eagle4Config
 from nemo_automodel.components.speculative.eagle.parallel_reconsideration import LlamaParallelReconsiderationDraftModel
 from nemo_automodel.shared.import_utils import UnavailableMeta
@@ -174,6 +177,7 @@ def test_load_flash_attn_func_rejects_partial_flash_attn_install() -> None:
 
 @pytest.mark.parametrize("variant", ["deepseek_v3", "kimi_k3", "parallel_reconsideration"])
 def test_eager_only_draft_models_reject_flash_attention_2(variant: str) -> None:
+    _patch_legacy_flash_attn_flag()
     if variant == "deepseek_v3":
         cfg = DeepseekV3Config(
             vocab_size=128,
@@ -218,6 +222,13 @@ def test_eager_only_draft_models_reject_flash_attention_2(variant: str) -> None:
     assert draft_cls(cfg_cls.from_dict({**d, "draft_attn_implementation": "eager"})) is not None
     with pytest.raises(ValueError, match="eager draft attention"):
         draft_cls(cfg_cls.from_dict({**d, "draft_attn_implementation": "flash_attention_2"}))
+
+
+def test_validate_rejects_unannotated_draft_cls_after_legacy_fa2_patch() -> None:
+    """Classes inheriting PreTrainedModel's bridged property must still reject FA2."""
+    _patch_legacy_flash_attn_flag()
+    with pytest.raises(ValueError, match="LlamaEagleDraftModel only supports eager draft attention"):
+        validate_draft_attn_implementation("flash_attention_2", draft_cls=LlamaEagleDraftModel)
 
 
 @pytest.mark.parametrize("family", ["llama", "gemma4"])
