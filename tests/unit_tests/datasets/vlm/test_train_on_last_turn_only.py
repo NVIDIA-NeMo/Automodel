@@ -1,0 +1,146 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#     http://www.apache.org/licenses/LICENSE-2.0
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Samples flagged train_on_last_turn_only supervise only their final assistant turn."""
+
+import json
+
+import pytest
+import torch
+from PIL import Image
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
+
+from nemo_automodel.components.datasets.vlm.collate_fns import (
+    default_collate_fn,
+    mask_labels_to_last_assistant_turn,
+)
+from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
+from nemo_automodel.components.models.inkling2.processing import Inkling2Processor
+
+pytestmark = pytest.mark.cpu_only
+
+LAST_TURN = ["a", "red", "square", "<|end_message|>", "<|content_model_end_sampling|>"]
+ALL_TURNS = ["hello", "<|end_message|>", "<|content_model_end_sampling|>", *LAST_TURN]
+
+
+@pytest.fixture
+def processor() -> Inkling2Processor:
+    """Offline Inkling2 processor with the released control-token IDs over a tiny vocabulary."""
+    controls = {
+        "<|message_user|>": 200000,
+        "<|message_model|>": 200001,
+        "<|message_system|>": 200002,
+        "<|content_text|>": 200004,
+        "<|content_image|>": 200005,
+        "<|content_model_end_sampling|>": 200006,
+        "<|end_message|>": 200010,
+        "<|unused_200054|>": 200054,
+    }
+    words = ["[UNK]", "hello", "there", "describe", "this", "image", "a", "red", "square"]
+    core = Tokenizer(models.WordLevel({**{word: i for i, word in enumerate(words)}, **controls}, unk_token="[UNK]"))
+    core.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    core.add_special_tokens(list(controls))
+    return Inkling2Processor(PreTrainedTokenizerFast(tokenizer_object=core, unk_token="[UNK]"))
+
+
+def _conversation(*, image=True):
+    second_prompt = [{"type": "text", "text": "describe this image"}]
+    if image:
+        second_prompt.insert(0, {"type": "image", "image": Image.new("RGB", (41, 41), (200, 30, 30))})
+    return [
+        {"role": "user", "content": [{"type": "text", "text": "hello there"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+        {"role": "user", "content": second_prompt},
+        {"role": "assistant", "content": [{"type": "text", "text": "a red square"}]},
+    ]
+
+
+def _targets(processor, labels):
+    """Return the tokens a label row supervises.
+
+    Args:
+        processor: Processor whose tokenizer maps IDs to tokens.
+        labels: Tensor of shape [sequence] with -100 at unsupervised positions.
+
+    Returns:
+        The supervised tokens, in order.
+    """
+    return processor.tokenizer.convert_ids_to_tokens(labels[labels != -100].tolist())
+
+
+def test_collator_supervises_only_the_flagged_sample_final_turn(processor):
+    examples = [
+        {"conversation": _conversation(), "train_on_last_turn_only": True},
+        {"conversation": _conversation()},
+    ]
+    batch = default_collate_fn(examples, processor=processor)
+    flagged, plain = batch["labels"]
+    assert _targets(processor, flagged) == LAST_TURN
+    assert _targets(processor, plain) == ALL_TURNS
+
+
+def test_pretokenized_wrapper_matches_the_collator(processor):
+    # Inkling2 trains packed sequences on text only; its image samples take the collator path.
+    conversation = _conversation(image=False)
+    dataset = PreTokenizedDatasetWrapper(
+        [{"conversation": conversation, "train_on_last_turn_only": True}, {"conversation": conversation}],
+        processor,
+        inject_fake_images=False,
+        max_retries=1,
+    )
+    flagged, plain = dataset[0]["labels"], dataset[1]["labels"]
+    assert _targets(processor, flagged) == LAST_TURN
+    assert _targets(processor, plain) == ALL_TURNS
+
+
+def test_right_truncation_that_removes_the_final_turn_supervises_nothing(processor):
+    conversation = _conversation(image=False)
+    full = processor.apply_chat_template(conversation, tokenize=True, return_dict=True, return_tensors="pt")
+    final_turn = int((full["input_ids"][0] == 200001).nonzero()[-1])
+    examples = [{"conversation": conversation, "train_on_last_turn_only": True}, {"conversation": conversation}]
+    batch = default_collate_fn(examples, processor=processor, max_length=final_turn)
+    flagged, plain = batch["labels"]
+    assert flagged.eq(-100).all()
+    assert _targets(processor, plain) == ALL_TURNS[:3]
+
+
+def test_left_truncation_keeps_the_final_turn():
+    labels = torch.tensor([-100, 7, 8, -100, -100, 9, 10, -100])
+    conversation = [{"role": role} for role in ("user", "assistant", "user", "assistant", "user", "assistant")]
+    mask_labels_to_last_assistant_turn(labels, conversation, truncation_side="left")
+    assert labels.tolist() == [-100, -100, -100, -100, -100, 9, 10, -100]
+
+
+def test_a_turn_split_into_several_spans_is_rejected(processor):
+    conversation = _conversation()
+    conversation[3]["content"] = [{"type": "text", "text": "a red"}, {"type": "text", "text": "square"}]
+    with pytest.raises(ValueError, match="one labelled span per assistant turn"):
+        default_collate_fn([{"conversation": conversation, "train_on_last_turn_only": True}], processor=processor)
+
+
+def test_meta_dataset_flags_every_sample_of_a_flagged_source(tmp_path):
+    record = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
+    for name in ("agent", "chat"):
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(record) + "\n")
+    meta = {
+        "agent": {"file_name": "agent.jsonl", "train_on_last_turn_only": True, "sample_ratio": 1.5},
+        "chat": {"file_name": "chat.jsonl"},
+    }
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    examples = make_meta_dataset(str(tmp_path / "meta.json"))
+    assert [example.get("train_on_last_turn_only", False) for example in examples] == [True] * 3 + [False] * 2
+
+    meta["agent"]["train_on_last_turn_only"] = "yes"
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="must be a boolean"):
+        make_meta_dataset(str(tmp_path / "meta.json"))

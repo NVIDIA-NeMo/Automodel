@@ -563,6 +563,54 @@ def build_labels_from_template(
     return build_labels(input_ids_batch, conversations, processor)
 
 
+def mask_labels_to_last_assistant_turn(
+    labels: torch.Tensor,
+    conversation: Sequence[Dict[str, Any]],
+    truncation_side: str = "right",
+) -> torch.Tensor:
+    """Keep loss only on the final assistant turn of one sample, in place.
+
+    Earlier assistant turns stay in the input as context and get label -100. This is
+    ``mask_history`` for VLM samples, and matches NeMo-RL's
+    ``train_only_on_last_assistant_turn``.
+
+    Each assistant turn must label as one contiguous span, as it does when the chat
+    template supervises the whole turn (for example Inkling2, whose turns hold one text
+    item). The spans are matched to the conversation's assistant turns:
+
+    * As many spans as turns: the last span is the final turn.
+    * Fewer spans: truncation removed turns. Right truncation removes the final turn,
+      so nothing is supervised; left truncation removes early turns, so the last span
+      is still the final turn.
+    * More spans: the template splits a turn, so the final turn cannot be found and a
+      ``ValueError`` is raised.
+
+    Args:
+        labels: Tensor of shape [sequence] holding one sample's target token IDs, with
+            -100 at unsupervised positions. Modified in place.
+        conversation: The sample's messages, used to count its assistant turns.
+        truncation_side: The side the tokenizer truncated from, "right" or "left".
+
+    Returns:
+        Tensor of shape [sequence]: the same ``labels`` tensor, modified in place.
+    """
+    supervised = labels != -100
+    starts = (torch.nonzero(supervised[1:] & ~supervised[:-1], as_tuple=True)[0] + 1).tolist()
+    if supervised.numel() and bool(supervised[0]):
+        starts.insert(0, 0)
+    num_turns = sum(message["role"] == "assistant" for message in conversation)
+    if len(starts) > num_turns:
+        raise ValueError(
+            f"train_on_last_turn_only needs one labelled span per assistant turn, "
+            f"got {len(starts)} spans for {num_turns} turns"
+        )
+    if not starts or (len(starts) < num_turns and truncation_side == "right"):
+        labels.fill_(-100)
+    else:
+        labels[: starts[-1]] = -100
+    return labels
+
+
 def phi4_mm_collate_fn(examples, processor):
     """Collate function for Phi-4 MM model audio input"""
 
@@ -1453,6 +1501,10 @@ def default_collate_fn(
         labels = batch["input_ids"].masked_fill(batch.pop("assistant_masks") == 0, -100)
     else:
         labels = build_labels_from_template(batch["input_ids"], conversations, processor)
+    truncation_side = getattr(getattr(processor, "tokenizer", processor), "truncation_side", "right")
+    for row, (example, conversation) in enumerate(zip(examples, conversations)):
+        if example.get("train_on_last_turn_only"):
+            mask_labels_to_last_assistant_turn(labels[row], conversation, truncation_side)
     batch["labels"] = labels[:, 1:]
 
     input_shape = batch["input_ids"].shape
