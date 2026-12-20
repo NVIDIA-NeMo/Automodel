@@ -344,7 +344,7 @@ def test_backend_flag_defaults_false_and_wires_expert_modules(restore_rw_cores, 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="compiled execution needs a GPU and inductor")
 @pytest.mark.runtime_budget(
-    60,
+    30,
     hard_timeout=300,
     reason="torch.compile of the router-weight cores on first use.",
 )
