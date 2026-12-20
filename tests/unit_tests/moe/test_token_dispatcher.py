@@ -742,6 +742,42 @@ class TestIndicesToMultihot:
         expected_grad = torch.tensor([[grad_left, grad_right], [grad_left, 0], [0, 0], [grad_right, grad_right]])
         torch.testing.assert_close(probs.grad, expected_grad.float())
 
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_etp_widens_narrow_ids_before_shard_arithmetic(self, monkeypatch, compact):
+        monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+        group = Mock()
+        group.size.return_value = 16
+        config = TokenDispatcherConfig(
+            moe_flex_dispatcher_backend="hybridep",
+            moe_share_token_dispatcher=False,
+            moe_hybridep_compact_routing=compact,
+            num_moe_experts=896,
+            moe_router_topk=16,
+        )
+        dispatcher = MoEFlexTokenDispatcher(224, list(range(224)), config, group, etp_size=4)
+        ids = torch.full((1, 16), -1, dtype=torch.int8)
+        ids[0, :3] = torch.tensor([7, 7, 0])
+        probs = torch.zeros(1, 16)
+        probs[0, :2] = torch.tensor([0.75, 0.25])
+        probs.requires_grad_()
+        _, dense = dispatcher.dispatch_preprocess2(torch.zeros(1, 4), 1, probs, ids)
+        shards = torch.tensor([7, 231, 455, 679])
+        zero_weight_shards = shards - 7
+        expected = torch.zeros_like(dense)
+        expected[0, shards] = 1
+        torch.testing.assert_close(dense, expected)
+        if compact:
+            wire = torch.full((1, 64), -1)
+            wire[0, :4] = shards
+            wire[0, 8:12] = zero_weight_shards
+            torch.testing.assert_close(dispatcher._comm_manager.token_indices, wire)
+        else:
+            route = expected.bool()
+            route[0, zero_weight_shards] = True
+            torch.testing.assert_close(dispatcher._comm_manager.routing_map, route)
+        dense.sum().backward()
+        torch.testing.assert_close(probs.grad, (ids >= 0).float() * 4)
+
     def test_dispatch_preprocess_retains_compact_indices(self, hybrid_ep_manager):
         dispatcher = object.__new__(MoEFlexTokenDispatcher)
         dispatcher.tp_size = 1

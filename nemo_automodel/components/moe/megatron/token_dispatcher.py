@@ -1334,6 +1334,9 @@ class MoEFlexTokenDispatcher:
             # Flex dispatch sends each selected expert to every width shard. Combine
             # sums the partial outputs. Autograd sums the routing-weight derivatives.
             local = self.num_local_experts
+            # Width-shard IDs can exceed the dtype even when every logical expert ID fits.
+            if self.config.num_moe_experts * self.tp_size - 1 > torch.iinfo(token_indices.dtype).max:
+                token_indices = token_indices.long()
             first = token_indices + (token_indices // local) * ((self.tp_size - 1) * local)
             offsets = torch.arange(self.tp_size, device=token_indices.device, dtype=token_indices.dtype) * local
             slots = first.unsqueeze(-1) + offsets
