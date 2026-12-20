@@ -240,20 +240,7 @@ def test_model_qsa_layer_parameter_gradients(backend_name: str) -> None:
     freqs = torch.cat((torch.ones(1, 33, 32), torch.zeros(1, 33, 32)), dim=-1).cuda()
     actual = layer(x, freqs_cis=freqs)
 
-    def oracle(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        ids: torch.Tensor,
-        *,
-        softmax_scale: float | None,
-        flex_mask: qsa.FlexQSAMask | None,
-    ) -> torch.Tensor:
-        """Evaluate BSHD attention with the same global [batch, query, slot] route IDs."""
-        assert flex_mask is None
-        return qsa.gathered_qsa_gqa_attention(q, k, v, ids, softmax_scale=softmax_scale)
-
-    reference.qsa_cuda_kernel = oracle
+    reference.qsa_cuda_kernel = qsa.gathered_qsa_gqa_attention
     expected = reference(xr, freqs_cis=freqs)
     dy = torch.randn_like(actual)
     actual.backward(dy)

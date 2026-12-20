@@ -463,36 +463,6 @@ def _bf16_flex_sparse_gqa_attention(
     )
 
 
-def _fa4_qsa_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    selected_token_ids: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    flex_mask: FlexQSAMask | None = None,
-) -> torch.Tensor:
-    """Run :func:`fa4_sparse_gqa_attention`; FA4 consumes the routes directly and never takes a Flex mask."""
-    if flex_mask is not None:
-        raise ValueError("FA4 QSA does not consume a FlexAttention mask; build one only for backend.attn='flex'")
-    return fa4_sparse_gqa_attention(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
-
-
-def _cudnn_qsa_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    selected_token_ids: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    flex_mask: FlexQSAMask | None = None,
-) -> torch.Tensor:
-    """Run :func:`cudnn_sparse_gqa_attention`; cuDNN consumes the routes directly and never takes a Flex mask."""
-    if flex_mask is not None:
-        raise ValueError("cuDNN QSA does not consume a FlexAttention mask; build one only for backend.attn='flex'")
-    return cudnn_sparse_gqa_attention(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
-
-
 def select_qsa_cuda_kernel(backend: str) -> Callable[..., torch.Tensor] | None:
     """Return the CUDA QSA kernel selected by ``backend.attn``, resolved once at layer setup.
 
@@ -502,15 +472,15 @@ def select_qsa_cuda_kernel(backend: str) -> Callable[..., torch.Tensor] | None:
             extents. Triton consumes indexed BF16 D256 routes on SM90+.
 
     Returns:
-        The kernel, called as ``kernel(query, key, value, selected_token_ids, softmax_scale=..., flex_mask=...)``, or
-        None when the backend has no CUDA QSA kernel. CPU execution needs no kernel, so None is only an error on CUDA.
+        The CUDA kernel, or None for an unsupported backend. Only Flex accepts the ``flex_mask`` keyword.
+        CPU execution always uses the PyTorch oracle.
     """
     if backend == "triton":
         return triton_sparse_gqa_attention
     if backend == "fa4":
-        return _fa4_qsa_attention
+        return fa4_sparse_gqa_attention
     if backend == "cudnn":
-        return _cudnn_qsa_attention
+        return cudnn_sparse_gqa_attention
     if backend == "flex":
         return _bf16_flex_sparse_gqa_attention
     return None
@@ -564,6 +534,8 @@ def qsa_gqa_attention(
             "Qwen3.8-Flash-Next CUDA QSA requires backend.attn='flex', 'fa4', 'triton', or 'cudnn'; "
             "call gathered_qsa_gqa_attention directly for a numerical oracle"
         )
+    if flex_mask is None:
+        return cuda_kernel(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
     return cuda_kernel(query, key, value, selected_token_ids, softmax_scale=softmax_scale, flex_mask=flex_mask)
 
 
