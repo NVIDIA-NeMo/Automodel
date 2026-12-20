@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock
+
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 import nemo_automodel.components.moe.experts as _experts_unused  # noqa: F401
 import nemo_automodel.components.moe.optimized_ops as experts_mod
@@ -21,7 +24,7 @@ from nemo_automodel.components.moe.optimized_ops import (
     _RW_CHUNK_THRESHOLD,
     _apply_router_weight_fp32,
     _compile_router_weight_cores,
-    _RouterWeightMulFunction,
+    _router_weight_mul,
     _rw_bwd_probs_core,
     _rw_bwd_x_core,
     _rw_fwd_core,
@@ -49,7 +52,7 @@ def test_forward_is_bitwise_identical_to_eager(x_dtype, out_dtype):
     x = torch.randn(64, 32, dtype=x_dtype)
     probs = torch.rand(64, 1, dtype=torch.float32)
 
-    actual = _RouterWeightMulFunction.apply(x, probs, out_dtype, False)
+    actual = _router_weight_mul(x, probs, out_dtype)
     expected = _eager_reference(x, probs, out_dtype)
 
     assert actual.dtype == out_dtype
@@ -65,7 +68,7 @@ def test_backward_matches_autograd_reference(out_dtype):
 
     x_c = x.clone().requires_grad_()
     p_c = probs.clone().requires_grad_()
-    _RouterWeightMulFunction.apply(x_c, p_c, out_dtype, True).backward(grad_out)
+    _router_weight_mul(x_c, p_c, out_dtype).backward(grad_out)
 
     x_e = x.clone().requires_grad_()
     p_e = probs.clone().requires_grad_()
@@ -85,7 +88,7 @@ def test_multi_chunk_forward_and_backward_match_eager(monkeypatch):
 
     x_c = x.clone().requires_grad_()
     p_c = probs.clone().requires_grad_()
-    out = _RouterWeightMulFunction.apply(x_c, p_c, torch.float32, True)
+    out = _router_weight_mul(x_c, p_c, torch.float32)
 
     x_e = x.clone().requires_grad_()
     p_e = probs.clone().requires_grad_()
@@ -140,7 +143,7 @@ def test_zero_row_input():
     x = torch.zeros(0, 8, dtype=torch.float32, requires_grad=True)
     probs = torch.zeros(0, 1, dtype=torch.float32)
 
-    out = _RouterWeightMulFunction.apply(x, probs, torch.float32, False)
+    out = _router_weight_mul(x, probs, torch.float32)
 
     assert out.shape == (0, 8)
     out.backward(torch.zeros_like(out))
@@ -160,7 +163,7 @@ def test_saves_x_only_when_probs_needs_grad():
             return tensor
 
         with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
-            out = _RouterWeightMulFunction.apply(x, probs, torch.bfloat16, probs.requires_grad)
+            out = _router_weight_mul(x, probs, torch.bfloat16)
 
         # With grad-free probs (e.g. FakeBalancedGate) x is not saved, so no
         # full-size [tokens, hidden] tensor is pinned for backward.
@@ -182,7 +185,7 @@ def test_grad_only_for_probs():
     _eager_reference(x, p_e, torch.float32).backward(grad_out)
 
     p_c = probs.clone().requires_grad_()
-    out = _RouterWeightMulFunction.apply(x, p_c, torch.float32, True)
+    out = _router_weight_mul(x, p_c, torch.float32)
     out.backward(grad_out)
 
     assert p_c.grad is not None
@@ -220,7 +223,9 @@ def test_fused_cores_match_eager_reference(x_dtype, out_dtype):
     x = torch.randn(64, 32, dtype=x_dtype)
     probs = torch.rand(64, 1, dtype=torch.float32)
     grad_out = torch.randn(64, 32, dtype=out_dtype)
-    assert torch.equal(_rw_fwd_core(x, probs, out_dtype), _eager_reference(x, probs, out_dtype))
+    out = torch.empty_like(x, dtype=out_dtype)
+    _rw_fwd_core(x, probs, out)
+    assert torch.equal(out, _eager_reference(x, probs, out_dtype))
     x_e = x.clone().float().requires_grad_()
     p_e = probs.clone().requires_grad_()
     _eager_reference(x_e, p_e, out_dtype).backward(grad_out)
@@ -251,7 +256,7 @@ def test_compiled_path_skips_chunk_loop_and_matches_eager(restore_rw_cores, monk
     grad_out = torch.randn(30, 16, dtype=torch.float32)
     x_c = x.clone().requires_grad_()
     p_c = probs.clone().requires_grad_()
-    out = _RouterWeightMulFunction.apply(x_c, p_c, torch.float32, True)
+    out = _router_weight_mul(x_c, p_c, torch.float32)
     x_e = x.clone().requires_grad_()
     p_e = probs.clone().requires_grad_()
     expected = _eager_reference(x_e, p_e, torch.float32)
@@ -273,7 +278,7 @@ def test_compiled_path_zero_rows_fall_back_to_eager(restore_rw_cores):
     experts_mod._RW_CORES_COMPILED = True
     x = torch.zeros(0, 8, dtype=torch.float32, requires_grad=True)
     probs = torch.zeros(0, 1, dtype=torch.float32)
-    out = _RouterWeightMulFunction.apply(x, probs, torch.float32, False)
+    out = _router_weight_mul(x, probs, torch.float32)
     out.backward(torch.zeros_like(out))
     assert x.grad.shape == x.shape
 
@@ -352,7 +357,7 @@ def test_compiled_execution_matches_eager_on_gpu(restore_rw_cores):
     grad_out = torch.randn(4096, 64, dtype=torch.bfloat16, device="cuda")
     x_c = x.clone().requires_grad_()
     p_c = probs.clone().requires_grad_()
-    out = _RouterWeightMulFunction.apply(x_c, p_c, torch.bfloat16, True)
+    out = _router_weight_mul(x_c, p_c, torch.bfloat16)
     x_e = x.clone().requires_grad_()
     p_e = probs.clone().requires_grad_()
     expected = _eager_reference(x_e, p_e, torch.bfloat16)
@@ -361,3 +366,31 @@ def test_compiled_execution_matches_eager_on_gpu(restore_rw_cores):
     expected.backward(grad_out)
     torch.testing.assert_close(x_c.grad, x_e.grad)
     torch.testing.assert_close(p_c.grad, p_e.grad, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("consume_product", [False, True])
+def test_checkpoint_skips_only_unused_router_product(monkeypatch, consume_product):
+    """A later op that saves the product must still receive it during replay."""
+
+    multiply = Mock(wraps=experts_mod._rw_fwd_core)
+    monkeypatch.setattr(experts_mod, "_RW_CHUNK_THRESHOLD", 1)
+    monkeypatch.setattr(experts_mod, "_RW_CORES_COMPILED", True)
+    monkeypatch.setattr(experts_mod, "_rw_fwd_dispatch", multiply)
+
+    def block(x, p):
+        weighted = _apply_router_weight_fp32(x, p, x.dtype)
+        return weighted.square() if consume_product else weighted
+
+    torch.manual_seed(13)
+    x = torch.randn(17, 23, dtype=torch.bfloat16, requires_grad=True)
+    p = torch.rand(17, 1, requires_grad=True)
+    upstream = torch.randn_like(x)
+    expected = _eager_reference(x, p, x.dtype)
+    if consume_product:
+        expected = expected.square()
+    grads = torch.autograd.grad(expected, (x, p), upstream)
+    out = checkpoint(block, x, p, use_reentrant=False)
+    actual = torch.autograd.grad(out, (x, p), upstream)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual, grads, rtol=0, atol=0)
+    assert multiply.call_count == (2 if consume_product else 1)
