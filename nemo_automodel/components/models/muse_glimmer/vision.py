@@ -12,15 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Glimmer 1.5 patch interpolation and video pooling follow Hugging Face Transformers (Apache-2.0).
+# Copyright 2026 the HuggingFace Team. All rights reserved.
+# https://github.com/huggingface/transformers/blob/db29288bb61f29535a855fa8611cf7c6d4b2c74e/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py
+
 """Native MuseGlimmer vision path copied from the canonical Transformers implementation."""
 
 from __future__ import annotations
+
+import math
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.modeling_layers import GradientCheckpointingLayer
+from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
 from nemo_automodel.components.models.muse_glimmer.config import MuseGlimmerConfig
 
@@ -124,67 +131,6 @@ def get_vision_window_index(
     indices = torch.cat(window_index, dim=0).to(grid_thw.device)
     cu_seqlens = torch.tensor(cu_window_seqlens, device=grid_thw.device, dtype=torch.int32)
     return indices, torch.unique_consecutive(cu_seqlens)
-
-
-def get_vision_bilinear_indices_and_weights(
-    grid_thw: torch.Tensor,
-    num_grid_per_side: int,
-    spatial_merge_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Copy the checkpoint's grid-sample-equivalent position interpolation."""
-    side = num_grid_per_side
-    merge_size = spatial_merge_size
-    device = grid_thw.device
-    idx_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-    weight_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-
-    for t, h, w in grid_thw.tolist():
-        t, h, w = int(t), int(h), int(w)
-        h_grid = (torch.arange(h, device=device).float() + 0.5) * (side / h) - 0.5
-        w_grid = (torch.arange(w, device=device).float() + 0.5) * (side / w) - 0.5
-        h_floor = torch.floor(h_grid).long()
-        w_floor = torch.floor(w_grid).long()
-        h_ceil = h_floor + 1
-        w_ceil = w_floor + 1
-        h_frac = h_grid - h_floor.float()
-        w_frac = w_grid - w_floor.float()
-
-        h_floor_valid = (h_floor >= 0) & (h_floor <= side - 1)
-        h_ceil_valid = (h_ceil >= 0) & (h_ceil <= side - 1)
-        w_floor_valid = (w_floor >= 0) & (w_floor <= side - 1)
-        w_ceil_valid = (w_ceil >= 0) & (w_ceil <= side - 1)
-        h_floor = h_floor.clamp(0, side - 1)
-        h_ceil = h_ceil.clamp(0, side - 1)
-        w_floor = w_floor.clamp(0, side - 1)
-        w_ceil = w_ceil.clamp(0, side - 1)
-
-        h_floor_offset = h_floor * side
-        h_ceil_offset = h_ceil * side
-        corner_indices = [
-            (h_floor_offset[:, None] + w_floor[None, :]).flatten(),
-            (h_floor_offset[:, None] + w_ceil[None, :]).flatten(),
-            (h_ceil_offset[:, None] + w_floor[None, :]).flatten(),
-            (h_ceil_offset[:, None] + w_ceil[None, :]).flatten(),
-        ]
-        corner_weights = [
-            (
-                (1 - h_frac)[:, None] * (1 - w_frac)[None, :] * (h_floor_valid[:, None] & w_floor_valid[None, :])
-            ).flatten(),
-            ((1 - h_frac)[:, None] * w_frac[None, :] * (h_floor_valid[:, None] & w_ceil_valid[None, :])).flatten(),
-            (h_frac[:, None] * (1 - w_frac)[None, :] * (h_ceil_valid[:, None] & w_floor_valid[None, :])).flatten(),
-            (h_frac[:, None] * w_frac[None, :] * (h_ceil_valid[:, None] & w_ceil_valid[None, :])).flatten(),
-        ]
-
-        h_idx = torch.arange(h, device=device).view(h // merge_size, merge_size)
-        w_idx = torch.arange(w, device=device).view(w // merge_size, merge_size)
-        reorder = (h_idx[:, :, None, None] * w + w_idx[None, None, :, :]).transpose(1, 2).flatten().repeat(t)
-        for index in range(4):
-            idx_parts[index].append(corner_indices[index][reorder])
-            weight_parts[index].append(corner_weights[index][reorder])
-
-    indices = torch.stack([torch.cat(parts) for parts in idx_parts])
-    weights = torch.stack([torch.cat(parts) for parts in weight_parts])
-    return indices, weights
 
 
 class MuseGlimmerVisionRotaryEmbedding(nn.Module):
@@ -313,7 +259,17 @@ class MuseGlimmerVisionEncoder(nn.Module):
         )
         self.ln_post = nn.LayerNorm(vision_config.hidden_size, eps=vision_config.layer_norm_eps)
 
-    def _pixel_shuffle(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def _pixel_shuffle(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, pool: int = 1) -> torch.Tensor:
+        """Pool frame patches and concatenate each spatial merge block in channel-major order.
+
+        Args:
+            hidden_states: Tensor of shape [patches, channels] in per-frame raster order.
+            grid_thw: Tensor of shape [items, 3] containing frame, row and column counts.
+            pool: Spatial average-pool side before the merge.
+
+        Returns:
+            Tensor of shape [media_tokens, channels * merge_size ** 2].
+        """
         factor = self.config.merge_size
         dim = hidden_states.shape[-1]
         output = []
@@ -322,6 +278,12 @@ class MuseGlimmerVisionEncoder(nn.Module):
             t, h, w = int(t), int(h), int(w)
             n_tokens = t * h * w
             chunk = hidden_states[offset : offset + n_tokens]
+            if pool > 1:
+                if h % (pool * factor) or w % (pool * factor):
+                    raise ValueError("Video patch grid must be divisible by pool size times merge size.")
+                h, w = h // pool, w // pool
+                cells = chunk.reshape(t, h, pool, w, pool, dim)
+                chunk = cells.float().mean(dim=(2, 4)).to(chunk.dtype).reshape(-1, dim)
             n_out_per_frame = (h // factor) * (w // factor)
             permutation = torch.arange(h * w, device=hidden_states.device)
             permutation = permutation.view(h // factor, factor, w // factor, factor)
@@ -336,7 +298,17 @@ class MuseGlimmerVisionEncoder(nn.Module):
             offset += n_tokens
         return torch.cat(output, dim=0)
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, *, is_video: bool = False) -> torch.Tensor:
+        """Encode patches using the checkpoint's position-table order and media-specific pooling.
+
+        Args:
+            pixel_values: Tensor of shape [patches, flattened_patch_features].
+            grid_thw: Tensor of shape [items, 3] containing frame, row and column counts.
+            is_video: Apply the configured video compression before spatial merging.
+
+        Returns:
+            Tensor of shape [media_tokens, hidden_size * merge_size ** 2].
+        """
         cu_seqlens = get_vision_cu_seqlens(grid_thw)
         window_index, cu_window_seqlens = get_vision_window_index(
             grid_thw,
@@ -349,16 +321,16 @@ class MuseGlimmerVisionEncoder(nn.Module):
         target_dtype = self.conv1_linear.weight.dtype
         patch_embeds = self.conv1_linear(pixel_values.to(dtype=target_dtype))
         embeddings = patch_embeds.flatten(-2).squeeze(-1).reshape(batch_sequence_len, -1)
-        # Patch (h, w) reads the position table at (w, h): the reference trainer passes
-        # `meshgrid(pos_h, pos_w, indexing="xy")` to `grid_sample`, which takes the first coordinate as width.
-        # Same fix as huggingface/transformers#50847; only matters when h != w. Patch order, window index and
-        # RoPE positions below keep using the unswapped `grid_thw`.
-        bilinear_indices, bilinear_weights = get_vision_bilinear_indices_and_weights(
-            grid_thw[:, [0, 2, 1]],
+        # Glimmer 1.5 uses raster order. Legacy checkpoints sample the table in (w, h) order.
+        position_grid = grid_thw if self.config.use_ij_pos_encoding else grid_thw[:, [0, 2, 1]]
+        bilinear_indices, bilinear_weights = get_vision_interpolation_indices_and_weights(
+            position_grid,
             num_grid_per_side=self.config.pos_emb_height,
             spatial_merge_size=1,
+            align_corners=False,
+            padding="zeros",
         )
-        pos_embeds = (self.positional_embedding_vlm[bilinear_indices] * bilinear_weights[:, :, None]).sum(0)
+        pos_embeds = (self.positional_embedding_vlm[bilinear_indices] * bilinear_weights[:, :, None]).sum(1)
         hidden_states = self.ln_pre(embeddings + pos_embeds.to(embeddings.dtype))
         hidden_states = hidden_states[window_index, :]
 
@@ -380,7 +352,8 @@ class MuseGlimmerVisionEncoder(nn.Module):
 
         hidden_states = hidden_states[torch.argsort(window_index), :]
         hidden_states = self.ln_post(hidden_states)
-        return self._pixel_shuffle(hidden_states, grid_thw)
+        pool = math.isqrt(self.config.video_compression_ratio) if is_video else 1
+        return self._pixel_shuffle(hidden_states, grid_thw, pool)
 
 
 class MuseGlimmerVisionAdapter(nn.Module):
