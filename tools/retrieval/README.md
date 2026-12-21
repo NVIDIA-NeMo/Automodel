@@ -1,6 +1,6 @@
 # Retrieval Data Tools
 
-This directory contains CPU-side utilities for preparing retrieval training data before launching GPU training jobs.
+This directory contains CPU-side utilities for preparing NeMo AutoModel retrieval training data before launching GPU training jobs.
 
 ## Which Option Should I Use?
 
@@ -11,12 +11,12 @@ its dataset cache can substantially delay the first training step. In a multi-GP
 that startup, which can waste GPU-hours before optimization begins. Run the normalized dataset preparation script on CPU
 nodes first, then point the training config at the generated Arrow dataset.
 
-- **Original dataset config:** use `RetrievalDatasetConfig` for typical text-only retrieval, `hf://` sources, inline
+- **Original dataset config:** Use `RetrievalDatasetConfig` for typical text-only retrieval, `hf://` sources, inline
   JSONL, and small verification runs.
-- **Normalized Arrow:** recommended for full-scale or image-heavy VL retrieval. Prepare a portable dataset bundle once,
+- **Normalized Arrow:** Recommended for full-scale or image-heavy VL retrieval. Prepare a portable dataset bundle once,
   then train with
   `nemo_automodel.components.datasets.llm.retrieval_dataset_normalized.NormalizedRetrievalDatasetConfig`.
-- **Warm HF cache:** use the CPU cache-warming script when direct source loading starts slowly and you want to keep the
+- **Warm Hugging Face (HF) cache:** Use the CPU cache-warming script when direct source loading starts slowly and you want to keep the
   original dataset configuration.
 
 Although some file names include `vl`, normalization also accepts text-only corpus ID-based JSON sources. It can help
@@ -35,7 +35,7 @@ uv run python examples/retrieval/data_utils/materialize_hf_retrieval_subset.py \
 ```
 
 This writes `train.json` and a local Parquet corpus. Use `--overwrite` only to replace an existing prepared subset.
-This converter handles text corpora; it does not export images or adapt arbitrary Hugging Face dataset schemas.
+This converter handles text corpora. It does not export images or adapt arbitrary Hugging Face dataset schemas.
 The resulting JSON can be used for mining or as an input source to normalized Arrow preparation.
 
 To expose every positive in one training epoch, expand multi-positive records:
@@ -59,12 +59,12 @@ The audit prints a JSON report and exits nonzero when findings remain. Use `--dr
 a cleaned copy. Relative corpus references retain their targets if the output directory changes. Positive-score problems remain findings
 because cleanup only drops invalid negatives. This audit expects scored mining output, not raw unscored training data.
 
-## Normalized Arrow (Recommended for Full-Scale VL)
+## Normalized Arrow for Full-Scale VL
 
 Normalized Arrow keeps the original retrieval structure, but prepares the corpus once and saves it as a reusable Arrow
 bundle:
 
-- Train rows store query text plus positive/negative document IDs.
+- Train rows store query text plus positive and negative document IDs.
 - Each source's local corpus shards store every referenced document and optional image once.
 - Training still resolves `doc_id -> document`, but it reads from local Arrow instead of rebuilding Hugging Face cache
   state in the GPU job.
@@ -78,6 +78,8 @@ The normalization tool accepts local corpus ID-based JSON sources. Before runnin
 config's `dataset.data_dir_list` points to that local format. The tool does not accept `hf://` URIs or inline JSONL
 directly. Materialize those sources as corpus ID-based JSON first, or keep using `RetrievalDatasetConfig` and optionally
 warm its Hugging Face cache.
+
+Run the normalization tool:
 
 ```bash
 uv run python tools/retrieval/prepare_normalized_vl_retrieval_data.py \
@@ -106,6 +108,8 @@ short source lists, but it prepares sources serially.
 
 ### Train
 
+Set `data_path` in the training config to the top-level path of the normalized bundle:
+
 ```yaml
 dataset:
   _target_: nemo_automodel.components.datasets.llm.retrieval_dataset_normalized.NormalizedRetrievalDatasetConfig
@@ -115,7 +119,7 @@ dataset:
   n_passages: 5
 ```
 
-### Choose Sources Or Sample Caps
+### Choose Sources or Sample Caps
 
 A normalized bundle stores each original `data_dir_list` entry as a separate numeric source directory:
 `sources/source-00000`, `sources/source-00001`, and so on. The top-level metadata records the readable `source_name`,
@@ -124,6 +128,8 @@ stable `source_key`, original `source_entry`, and source path.
 For normal training with one bundle, pass its top-level path as `data_path`, as shown above. If you want to choose
 specific prepared sources, cap samples per source, or combine bundles, use `data_dir_list` instead. Do not set both
 fields.
+
+The following example selects two prepared sources and caps the samples from the first source:
 
 ```yaml
 dataset:
@@ -154,7 +160,7 @@ dataset:
 ```
 
 You can mix top-level bundle roots and individual `sources/source-*` paths in the same list. Avoid overlapping entries,
-for example listing both `/path/to/normalized_vl_retrieval` and
+for example, listing both `/path/to/normalized_vl_retrieval` and
 `/path/to/normalized_vl_retrieval/sources/source-00000`, unless you intentionally want duplicated samples.
 
 ### Add More Normalized Data
@@ -165,7 +171,7 @@ The simplest workflow is to prepare the new source into a separate normalized bu
 the training `data_dir_list`. This avoids modifying the existing bundle and is the recommended approach when you need
 to reproduce earlier training runs from the same paths.
 
-If you want one shared bundle path, use append mode. Run prep with a config that contains only the new source(s), the
+If you want one shared bundle path, use append mode. Run prep with a config that contains only the new sources, the
 same `OUT_DIR`, and `APPEND=1`:
 
 ```bash
@@ -179,7 +185,7 @@ Append mode skips exact duplicate source entries already present in metadata. It
 directory and updates top-level metadata only after all new sources finish. It does not deduplicate documents across
 different sources, so do not re-list old sources under a modified path or config entry.
 
-Append changes the bundle's source composition. Once you use a bundle for a reproducible training run, treat that
+Append changes the bundle's source composition. After you use a bundle for a reproducible training run, treat that
 bundle as immutable or use separate bundles for later additions. When training loads normalized data, it logs the
 existing top-level and source metadata, including the format version, source list, record counts, and shard paths.
 
@@ -211,6 +217,8 @@ This option keeps the original `RetrievalDatasetConfig` in the training config u
 The script populates the Hugging Face cache on CPU nodes so the GPU job can reuse it. It does not create a portable
 dataset.
 
+On Slurm CPU nodes, submit the cache-warming launcher:
+
 ```bash
 CONFIG=/path/to/original_retrieval_config.yaml \
 CACHE_DIR=/path/to/hf_cache \
@@ -227,9 +235,9 @@ The same `CACHE_DIR` should be mounted into GPU training and exported as `HF_HOM
 
 HF cache reuse is exact-key based. A warm cache is reused only when the later training run uses the same cache directory
 and the same effective dataset fingerprint. The fingerprint can change if the same source data is referenced through a
-different mount alias, symlink, or config path, for example `/lustre/fsw/...` compared to `/lustre/fs11/...`.
+different mount alias, symlink, or config path, for example, `/lustre/fsw/...` compared to `/lustre/fs11/...`.
 
-For local/non-Slurm use:
+For local use without Slurm, run the cache-warming script directly:
 
 ```bash
 uv run python tools/retrieval/warm_retrieval_hf_cache.py \
@@ -247,10 +255,10 @@ Measured on the Nemotron VL 1B image-retrieval training set used in debugging, w
 
 | Path | What it stores | Size observed | Recommendation |
 | --- | --- | ---: | --- |
-| Original HF cache | Hugging Face cache fingerprints and materialized source corpora under `HF_DATASETS_CACHE` | `3.7 TB` in one observed active cache dir, which varies by cache history | Fast when warm, but not portable and can grow with each fingerprint/config/path variant |
+| Original HF cache | Hugging Face cache fingerprints and materialized source corpora under `HF_DATASETS_CACHE` | `3.7 TB` in one observed active cache dir, which varies by cache history | Fast when warm, but not portable and can grow with each fingerprint, config, or path variant |
 | Normalized Arrow | Train refs plus deduplicated local corpus Arrow shards | `176 GB` | Recommended full-dataset portable format |
 
-The exact HF cache size can vary because Hugging Face Datasets may keep multiple fingerprints, source downloads,
+The exact HF cache size can vary because Hugging Face Datasets can keep multiple fingerprints, source downloads,
 intermediate Arrow files, and old variants. Normalized Arrow is an explicit dataset artifact, so the size is much more
 predictable.
 
