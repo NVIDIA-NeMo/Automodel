@@ -147,6 +147,49 @@ def test_resume_at_last_update_preserves_next_epoch(sampler_cls, workers: int, b
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("workers", [0, 1])
+def test_partial_window_with_explicit_batch_sampler(wrapped: bool, workers: int) -> None:
+    """Diffusion restores the batch sampler's end cursor even under a rank-zero progress bar."""
+    from tqdm import tqdm
+
+    from nemo_automodel.components.datasets.diffusion.sampler import SequentialBucketSampler
+
+    class Bucket(list):
+        sorted_bucket_keys = [0]
+        bucket_groups = {0: {"indices": list(range(5)), "resolution": (512, 512)}}
+        calculator = None
+
+    def build():
+        data = Bucket(range(5))
+        sampler = SequentialBucketSampler(data, num_replicas=1, rank=0, base_batch_size=1)
+        loader = StatefulDataLoader(
+            data, batch_sampler=sampler, collate_fn=list, num_workers=workers, persistent_workers=bool(workers)
+        )
+        scheduler = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+        return loader, scheduler
+
+    def updates(loader, scheduler):
+        for epoch in scheduler.epochs:
+            loader.batch_sampler.set_epoch(epoch)
+            if wrapped:
+                scheduler.dataloader = tqdm(loader, disable=True)
+            for group in scheduler:
+                yield epoch, group
+
+    loader, scheduler = build()
+    original = updates(loader, scheduler)
+    assert [len(next(original)[1]) for _ in range(3)] == [2, 2, 1]
+    restored, resumed = build()
+    restored.load_state_dict(loader.state_dict())
+    resumed.load_state_dict(scheduler.state_dict())
+    expected = list(original)
+    assert len(expected) == 3
+    assert list(updates(restored, resumed)) == expected
+    assert resumed.step == scheduler.step == 6
+
+
+@pytest.mark.cpu_only
 def test_tail_checkpoint_uses_observed_exhaustion() -> None:
     """Neither a step offset nor an estimated length identifies the last window."""
 

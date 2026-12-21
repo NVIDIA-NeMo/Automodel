@@ -138,6 +138,8 @@ class StepScheduler(Stateful):
                 "Please ensure that global_batch_size >= (local_batch_size * dp_size)"
             )
         self.dataloader = dataloader
+        # A recipe may wrap the loader in a progress bar before saving.
+        self._stateful_loader = dataloader if isinstance(dataloader, StatefulDataLoader) else None
         self._synchronized_stream = synchronized_stream
         self._completion_group = process_group
         # Whether synchronized source exhaustion ended training before its step cap.
@@ -251,26 +253,31 @@ class StepScheduler(Stateful):
         """Start the pass selected by set_epoch, including after a deferred loader restore."""
         resume = self._checkpoint_epoch is not None
         self._checkpoint_epoch = None
-        if (
-            not resume
-            or not isinstance(loader, StatefulDataLoader)
-            or isinstance(loader.dataset, torch.utils.data.IterableDataset)
-        ):
+        stateful = self._stateful_loader
+        if not resume or stateful is None or isinstance(stateful.dataset, torch.utils.data.IterableDataset):
             return iter(loader)
 
-        set_epoch = getattr(loader.sampler, "set_epoch", None)
+        # An explicit batch sampler owns the restored cursor (e.g. diffusion).
+        sampler = (
+            stateful.batch_sampler
+            if stateful.batch_size is None and stateful.batch_sampler is not None
+            else stateful.sampler
+        )
+        set_epoch = getattr(sampler, "set_epoch", None)
         if not callable(set_epoch):
             return iter(loader)
 
         # StatefulDataLoader applies saved sampler state lazily in iter(). An
         # exhausted cursor can leak into the new pass (torchdata #1586), or
         # workers can prefetch with the saved epoch instead of the selected one.
-        source = iter(loader)
-        if getattr(loader.sampler, "epoch", self.epoch) != self.epoch:
+        source = iter(stateful)
+        if getattr(sampler, "epoch", self.epoch) != self.epoch:
             set_epoch(self.epoch)
-            if loader.num_workers:
+            if stateful.num_workers:
                 return iter(loader)  # Discard indices already queued for the old epoch.
-        if loader.num_workers:
+        if loader is not stateful:
+            source = iter(loader)
+        if stateful.num_workers:
             return source
 
         # With no workers a deferred end cursor may produce one empty
@@ -466,7 +473,7 @@ class StepScheduler(Stateful):
         if self._synchronized_stream:
             return {"step": step, "epoch": self.epoch, "stream_exhausted": self.stream_exhausted}
         epoch = self.epoch + int(self._loader_exhausted and self._step_in_progress)
-        if self._loader_exhausted and isinstance(self.dataloader, StatefulDataLoader):
+        if self._loader_exhausted and self._stateful_loader is not None:
             # Old readers still need the original epoch to drain the restored
             # cursor. Record the next pass separately, including on a re-save.
             saved_epoch = self.epoch if self._checkpoint_epoch is None else self._checkpoint_epoch

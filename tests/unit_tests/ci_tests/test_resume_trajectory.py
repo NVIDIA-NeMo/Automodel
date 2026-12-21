@@ -291,14 +291,16 @@ def test_stateful_sampler_restore_uses_next_batch_instead_of_raw_state_digest():
     assert torch.equal(resumed_batch[0], expected_batch[0])
 
 
-def test_shared_trajectory_harness_runs_checkpoint_and_resume_locally(tmp_path):
-    # Three optimizer steps fit in each epoch, so the step-five checkpoint and
-    # its continuation exercise dataloader restoration across epoch boundaries.
+@pytest.mark.parametrize("rows, global_batch_size", [(6, 2), pytest.param(18, 4, marks=pytest.mark.cpu_only)])
+def test_shared_trajectory_harness_runs_checkpoint_and_resume_locally(
+    tmp_path, rows: int, global_batch_size: int
+) -> None:
+    # Step five is either mid-epoch or the last partial accumulation window.
     plan = _ResumePlan(checkpoint_dir=tmp_path, boundary_step=5, continuation_steps=3)
     checkpoints: dict[int, dict[str, object]] = {}
 
     def make_trainer() -> SimpleNamespace:
-        dataset = TensorDataset(torch.arange(6, dtype=torch.float32))
+        dataset = TensorDataset(torch.arange(rows, dtype=torch.float32))
         sampler = StatefulDistributedSampler(
             dataset,
             seed=42,
@@ -322,7 +324,7 @@ def test_shared_trajectory_harness_runs_checkpoint_and_resume_locally(tmp_path):
             lr_scheduler=lr_scheduler,
             rng=StatefulRNG(seed=123),
             step_scheduler=StepScheduler(
-                global_batch_size=2,
+                global_batch_size=global_batch_size,
                 local_batch_size=2,
                 dp_size=1,
                 dataloader=dataloader,
