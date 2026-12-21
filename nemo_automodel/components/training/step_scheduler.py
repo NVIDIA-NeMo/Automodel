@@ -328,8 +328,9 @@ class StepScheduler(Stateful):
             is_val = self.step % self.val_every_steps == self.val_every_steps - 1
         # Historically, checkpoint steps also validated so best-checkpoint
         # metrics were available. Tiny-UMA recipes can opt out and still save.
-        is_checkpoint_validation = self.validate_on_checkpoint and self.is_ckpt_step
-        return (is_val or is_checkpoint_validation) and not self.sigterm_flag
+        # Poll before periodic validation even when checkpoints do not trigger validation.
+        checkpoint_due = self.is_ckpt_step
+        return (is_val or (self.validate_on_checkpoint and checkpoint_due)) and not self.sigterm_flag
 
     @property
     def is_ckpt_step(self) -> bool:
@@ -341,7 +342,9 @@ class StepScheduler(Stateful):
         """
         is_ckpt_step = (self.step % self.ckpt_every_steps) == self.ckpt_every_steps - 1
         is_epoch_boundary = self.save_checkpoint_every_epoch and self.is_last_batch
-        return is_ckpt_step or is_epoch_boundary or self.is_last_step or self.sigterm_received
+        # The final update finishes normally. Earlier scheduled saves must still
+        # observe preemption so the iterator stops after the checkpoint.
+        return self.is_last_step or self.sigterm_received or is_ckpt_step or is_epoch_boundary
 
     @property
     def is_gc_step(self) -> bool:
@@ -410,6 +413,9 @@ class StepScheduler(Stateful):
         for e in range(epoch, self.num_epochs):
             if self.stream_exhausted or self.step >= self.max_steps or self.sigterm_received:
                 return
+            # The epoch-entry poll precedes the first update. Its negative result
+            # cannot answer whether a signal arrived during that update.
+            self._sig_polled_step = None
             yield e
 
     def state_dict(self) -> dict[str, Any]:
