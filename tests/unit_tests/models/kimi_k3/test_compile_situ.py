@@ -92,8 +92,7 @@ def restore_situ_cores():
     snapshot = {name: getattr(kimi_k3_situ, name) for name in _SITU_STATE_ATTRS}
     rw_snapshot = (
         optimized_ops._rw_fwd_dispatch,
-        optimized_ops._rw_bwd_x_dispatch,
-        optimized_ops._rw_bwd_probs_dispatch,
+        optimized_ops._rw_bwd_dispatch,
         optimized_ops._RW_CORES_COMPILED,
     )
     yield
@@ -101,8 +100,7 @@ def restore_situ_cores():
         setattr(kimi_k3_situ, name, value)
     (
         optimized_ops._rw_fwd_dispatch,
-        optimized_ops._rw_bwd_x_dispatch,
-        optimized_ops._rw_bwd_probs_dispatch,
+        optimized_ops._rw_bwd_dispatch,
         optimized_ops._RW_CORES_COMPILED,
     ) = rw_snapshot
 

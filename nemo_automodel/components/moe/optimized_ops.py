@@ -41,14 +41,21 @@ def _rw_fwd_core(x: torch.Tensor, probs: torch.Tensor, out_dtype: torch.dtype) -
     return (x.float() * probs.float()).to(out_dtype)
 
 
-def _rw_bwd_x_core(grad_out: torch.Tensor, probs: torch.Tensor, x_dtype: torch.dtype) -> torch.Tensor:
-    """Gradient w.r.t. ``x``: ``(grad_out * probs)`` in fp32, cast to ``x_dtype``."""
-    return (grad_out.float() * probs.float()).to(x_dtype)
+def _rw_bwd_core(
+    grad_out: torch.Tensor,
+    x: torch.Tensor | None,
+    probs: torch.Tensor,
+    x_dtype: torch.dtype | None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Share the incoming gradient load across the two derivatives.
 
-
-def _rw_bwd_probs_core(grad_out: torch.Tensor, x: torch.Tensor, probs_dtype: torch.dtype) -> torch.Tensor:
-    """Gradient w.r.t. ``probs``: ``(grad_out * x).sum(-1)`` in fp32, cast to ``probs_dtype``."""
-    return (grad_out.float() * x.float()).sum(dim=-1, keepdim=True).to(probs_dtype)
+    A frozen input needs no gradient. In that case the caller passes no
+    output dtype for dx or no expert outputs for the probability gradient.
+    """
+    g = grad_out.float()
+    dx = (g * probs.float()).to(x_dtype) if x_dtype is not None else None
+    dp = (g * x.float()).sum(dim=-1, keepdim=True).to(probs.dtype) if x is not None else None
+    return dx, dp
 
 
 # Module-level dispatch targets. ``_compile_router_weight_cores`` swaps them for
@@ -56,8 +63,7 @@ def _rw_bwd_probs_core(grad_out: torch.Tensor, x: torch.Tensor, probs_dtype: tor
 # the Function below then runs each pass as one fused kernel over the whole tensor
 # instead of the eager row-chunk loop (cast, multiply, cast, slice-assign per chunk).
 _rw_fwd_dispatch = _rw_fwd_core
-_rw_bwd_x_dispatch = _rw_bwd_x_core
-_rw_bwd_probs_dispatch = _rw_bwd_probs_core
+_rw_bwd_dispatch = _rw_bwd_core
 _RW_CORES_COMPILED = False
 
 
@@ -72,12 +78,11 @@ def _compile_router_weight_cores() -> None:
     skipped on this path. Numerics are allclose to eager (same fp32 math, one
     rounding to the output dtype), not guaranteed bitwise-identical.
     """
-    global _rw_fwd_dispatch, _rw_bwd_x_dispatch, _rw_bwd_probs_dispatch, _RW_CORES_COMPILED
+    global _rw_fwd_dispatch, _rw_bwd_dispatch, _RW_CORES_COMPILED
     if _RW_CORES_COMPILED:
         return
     _rw_fwd_dispatch = torch.compile(_rw_fwd_core, dynamic=True)
-    _rw_bwd_x_dispatch = torch.compile(_rw_bwd_x_core, dynamic=True)
-    _rw_bwd_probs_dispatch = torch.compile(_rw_bwd_probs_core, dynamic=True)
+    _rw_bwd_dispatch = torch.compile(_rw_bwd_core, dynamic=True)
     _RW_CORES_COMPILED = True
 
 
@@ -155,14 +160,11 @@ class _RouterWeightMulFunction(torch.autograd.Function):
         else:
             (probs,) = ctx.saved_tensors
             x = None
+        if _RW_CORES_COMPILED and grad_out.shape[0] > 0:
+            grad_x, grad_p = _rw_bwd_dispatch(grad_out, x, probs, ctx.x_dtype if ctx.needs_input_grad[0] else None)
+            return grad_x, grad_p, None, None
         grad_x = None
         grad_p = None
-        if _RW_CORES_COMPILED and grad_out.shape[0] > 0:
-            if ctx.needs_input_grad[0]:
-                grad_x = _rw_bwd_x_dispatch(grad_out, probs, ctx.x_dtype)
-            if ctx.needs_input_grad[1] and x is not None:
-                grad_p = _rw_bwd_probs_dispatch(grad_out, x, probs.dtype)
-            return grad_x, grad_p, None, None
         if ctx.needs_input_grad[0]:
             grad_x = torch.empty(grad_out.shape, dtype=ctx.x_dtype, device=grad_out.device)
         if ctx.needs_input_grad[1] and x is not None:

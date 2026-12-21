@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -22,8 +24,7 @@ from nemo_automodel.components.moe.optimized_ops import (
     _apply_router_weight_fp32,
     _compile_router_weight_cores,
     _RouterWeightMulFunction,
-    _rw_bwd_probs_core,
-    _rw_bwd_x_core,
+    _rw_bwd_core,
     _rw_fwd_core,
 )
 
@@ -199,15 +200,13 @@ def restore_rw_cores():
     """Snapshot and restore the module-level router-weight dispatch state around a test."""
     snapshot = (
         experts_mod._rw_fwd_dispatch,
-        experts_mod._rw_bwd_x_dispatch,
-        experts_mod._rw_bwd_probs_dispatch,
+        experts_mod._rw_bwd_dispatch,
         experts_mod._RW_CORES_COMPILED,
     )
     yield
     (
         experts_mod._rw_fwd_dispatch,
-        experts_mod._rw_bwd_x_dispatch,
-        experts_mod._rw_bwd_probs_dispatch,
+        experts_mod._rw_bwd_dispatch,
         experts_mod._RW_CORES_COMPILED,
     ) = snapshot
 
@@ -224,43 +223,36 @@ def test_fused_cores_match_eager_reference(x_dtype, out_dtype):
     x_e = x.clone().float().requires_grad_()
     p_e = probs.clone().requires_grad_()
     _eager_reference(x_e, p_e, out_dtype).backward(grad_out)
-    torch.testing.assert_close(_rw_bwd_x_core(grad_out, probs, torch.float32), x_e.grad, rtol=0.0, atol=5e-7)
-    torch.testing.assert_close(_rw_bwd_probs_core(grad_out, x, probs.dtype), p_e.grad, rtol=1e-6, atol=5e-6)
+    dx, dp = _rw_bwd_core(grad_out, x, probs, torch.float32)
+    torch.testing.assert_close(dx, x_e.grad, rtol=0.0, atol=5e-7)
+    torch.testing.assert_close(dp, p_e.grad, rtol=1e-6, atol=5e-6)
 
 
-def test_compiled_path_skips_chunk_loop_and_matches_eager(restore_rw_cores, monkeypatch):
+@pytest.mark.parametrize("grad_x,grad_p", [(True, True), (True, False), (False, True)])
+def test_compiled_path_skips_chunk_loop_and_matches_eager(restore_rw_cores, monkeypatch, grad_x, grad_p):
     """With the cores marked compiled, each pass is one dispatch call (no per-chunk work)."""
-    calls: dict[str, int] = {"fwd": 0, "bwd_x": 0, "bwd_p": 0}
-
-    def _count(name, fn):
-        def wrapped(*args, **kwargs):
-            calls[name] += 1
-            return fn(*args, **kwargs)
-
-        return wrapped
-
     monkeypatch.setattr(experts_mod, "_RW_CHUNK_ROWS", 7)  # eager path would take 5 chunks
-    experts_mod._rw_fwd_dispatch = _count("fwd", _rw_fwd_core)
-    experts_mod._rw_bwd_x_dispatch = _count("bwd_x", _rw_bwd_x_core)
-    experts_mod._rw_bwd_probs_dispatch = _count("bwd_p", _rw_bwd_probs_core)
+    experts_mod._rw_fwd_dispatch = Mock(wraps=_rw_fwd_core)
+    experts_mod._rw_bwd_dispatch = Mock(wraps=_rw_bwd_core)
     experts_mod._RW_CORES_COMPILED = True
 
     torch.manual_seed(11)
     x = torch.randn(30, 16, dtype=torch.float32)
     probs = torch.rand(30, 1, dtype=torch.float32)
     grad_out = torch.randn(30, 16, dtype=torch.float32)
-    x_c = x.clone().requires_grad_()
-    p_c = probs.clone().requires_grad_()
-    out = _RouterWeightMulFunction.apply(x_c, p_c, torch.float32, True)
-    x_e = x.clone().requires_grad_()
-    p_e = probs.clone().requires_grad_()
+    x_c = x.clone().requires_grad_(grad_x)
+    p_c = probs.clone().requires_grad_(grad_p)
+    out = _RouterWeightMulFunction.apply(x_c, p_c, torch.float32, grad_p)
+    x_e = x.clone().requires_grad_(grad_x)
+    p_e = probs.clone().requires_grad_(grad_p)
     expected = _eager_reference(x_e, p_e, torch.float32)
     assert torch.equal(out, expected)
     out.backward(grad_out)
     expected.backward(grad_out)
     torch.testing.assert_close(x_c.grad, x_e.grad, rtol=0.0, atol=5e-7)
     torch.testing.assert_close(p_c.grad, p_e.grad, rtol=1e-6, atol=5e-6)
-    assert calls == {"fwd": 1, "bwd_x": 1, "bwd_p": 1}
+    experts_mod._rw_fwd_dispatch.assert_called_once()
+    experts_mod._rw_bwd_dispatch.assert_called_once()
 
 
 def test_compiled_path_zero_rows_fall_back_to_eager(restore_rw_cores):
@@ -268,8 +260,7 @@ def test_compiled_path_zero_rows_fall_back_to_eager(restore_rw_cores):
         raise AssertionError("fused dispatch must not run on zero-row inputs")
 
     experts_mod._rw_fwd_dispatch = _boom
-    experts_mod._rw_bwd_x_dispatch = _boom
-    experts_mod._rw_bwd_probs_dispatch = _boom
+    experts_mod._rw_bwd_dispatch = _boom
     experts_mod._RW_CORES_COMPILED = True
     x = torch.zeros(0, 8, dtype=torch.float32, requires_grad=True)
     probs = torch.zeros(0, 1, dtype=torch.float32)
@@ -284,15 +275,10 @@ def test_compile_router_weight_cores_wraps_once(restore_rw_cores):
     _compile_router_weight_cores()
     assert experts_mod._RW_CORES_COMPILED is True
     assert experts_mod._rw_fwd_dispatch is not _rw_fwd_core
-    assert experts_mod._rw_bwd_x_dispatch is not _rw_bwd_x_core
-    assert experts_mod._rw_bwd_probs_dispatch is not _rw_bwd_probs_core
-    compiled = (experts_mod._rw_fwd_dispatch, experts_mod._rw_bwd_x_dispatch, experts_mod._rw_bwd_probs_dispatch)
+    assert experts_mod._rw_bwd_dispatch is not _rw_bwd_core
+    compiled = (experts_mod._rw_fwd_dispatch, experts_mod._rw_bwd_dispatch)
     _compile_router_weight_cores()
-    assert (
-        experts_mod._rw_fwd_dispatch,
-        experts_mod._rw_bwd_x_dispatch,
-        experts_mod._rw_bwd_probs_dispatch,
-    ) == compiled
+    assert (experts_mod._rw_fwd_dispatch, experts_mod._rw_bwd_dispatch) == compiled
 
 
 def _moe_config():
