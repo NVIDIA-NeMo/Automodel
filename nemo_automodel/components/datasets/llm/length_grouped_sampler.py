@@ -169,7 +169,10 @@ class LengthGroupedSampler(Sampler[int]):
         self.epoch = epoch
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"yielded": self.yielded, "epoch": self.epoch}
+        # __iter__ consumes the restored cursor only on the first next().
+        # A checkpoint before that must preserve the pending position.
+        yielded = self._next_yielded if self._next_yielded is not None else self.yielded
+        return {"yielded": yielded, "epoch": self.epoch}
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         self._next_yielded = state_dict["yielded"]

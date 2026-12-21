@@ -14,6 +14,8 @@
 
 """Tests for LengthGroupedSampler stateful checkpoint/resume logic."""
 
+from torchdata.stateful_dataloader import StatefulDataLoader
+
 from nemo_automodel.components.datasets.llm.length_grouped_sampler import LengthGroupedSampler
 
 # ---------------------------------------------------------------------------
@@ -98,6 +100,25 @@ class TestMidEpochResume:
         remaining = _collect(sampler3)
 
         assert partial + remaining == full
+
+    def test_recheckpoint_before_first_batch(self):
+        """A second checkpoint before the next batch must not replay the prefix."""
+        ds = _make_dataset([5, 10, 15, 20, 25, 30, 35, 40])
+
+        def make_loader():
+            sampler = LengthGroupedSampler(ds, batch_size=2, seed=42, num_replicas=1, rank=0)
+            sampler.set_epoch(3)
+            return StatefulDataLoader(ds, batch_size=2, sampler=sampler, collate_fn=list)
+
+        original = make_loader()
+        iterator = iter(original)
+        next(iterator)
+        restored = make_loader()
+        restored.load_state_dict(original.state_dict())
+
+        restarted = make_loader()
+        restarted.load_state_dict(restored.state_dict())
+        assert list(restarted) == list(iterator)
 
     def test_resume_at_zero_gives_full_epoch(self):
         ds = _make_dataset([10, 20, 30, 40])
