@@ -202,7 +202,10 @@ def _packed_like_a_checkpoint(
     return packed.to(device), scales.to(device), global_scale.to(device)
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+_BITS = {2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
 def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     """``_dequant_rows`` in eager PyTorch gives the bits of the loop in ``dequantize_nvfp4``."""
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=torch.device("cpu"))
@@ -214,7 +217,8 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
 
     # The bits, so that a zero and a negative zero are told apart.
-    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert out.dtype == dtype
+    assert torch.equal(out.view(_BITS[dtype.itemsize]), expected.view(_BITS[dtype.itemsize]))
 
 
 def _compile_fresh(monkeypatch: pytest.MonkeyPatch) -> list[int]:
@@ -275,25 +279,21 @@ def test_the_loop_is_taken_when_not_compiled_for_small_tensors_and_for_scale_gra
     # Before ``compile_nvfp4_dequantization``, whatever the size.
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
-    dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
+    expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
     # After it: 4 rows of K values, one value under the least.
     monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K + 1)
     dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
-    # Outputs that are not 16 bits wide, and codes whose first byte no int64 can start at.
-    dequantize_nvfp4(packed, scales, global_scale, torch.float32)
+    # Codes whose first byte no int64 can start at.
     shifted = torch.cat([packed.new_zeros(1), packed.flatten()])[1:].view(packed.shape)
-    assert torch.equal(
-        dequantize_nvfp4(shifted, scales, global_scale, torch.bfloat16),
-        dequantize_nvfp4(packed, scales, global_scale, torch.float32).to(torch.bfloat16),
-    )
+    assert torch.equal(dequantize_nvfp4(shifted, scales, global_scale, torch.bfloat16), expected)
     out = dequantize_nvfp4(packed, scales, global_scale.requires_grad_(True), torch.bfloat16)
     assert out.requires_grad
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32, torch.float64])
 def test_compiled_dequantization_matches_the_loop_bit_for_bit_on_cuda(monkeypatch, dtype):
     device = torch.device("cuda")
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=device)
@@ -305,7 +305,7 @@ def test_compiled_dequantization_matches_the_loop_bit_for_bit_on_cuda(monkeypatc
 
     assert calls == [24]
     assert out.dtype == dtype
-    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert torch.equal(out.view(_BITS[dtype.itemsize]), expected.view(_BITS[dtype.itemsize]))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -360,9 +360,10 @@ def test_only_the_first_shapes_take_the_compiled_function(monkeypatch):
     ) -> bool:
         return nvfp4_module._takes_compiled(Codes(rows, offset, inference), scales, dtype)
 
-    # A small weight, a wide output, misaligned codes, scales that are not e4m3 and a refused shape take no place.
+    # A small weight, an output of another dtype, misaligned codes, scales that are not e4m3 and a refused shape take
+    # no place.
     assert not takes(7)
-    assert not takes(8, dtype=torch.float32)
+    assert not takes(8, dtype=torch.float8_e4m3fn)
     assert not takes(8, offset=4)
     assert not takes(8, scales=torch.empty(0))
     assert not takes(11)
