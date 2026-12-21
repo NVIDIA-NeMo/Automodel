@@ -57,7 +57,7 @@ def _config(
     config.torch_dtype = torch.float32
     config.draft_vocab_size = VOCAB
     config.target_hidden_size = HIDDEN
-    config.attn_implementation = attn_implementation
+    config.draft_attn_implementation = attn_implementation
     config.fc_norm = True
     config.norm_output = norm_output
     candidate_head = None if rank is None else Eagle4CandidateHeadConfig(rank=rank, num_candidates=num_candidates)

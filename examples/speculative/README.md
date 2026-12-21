@@ -134,20 +134,20 @@ data paths) and a `*_perfectblend.yaml` (real run on
 ## Operators, Kernels, and Attention Backends
 
 Beyond the methods themselves, the subsystem supports several compute backends.
-Select them in the config. All degrade gracefully when a dependency is missing.
+Select them in the config.
 
 ### Draft Attention Backend
 
 | Method | Backends | How to Select |
 |---|---|---|
-| EAGLE-3 / 3.1 | `eager`, `flash_attention_2` | `recipe_args.draft_attn_implementation` (default `eager`) |
+| EAGLE-3 / 3.1 / 4 | `eager`, `flash_attention_2` | `recipe_args.draft_attn_implementation` (default `eager`; MLA and Parallel Reconsideration drafts are `eager` only) |
 | EAGLE-1/2 | `eager` only | n/a |
 | P-EAGLE | `flex_attention` (compiled when CUDA and head_dim ≥ 16, else eager flex) | automatic |
 | DFlash / DFlash 2 / Domino / JetSpec | `flex_attention`, `sdpa` | `recipe_args.attention_backend` (default `flex_attention`) |
 | DSpark | `flex_attention` (Qwen3 / Gemma4 / MiniMax M3 drafts), `sdpa` (V4 / GLM MLA drafts, fixed) | `recipe_args.attention_backend` |
 | DFly2 | `tilelang`, `cudnn` (sparse key lists, needed for long rows), `sdpa`, `eager` (dense mask, short rows) | `recipe_args.draft_attn_backend` (default `sdpa`) |
 
-For EAGLE-3, FlashAttention-2 is real FA2 over the TTT attention pattern: FA2
+For EAGLE-3, FlashAttention-2 runs over the TTT attention pattern: FA2
 computes the `T×T` causal block and returns `softmax_lse`, and the diagonal
 extension columns for cached TTT steps are merged in log space through `logaddexp`.
 The draft declares `_supports_flash_attn = True`, FA2 availability is probed
@@ -692,7 +692,7 @@ checkpoint cadence: `ckpt_every_steps`, `save_checkpoint_every_epoch`.
 | `draft_vocab_size` | EAGLE-3 family | Compress the draft `lm_head`; omit for full vocab. |
 | `selected_token_ids_path` | EAGLE-3 family | Reuse a cached draft-vocab map. |
 | `aux_layer_ids` | EAGLE-3 | Override the default low/mid/high recipe `[1, n//2-1, n-4]`. |
-| `draft_attn_implementation` | EAGLE-3 | `eager` (default) or `flash_attention_2`. |
+| `draft_attn_implementation` | EAGLE-3 / 3.1 / 4 | `eager` (default) or `flash_attention_2` (MLA and Parallel Reconsideration drafts are `eager` only). |
 | `fc_norm`, `norm_output` | EAGLE-3.1 | Both default false; either alone is a valid intermediate config. |
 | `eagle4.sliding_window`, `eagle4.candidate_head.{rank,num_candidates}` | EAGLE-4 | `candidate_head` selects stage 2 and needs `draft_weights_path`; leave `draft_vocab_size` unset. |
 | `draft_weights_path` | EAGLE-3 / DSpark | Warm-start the draft from a consolidated safetensors export (file or directory); required for meaningful LoRA adaptation. DSpark also reads released drafts. Refer to the [DSpark guide](../../docs/guides/speculative/dspark.mdx). |

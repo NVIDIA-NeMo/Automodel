@@ -54,6 +54,7 @@ from nemo_automodel.components.models.deepseek_v3.rope_utils import (
     freqs_cis_from_position_ids,
     precompute_freqs_cis,
 )
+from nemo_automodel.components.speculative.eagle.draft_llama import validate_draft_attn_implementation
 
 
 def _resolve_rope_theta(config: PretrainedConfig) -> float:
@@ -342,10 +343,15 @@ class DeepseekV3Eagle3DraftModel(PreTrainedModel):
 
     config_class = PretrainedConfig
     base_model_prefix = "model"
+    _supports_flash_attn = False
 
     def __init__(self, config: PretrainedConfig):
         super().__init__(config)
         self.config = config
+        validate_draft_attn_implementation(
+            getattr(config, "draft_attn_implementation", None),
+            draft_cls=type(self),
+        )
         self.target_hidden_size = getattr(config, "target_hidden_size", config.hidden_size)
         self.draft_vocab_size = getattr(config, "draft_vocab_size", config.vocab_size)
 
