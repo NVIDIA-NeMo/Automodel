@@ -33,6 +33,7 @@ from collections.abc import Callable
 from typing import Protocol
 
 import torch
+import torch._dynamo.exc
 from torch.autograd.function import FunctionCtx
 
 from nemo_automodel.components.quantization.mxfp4 import (
@@ -140,7 +141,12 @@ def compile_nvfp4_dequantization() -> None:
 
 def _weight_key(codes: torch.Tensor, dtype: torch.dtype) -> _WeightKey:
     """What tells the specializations of the compiled function apart, beside the guards that ``_dequantize_compiled``
-    holds fixed: the shape, the output dtype, the device and whether the codes are inference tensors."""
+    holds fixed: the shape, the output dtype, the device and whether the codes are inference tensors.
+
+    Args:
+        codes: ``uint8`` tensor of shape ``[rows, K // 2]``.
+        dtype: Output dtype.
+    """
     return (*codes.shape, dtype, codes.device, codes.is_inference())
 
 
