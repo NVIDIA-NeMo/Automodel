@@ -263,3 +263,41 @@ def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode, ex
         for key in ("nce", "kd"):
             assert errors[key] is not None
             assert expected_msg in errors[key]
+
+
+def _mismatched_negatives_step(rank: int, init_file: str) -> None:
+    dist.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=15)
+    )
+    try:
+        inputs = _rank_inputs("ragged_k", rank)
+        student = inputs["s_n"]
+        teacher = inputs["t_n"]
+        assert student is not None and teacher is not None
+        loss = InfoNCEDistillLoss()
+        for bad_student, bad_teacher in (
+            (student, None),
+            (student, teacher[:1]),
+            (student, teacher[:, :1]),
+            (student, teacher[..., :-1]),
+            (student.flatten(), teacher),
+        ):
+            with pytest.raises(ValueError, match="hard negatives"):
+                loss(
+                    inputs["s_q"],
+                    inputs["s_d"],
+                    inputs["t_q"],
+                    inputs["t_d"],
+                    student_hard_negatives=bad_student if rank == 1 else student,
+                    teacher_hard_negatives=bad_teacher if rank == 1 else teacher,
+                )
+
+        with pytest.raises(ValueError, match="hard negatives"):
+            InfoNCELoss()(inputs["s_q"], inputs["s_d"], hard_negatives=student[:1] if rank == 0 else student)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_mismatched_hard_negatives_fail_on_every_rank(tmp_path):
+    """An invalid student or teacher tensor on one rank must not strand its peer in a gather."""
+    mp.spawn(_mismatched_negatives_step, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)

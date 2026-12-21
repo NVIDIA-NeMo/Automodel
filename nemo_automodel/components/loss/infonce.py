@@ -19,8 +19,8 @@ def _pad_hard_negatives_for_gather(
 ) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
     """Give hard negatives the same shape on every rank so they can be all-gathered.
 
-    Ranks agree on the min and max negatives counts and whether any query has
-    zero unmasked negatives with one all-reduce. When every rank passes
+    One all-reduce checks the local negative shapes, the min and max negative
+    counts and whether any query has zero unmasked negatives. When every rank passes
     ``None`` (or ``K == 0``), returns ``None`` so pure in-batch scoring proceeds
     without hard negatives. When any rank provides hard negatives (``K >= 1``),
     every query on every rank must have at least one unmasked hard negative;
@@ -41,16 +41,25 @@ def _pad_hard_negatives_for_gather(
     Returns:
         Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
         and an int64 mask of shape [batch, max_negatives] with 1 for a real
-        negative and 0 for padding. A None entry of ``negatives`` stays None while
-        the first one is set. When no rank has negatives, returns Nones and None.
+        negative and 0 for padding. When no rank has negatives, returns Nones and None.
 
     Raises:
-        ValueError: If some ranks provide hard negatives (``K >= 1``) while
-            another rank passes ``None``/``K == 0`` or any query row has zero
-            unmasked hard negatives.
+        ValueError: If negative tensors disagree with their local query shapes
+            or negative count, or some ranks provide hard negatives while another
+            rank passes ``None``/``K == 0`` or a query has zero unmasked negatives.
     """
     batch = queries[0].shape[0]
-    local_k = 0 if negatives[0] is None else negatives[0].shape[1]
+    first = negatives[0]
+    local_k = first.shape[1] if first is not None and first.ndim == 3 else 0
+    # A missing teacher tensor would make one rank skip a gather. Check both
+    # sides before padding, allowing different student and teacher widths.
+    local_invalid_negatives = (first is not None and first.ndim != 3) or (
+        local_k > 0
+        and any(
+            neg is None or neg.shape != (batch, local_k, query.shape[-1])
+            for neg, query in zip(negatives, queries, strict=True)
+        )
+    )
     local_invalid_mask_shape = (
         1
         if (local_k > 0 and hard_negatives_mask is not None and tuple(hard_negatives_mask.shape) != (batch, local_k))
@@ -67,15 +76,18 @@ def _pad_hard_negatives_for_gather(
         else 0
     )
     stats = torch.tensor(
-        [-local_k, local_k, local_invalid_mask_shape, local_empty_query],
+        [-local_k, local_k, local_invalid_mask_shape, local_empty_query, local_invalid_negatives],
         dtype=torch.long,
         device=queries[0].device,
     )
     dist.all_reduce(stats, op=dist.ReduceOp.MAX)
-    min_k = -int(stats[0].item())
-    global_k = int(stats[1].item())
-    any_invalid_mask_shape = int(stats[2].item()) > 0
-    any_empty_query = int(stats[3].item()) > 0
+    neg_min_k, global_k, any_invalid_mask_shape, any_empty_query, any_invalid_negatives = stats.tolist()
+    min_k = -neg_min_k
+    if any_invalid_negatives:
+        raise ValueError(
+            "cross_device_negatives requires hard negatives of shape [B, K, D] on every rank "
+            "with matching local B and K and each D matching its query embedding width"
+        )
     if any_invalid_mask_shape:
         if local_invalid_mask_shape:
             got_shape = None if hard_negatives_mask is None else tuple(hard_negatives_mask.shape)
