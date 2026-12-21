@@ -28,18 +28,21 @@ during LoRA training. No FP4 tensor cores are needed: the GEMM runs on the dequa
 operand, on Hopper or Blackwell alike.
 """
 
+import logging
 import threading
 from collections.abc import Callable
 from typing import Protocol
 
 import torch
-import torch._dynamo.exc
+from torch._dynamo.exc import BackendCompilerFailed, FailOnRecompileLimitHit, TorchDynamoException
 from torch.autograd.function import FunctionCtx
 
 from nemo_automodel.components.quantization.mxfp4 import (
     _FP4_BYTE_TABLE,
     _FP4_E2M1_MIDPOINTS,
 )
+
+logger = logging.getLogger(__name__)
 
 NVFP4_BLOCK_SIZE = 16
 E2M1_MAX = 6.0
@@ -122,74 +125,55 @@ def _dequant_rows(
     return torch.stack(values, dim=-1)
 
 
-# Module-level dispatch target. ``compile_nvfp4_dequantization`` swaps it for a ``torch.compile`` wrapper once
-# per process (``BackendConfig.compile_nvfp4_dequant``); ``dequantize_nvfp4`` then sends CUDA tensors through it.
-_dequant_rows_dispatch: _DequantRows = _dequant_rows
-_DEQUANT_COMPILED = False
-_WeightKey = tuple[int | bool | torch.dtype | torch.device, ...]
+# Per-process specializations shared by forward and autograd's backward thread.
+_WeightKey = tuple[int, int, torch.dtype, torch.device, bool]  # rows, K, output dtype, device, inference
+_dequant_rows_dispatch: _DequantRows | None = None
 _compiled_shapes: set[_WeightKey] = set()
-# Shapes that met dynamo's recompile limit; they take the loop from then on.
 _refused_shapes: set[_WeightKey] = set()
 _shapes_lock = threading.Lock()
 
 
-def compile_nvfp4_dequantization() -> None:
-    """Wrap the dequantization with ``torch.compile`` (``BackendConfig.compile_nvfp4_dequant``).
-
-    Runs once per process, same lazy pattern as ``compile_router_weight``. Static shapes (``dynamic=False``)
-    give the fast kernels, at the cost of a compilation for every weight shape; ``_takes_compiled`` bounds the
-    shapes. With ``fullgraph=True`` a call past dynamo's recompile limit raises instead of running eager, where the
-    whole weight's transients would be live at once, and ``_dequantize_compiled`` gives that weight to the loop.
-    Numerics match the loop bit for bit.
-    """
-    global _dequant_rows_dispatch, _DEQUANT_COMPILED
-    if _DEQUANT_COMPILED:
-        return
-    # One kernel configuration and no timing of several. Around the timing Inductor saves the kernel's output, in
-    # pinned host memory when the GPU's peak leaves no room for a copy; for a weight of 10 GiB that is a block of
-    # 16 GiB, and PyTorch keeps it for the life of the process.
-    _dequant_rows_dispatch = torch.compile(
-        _dequant_rows, dynamic=False, fullgraph=True, options={"triton.autotune_pointwise": False}
-    )
-    _DEQUANT_COMPILED = True
+def _refuse_shape(key: _WeightKey, reason: str) -> None:
+    """Remember and log a fallback once per key. Caller holds ``_shapes_lock``."""
+    if key not in _refused_shapes:
+        _compiled_shapes.discard(key)
+        _refused_shapes.add(key)
+        rows, k, dtype, device, _ = key
+        message = reason.partition("\n")[0]
+        logger.warning("NVFP4 dequantization using the loop for [%d, %d] %s on %s: %s", rows, k, dtype, device, message)
 
 
-def _weight_key(codes: torch.Tensor, dtype: torch.dtype) -> _WeightKey:
-    """What tells the specializations of the compiled function apart, beside the guards that ``_dequantize_compiled``
-    holds fixed: the shape, the output dtype, the device and whether the codes are inference tensors.
-
-    Args:
-        codes: ``uint8`` tensor of shape ``[rows, K // 2]``.
-        dtype: Output dtype.
-    """
-    return (*codes.shape, dtype, codes.device, codes.is_inference())
-
-
-def _takes_compiled(codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> bool:
-    """Whether the compiled function serves this weight; the first ``_COMPILED_MAX_SHAPES`` shapes are remembered.
-
-    Args:
-        codes: ``uint8`` tensor of shape ``[rows, K // 2]``.
-        scales: Block scales of shape ``[rows, K // 16]``.
-        dtype: Output dtype.
-    """
-    if not _DEQUANT_COMPILED or codes.device.type != "cuda" or codes.numel() * 2 < _COMPILED_MIN_ELEMS:
-        return False
-    # It reads the codes of a block as one int64 and the scales as e4m3 bytes.
-    if dtype not in _COMPILED_DTYPES or codes.storage_offset() % 8 != 0 or scales.dtype != torch.float8_e4m3fn:
-        return False
-    key = _weight_key(codes, dtype)
-    # The forward pass and autograd's thread of the backward pass both come here.
+def _compiled_for(key: _WeightKey) -> _DequantRows | None:
+    """Create one lazy wrapper and admit at most ``_COMPILED_MAX_SHAPES`` specializations."""
+    global _dequant_rows_dispatch
     with _shapes_lock:
-        if key not in _compiled_shapes and key not in _refused_shapes and len(_compiled_shapes) < _COMPILED_MAX_SHAPES:
-            _compiled_shapes.add(key)
-        return key in _compiled_shapes
+        if key in _compiled_shapes:
+            return _dequant_rows_dispatch
+        if key in _refused_shapes:
+            return None
+        if len(_compiled_shapes) >= _COMPILED_MAX_SHAPES:
+            _refuse_shape(key, f"compiled shape limit ({_COMPILED_MAX_SHAPES}) reached")
+            return None
+        if _dequant_rows_dispatch is None:
+            # Fullgraph raises at the recompile limit instead of running eager over the whole weight.
+            # Timing multiple configurations can pin a host copy of the output for the life of the process.
+            try:
+                _dequant_rows_dispatch = torch.compile(
+                    _dequant_rows, dynamic=False, fullgraph=True, options={"triton.autotune_pointwise": False}
+                )
+            except torch.OutOfMemoryError:
+                raise
+            except (ImportError, RuntimeError) as exc:
+                _refuse_shape(key, f"torch.compile setup failed: {exc}")
+                return None
+        _compiled_shapes.add(key)
+        return _dequant_rows_dispatch
 
 
 def _dequantize_compiled(
     codes: torch.Tensor, scales: torch.Tensor, row_scales: torch.Tensor, dtype: torch.dtype
 ) -> torch.Tensor | None:
-    """Dequantize a weight with one call of the compiled function, which makes no transients.
+    """Dequantize a weight with one call of the compiled function.
 
     The inputs dynamo guards on beside the shape are made the same for every call: contiguous scales without
     autograd, ``float32`` row scales, autocast off. A shape that still meets dynamo's recompile limit is refused.
@@ -203,10 +187,14 @@ def _dequantize_compiled(
     Returns:
         Tensor of shape ``[rows, K]`` in ``dtype``, or ``None`` if the shape was refused; the loop then serves it.
     """
+    key = (codes.shape[0], codes.shape[1] * 2, dtype, codes.device, codes.is_inference())
+    dispatch = _compiled_for(key)
+    if dispatch is None:
+        return None
     e4m3_bytes = torch.arange(256, dtype=torch.uint8, device=codes.device)
     with torch.no_grad(), torch.autocast(codes.device.type, enabled=False):
         try:
-            pairs = _dequant_rows_dispatch(
+            pairs = dispatch(
                 codes.view(torch.int64),
                 scales.detach().contiguous().view(torch.uint8),
                 row_scales.detach().to(torch.float32).contiguous(),
@@ -214,11 +202,17 @@ def _dequantize_compiled(
                 torch.arange(0, 64, 8, dtype=torch.int64, device=codes.device),
                 dtype,
             )
-        except torch._dynamo.exc.FailOnRecompileLimitHit:
-            key = _weight_key(codes, dtype)
+        except (FailOnRecompileLimitHit, TorchDynamoException) as exc:
+            cause = exc.inner_exception if isinstance(exc, BackendCompilerFailed) else exc
+            if isinstance(cause, torch.OutOfMemoryError):
+                raise
+            reason = (
+                "Dynamo recompile limit reached"
+                if isinstance(exc, FailOnRecompileLimitHit)
+                else f"compilation failed ({type(cause).__name__}): {cause}"
+            )
             with _shapes_lock:
-                _compiled_shapes.discard(key)
-                _refused_shapes.add(key)
+                _refuse_shape(key, reason)
             return None
         return pairs.view(dtype).view(codes.shape[0], -1)
 
@@ -235,10 +229,9 @@ def dequantize_nvfp4(
     """Unpack fp4 e2m1 packed-uint8 values and apply the per-16-column e4m3 scale and the row scale.
 
     Each value decodes as ``e2m1 * float(e4m3 block scale) * row scale`` with fp32 intermediates and a single
-    final rounding to ``dtype``; the work runs in row chunks of ``_DEQUANT_CHUNK_ELEMS`` elements to bound the
-    transients. After ``compile_nvfp4_dequantization()`` (``BackendConfig.compile_nvfp4_dequant``), a CUDA
-    tensor of at least ``_COMPILED_MIN_ELEMS`` values runs through ``torch.compile``, whole and without transients,
-    and returns the same bits.
+    final rounding to ``dtype``. Eligible CUDA weights compile on first use. Other weights and compilation
+    failures use row chunks of ``_DEQUANT_CHUNK_ELEMS`` elements to bound transients. Both paths give the
+    same bits except for the sign of a NaN.
 
     Args:
         packed: ``uint8`` (or ``int8``) tensor of shape ``[..., K // 2]`` holding two e2m1 values per byte
@@ -264,7 +257,14 @@ def dequantize_nvfp4(
     global_rows = global_scale.reshape(-1)
     # The compiled function runs without autograd; a gradient through the scales takes the loop.
     needs_grad = torch.is_grad_enabled() and (scales.requires_grad or global_scale.requires_grad)
-    if not needs_grad and _takes_compiled(rows, scale_rows, dtype):
+    if (
+        not needs_grad
+        and rows.is_cuda
+        and rows.numel() * 2 >= _COMPILED_MIN_ELEMS
+        and dtype in _COMPILED_DTYPES
+        and rows.storage_offset() % 8 == 0  # Read each block as one int64.
+        and scales.dtype == torch.float8_e4m3fn
+    ):
         compiled = _dequantize_compiled(rows, scale_rows, global_rows, dtype)
         if compiled is not None:
             return compiled.view(*lead_shape, k)

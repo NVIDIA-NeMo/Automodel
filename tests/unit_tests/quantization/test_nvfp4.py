@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import Mock, patch
+
 import pytest
 import torch
+from torch._dynamo.exc import BackendCompilerFailed
+from torch.autograd.function import FunctionCtx
 
 import nemo_automodel.components.quantization.nvfp4 as nvfp4_module
 from nemo_automodel.components.quantization.mxfp4 import _FP4_E2M1_TABLE
@@ -22,7 +26,6 @@ from nemo_automodel.components.quantization.nvfp4 import (
     E4M3_MAX,
     NVFP4_BLOCK_SIZE,
     NVFP4GroupedMM,
-    compile_nvfp4_dequantization,
     dequantize_nvfp4,
     quantize_nvfp4,
     quantize_nvfp4_modelopt,
@@ -213,7 +216,7 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     global_scale[2] = 1e-38  # products below the normal numbers
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
+    monkeypatch.setattr(nvfp4_module, "_compiled_for", Mock(return_value=nvfp4_module._dequant_rows))
     out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
 
     # The bits, so that a zero and a negative zero are told apart.
@@ -221,75 +224,121 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     assert torch.equal(out.view(_BITS[dtype.itemsize]), expected.view(_BITS[dtype.itemsize]))
 
 
-def _compile_fresh(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Run ``compile_nvfp4_dequantization`` from the uncompiled state; ``monkeypatch`` undoes it after the test.
-
-    Returns:
-        The list that receives the row count of every call of the compiled function.
-    """
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
+def _track_compiled(monkeypatch: pytest.MonkeyPatch, *, min_elems: int = K) -> list[int]:
+    """Record the row counts of successful compiled calls, starting with a fresh cache."""
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", None)
     monkeypatch.setattr(nvfp4_module, "_compiled_shapes", set())
     monkeypatch.setattr(nvfp4_module, "_refused_shapes", set())
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", min_elems)
     # Dynamo keeps the specializations with the code object of ``_dequant_rows``, not with the wrapper.
     torch.compiler.reset()
-    compile_nvfp4_dequantization()
-    compiled = nvfp4_module._dequant_rows_dispatch
+    dequantize = nvfp4_module._dequantize_compiled
     calls: list[int] = []
 
-    def counted(codes: torch.Tensor, *args: object) -> torch.Tensor:
-        # Only a call that ran compiled is counted: one past the recompile limit raises.
-        out = compiled(codes, *args)
-        calls.append(codes.shape[0])
+    def counted(
+        codes: torch.Tensor, scales: torch.Tensor, row_scales: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor | None:
+        """Record a successful dequantization.
+
+        Args:
+            codes: Packed uint8 tensor of shape [rows, K // 2].
+            scales: E4M3 tensor of shape [rows, K // 16].
+            row_scales: FP32 tensor of shape [rows].
+            dtype: Output dtype.
+
+        Returns:
+            Tensor of shape [rows, K] or None on fallback.
+        """
+        out = dequantize(codes, scales, row_scales, dtype)
+        if out is not None:
+            calls.append(codes.shape[0])
         return out
 
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", counted)
+    monkeypatch.setattr(nvfp4_module, "_dequantize_compiled", counted)
     return calls
 
 
-def _refuse(*args: object, **kwargs: object) -> None:
-    raise AssertionError("the compiled function must not be called")
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.name == nvfp4_module.__name__]
 
 
-def test_compile_nvfp4_dequantization_wraps_once(monkeypatch):
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", nvfp4_module._dequant_rows)
-    compile_nvfp4_dequantization()
-    assert nvfp4_module._DEQUANT_COMPILED is True
-    compiled = nvfp4_module._dequant_rows_dispatch
-    assert compiled is not nvfp4_module._dequant_rows
-    compile_nvfp4_dequantization()
-    assert nvfp4_module._dequant_rows_dispatch is compiled
-
-
-def test_cpu_tensors_take_the_loop(monkeypatch):
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", _refuse)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
-    packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cpu"))
-    dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
+def test_cpu_tensors_take_the_loop(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    inputs = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cpu"))
+    calls = _track_compiled(monkeypatch)
+    dequantize_nvfp4(*inputs, torch.bfloat16)
+    assert not calls and not _warnings(caplog)
+    assert nvfp4_module._dequant_rows_dispatch is None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-def test_the_loop_is_taken_when_not_compiled_for_small_tensors_and_for_scale_gradients_on_cuda(monkeypatch):
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", _refuse)
+def test_ineligible_weights_silently_take_the_loop_on_cuda(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cuda"))
-
-    # Before ``compile_nvfp4_dequantization``, whatever the size.
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
-    expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
-    # After it: 4 rows of K values, one value under the least.
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
+    calls = _track_compiled(monkeypatch)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K + 1)
-    dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
-    # Codes whose first byte no int64 can start at.
+    expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K)
     shifted = torch.cat([packed.new_zeros(1), packed.flatten()])[1:].view(packed.shape)
     assert torch.equal(dequantize_nvfp4(shifted, scales, global_scale, torch.bfloat16), expected)
+    assert torch.equal(dequantize_nvfp4(packed, scales.float(), global_scale, torch.bfloat16), expected)
+    dequantize_nvfp4(packed, scales, global_scale, torch.int32)
     out = dequantize_nvfp4(packed, scales, global_scale.requires_grad_(True), torch.bfloat16)
     assert out.requires_grad
+    assert not calls and not _warnings(caplog)
+    assert nvfp4_module._dequant_rows_dispatch is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+def test_eligible_weight_compiles_once_by_default_on_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = _packed_like_a_checkpoint(rows=16384, k=2048, device=torch.device("cuda"))
+    with monkeypatch.context() as loop:
+        loop.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 2**25 + 1)
+        expected = dequantize_nvfp4(*inputs, torch.bfloat16)
+    calls = _track_compiled(monkeypatch, min_elems=nvfp4_module._COMPILED_MIN_ELEMS)
+    with patch("torch.compile", wraps=torch.compile) as compile_rows:
+        for _ in range(2):
+            out = dequantize_nvfp4(*inputs, torch.bfloat16)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+        compile_rows.assert_called_once()
+    assert calls == [16384, 16384]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+@pytest.mark.parametrize("target", ["torch.compile", "torch._inductor.compile_fx.compile_fx"])
+def test_compilation_failure_warns_once_and_uses_the_loop_on_cuda(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, target: str
+) -> None:
+    inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cuda"))
+    expected = dequantize_nvfp4(*inputs, torch.bfloat16)
+    calls = _track_compiled(monkeypatch)
+    with patch(target, side_effect=RuntimeError("compiler unavailable")) as failed:
+        for _ in range(2):
+            out = dequantize_nvfp4(*inputs, torch.bfloat16)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+        failed.assert_called_once()
+    assert not calls
+    (warning,) = _warnings(caplog)
+    assert "[8, 128]" in warning and "torch.bfloat16" in warning and "compiler unavailable" in warning
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, RuntimeError])
+def test_kernel_errors_propagate_on_cuda(monkeypatch: pytest.MonkeyPatch, error: type[RuntimeError]) -> None:
+    inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cuda"))
+    _track_compiled(monkeypatch)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", Mock(side_effect=error("kernel failed")))
+    with pytest.raises(error, match="kernel failed"):
+        dequantize_nvfp4(*inputs, torch.bfloat16)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+def test_compiler_wrapped_oom_propagates_on_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cuda"))
+    _track_compiled(monkeypatch)
+    with patch("torch._inductor.compile_fx.compile_fx", side_effect=torch.OutOfMemoryError("out of memory")):
+        with pytest.raises(BackendCompilerFailed, match="out of memory"):
+            dequantize_nvfp4(*inputs, torch.bfloat16)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -297,10 +346,9 @@ def test_the_loop_is_taken_when_not_compiled_for_small_tensors_and_for_scale_gra
 def test_compiled_dequantization_matches_the_loop_bit_for_bit_on_cuda(monkeypatch, dtype):
     device = torch.device("cuda")
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=24, k=K, device=device)
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    calls = _compile_fresh(monkeypatch)
+    calls = _track_compiled(monkeypatch)
     out = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
     assert calls == [24]
@@ -314,8 +362,7 @@ def test_compiling_takes_no_pinned_host_memory_on_cuda(monkeypatch, tmp_path):
     # A kernel chosen in an earlier run is not found here.
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
     inputs = _packed_like_a_checkpoint(rows=4096, k=K, device=torch.device("cuda"))
-    torch.compiler.reset()
-    calls = _compile_fresh(monkeypatch)
+    calls = _track_compiled(monkeypatch)
     torch._C._host_emptyCache()
     before = torch.cuda.host_memory_stats()["allocated_bytes.current"]
     torch.cuda.empty_cache()
@@ -329,56 +376,29 @@ def test_compiling_takes_no_pinned_host_memory_on_cuda(monkeypatch, tmp_path):
     assert grown < out.numel() * out.element_size()
 
 
-def test_only_the_first_shapes_take_the_compiled_function(monkeypatch):
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", True)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 8 * K)
-    monkeypatch.setattr(nvfp4_module, "_COMPILED_MAX_SHAPES", 3)
-    monkeypatch.setattr(nvfp4_module, "_compiled_shapes", set())
-    monkeypatch.setattr(nvfp4_module, "_refused_shapes", {(11, K // 2, torch.bfloat16, torch.device("cuda"), False)})
-
-    class Codes:
-        """The attributes of a CUDA tensor that the decision reads."""
-
-        device = torch.device("cuda")
-
-        def __init__(self, rows: int, offset: int = 0, inference: bool = False) -> None:
-            self.shape, self.offset, self.inference = (rows, K // 2), offset, inference
-
-        def numel(self) -> int:
-            return self.shape[0] * self.shape[1]
-
-        def storage_offset(self) -> int:
-            return self.offset
-
-        def is_inference(self) -> bool:
-            return self.inference
-
-    e4m3 = torch.empty(0, dtype=torch.float8_e4m3fn)
-
-    def takes(
-        rows: int, dtype: torch.dtype = torch.bfloat16, offset: int = 0, inference: bool = False, scales=e4m3
-    ) -> bool:
-        return nvfp4_module._takes_compiled(Codes(rows, offset, inference), scales, dtype)
-
-    # A small weight, an output of another dtype, misaligned codes, scales that are not e4m3 and a refused shape take
-    # no place.
-    assert not takes(7)
-    assert not takes(8, dtype=torch.float8_e4m3fn)
-    assert not takes(8, offset=4)
-    assert not takes(8, scales=torch.empty(0))
-    assert not takes(11)
-    assert takes(8) and takes(9) and takes(8, inference=True)
-    assert not takes(10)
-    assert not takes(8, dtype=torch.float16)
-    assert takes(8) and takes(9)
+@pytest.mark.cpu_only
+def test_shape_limit_counts_dtype_and_inference_separately(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _track_compiled(monkeypatch)
+    device = torch.device("cuda")
+    with patch("torch.compile") as compile_rows:
+        for dtype in (torch.bfloat16, torch.float32):
+            for inference in (False, True):
+                assert nvfp4_module._compiled_for((8, K, dtype, device, inference)) is compile_rows.return_value
+        assert nvfp4_module._compiled_for((8, K, torch.float16, device, False)) is None
+        compile_rows.assert_called_once()
+    (warning,) = _warnings(caplog)
+    assert "torch.float16" in warning and "shape limit" in warning
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-def test_compiled_dequantization_stays_compiled_in_both_passes_on_cuda(monkeypatch):
+def test_compiled_dequantization_stays_compiled_in_both_passes_on_cuda(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Every shape that takes the compiled function stays compiled, in autograd's thread of the backward pass too."""
     device = torch.device("cuda")
     inputs = [_packed_like_a_checkpoint(rows=rows, k=K, device=device) for rows in range(8, 14)]
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected = [dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs]
     outs: list[torch.Tensor] = []
 
@@ -386,40 +406,60 @@ def test_compiled_dequantization_stays_compiled_in_both_passes_on_cuda(monkeypat
         """Dequantizes every weight in the forward pass and again in the backward pass."""
 
         @staticmethod
-        def forward(ctx: object, x: torch.Tensor) -> torch.Tensor:
+        def forward(ctx: FunctionCtx, x: torch.Tensor) -> torch.Tensor:
+            """Trigger the backward pass through a scalar input.
+
+            Args:
+                x: Tensor of shape [1] requiring a gradient.
+
+            Returns:
+                Copy of x of shape [1].
+            """
             outs.extend(dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs)
             return x * 1
 
         @staticmethod
-        def backward(ctx: object, grad: torch.Tensor) -> torch.Tensor:
+        def backward(ctx: FunctionCtx, grad: torch.Tensor) -> torch.Tensor:
+            """Run dequantization in autograd's thread.
+
+            Args:
+                grad: Upstream gradient of shape [1].
+
+            Returns:
+                The same gradient of shape [1].
+            """
             outs.extend(dequantize_nvfp4(*tensors, torch.bfloat16) for tensors in inputs)
             return grad
 
     def step() -> None:
         Both.apply(torch.ones(1, device=device, requires_grad=True)).sum().backward()
 
-    calls = _compile_fresh(monkeypatch)
+    calls = _track_compiled(monkeypatch)
     step()
     graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
     step()
 
     # The second step compiled nothing, and no shape met the recompile limit and went to the loop.
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
-    assert nvfp4_module._refused_shapes == set()
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2
+    for rows, message in zip((12, 13), warnings, strict=True):
+        assert f"[{rows}, {K}]" in message and "torch.bfloat16" in message and "shape limit" in message
     assert calls == [8, 9, 10, 11] * 4
     for out, want in zip(outs, expected * 4, strict=True):
-        assert torch.equal(out, want)
+        assert torch.equal(out.view(torch.int16), want.view(torch.int16))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
-def test_a_shape_past_the_recompile_limit_takes_the_loop_on_cuda(monkeypatch):
+def test_a_shape_past_the_recompile_limit_takes_the_loop_on_cuda(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     """Past dynamo's recompile limit a weight goes to the loop, with its values, and not to eager PyTorch."""
     device = torch.device("cuda")
     first, second = (_packed_like_a_checkpoint(rows=rows, k=K, device=device) for rows in (8, 9))
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected = dequantize_nvfp4(*second, torch.bfloat16)
 
-    calls = _compile_fresh(monkeypatch)
+    calls = _track_compiled(monkeypatch)
     # The patch is thread-local, as is the limit; both calls run in this thread.
     with torch._dynamo.config.patch(recompile_limit=1):
         dequantize_nvfp4(*first, torch.bfloat16)
@@ -427,9 +467,10 @@ def test_a_shape_past_the_recompile_limit_takes_the_loop_on_cuda(monkeypatch):
         again = dequantize_nvfp4(*second, torch.bfloat16)
 
     assert calls == [8]
-    assert nvfp4_module._refused_shapes == {(9, K // 2, torch.bfloat16, first[0].device, False)}
-    assert nvfp4_module._compiled_shapes == {(8, K // 2, torch.bfloat16, first[0].device, False)}
-    assert torch.equal(out, expected) and torch.equal(again, expected)
+    (warning,) = _warnings(caplog)
+    assert "[9, 128]" in warning and "torch.bfloat16" in warning and "recompile limit" in warning
+    for result in (out, again):
+        assert torch.equal(result.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -448,9 +489,8 @@ def test_grouped_mm_with_compiled_dequantization_matches_the_loop_on_cuda(monkey
         out.float().square().sum().backward()
         return out.detach(), x.grad
 
-    monkeypatch.setattr(nvfp4_module, "_DEQUANT_COMPILED", False)
     expected_out, expected_grad = run()
-    calls = _compile_fresh(monkeypatch)
+    calls = _track_compiled(monkeypatch)
     out, grad = run()
 
     # 48 rows, in the forward pass and in the backward pass.
