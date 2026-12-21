@@ -252,6 +252,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/llm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/llm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/llm/meta-models/muse-glimmer-30b.mdx
           - section: "Microsoft"
@@ -299,6 +301,13 @@ navigation:
                 path: ../../model-coverage/llm/mistralai/mixtral-8x7b-instruct-v0-1.mdx
               - page: "Mixtral-8x7B-v0.1"
                 path: ../../model-coverage/llm/mistralai/mixtral.mdx
+          - section: "MLX Community"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRsQAAABXRUJQVlA4TLgAAAAvE8AEAAXUbNuWLd/vGwjWvMkE7k6DaIkBvDqJSGIASy6V6O7u7vJ+//NcDR8gov8TwD+sgCr6uW81L4D9rm8CooBAT+S0viRWXMeMoc/rr+xcQZdVxaCVeWb1YbO7d7UWghZ/wl1lsPDc1y8Gs778DDRnl9fk1aZceocAs770AtRlTFnN3clXjraZJfYOTtcFOktDSbO9+dfRURFlD5sfsnkF5g0b86Yvz4+vIqDCdysKiqrqJ/5b"/></svg>'
+            slug: mlx-community
+            path: ../../model-coverage/llm/mlx-community/index.mdx
+            contents:
+              - page: "Relic-Y2K-20B-Chat-bf16"
+                path: ../../model-coverage/llm/mlx-community/relic-y2k-20b-chat-bf16.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -613,6 +622,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/vlm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/vlm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/vlm/meta-models/muse_glimmer.mdx
               - page: "Muse-Spark-open-816B-A42B"
@@ -645,6 +656,10 @@ navigation:
                 path: ../../model-coverage/vlm/mistralai/mistral-medium-3-5-128b.mdx
               - page: "Mistral-Small-4-119B-2603"
                 path: ../../model-coverage/vlm/mistralai/mistral-small-4.mdx
+              - page: "NemoChonk-Flash-422B-A24B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-flash-422b-a24b-preview.mdx
+              - page: "NemoChonk-Nano-95B-A7B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-nano-95b-a7b-preview.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -863,6 +878,13 @@ navigation:
             contents:
               - page: "LLaDA-8B-Base"
                 path: ../../model-coverage/dllm/gsai-ml/llada.mdx
+          - section: "IFM"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrgBAABXRUJQVlA4TKwBAAAvE8AEANXItW3r2J6v+212tm3bLplUdionlW3btu10tm0bv3kPcZfx1sk4V7BiazBs2zaMJKf7/+MZSNum2f1rfv8noJQql5BQ+ycExSRSC+GiMrPVQGqkPKY51r16Zezk5qBRbFWIwHNWx+7bcSNztL7bllskIlQp7LTtOqvOScoKOqr+McsoUUzIEzpDT+EaOWazsI1r7v9PY9NLmzwk4TmzzMvuE3dpvjXNajpGixN5iz0b6pItn7AU1XV6TAvVdIblrhRuQrVSihNm8M347ZRxWEaj/3aZ8Dwa34AjNIXaZW0ma6ct4hfZbuqU/bbcRtrompsFaTszdUhET8TDTlOdjAMZUVG9Ab9R+/aH4Am/0Wsa5PNSC6i+9oSe9zbLt5a3W/SIuiRljv69HjRdrYQ4ThaTe95SIop1Q5vtXc5cNRrG/XbXkKf/fd6aLIoJYEe0jvntnCT25v52VVJKwk16QCLCZrXJwJlsK61rcnLchljBlBAIQDFRf940GW6Zyc3txqT0MgAREA5av/n8mH5sz9hpQ2cJoeYKG5WnW6TURPkhoDz6o04FAA=="/></svg>'
+            slug: ifm
+            path: ../../model-coverage/dllm/ifm/index.mdx
+            contents:
+              - page: "K2-Horizon-0.9B"
+                path: ../../model-coverage/dllm/ifm/k2-horizon-uno-plus.mdx
           - section: "Inclusion AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpQCAABXRUJQVlA4TIcCAAAvE8AEAFflOLbdVnmSbP8Iq9wRHdMHw54CcgYbWWoDgm1LhqQf0cl299ja/1ps2/YkIuDItm3amuuc8/Rtq//R68hPf/wz24dr/gMgIAQBATCHMQIQAAMCqBBgEGGAzNW0NBA4GcgIAMzEIGJfQVZjDO/3xltfNA+OLv9nt9cPWuz+8SLnf4fjW/9anB5ePN4/XU+3hF15pwnTF0pdbCfHzz3PD6i7M5Z7X/smjiZp9EcX55q8Y7/6K/o7tfku+kQbv37vQ/mvqjTlF/XPotvSQkBZcHOkkmXVJl5LQRoTwcJQEQszHJmWaIAIQ1QSzBEpJz/AgUkfFn5NbxNUBBazE40AitaCUmdURI4CD0nm4NBWOGfBROAkGQjB5F80yF6sA7Qat1MYAQbNJE3xS9Ra5Bd4RvlFm2Ao6HcqFLQMDJAv8UiomlH8cx57h/l/2r+yXpG+NzP+YLu9VFzlR4F+Gn9LlYL/EvkN+B/I+FQrtvv9JzfFnQaiuYQ94BsdRa2x1LBkJRqIldqB2WY2fSptBIwD9nNqV/4d35YAWZJs01bfc+19zXefbdu2bdu2bdt+v3kwe/OI/k8A/n21SkATiERSKRuzCFwFYi+PJIFAjuRwn/0DBgEEDhJBKRGzdfi5t8sgRoLDORbCwNHpj6PJCSaVG/FG5tfK3Mz78dQ4TYw4onUP3RgKy9g8OZ0dowl4iXZi7V8PSPddeDubH6HxARdi/k6D//Li6/nSMAAZFEE2gyYKkqvegZeL1UFQFLLuayx6Egm/7o6+58u1HgoIKcqtNRmJZ8pPa1vX03VnO1LvqvIKcnaIU/xfc31Dy+NNU130b3VxfmH2ts41uLSsorzx4bayBAA="/></svg>'
             slug: inclusionai
