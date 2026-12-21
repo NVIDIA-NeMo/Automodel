@@ -39,7 +39,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Docs tag to publish (refs/tags/docs/v...); empty publishes the selected branch
+        description: Docs tag to publish (refs/tags/docs/v...) whose commit is on main or another protected branch; empty publishes the selected branch
         required: false
         type: string
 
@@ -57,20 +57,42 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Validate dispatch inputs
+      - name: Verify docs tag commit is on a protected branch
+        id: tag
         if: inputs.tag != ''
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
           if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
             echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
             exit 1
           fi
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [[ ! "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Input tag does not resolve to a commit in this repository."
+            exit 1
+          fi
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" \
+            --jq 'select(.protected == true) | .commit.sha' 2>/dev/null || true)
+          protected_shas=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true" \
+            --jq '.[].commit.sha' 2>/dev/null || true)
+          for branch_sha in $main_sha $protected_shas; do
+            [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || continue
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag_sha...$branch_sha" --jq .status 2>/dev/null || true)
+            if [[ "$status" == identical || "$status" == ahead ]]; then
+              echo "sha=$tag_sha" | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::error::The docs tag must point to a commit on main or another protected branch."
+          exit 1
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ steps.tag.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
 
