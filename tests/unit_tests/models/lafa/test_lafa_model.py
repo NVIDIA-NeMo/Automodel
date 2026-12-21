@@ -15,9 +15,9 @@
 # Provenance: fixtures/reference.npz and fixtures/reference_self_cond.npz (with their .json metadata) hold training
 # forwards of the original FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2: one at step 0 without
-# self-conditioning, one at step 1 with it. They were written by nemo_fixtures/generate_reference.py of
-# https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it imports the original code), with the
-# settings, seeds and versions recorded in the .json files. The checks mirror src/lafa/flow_model.py
+# self-conditioning, one at step 1 with it. They were written by running that original code, with the settings, seeds
+# and versions recorded in the .json files; the script that ran it imports the original code, so it is not part of
+# this repository. The checks mirror src/lafa/flow_model.py
 # (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917, the training forward lines 1258-1326).
 
 """LafaForCausalLM against the original's logits; its initialisation, checks and registration."""
@@ -35,6 +35,7 @@ from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
+from nemo_automodel.components.models.lafa.layers import LafaModulation
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 
 pytestmark = pytest.mark.cpu_only
@@ -120,7 +121,7 @@ def test_module_tree_matches_original_checkpoint():
 def test_forward_matches_reference(attn):
     model = _reference_model(REFERENCE, attn)
 
-    output = model(**_inputs(REFERENCE), expected_embeddings=True)
+    output = model(**_inputs(REFERENCE))
 
     _assert_matches(output, REFERENCE)
 
@@ -132,7 +133,7 @@ def test_self_conditioned_forward_matches_reference(attn):
     model.backbone.register_forward_pre_hook(lambda module, args: backbone_inputs.append(args[0].detach()))
     length = SELF_COND["input_ids"].shape[1]
 
-    output = model(**_inputs(SELF_COND), self_condition=True, expected_embeddings=True)
+    output = model(**_inputs(SELF_COND), self_condition=True)
 
     _assert_matches(output, SELF_COND)
     # One no-grad bootstrap pass, then the main pass on the self-conditioned noisy half.
@@ -143,8 +144,6 @@ def test_self_conditioned_forward_matches_reference(attn):
     # Without self-conditioning, the forward is the original's bootstrap pass.
     bootstrap = model(**_inputs(SELF_COND), self_condition=False)
     torch.testing.assert_close(bootstrap.logits, torch.from_numpy(SELF_COND["bootstrap_logits"]), **TOLERANCE)
-    # The expected embeddings are computed only on request.
-    assert bootstrap.expected_embeddings is None
 
 
 def test_zero_self_conditioning_is_identity():
@@ -215,7 +214,7 @@ def test_meta_built_model_matches_reference_after_loading():
     Checkpointer.initialize_model_weights(model, torch.device("cpu"))
     model.load_state_dict(_state(REFERENCE), strict=True)
 
-    output = model(**_inputs(REFERENCE), expected_embeddings=True)
+    output = model(**_inputs(REFERENCE))
     _assert_matches(output, REFERENCE)
 
 
@@ -284,6 +283,22 @@ def test_invalid_inputs_are_rejected(change, message):
 
     with pytest.raises(ValueError, match=message):
         model(**inputs)
+
+
+@pytest.mark.parametrize("count", [1, 3], ids=["too-few", "too-many"])
+def test_decoder_stack_needs_one_modulation_per_layer(count):
+    model = _model()
+    hidden_size = METADATA["backbone_config"]["hidden_size"]
+    zeros = torch.zeros(1, 4, hidden_size)
+    modulation = LafaModulation(zeros, None, zeros, zeros, None, zeros)
+
+    with pytest.raises(ValueError, match=r"one modulation per decoder layer \(2\), got " + str(count)):
+        model.backbone.model(
+            zeros,
+            modulations=[modulation] * count,
+            attention_mask=torch.zeros(1, 1, 4, 4),
+            position_ids=torch.arange(4).unsqueeze(0),
+        )
 
 
 def test_self_conditioning_needs_self_conditioning_layers():

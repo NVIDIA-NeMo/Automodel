@@ -36,7 +36,7 @@ from pathlib import Path
 import pytest
 import torch
 from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDataclassFieldValidationError
-from transformers import PreTrainedConfig, Qwen2Config, Qwen3Config
+from transformers import LlamaConfig, PreTrainedConfig, Qwen2Config, Qwen3Config
 
 from nemo_automodel._transformers.model_init import get_hf_config
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
@@ -286,6 +286,7 @@ def test_flow_settings_take_the_checkpoint_values():
     [
         ({"backbone_config": None}, "needs a `backbone_config`"),
         ({"backbone_config": {**BACKBONE, "model_type": "llama"}}, "got 'llama'"),
+        ({"backbone_config": LlamaConfig(hidden_size=64, num_hidden_layers=2)}, "got 'llama'"),
         ({"backbone_config": {k: v for k, v in BACKBONE.items() if k != "model_type"}}, "got None"),
         ({"tie_word_embeddings": True}, r"`tie_word_embeddings` \(True\) must match the backbone's \(False\)"),
         ({"noise_sigma": 0.0}, "`noise_sigma` must be positive"),
@@ -311,6 +312,7 @@ def test_flow_settings_take_the_checkpoint_values():
     ids=[
         "no-backbone",
         "llama-backbone",
+        "llama-config-object",
         "backbone-without-model-type",
         "tie-mismatch",
         "zero-noise-sigma",

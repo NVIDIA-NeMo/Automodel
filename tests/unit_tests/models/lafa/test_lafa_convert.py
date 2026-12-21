@@ -14,24 +14,24 @@
 #
 # Provenance: fixtures/released/lafa-0.5B/config.json is the config.json of the released checkpoint lafa-hf/lafa-0.5B
 # (Apache License 2.0); its flow_config supplies the flow settings here. fixtures/released/released_layouts.json lists
-# the tensor names of the released checkpoints, read from their safetensors headers only by
-# nemo_fixtures/extract_released_layouts.py of https://github.com/pyther-hub/large-flow-lms, branch
-# nemo-fixture-generator.
+# the tensor names of the released checkpoints, read from their safetensors headers only (no weights were downloaded).
 
 """Converting a plain Qwen2 checkpoint into a Lafa checkpoint that predicts exactly as the base model."""
 
 import json
+import logging
 import re
 from pathlib import Path
 
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.convert import convert_qwen_to_lafa, main
+from nemo_automodel.components.models.lafa.convert import logger as convert_logger
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
 pytestmark = pytest.mark.cpu_only
@@ -124,6 +124,27 @@ def test_converted_checkpoint_layout_and_initialisation(qwen_dir, tmp_path):
     assert reloaded.to_dict() == config.to_dict()
 
 
+def test_converted_checkpoint_keeps_the_source_dtype(qwen_dir, tmp_path):
+    """A bfloat16 source gives a bfloat16 checkpoint, as the released ones are, with the base weights unchanged."""
+    bf16_dir = tmp_path / "qwen_bf16"
+    Qwen2ForCausalLM.from_pretrained(qwen_dir, dtype=torch.bfloat16).save_pretrained(bf16_dir)
+    assert Qwen2Config.from_pretrained(bf16_dir).dtype == torch.bfloat16
+
+    config = convert_qwen_to_lafa(bf16_dir, tmp_path / "lafa", RELEASED_FLOW)
+    state = load_file(str(tmp_path / "lafa" / "model.safetensors"))
+    base = load_file(str(bf16_dir / "model.safetensors"))
+
+    assert config.dtype == torch.bfloat16
+    assert LafaConfig.from_pretrained(tmp_path / "lafa").dtype == torch.bfloat16
+    assert {value.dtype for value in state.values()} == {torch.bfloat16}
+    for key, value in base.items():
+        assert torch.equal(state[f"backbone.{key}"], value), key
+    assert torch.equal(state["backbone.lm_head.weight"], base["model.embed_tokens.weight"])
+    assert config.noise_sigma == base["model.embed_tokens.weight"].std().item()
+    model = _converted_model(tmp_path / "lafa")
+    assert {parameter.dtype for parameter in model.parameters()} == {torch.bfloat16}
+
+
 def test_converted_head_is_not_shared_with_embedding(qwen_dir, tmp_path):
     """Lafa unties the head: training the converted embedding leaves the head unchanged."""
     convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
@@ -157,6 +178,59 @@ def test_rejects_untied_checkpoint_without_head(qwen_dir, tmp_path):
         convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
 
 
+def test_rejects_a_source_that_is_not_qwen(qwen_dir, tmp_path):
+    """A checkpoint of another model type is refused, and nothing is written."""
+    config = json.loads((qwen_dir / "config.json").read_text())
+    (qwen_dir / "config.json").write_text(json.dumps({**config, "model_type": "llama"}))
+    with pytest.raises(ValueError, match="got model_type 'llama'"):
+        convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
+    assert not (tmp_path / "lafa").exists()
+
+
+def test_rejects_a_source_without_the_embedding(qwen_dir, tmp_path):
+    """A checkpoint that lacks the token embedding is refused, and nothing is written."""
+    weights = load_file(str(qwen_dir / "model.safetensors"))
+    del weights["model.embed_tokens.weight"]
+    save_file(weights, str(qwen_dir / "model.safetensors"), metadata={"format": "pt"})
+    with pytest.raises(ValueError, match="has no 'model.embed_tokens.weight'"):
+        convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
+    assert not (tmp_path / "lafa").exists()
+
+
+def test_rejects_a_source_without_weights(qwen_dir, tmp_path):
+    """A folder with a configuration but no safetensors file is refused."""
+    (qwen_dir / "model.safetensors").unlink()
+    with pytest.raises(ValueError, match=r"has no \*.safetensors weights"):
+        convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
+
+
+def test_rejects_shards_that_repeat_a_weight(qwen_dir, tmp_path):
+    """Two shards that both hold a weight are refused, rather than one silently winning."""
+    weights = load_file(str(qwen_dir / "model.safetensors"))
+    (qwen_dir / "model.safetensors").unlink()
+    repeated = "model.norm.weight"
+    save_file(weights, str(qwen_dir / "model-00001-of-00002.safetensors"), metadata={"format": "pt"})
+    save_file(
+        {repeated: weights[repeated]}, str(qwen_dir / "model-00002-of-00002.safetensors"), metadata={"format": "pt"}
+    )
+    with pytest.raises(ValueError, match=f"repeats weights of another shard: \\['{repeated}'\\]"):
+        convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
+
+
+@pytest.mark.parametrize("content", ["[]", '"flow"', "4"], ids=["list", "string", "number"])
+def test_command_line_rejects_flow_settings_that_are_not_an_object(qwen_dir, tmp_path, capsys, content):
+    """The command line refuses a flow-config file that does not hold a JSON object, and writes nothing."""
+    flow_path = tmp_path / "flow.json"
+    flow_path.write_text(content)
+
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--source", str(qwen_dir), "--output", str(tmp_path / "cli"), "--flow-config", str(flow_path)])
+
+    assert exit_info.value.code == 2
+    assert "must hold a JSON object of flow settings" in capsys.readouterr().err
+    assert not (tmp_path / "cli").exists()
+
+
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [({}, (200, 500)), ({"time_warp_num_bins": 64, "time_warp_start_step": 0}, (64, 0))],
@@ -169,6 +243,20 @@ def test_warp_settings_default_to_the_training_script(qwen_dir, tmp_path, change
 
     settings = LafaConfig.from_pretrained(tmp_path / "lafa").flow_settings
     assert (settings.time_warp_num_bins, settings.time_warp_start_step) == expected
+
+
+def test_command_line_logs_where_it_wrote(qwen_dir, tmp_path, caplog, capsys):
+    """The command line reports the output folder and noise scale through the logger, and prints nothing."""
+    flow_path = tmp_path / "flow.json"
+    flow_path.write_text(json.dumps(RELEASED_FLOW))
+    output = tmp_path / "cli"
+
+    with caplog.at_level(logging.INFO, logger=convert_logger.name):
+        main(["--source", str(qwen_dir), "--output", str(output), "--flow-config", str(flow_path)])
+
+    config = LafaConfig.from_pretrained(output)
+    assert f"Wrote a Lafa checkpoint to {output} (noise_sigma {config.noise_sigma})." in caplog.messages
+    assert capsys.readouterr().out == ""
 
 
 def test_command_line_writes_the_same_checkpoint(qwen_dir, tmp_path):

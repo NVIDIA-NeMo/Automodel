@@ -15,11 +15,11 @@
 # Provenance: fixtures/reference_qwen3_shared.npz (with its .json metadata) holds one training forward of the original
 # FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
 # 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen3 under the config/lafa_8b.json
-# flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by
-# nemo_fixtures/generate_reference.py of https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it
-# imports the original code), with the settings, seeds and versions recorded in the .json file.
-# fixtures/released/released_layouts.json, written by nemo_fixtures/extract_released_layouts.py of the same branch,
-# lists every tensor name, shape and dtype of the released checkpoints lafa-hf/lafa-0.5B, lafa-hf/lafa-7B and
+# flow settings (one adaLN shared by every layer, src/lafa/flow_model.py lines 168-195). It was written by running that
+# original code, with the settings, seeds and versions recorded in the .json file; the script that ran it imports the
+# original code, so it is not part of this repository.
+# fixtures/released/released_layouts.json lists every tensor name, shape and dtype of the released checkpoints
+# lafa-hf/lafa-0.5B, lafa-hf/lafa-7B and
 # lafa-hf/lafa-8B (Apache License 2.0) at the revisions it records, read from their safetensors headers only;
 # fixtures/released/<name>/config.json are their config.json files.
 
@@ -42,7 +42,7 @@ from nemo_automodel._transformers.model_init import _init_model, get_hf_config
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
-from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 from nemo_automodel.components.utils.model_utils import init_empty_weights
 
 pytestmark = pytest.mark.cpu_only
@@ -153,15 +153,14 @@ def test_shared_adaln_equals_per_layer_adaln(name):
     shared.adaln_layers[0].register_forward_hook(lambda module, args, output: calls.append(output))
     batch = _batch(TINY_VOCAB, generator)
 
-    shared_output = shared(**batch, self_condition=True, expected_embeddings=True)
-    per_layer_output = per_layer(**batch, self_condition=True, expected_embeddings=True)
+    shared_output = shared(**batch, self_condition=True)
+    per_layer_output = per_layer(**batch, self_condition=True)
 
     assert len(shared.adaln_layers) == 1 and len(per_layer.adaln_layers) == TINY_LAYERS
     # One adaLN call serves every layer of both backbone passes (the self-conditioning pass and the main one).
     assert len(calls) == 1
     torch.testing.assert_close(shared_output.logits, per_layer_output.logits, atol=0, rtol=0)
     torch.testing.assert_close(shared_output.clean_embeddings, per_layer_output.clean_embeddings, atol=0, rtol=0)
-    torch.testing.assert_close(shared_output.expected_embeddings, per_layer_output.expected_embeddings, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("self_condition", [False, True], ids=["plain", "self-conditioned"])
@@ -170,7 +169,7 @@ def test_qwen3_lafa_runs_forward_and_backward(self_condition):
     model = LafaForCausalLM(_tiny_config("lafa-8B", dtype=torch.float32), BACKEND)
     batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
 
-    output = model(**batch, self_condition=self_condition, expected_embeddings=True)
+    output = model(**batch, self_condition=self_condition)
     output.logits.float().square().mean().backward()
 
     layers = list(model.backbone.model.layers)
@@ -220,7 +219,7 @@ def test_qwen3_shared_forward_matches_reference(attn):
         "noise": torch.from_numpy(QWEN3_SHARED["noise"]),
     }
 
-    output = model(**batch, expected_embeddings=True)
+    output = model(**batch)
 
     assert len(model.adaln_layers) == 1
     torch.testing.assert_close(output.logits, torch.from_numpy(QWEN3_SHARED["logits"]), atol=ATOL, rtol=0.0)

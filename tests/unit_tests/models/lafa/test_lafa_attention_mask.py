@@ -16,9 +16,8 @@
 # (https://github.com/lafa-gh/large-flow-lms) at commit 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0:
 # src/lafa/attention.py create_packed_attention_mask (grid.*) and src/lafa/flow_model.py
 # FlowModelWrapper._prepare_flow_input (split.*). fixtures/reference.npz holds the mask the original fed its backbone in
-# one training forward. Both were written by nemo_fixtures/generate_reference.py of
-# https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it imports the original code);
-# attention_masks.json and reference.json record its settings and versions.
+# one training forward. Both were written by running that original code; the script that ran it imports the original
+# code, so it is not part of this repository. attention_masks.json and reference.json record the settings and versions.
 
 """Lafa's packed ``[clean | noisy]`` attention mask, compared entry by entry with the original's masks."""
 

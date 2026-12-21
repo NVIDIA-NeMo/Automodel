@@ -18,9 +18,8 @@
 #   src/lafa/flow_model.py (FlowModelWrapper: _setup_dit_adaln lines 168-195, with the shared adaLN of
 #     _precompute_shared_adaln lines 295-304, the residual _setup_self_cond lines
 #     197-207, _interpolate lines 251-253, _prepare_flow_input lines 601-667, _answer_corruption_mask lines 676-678,
-#     the expected embedding of _denoising_squared_error lines 681-682, _apply_training_self_condition and
-#     _apply_self_cond lines 868-917, _forward_backbone lines 919-955, and the training forward's packed pass lines
-#     1258-1289)
+#     _apply_training_self_condition and _apply_self_cond lines 868-917, _forward_backbone lines 919-955, and the
+#     training forward's packed pass lines 1258-1289)
 #   src/lafa/modeling_lafa.py (LafaForCausalLM class attributes, lines 30-35)
 #   src/lafa/base_wrapper.py (the backbone wrapper; its no-op _init_weights, lines 42-43, is replaced by Lafa's own
 #     initialisation)
@@ -29,8 +28,8 @@
 
 A training forward packs the clean sequence and a noised copy of it, ``[clean L | noisy L]``, into one backbone pass.
 Every decoder layer is modulated by the flow time of each position through adaLN, one per layer or one shared by all
-layers; the clean half is at time 1. The forward returns the packed logits and the embeddings the losses need; the
-losses themselves belong to the training code.
+layers; the clean half is at time 1. The forward returns the packed logits and the clean token embeddings; the losses
+belong to the training code.
 
 Parameter names follow the original checkpoints (``backbone.model.*``, ``backbone.lm_head``, ``time_embed``,
 ``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter. A
@@ -131,7 +130,7 @@ class LafaModel(nn.Module):
             )
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
-        for layer, modulation in zip(self.layers, modulations, strict=True):
+        for layer, modulation in zip(self.layers, modulations):
             hidden_states = layer(
                 hidden_states,
                 modulation=modulation,
@@ -180,18 +179,15 @@ class LafaBackbone(nn.Module):
 
 @dataclass(frozen=True)
 class LafaOutput:
-    """Output of a Lafa training forward: what the Lafa losses need.
+    """Output of a Lafa training forward.
 
     Attributes:
         logits: Tensor of shape [batch, 2 * sequence, vocab]: the packed sequence's logits, clean half first.
         clean_embeddings: Tensor of shape [batch, sequence, hidden]: the clean tokens' embeddings, in the graph.
-        expected_embeddings: Tensor of shape [batch, sequence, hidden]: the softmax of the noisy half's logits times
-            the embedding table, in the graph; ``None`` unless the forward was asked for it.
     """
 
     logits: torch.Tensor
     clean_embeddings: torch.Tensor
-    expected_embeddings: torch.Tensor | None
 
 
 class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
@@ -240,16 +236,13 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             logits_dtype: Dtype of the logits; None keeps the head weight's dtype.
 
         Raises:
-            NotImplementedError: If ``config`` ties the word embeddings, has a backbone other than Qwen2 or Qwen3, or
-                asks for two-time conditioning, which is not ported yet.
+            NotImplementedError: If ``config`` ties the word embeddings or asks for two-time conditioning, which is
+                not ported yet.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         flow = config.flow_settings
+        # ``LafaConfig.validate_architecture`` has already restricted the backbone to a Qwen2 or Qwen3 configuration.
         backbone_config = config.backbone_config
-        if not isinstance(backbone_config, (Qwen2Config, Qwen3Config)):
-            raise NotImplementedError(
-                f"Lafa on a {type(backbone_config).__name__} backbone is not supported; Qwen2 and Qwen3 are."
-            )
         if flow.two_time:
             raise NotImplementedError("Lafa two-time conditioning (`two_time`, distilled students) is not ported yet.")
         super().__init__(config)
@@ -367,7 +360,6 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         t: torch.Tensor,
         noise: torch.Tensor,
         self_condition: bool = False,
-        expected_embeddings: bool = False,
     ) -> LafaOutput:
         """Run one training forward on the packed ``[clean | noisy]`` sequence.
 
@@ -384,10 +376,9 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
                 embedding dtype.
             self_condition: Run the self-conditioning pass: a no-grad forward whose noisy-half predictions are fed
                 back through ``sc_lin_a`` and ``sc_lin_b`` before the main forward. The caller decides per step.
-            expected_embeddings: Also return the noisy half's expected embeddings, for the denoising error.
 
         Returns:
-            The packed logits and the embeddings; see :class:`LafaOutput`.
+            The packed logits and the clean embeddings; see :class:`LafaOutput`.
 
         Raises:
             ValueError: If the shapes disagree, ``answer_mask`` is not bool, ``sequence`` is not a positive multiple
@@ -447,9 +438,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             attention_mask=attention_mask,
             position_ids=position_ids,
         )
-        # The table is gathered only inside the forward under FSDP, so the expected embedding is taken here.
-        expected = F.softmax(logits[:, length:], dim=-1) @ embed_tokens.weight if expected_embeddings else None
-        return LafaOutput(logits=logits, clean_embeddings=clean, expected_embeddings=expected)
+        return LafaOutput(logits=logits, clean_embeddings=clean)
 
 
 ModelClass = LafaForCausalLM

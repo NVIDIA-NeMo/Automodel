@@ -14,9 +14,9 @@
 #
 # Provenance: fixtures/reference.npz and fixtures/reference.json hold one training forward of the original
 # FlowModelWrapper from large-flow-lms (https://github.com/lafa-gh/large-flow-lms) at commit
-# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2. They were written by
-# nemo_fixtures/generate_reference.py of https://github.com/pyther-hub/large-flow-lms, branch nemo-fixture-generator (it
-# imports the original code), with the settings, seeds and versions recorded in reference.json. The checks mirror
+# 40885e933dd2798e4589e57a8cf1883839c76f0f, Apache License 2.0, on a tiny random Qwen2. They were written by running
+# that original code, with the settings, seeds and versions recorded in reference.json; the script that ran it imports
+# the original code, so it is not part of this repository. The checks mirror
 # src/lafa/layers.py: TimestepEmbedder (lines 10-57), DiTAdaLN (lines 60-102) and the patched layer forward (lines
 # 162-180), which the original applies to Qwen2 and Qwen3 layers alike.
 

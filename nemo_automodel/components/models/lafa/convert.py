@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -56,6 +57,8 @@ from nemo_automodel.components.models.lafa.config import LAFA_BACKBONE_MODEL_TYP
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
 __all__ = ["convert_qwen_to_lafa"]
+
+logger = logging.getLogger(__name__)
 
 # The value of one flow setting (a field of LafaFlowSettings), as JSON gives it.
 FlowSettingValue = str | int | float | bool | None
@@ -184,11 +187,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--output", required=True, type=Path, help="Lafa checkpoint directory to write.")
     parser.add_argument("--flow-config", required=True, type=Path, help="JSON object of flow settings.")
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     flow_config = json.loads(args.flow_config.read_text())
     if not isinstance(flow_config, dict):
         parser.error(f"{args.flow_config} must hold a JSON object of flow settings.")
     config = convert_qwen_to_lafa(args.source, args.output, flow_config)
-    print(f"Wrote a Lafa checkpoint to {args.output} (noise_sigma {config.noise_sigma}).")
+    logger.info("Wrote a Lafa checkpoint to %s (noise_sigma %s).", args.output, config.noise_sigma)
 
 
 if __name__ == "__main__":
