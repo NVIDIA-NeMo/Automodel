@@ -337,6 +337,35 @@ def test_forward_matches_fp64_oracle(overrides: dict[str, ConfigValue]) -> None:
     assert torch.allclose(logits.double(), expected, rtol=0.0, atol=2e-4 * expected.abs().max().item())
 
 
+def test_dense_attention_without_indexers() -> None:
+    """The 8K pre-trained checkpoint uses dense causal attention in the decoder and both prediction depths."""
+    model = make_model(
+        index_topk=None,
+        index_head_dim=128,
+        max_position_embeddings=8192,
+        moe_router_bias_space="score",
+        gdp_g_clamp_value=None,
+        residual_in_fp32=False,
+        moe_shortcut_disable_mtp=False,
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+    ).train()
+    assert not model.model.language_model.indexers()
+    assert not model.mtp.layers[0].indexers()
+    assert not any(".indexer." in key for key in model.state_dict())
+    input_ids = torch.randint(0, 97, (2, 11), generator=torch.Generator().manual_seed(1))
+    expected = oracle_logits(model, input_ids)
+    output = model(input_ids)
+    torch.testing.assert_close(output.logits.double(), expected, rtol=0, atol=1e-5)
+    assert len(output.mtp_per_depth_h) == 2
+    (output.logits.sum() + sum(h.sum() for h in output.mtp_per_depth_h)).backward()
+    for layer in (model.model.language_model.layers["2"], model.mtp.layers[0]):
+        grad = layer.self_attn.q_proj.weight.grad
+        assert torch.isfinite(grad).all() and grad.abs().max() > 0
+    with pytest.raises(ValueError, match="indexer_loss_coeff requires"):
+        Nemotron4ForConditionalGeneration(model.config, model.backend, indexer_loss_coeff=0.1)
+
+
 def _keeping_the_lowest_scores(monkeypatch: pytest.MonkeyPatch) -> None:
     topk = torch.Tensor.topk
     # Hidden keys stay at -inf, so the lowest scores are taken among the keys the query may see.
@@ -770,13 +799,9 @@ def test_checkpoint_config_resolves_and_unsupported_fields_are_rejected(tmp_path
     assert is_custom and isinstance(loaded, Nemotron4ForConditionalGeneration)
     assert loaded.get_input_embeddings().weight is not loaded.get_output_embeddings().weight
 
-    for overrides, error, match in (
-        ({"layer_types": None}, ValueError, "no default layout"),
-        ({"index_topk": None}, ValueError, "needs index_topk from the checkpoint config"),
-    ):
-        config = Nemotron4Config(text_config=tiny_text_config(**overrides), dtype="float32")
-        with pytest.raises(error, match=match):
-            Nemotron4ForConditionalGeneration(config, backend)
+    config = Nemotron4Config(text_config=tiny_text_config(layer_types=None), dtype="float32")
+    with pytest.raises(ValueError, match="no default layout"):
+        Nemotron4ForConditionalGeneration(config, backend)
     with pytest.raises(ValueError, match=r"supports \('sdpa', 'fa4'\), got attn='te'"):
         Nemotron4ForConditionalGeneration(Nemotron4Config(text_config=tiny_text_config()), replace(backend, attn="te"))
     # A block kind of the larger models and a misspelt field are rejected by name; the config validators raise

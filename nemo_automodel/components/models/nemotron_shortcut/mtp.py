@@ -66,8 +66,8 @@ class Nemotron4MTPLayer(nn.Module):
         self.final_layernorm = norm()
 
     def indexers(self) -> list[Nemotron4IndexerBase]:
-        """Return the indexer of this depth's attention."""
-        return [self.self_attn.indexer]
+        """Return the indexer if this depth uses sparse attention."""
+        return [self.self_attn.indexer] if self.self_attn.indexer is not None else []
 
     def forward(
         self,

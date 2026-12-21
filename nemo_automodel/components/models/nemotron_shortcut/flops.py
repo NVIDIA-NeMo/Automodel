@@ -90,7 +90,7 @@ def model_flops(text: Nemotron4TextConfig, gbs: int = 1, seq_len: int | None = N
     )
     causal_pairs = length * (length + 1) // 2
     attended_pairs, indexer = causal_pairs, 0
-    if length > text.index_topk:
+    if text.index_topk is not None and length > text.index_topk:
         # The first ``index_topk`` queries see every key before them, the others keep ``index_topk`` keys.
         attended_pairs = text.index_topk * (text.index_topk + 1) // 2 + (length - text.index_topk) * text.index_topk
         indexer = (length * 2 * hidden + causal_pairs) * text.index_head_dim
