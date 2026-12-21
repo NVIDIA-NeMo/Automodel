@@ -229,4 +229,4 @@ def test_every_docs_only_consumer_gets_the_widened_answer() -> None:
     assert sorted(consumers) == ["cicd-main.yml", "copyright-check.yml", "install-test.yml", "release.yml"]
     for name in consumers:
         workflow = yaml.safe_load((WORKFLOWS / name).read_text())
-        assert workflow["jobs"]["pre-flight"]["uses"] == "./.github/workflows/_pre-flight.yml", name
+        assert workflow["jobs"]["pre-flight"]["uses"] == "$/.github/workflows/_pre-flight.yml", name

@@ -1,0 +1,128 @@
+---
+title: "NemoChonk-Nano-95B-A7B-Preview"
+description: "Fine-tune NemoChonk-Nano-95B-A7B-Preview with NeMo AutoModel on packed MedPix-VQA image-text data using HybridEP expert parallelism, full or LoRA."
+slug: model-coverage/vision-language-models/mistralai/NemoChonk-Nano-95B-A7B-Preview
+---
+
+[NemoChonk Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) is Mistral AI's
+95B-parameter (7B active) Mixture-of-Experts (MoE) model with image input, the smaller sibling of
+[NemoChonk Flash](/model-coverage/vision-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview). NeMo AutoModel provides both as `NemoChonkForCausalLM`. This page holds the
+Nano recipes and sizes; the checkpoint loading, the data preparation and the model's layers are described
+on the [NemoChonk Flash page](/model-coverage/vision-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview).
+
+## Fine-Tune NemoChonk Nano
+
+Follow the [installation instructions](/get-started/installation). The LoRA recipe runs on 1 node x 4
+GB300 and the full fine-tuning recipe on 2 nodes x 4 GB300 (8 GPUs); use the
+[Slurm launcher guide](/job-launchers/slurm-cluster) for multi-node runs.
+
+The model loads from the released repository as it is. The recipes read
+[MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) from the Hugging Face Hub and tokenize
+and resize each sample while training, with the checkpoint's own tokenizer and image rule. The training
+environment needs `mistral-common` 1.13.0 or later and OpenCV (`cv2`, in the `vlm-media` extra).
+
+The recipes set `reasoning_effort: low` and `empty_thinking_block: true` on the processor, so every
+assistant turn is rendered as `[/INST][THINK][/THINK]answer</s>`; these two values are the rendering the
+reported runs read, a fine-tuning data choice and not something the checkpoint's reference code defines.
+
+```bash
+export RELEASED=/data/NemoChonk-Nano-95B-A7B-Preview
+```
+
+The following command launches the LoRA recipe on one node:
+
+```bash
+uv run torchrun --nproc-per-node=4 \
+  -m nemo_automodel.cli.app examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_lora_gb300.yaml \
+  --model.pretrained_model_name_or_path ${RELEASED} \
+  --processor.pretrained_model_name_or_path ${RELEASED}
+```
+
+## Choose a Workflow
+
+| Goal | Start Here |
+| --- | --- |
+| LoRA on MedPix-VQA | [nemochonk_nano_medpix_packed_lora_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_lora_gb300.yaml) |
+| Full fine-tuning on MedPix-VQA | [nemochonk_nano_medpix_packed_ep8_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_ep8_gb300.yaml) |
+| Full fine-tuning on Tulu 3 rows of 131,072 tokens | [nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml) |
+
+### Configuration
+
+| Setting | LoRA | Full fine-tuning |
+| --- | --- | --- |
+| GPUs | 4 GB300 | 8 GB300 |
+| Parallelism | EP4, FSDP2 over 4 ranks | EP8, FSDP2 over 8 ranks |
+| Sequence | Packs of whole samples, 4,096 tokens | Packs of whole samples, 4,096 tokens |
+| Batch | Global 4, one pack per rank | Global 8, one pack per rank |
+| Trained parameters | Rank 16, alpha 32 on the `*_proj` modules of the decoder and the prediction-depth block | All text parameters |
+| Vision tower and projector | Frozen | Frozen |
+| Activation checkpointing | On | On |
+| Compiled regions (`compile_hc`, `compile_norm`) | Off | Off |
+| Steps | 460 | 460 |
+| Optimizer | TE FusedAdam, LR 1e-4, FP32 master weights and moments | TE FusedAdam, LR 5e-6, FP32 master weights and moments |
+
+Both recipes evaluate 512 held-out rows every 50 steps and add the loss of the three multi-token
+prediction depths to the training loss. PP, CP and TP are 1.
+
+### MedPix-VQA Results
+
+The 17,420 training rows (one image and one question each) are shuffled with seed 1234 and packed into
+rows of whole samples; the answer tokens are supervised. The training loss is the answer-token
+cross-entropy plus 0.1 times the mean of the three prediction-depth losses.
+
+| Checkpoint | Run | Layout | Packs per step | Learning rate | Trainable parameters | Steps | Passes over the data | Loss, mean of the first 20 steps | Loss, mean of the last 20 steps | Allocated memory per GPU |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Nano | Full fine-tuning | 2 nodes x 4 GB300, EP8 | 8 x 4,096 tokens | 5e-6 | 98.5B | 460 | 1.86 | 2.45 | 0.48 | 218.4 GiB |
+| Nano | LoRA, rank 16, alpha 32 | 1 node x 4 GB300, EP4 | 4 x 4,096 tokens | 1e-4 | 28.8M | 460 | 0.93 | 2.45 | 1.53 | 103.0 GiB |
+
+- All losses and gradient norms are finite in both runs.
+- A second pass over the rows starts at step 247 in full fine-tuning.
+- The runs differ in packs per step, learning rate and passes over the data, so the rows are not a comparison of the two methods.
+
+### Rows of 131,072 Tokens Under Context Parallelism
+
+[nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemochonk/nemochonk_nano_tulu3_packed_128k_cp16_ep16_gb300.yaml) runs full fine-tuning of NemoChonk Nano on
+[Tulu 3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) rows of 131,072 tokens.
+The recipe reads the first 130,000 conversations of the split and tokenizes them while training with
+the checkpoint's own tokenizer, in the rendering of the MedPix recipes; whole conversations are packed into
+the rows and the assistant tokens are supervised. The run in the table read rows packed from the whole split
+after a shuffle. Each row is split by token over 16 context-parallel ranks, 8,192 tokens per
+rank: a rank's queries attend to the keys and values gathered from the whole row. Activation checkpointing
+is on, the learning rate is 5e-6 after a 30-step linear warm-up, and gradients are clipped at 1.0.
+
+| Layout | Rows per step | Trainable parameters | Steps | Loss, mean of the first 20 steps | Loss, mean of the last 20 steps | Allocated memory per GPU | Step time, median | Tokens per second |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 nodes x 4 GB300, CP16 x EP16 | 1 x 131,072 tokens | 98.5B | 300 | 1.01 | 0.78 | 157.2 GiB | 3.8 s | 34,400 |
+
+- All losses and gradient norms are finite. Most of the decrease falls inside the warm-up.
+- 20.2 % of the row positions are queries that drop valid keys, so sparse selection is exercised.
+- A row of 131,072 tokens needs at least 16 context-parallel ranks.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Image-Text-to-Text |
+| Architectures | `NemoChonkForCausalLM` on `Nemotron4ForConditionalGeneration`; `model_type: nemochonk` |
+| Parameters | 95B total, 7B active |
+| Language model | 44 blocks, hidden size 3,072, vocabulary 262,144, three residual streams |
+| Blocks | 12 GDP mixers, 4 MLPs, 20 GDP mixers with a shortcut MoE, 8 attentions with a shortcut MoE |
+| Attention | 16 heads of 256 dimensions, one key-value head, no positional encoding; sparse selection of 2,048 keys by a 4-head indexer |
+| GDP | 24 heads, 128-dimensional keys, 64-dimensional values, 3 Householder steps per token |
+| Experts | 512 routed (top-10) in a 768-dimensional latent and one shared |
+| Multi-token prediction | One block, three depths |
+| Vision | Pixtral tower, 30 layers, hidden size 2,048, patch 14, 2 x 2 patch merge |
+| Checkpoint precision | BF16; MXFP4 routed experts; FP32 router biases |
+
+### Available Models
+
+| Model | Hugging Face ID |
+|---|---|
+| NemoChonk Nano | [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) |
+
+## Related Resources
+
+- [NemoChonk Flash](/model-coverage/vision-language-models/mistralai/NemoChonk-Flash-422B-A24B-Preview)
+- [Run on a cluster](/job-launchers/slurm-cluster)

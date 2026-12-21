@@ -427,7 +427,9 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
     def __init__(self, config: MuseGlimmerConfig, backend: BackendConfig) -> None:
         super().__init__(config)
         self.backend = backend
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.embed_tokens = nn.Embedding(
+            config.vocab_size, config.hidden_size, padding_idx=config.text_config.pad_token_id
+        )
         self.embed_norm = (
             MuseGlimmerScalelessRMSNorm(config.hidden_size, config.rms_norm_eps)
             if config.normalize_tok_embeddings
@@ -485,7 +487,7 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
             if grid_thw is None:
                 raise ValueError("Canonical MuseGlimmer vision inputs require the matching grid_thw tensor.")
             with cp_dispatcher_suspended(self.cp_mesh):
-                vision_features = self.vision_encoder(values, grid_thw)
+                vision_features = self.vision_encoder(values, grid_thw, is_video=token_id == self.config.video_token_id)
             vision_features = self.vision_adapter(vision_features)
             vision_features = self.vision_projection(vision_features)
             if self.perception_emb_norm is not None:
@@ -838,24 +840,6 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
                 cp_comm_type=comm_type,
             )
 
-    def _validate_thd_documents(self, batch: dict[str, Any]) -> int:
-        """Record real lengths and validate the TE p2p path when CP is active."""
-        seq_lens = batch.get("seq_lens")
-        if not isinstance(seq_lens, torch.Tensor):
-            raise ValueError("Packed MuseGlimmer context parallelism requires per-document seq_lens.")
-        real_seq_lens = seq_lens[seq_lens > 0]
-        if real_seq_lens.numel() == 0:
-            return 0
-        max_seqlen = int(real_seq_lens.max().item())
-        if self.cp_mesh is not None and max_seqlen > self.config.sliding_window:
-            raise ValueError(
-                "Packed MuseGlimmer TE context parallelism requires each document to fit within "
-                f"the model sliding window ({self.config.sliding_window} tokens), but found "
-                f"a {max_seqlen}-token document. The packed stream may still be longer; set "
-                "packed_sequence.max_length to the sliding-window size."
-            )
-        return max_seqlen
-
     def prepare_model_inputs_for_cp(
         self,
         batch: dict[str, Any],
@@ -865,8 +849,12 @@ class MuseGlimmerForConditionalGeneration(HFCheckpointingMixin, MuseGlimmerPreTr
         """Select native MuseGlimmer CP preparation for BSHD or packed TE THD."""
         del num_chunks
         if batch.get("qkv_format") == "thd":
-            max_real_seqlen = self._validate_thd_documents(batch)
-            self._set_te_cp_transport("p2p")
+            seq_lens = batch.get("seq_lens")
+            if not isinstance(seq_lens, torch.Tensor):
+                raise ValueError("Packed MuseGlimmer context parallelism requires per-document seq_lens.")
+            max_real_seqlen = max(0, int(seq_lens.max().item())) if seq_lens.numel() else 0
+            # TE p2p supports full causal attention. A longer document needs the true local window.
+            self._set_te_cp_transport("all_gather" if max_real_seqlen > self.config.sliding_window else "p2p")
             model_inputs = {"_muse_glimmer_thd_max_real_seqlen": max_real_seqlen}
             pixel_values = batch.get("pixel_values")
             if pixel_values is None:
