@@ -226,14 +226,18 @@ class StepScheduler(Stateful):
         for batch in self.dataloader:
             batch_buffer.append(batch)
             if len(batch_buffer) == self.grad_acc_steps:
+                self._step_in_progress = True
                 yield batch_buffer
                 self.step += 1
+                self._step_in_progress = False
                 batch_buffer = []
                 if self.step >= self.max_steps or self.sigterm_flag:
                     return
         if batch_buffer:
+            self._step_in_progress = True
             yield batch_buffer
             self.step += 1
+            self._step_in_progress = False
         self.epoch += 1
 
     def _iter_stream(self) -> Iterator[list[Mapping[str, object]]]:
@@ -425,17 +429,11 @@ class StepScheduler(Stateful):
         Returns:
             dict: Current state with 'step' and 'epoch' keys.
         """
-        # At checkpoint time, we need to save step + 1 because we yield before incrementing the step
-        # and the checkpointing happens after the yield but before the increment.
-        # Added min(self.max_steps, self.step + 1) to ensure that the step is not greater than max_steps.
-        # for example, if state_dict is called outside the for loop that increments step scheduler.
+        # In-loop checkpoints include the yielded window before the iterator advances self.step.
+        step = min(self.max_steps, self.step + int(self._step_in_progress))
         if self._synchronized_stream:
-            return {
-                "step": min(self.max_steps, self.step + int(self._step_in_progress)),
-                "epoch": self.epoch,
-                "stream_exhausted": self.stream_exhausted,
-            }
-        return {"step": min(self.max_steps, self.step + 1), "epoch": self.epoch}
+            return {"step": step, "epoch": self.epoch, "stream_exhausted": self.stream_exhausted}
+        return {"step": step, "epoch": self.epoch}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
