@@ -70,6 +70,26 @@ Hub and packs it at startup. Both MedPix recipes freeze the vision tower.
 
 W&B is opt-in: set `wandb.enable: true` and configure your entity and project when launching.
 
+### Chat Template
+
+By default, `Inkling2Processor` renders conversations through a built-in template that covers
+user, assistant, and system text and images. To train in the format the checkpoint is served
+with, set `released_chat_template: true` on the processor. Conversations then render through the
+checkpoint's `chat_template.jinja`: a thinking-effort system line in every conversation, an
+assistant message's `reasoning_content` as a thinking block, tool turns, and loss on whole
+assistant messages, headers included. Only the image part changes: it writes one token per
+40-pixel patch, the expansion that serving applies to the template's single image placeholder.
+`reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as a
+number from 0 to 0.99; unset, the template's default applies (0.9 in the published template).
+
+```yaml
+processor:
+  _target_: nemo_automodel.components.models.inkling2.processing.Inkling2Processor.from_pretrained
+  pretrained_model_name_or_path: thinkingmachines/Inkling-2-Small
+  released_chat_template: true
+  reasoning_effort: high
+```
+
 ## Model Reference
 
 ### Model Architecture

@@ -46,6 +46,38 @@ _CHAT_TEMPLATE = """{%- for message in messages -%}
 {%- endif -%}
 {%- endfor -%}"""
 
+# The checkpoint's published template (chat_template.jinja) renders one image-body
+# placeholder per image, and serving expands it to one token per 40-pixel patch.
+# Training needs the expanded sequence, so that one expression is rewritten. A part
+# without num_tokens still renders one placeholder, so the rewritten template, which
+# checkpoints save with the tokenizer, renders served conversations as published.
+_RELEASED_IMAGE_PART = '"<|content_image|><|unused_200054|><|end_message|>"'
+_EXPANDED_IMAGE_PART = (
+    '"<|content_image|>" ~ ("<|unused_200054|>" * (part.num_tokens if part.num_tokens is defined else 1))'
+    ' ~ "<|end_message|>"'
+)
+# Message fields the published template renders besides role and content.
+_RELEASED_MESSAGE_KEYS = ("reasoning_content", "tool_calls", "name", "tool_call_id")
+
+
+def _expand_released_image_bodies(template: str) -> str:
+    """Return the published chat template with every image body written as its patch tokens.
+
+    Only the image part changes: it repeats the body placeholder ``num_tokens`` times,
+    the expansion serving applies after rendering. Everything else, including the
+    thinking-effort line, reasoning blocks, tool turns and the assistant generation
+    spans, renders as published.
+
+    Raises:
+        ValueError: The template does not render images as the published one does.
+    """
+    if template.count(_RELEASED_IMAGE_PART) != 1:
+        raise ValueError(
+            "The checkpoint's chat template does not render images as the published Inkling2 template "
+            f"does (one {_RELEASED_IMAGE_PART} expression), so its image bodies cannot be expanded"
+        )
+    return template.replace(_RELEASED_IMAGE_PART, _EXPANDED_IMAGE_PART)
+
 
 def image_grid(height: int, width: int) -> tuple[int, int]:
     """Return the (rows, columns) of 40-pixel patches covering an unresized image.
@@ -99,33 +131,62 @@ def _recorded_image_size(item: _ImageItem) -> tuple[int, int] | None:
     return None
 
 
+def _check_text(text: str) -> None:
+    if _IMAGE_BODY in text:
+        raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
+
+
 def _render_messages(
-    messages: Sequence[dict[str, Any]], add_image: Callable[[_ImageItem], int]
+    messages: Sequence[dict[str, Any]],
+    add_image: Callable[[_ImageItem], int],
+    *,
+    released: bool = False,
 ) -> list[dict[str, Any]]:
     """Convert HF role/content records to the template's records, one per message.
 
     ``add_image`` receives each input image's content item, which may carry an
     ``augment_seed``, and returns its number of image-body tokens.
+
+    With ``released``, the records are for the checkpoint's published template: tool
+    messages are allowed, images only in user and tool messages, string or missing
+    content is passed as is, and each message keeps its reasoning_content, tool_calls,
+    name and tool_call_id.
     """
+    roles = ("user", "assistant", "system", "tool") if released else ("user", "assistant", "system")
+    image_roles = ("user", "tool") if released else ("user", "system")
     output = []
     for message in messages:
         role = message["role"]
-        if role not in ("user", "assistant", "system"):
+        if role not in roles:
+            if released:
+                raise ValueError("Inkling2's published template supports user, assistant, system and tool roles")
             raise ValueError("Inkling2 SFT currently supports user, assistant and system roles")
-        content = message["content"]
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        parts = []
-        for item in content:
-            if item["type"] == "text":
-                if _IMAGE_BODY in item["text"]:
-                    raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
-                parts.append({"type": "text", "text": item["text"]})
-            elif item["type"] == "image" and role != "assistant":
-                parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
-            else:
-                raise ValueError("Inkling2 SFT supports input images and text only")
-        output.append({"role": role, "content": parts})
+        content = message.get("content") if released else message["content"]
+        if released and (content is None or isinstance(content, str)):
+            _check_text(content or "")
+            record = {"role": role, "content": content}
+        else:
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            parts = []
+            for item in content:
+                if item["type"] == "text":
+                    _check_text(item["text"])
+                    parts.append({"type": "text", "text": item["text"]})
+                elif item["type"] == "image" and role in image_roles:
+                    parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
+                elif released and item["type"] == "image":
+                    raise ValueError("Inkling2's published template accepts images only in user and tool messages")
+                else:
+                    raise ValueError("Inkling2 SFT supports input images and text only")
+            record = {"role": role, "content": parts}
+        if released:
+            for key in _RELEASED_MESSAGE_KEYS:
+                if key in message:
+                    record[key] = message[key]
+            if isinstance(message.get("reasoning_content"), str):
+                _check_text(message["reasoning_content"])
+        output.append(record)
     return output
 
 
@@ -164,7 +225,15 @@ def image_patches(image: Image.Image) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class Inkling2Processor(ProcessorMixin):
-    """Image/text processor with explicit image-body ownership and assistant masks."""
+    """Image/text processor with explicit image-body ownership and assistant masks.
+
+    By default conversations render through a built-in template that covers user,
+    assistant and system text and images. With ``released_chat_template=True`` they
+    render through the checkpoint's published template instead, as served: a
+    thinking-effort system line, assistant reasoning_content blocks, tool turns, and
+    supervision of whole assistant messages, headers included. Only its image part
+    changes, to write each image's patch tokens.
+    """
 
     attributes = ["tokenizer"]
     tokenizer_class = "PreTrainedTokenizerBase"
@@ -174,8 +243,38 @@ class Inkling2Processor(ProcessorMixin):
     image_augment_probability = 0.4
     image_augment_step = 640
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, chat_template: str | None = None) -> None:
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        chat_template: str | None = None,
+        *,
+        released_chat_template: bool = False,
+        reasoning_effort: float | str | None = None,
+    ) -> None:
+        """Wrap a released Inkling2 tokenizer.
+
+        Args:
+            tokenizer: The released tokenizer.
+            chat_template: A template to use instead of the default one. With
+                ``released_chat_template`` it replaces the tokenizer's own template.
+            released_chat_template: Render with the checkpoint's published template
+                (the tokenizer's chat_template unless ``chat_template`` is given).
+            reasoning_effort: The published template's thinking-effort level for every
+                conversation, a name such as "high" or a number in [0, 0.99]; None keeps
+                the template's default. Requires ``released_chat_template``.
+        """
+        if released_chat_template:
+            template = chat_template or tokenizer.chat_template
+            if isinstance(template, dict):
+                template = template.get("default")
+            if not isinstance(template, str):
+                raise ValueError("released_chat_template needs the checkpoint's chat template (chat_template.jinja)")
+            chat_template = _expand_released_image_bodies(template)
+        elif reasoning_effort is not None:
+            raise ValueError("reasoning_effort needs released_chat_template: the built-in template has no effort line")
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
+        self.released_chat_template = released_chat_template
+        self.reasoning_effort = reasoning_effort
         self.tokenizer.chat_template = self.chat_template
         self.tokenizer.padding_side = "right"
         self.tokenizer.pad_token = "<|content_model_end_sampling|>"
@@ -184,6 +283,20 @@ class Inkling2Processor(ProcessorMixin):
         self.image_body_id = self.tokenizer.convert_tokens_to_ids(_IMAGE_BODY)
         if self.image_body_id != 200054 or self.tokenizer.convert_tokens_to_ids("<|content_image|>") != 200005:
             raise ValueError("Inkling2 requires the released tokenizer's reserved image IDs")
+        if released_chat_template:
+            # Render one small image now, so an unknown effort level or a template whose
+            # image part did not expand fails here rather than during packing.
+            probe = [{"role": "user", "content": [{"type": "image", "num_tokens": 2}]}]
+            rendered = self.tokenizer.apply_chat_template(probe, tokenize=False, **self._template_kwargs())
+            if rendered.count(_IMAGE_BODY) != 2:
+                raise ValueError("The checkpoint's chat template did not expand Inkling2 image bodies")
+
+    def _template_kwargs(self, kwargs: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Return template options with this processor's reasoning_effort unless a call sets one."""
+        options = dict(kwargs or {})
+        if self.reasoning_effort is not None:
+            options.setdefault("reasoning_effort", self.reasoning_effort)
+        return options
 
     @classmethod
     def from_pretrained(
@@ -194,9 +307,17 @@ class Inkling2Processor(ProcessorMixin):
         local_files_only: bool = False,
         token: str | bool | None = None,
         revision: str = "main",
+        *,
+        released_chat_template: bool = False,
+        reasoning_effort: float | str | None = None,
         **kwargs: Any,
     ) -> "Inkling2Processor":
-        """Load the released tokenizer and verify its image preprocessing contract."""
+        """Load the released tokenizer and verify its image preprocessing contract.
+
+        ``released_chat_template`` and ``reasoning_effort`` are passed to the processor;
+        see ``__init__``. With ``released_chat_template`` the template comes from the
+        checkpoint's chat_template.jinja, which the tokenizer loads.
+        """
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
         if path.is_file():
             config = json.loads(path.read_text())
@@ -222,7 +343,7 @@ class Inkling2Processor(ProcessorMixin):
         )
         if not isinstance(tokenizer, PreTrainedTokenizerBase):
             raise TypeError("Inkling2 requires a Hugging Face tokenizer")
-        return cls(tokenizer)
+        return cls(tokenizer, released_chat_template=released_chat_template, reasoning_effort=reasoning_effort)
 
     # HF annotates this method as returning str even when return_dict=True.
     # Our SFT contract also keeps template controls keyword-only.
@@ -249,7 +370,8 @@ class Inkling2Processor(ProcessorMixin):
             return_assistant_tokens_mask: Include the template's assistant supervision mask.
             processor_kwargs: HF tokenizer padding, truncation and maximum-length options.
             add_generation_prompt: Accepted for the HF interface; this renderer adds no prefix.
-            kwargs: Additional HuggingFace tokenizer template options.
+            kwargs: Additional HuggingFace tokenizer template options. With the published
+                template these include ``reasoning_effort``, which overrides the processor's.
 
         Returns:
             HF-compatible token output. Token fields are [batch, sequence]; image patches
@@ -280,7 +402,7 @@ class Inkling2Processor(ProcessorMixin):
 
         for messages in conversations:
             counts.append(0)
-            prepared.append(_render_messages(messages, add_image))
+            prepared.append(_render_messages(messages, add_image, released=self.released_chat_template))
         if tokenize and return_tensors != "pt":
             raise ValueError("Inkling2 tokenized image/text batches require return_tensors='pt'")
         result = self.tokenizer.apply_chat_template(
@@ -290,7 +412,7 @@ class Inkling2Processor(ProcessorMixin):
             return_tensors=return_tensors,
             return_assistant_tokens_mask=return_assistant_tokens_mask,
             **(processor_kwargs or {}),
-            **kwargs,
+            **self._template_kwargs(kwargs),
         )
         if not tokenize:
             return result
@@ -317,7 +439,8 @@ class Inkling2Processor(ProcessorMixin):
         at its own size unless its item's ``augment_seed`` resizes it as
         augmented_image_size decides. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
-        only the image's header is read.
+        only the image's header is read. With the published template the count includes
+        its thinking-effort line and reasoning blocks, at the processor's reasoning_effort.
 
         Args:
             conversation: Chat messages as consumed by apply_chat_template. Images may be
@@ -347,8 +470,8 @@ class Inkling2Processor(ProcessorMixin):
             media_tokens += rows * columns
             return rows * columns
 
-        messages = _render_messages(conversation, add_image)
-        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
+        messages = _render_messages(conversation, add_image, released=self.released_chat_template)
+        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **self._template_kwargs())
         return len(ids), media_tokens
 
     def augmented_image_size(self, height: int, width: int, seed: int) -> tuple[int, int]:
