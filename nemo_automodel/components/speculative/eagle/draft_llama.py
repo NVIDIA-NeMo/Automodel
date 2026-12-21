@@ -136,31 +136,336 @@ logger = logging.getLogger(__name__)
 
 
 _FlashAttentionFn = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+# flash-attn's low-level kernels: forward returns (out, softmax_lse, S_dmask, rng_state);
+# backward writes dq/dk/dv in place and returns softmax_d.
+_FlashAttentionForwardFn = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]
+_FlashAttentionBackwardFn = Callable[..., torch.Tensor]
 
 
-def _load_flash_attn_func() -> tuple[bool, _FlashAttentionFn | None, _FlashAttentionFn | None]:
+def _load_flash_attn_func() -> tuple[
+    bool,
+    _FlashAttentionFn | None,
+    _FlashAttentionFn | None,
+    _FlashAttentionForwardFn | None,
+    _FlashAttentionBackwardFn | None,
+    _FlashAttentionForwardFn | None,
+    _FlashAttentionBackwardFn | None,
+]:
     """Best-effort load of flash-attn without breaking eager-only users.
 
     ``safe_import_from`` already handles missing modules and missing symbols, but
     some broken ``flash-attn`` installs fail with lower-level loader errors
     (e.g. ABI / shared-library issues) that should not prevent importing this
-    module for the eager path. Returns the dense ``flash_attn_func`` and the
-    ``flash_attn_varlen_func`` (used by the packed block-causal path).
+    module for the eager path. Returns the public dense/varlen callables plus the
+    low-level forward/backward wrappers used by the joint-softmax TTT backward.
     """
     try:
         has_fa, flash_attn_func = safe_import_from("flash_attn", "flash_attn_func")
-        _, flash_attn_varlen_func = safe_import_from("flash_attn", "flash_attn_varlen_func")
+        has_varlen, flash_attn_varlen_func = safe_import_from("flash_attn", "flash_attn_varlen_func")
+        has_wrapped_fwd, wrapped_fwd = safe_import_from(
+            "flash_attn.flash_attn_interface", "_wrapped_flash_attn_forward"
+        )
+        has_wrapped_bwd, wrapped_bwd = safe_import_from(
+            "flash_attn.flash_attn_interface", "_wrapped_flash_attn_backward"
+        )
+        has_wrapped_varlen_fwd, wrapped_varlen_fwd = safe_import_from(
+            "flash_attn.flash_attn_interface", "_wrapped_flash_attn_varlen_forward"
+        )
+        has_wrapped_varlen_bwd, wrapped_varlen_bwd = safe_import_from(
+            "flash_attn.flash_attn_interface", "_wrapped_flash_attn_varlen_backward"
+        )
     except Exception as exc:  # pragma: no cover - depends on local flash-attn loader failures.
         logger.warning("Failed to import flash_attn.flash_attn_func; FlashAttention-2 path will be disabled: %s", exc)
-        return False, None, None
-    if not has_fa:
-        return False, None, None
-    return True, flash_attn_func, flash_attn_varlen_func
+        return False, None, None, None, None, None, None
+    if not (
+        has_fa
+        and has_varlen
+        and has_wrapped_fwd
+        and has_wrapped_bwd
+        and has_wrapped_varlen_fwd
+        and has_wrapped_varlen_bwd
+    ):
+        return False, None, None, None, None, None, None
+    return (
+        True,
+        flash_attn_func,
+        flash_attn_varlen_func,
+        wrapped_fwd,
+        wrapped_bwd,
+        wrapped_varlen_fwd,
+        wrapped_varlen_bwd,
+    )
 
 
-_HAS_FA, _flash_attn_func, _flash_attn_varlen_func = _load_flash_attn_func()
+(
+    _HAS_FA,
+    _flash_attn_func,
+    _flash_attn_varlen_func,
+    _wrapped_flash_attn_forward,
+    _wrapped_flash_attn_backward,
+    _wrapped_flash_attn_varlen_forward,
+    _wrapped_flash_attn_varlen_backward,
+) = _load_flash_attn_func()
 
 _SUPPORTED_ATTN_IMPLEMENTATIONS = ("eager", "flash_attention_2")
+_MAX_FA2_HEAD_DIM = 256
+
+
+def validate_draft_attn_implementation(
+    draft_attn_implementation: str | None,
+    *,
+    draft_cls: type[PreTrainedModel] | None = None,
+    head_dim: int | None = None,
+    has_parallel_reconsideration: bool = False,
+) -> str:
+    """Validate and normalize ``draft_attn_implementation`` (``None`` -> ``'eager'``)."""
+    attn_impl = "eager" if draft_attn_implementation is None else draft_attn_implementation
+    if attn_impl not in _SUPPORTED_ATTN_IMPLEMENTATIONS:
+        raise ValueError(
+            f"Unsupported draft_attn_implementation={attn_impl!r}; expected one of {_SUPPORTED_ATTN_IMPLEMENTATIONS}."
+        )
+    if attn_impl == "eager":
+        return attn_impl
+    if has_parallel_reconsideration:
+        raise ValueError(
+            f"Parallel Reconsideration requires eager draft attention, got draft_attn_implementation={attn_impl!r}."
+        )
+    # _patch_legacy_flash_attn_flag replaces PreTrainedModel._supports_flash_attn with a
+    # property descriptor, so reading it on an un-overridden class returns that truthy
+    # property object rather than False; require literal True.
+    if draft_cls is not None and draft_cls._supports_flash_attn is not True:
+        raise ValueError(
+            f"{draft_cls.__name__} only supports eager draft attention, got draft_attn_implementation={attn_impl!r}."
+        )
+    if head_dim is not None and head_dim > _MAX_FA2_HEAD_DIM:
+        raise ValueError(
+            f"draft_attn_implementation='flash_attention_2' requires head_dim <= {_MAX_FA2_HEAD_DIM}, "
+            f"got head_dim={head_dim}."
+        )
+    if not _HAS_FA:
+        raise ImportError(
+            "draft_attn_implementation='flash_attention_2' requires 'flash-attn' (>= 2.7.0) to be installed."
+        )
+    return attn_impl
+
+
+def _pad_head_dim_to_8(x: torch.Tensor) -> torch.Tensor:
+    rem = x.size(-1) % 8
+    return x if rem == 0 else torch.nn.functional.pad(x, (0, 8 - rem))
+
+
+def _merge_flash_and_diagonal_blocks(
+    out_fa: torch.Tensor,
+    lse_fa_bth: torch.Tensor,
+    q_fa: torch.Tensor,
+    later_k_fa: torch.Tensor,
+    later_v_fa: torch.Tensor,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Merge causal Block-1 FlashAttention output ``[B, T, H, D]`` with diagonal TTT keys/values in FP32."""
+    diag_f32 = torch.einsum("bthd,sbthd->bths", q_fa.float(), later_k_fa.float()) * scale
+    diag_lse = torch.logsumexp(diag_f32, dim=-1)
+    lse_full = torch.logaddexp(lse_fa_bth, diag_lse)
+
+    w1 = torch.exp(lse_fa_bth - lse_full)
+    w2 = torch.exp(diag_f32 - lse_full.unsqueeze(-1))
+    merged_out = (out_fa.float() * w1.unsqueeze(-1) + torch.einsum("bths,sbthd->bthd", w2, later_v_fa.float())).to(
+        q_fa.dtype
+    )
+    return merged_out, lse_full
+
+
+class _FlashEagleMergedAttention(torch.autograd.Function):
+    """Joint-softmax FlashAttention-2 Block 1 + TTT diagonal merge with exact backward.
+
+    ``flash_attn_func`` and ``flash_attn_varlen_func`` ignore gradients with respect
+    to ``softmax_lse``. When cached TTT diagonal keys (``step_idx >= 1``) participate
+    in the joint softmax, passing the merged output and merged log-sum-exp into the
+    low-level FlashAttention backward produces the exact Block-1 ``q``/``k0``/``v0``
+    gradients (same identity used by ``ring_attention`` and ``ulysses_attention``).
+
+    Layout: ``q_fa``/``k0_fa``/``v0_fa`` are FlashAttention-style ``[B, T, H, D]`` (fp16/bf16, CUDA);
+    ``later_k_fa``/``later_v_fa`` stack the cached TTT steps as ``[S, B, T, H, D]``. With ``cu_seqlens``
+    (``[num_docs + 1]`` cumulative document offsets over the flattened ``B * T`` tokens) the block runs
+    packed and ``max_seqlen`` is the longest document. Returns ``[B, T, H, D]`` in ``q_fa``'s dtype.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q_fa: torch.Tensor,
+        k0_fa: torch.Tensor,
+        v0_fa: torch.Tensor,
+        later_k_fa: torch.Tensor,
+        later_v_fa: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
+        max_seqlen: int | None,
+        scale: float,
+        window_size: tuple[int, int],
+    ) -> torch.Tensor:
+        """Compute merged Block-1 + diagonal output ``[B, T, H, D]`` from ``[B, T, H, D]`` and ``[S, B, T, H, D]`` inputs."""
+        batch_size, seq_len, num_heads, head_dim = q_fa.shape
+        q_pad, k0_pad, v0_pad = (_pad_head_dim_to_8(t) for t in (q_fa, k0_fa, v0_fa))
+        padded_dim = q_pad.size(-1)
+
+        if cu_seqlens is None:
+            out_pad, lse_fa, _, rng_state = _wrapped_flash_attn_forward(
+                q_pad,
+                k0_pad,
+                v0_pad,
+                0.0,
+                scale,
+                causal=True,
+                window_size_left=window_size[0],
+                window_size_right=window_size[1],
+                softcap=0.0,
+                alibi_slopes=None,
+                return_softmax=False,
+            )
+            out_fa = out_pad[..., :head_dim]
+            lse_fa_bth = lse_fa.transpose(1, 2).float()
+        else:
+            if _wrapped_flash_attn_varlen_forward is None or _wrapped_flash_attn_varlen_backward is None:
+                raise ImportError(
+                    "Eagle3LlamaAttention: packed FlashAttention-2 requires "
+                    "flash_attn.flash_attn_interface._wrapped_flash_attn_varlen_forward/_backward."
+                )
+            total_tokens = batch_size * seq_len
+            out_flat_pad, lse_flat, _, rng_state = _wrapped_flash_attn_varlen_forward(
+                q_pad.reshape(total_tokens, num_heads, padded_dim),
+                k0_pad.reshape(total_tokens, num_heads, padded_dim),
+                v0_pad.reshape(total_tokens, num_heads, padded_dim),
+                cu_seqlens,
+                cu_seqlens,
+                int(max_seqlen),
+                int(max_seqlen),
+                0.0,
+                scale,
+                causal=True,
+                window_size_left=window_size[0],
+                window_size_right=window_size[1],
+                softcap=0.0,
+                alibi_slopes=None,
+                return_softmax=False,
+                block_table=None,
+            )
+            if lse_flat.shape != (num_heads, total_tokens):
+                raise RuntimeError(
+                    f"Unexpected varlen softmax_lse shape {tuple(lse_flat.shape)}; "
+                    f"expected {(num_heads, total_tokens)}. Verify the installed flash-attn version."
+                )
+            out_fa = out_flat_pad[..., :head_dim].reshape(batch_size, seq_len, num_heads, head_dim)
+            lse_fa_bth = lse_flat.transpose(0, 1).reshape(batch_size, seq_len, num_heads).float()
+
+        merged_out, lse_full = _merge_flash_and_diagonal_blocks(out_fa, lse_fa_bth, q_fa, later_k_fa, later_v_fa, scale)
+
+        if cu_seqlens is None:
+            ctx.save_for_backward(q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, merged_out, lse_full, rng_state)
+        else:
+            ctx.save_for_backward(
+                q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, merged_out, lse_full, rng_state, cu_seqlens
+            )
+        ctx.has_varlen = cu_seqlens is not None
+        ctx.max_seqlen = max_seqlen
+        ctx.scale = scale
+        ctx.window_size = window_size
+        ctx.deterministic = torch.are_deterministic_algorithms_enabled()
+        return merged_out
+
+    @staticmethod
+    def backward(
+        ctx, grad_out: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, None, None, None, None]:
+        """Propagate ``grad_out`` ``[B, T, H, D]`` to ``(dq, dk0, dv0)`` ``[B, T, H, D]`` and ``(d_later_k, d_later_v)`` ``[S, B, T, H, D]``."""
+        if ctx.has_varlen:
+            q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, merged_out, lse_full, rng_state, cu_seqlens = ctx.saved_tensors
+        else:
+            q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, merged_out, lse_full, rng_state = ctx.saved_tensors
+            cu_seqlens = None
+
+        batch_size, seq_len, num_heads, head_dim = q_fa.shape
+        grad_out = grad_out.contiguous()
+        dout_pad, q_pad, k0_pad, v0_pad, out_pad = (
+            _pad_head_dim_to_8(t) for t in (grad_out, q_fa, k0_fa, v0_fa, merged_out)
+        )
+        padded_dim = q_pad.size(-1)
+        dq_pad = torch.empty_like(q_pad)
+        dk0_pad = torch.empty_like(k0_pad)
+        dv0_pad = torch.empty_like(v0_pad)
+
+        if not ctx.has_varlen:
+            lse_bht = lse_full.transpose(1, 2).contiguous()
+            _wrapped_flash_attn_backward(
+                dout_pad,
+                q_pad,
+                k0_pad,
+                v0_pad,
+                out_pad,
+                lse_bht,
+                dq_pad,
+                dk0_pad,
+                dv0_pad,
+                0.0,
+                ctx.scale,
+                True,
+                ctx.window_size[0],
+                ctx.window_size[1],
+                0.0,
+                None,
+                ctx.deterministic,
+                rng_state=rng_state,
+            )
+            dq_fa = dq_pad[..., :head_dim]
+            dk0 = dk0_pad[..., :head_dim]
+            dv0 = dv0_pad[..., :head_dim]
+        else:
+            total_tokens = batch_size * seq_len
+            lse_ht = lse_full.reshape(total_tokens, num_heads).transpose(0, 1).contiguous()
+            dq_flat = dq_pad.reshape(total_tokens, num_heads, padded_dim)
+            dk0_flat = dk0_pad.reshape(total_tokens, num_heads, padded_dim)
+            dv0_flat = dv0_pad.reshape(total_tokens, num_heads, padded_dim)
+            _wrapped_flash_attn_varlen_backward(
+                dout_pad.reshape(total_tokens, num_heads, padded_dim),
+                q_pad.reshape(total_tokens, num_heads, padded_dim),
+                k0_pad.reshape(total_tokens, num_heads, padded_dim),
+                v0_pad.reshape(total_tokens, num_heads, padded_dim),
+                out_pad.reshape(total_tokens, num_heads, padded_dim),
+                lse_ht,
+                dq_flat,
+                dk0_flat,
+                dv0_flat,
+                cu_seqlens,
+                cu_seqlens,
+                int(ctx.max_seqlen),
+                int(ctx.max_seqlen),
+                0.0,
+                ctx.scale,
+                True,
+                ctx.window_size[0],
+                ctx.window_size[1],
+                0.0,
+                None,
+                ctx.deterministic,
+                rng_state=rng_state,
+            )
+            dq_fa = dq_flat[..., :head_dim].reshape(batch_size, seq_len, num_heads, head_dim)
+            dk0 = dk0_flat[..., :head_dim].reshape(batch_size, seq_len, num_heads, head_dim)
+            dv0 = dv0_flat[..., :head_dim].reshape(batch_size, seq_len, num_heads, head_dim)
+
+        q_f = q_fa.float()
+        later_k_f = later_k_fa.float()
+        later_v_f = later_v_fa.float()
+        grad_out_f = grad_out.float()
+        diag_f32 = torch.einsum("bthd,sbthd->bths", q_f, later_k_f) * ctx.scale
+        w2 = torch.exp(diag_f32 - lse_full.unsqueeze(-1))
+
+        dot_out = (grad_out_f * merged_out.float()).sum(dim=-1, keepdim=True)
+        d_diag = w2 * (torch.einsum("bthd,sbthd->bths", grad_out_f, later_v_f) - dot_out) * ctx.scale
+        dq = (dq_fa.float() + torch.einsum("bths,sbthd->bthd", d_diag, later_k_f)).to(q_fa.dtype)
+        d_later_k = torch.einsum("bths,bthd->sbthd", d_diag, q_f).to(later_k_fa.dtype)
+        d_later_v = torch.einsum("bths,bthd->sbthd", w2, grad_out_f).to(later_v_fa.dtype)
+        return dq, dk0, dv0, d_later_k, d_later_v, None, None, None, None
+
 
 # ``architectures`` entry of an EAGLE-4 draft; the serving engines register the
 # draft class under this name.
@@ -301,22 +606,13 @@ class Eagle3LlamaAttention(_PeagleAttentionMixin, nn.Module):
         self.num_key_value_groups = self.num_heads // self.num_key_value_heads
         self.scaling = self.head_dim**-0.5
 
-        # Read only the explicit ``attn_implementation`` field; HF's private
-        # ``_attn_implementation`` is owned by ``PreTrainedModel`` and may be
-        # auto-set to "sdpa"/"flash_attention_2" by HF before this module
-        # supports those backends.
-        attn_impl = getattr(config, "attn_implementation", None) or "eager"
-        if attn_impl not in _SUPPORTED_ATTN_IMPLEMENTATIONS:
-            raise ValueError(
-                f"Eagle3LlamaAttention: unsupported attn_implementation={attn_impl!r}; "
-                f"expected one of {_SUPPORTED_ATTN_IMPLEMENTATIONS}"
-            )
-        if attn_impl == "flash_attention_2" and not _HAS_FA:
-            raise ImportError(
-                "Eagle3LlamaAttention: attn_implementation='flash_attention_2' requires the "
-                "'flash-attn' package to be installed."
-            )
-        self.attn_implementation = attn_impl
+        # Transformers moves ``attn_implementation`` into ``_attn_implementation``
+        # in ``__post_init__``, so the draft reads ``draft_attn_implementation``.
+        self.attn_implementation = validate_draft_attn_implementation(
+            getattr(config, "draft_attn_implementation", None),
+            draft_cls=LlamaEagle3DraftModel,
+            head_dim=self.head_dim,
+        )
 
         in_features = config.hidden_size * 2 if fuse_input else config.hidden_size
         self.q_proj = nn.Linear(
@@ -560,8 +856,25 @@ class Eagle3LlamaAttention(_PeagleAttentionMixin, nn.Module):
         v0_fa = v0.transpose(1, 2).contiguous()
         window = self._block1_window(step_idx)
         window_size = (-1, -1) if window is None else (window - 1, 0)
+        if (
+            step_idx >= 1
+            and q_fa.is_cuda
+            and torch.is_grad_enabled()
+            and any(t.requires_grad for t in (q, k0, v0, *cache_k[1:], *cache_v[1:]))
+        ):
+            if _wrapped_flash_attn_forward is None or _wrapped_flash_attn_backward is None:
+                raise ImportError(
+                    "Eagle3LlamaAttention: multi-step FlashAttention-2 backward requires "
+                    "flash_attn.flash_attn_interface._wrapped_flash_attn_forward/_backward."
+                )
+            later_k_fa = torch.stack([ck.transpose(1, 2).contiguous() for ck in cache_k[1:]], dim=0)
+            later_v_fa = torch.stack([cv.transpose(1, 2).contiguous() for cv in cache_v[1:]], dim=0)
+            merged_out = _FlashEagleMergedAttention.apply(
+                q_fa, k0_fa, v0_fa, later_k_fa, later_v_fa, cu_seqlens, max_seqlen, self.scaling, window_size
+            )
+            return merged_out.reshape(batch_size, seq_len, -1)
         if cu_seqlens is not None:
-            attn_output_bhtd, lse_fa = self._flash_block1_varlen(
+            out_fa, lse_fa_bth = self._flash_block1_varlen(
                 q_fa, k0_fa, v0_fa, cu_seqlens, max_seqlen, batch_size, seq_len, window_size
             )
         else:
@@ -576,27 +889,14 @@ class Eagle3LlamaAttention(_PeagleAttentionMixin, nn.Module):
                 window_size=window_size,
                 return_attn_probs=True,
             )
-            # FA output is (B, T, H, D); bring back to (B, H, T, D) for the merge.
-            attn_output_bhtd = out_fa.transpose(1, 2)
+            lse_fa_bth = lse_fa.transpose(1, 2).float()
 
         if step_idx >= 1:
-            # Diagonal logits use the same scaling as FA, so the LSEs are commensurate.
-            later_k = torch.stack(cache_k[1:], dim=0)  # [step_idx, B, H, T, D]
-            diag_logits = torch.einsum("bhtd,sbhtd->bhts", q, later_k) * self.scaling
+            later_k_fa = torch.stack([ck.transpose(1, 2).contiguous() for ck in cache_k[1:]], dim=0)
+            later_v_fa = torch.stack([cv.transpose(1, 2).contiguous() for cv in cache_v[1:]], dim=0)
+            out_fa, _ = _merge_flash_and_diagonal_blocks(out_fa, lse_fa_bth, q_fa, later_k_fa, later_v_fa, self.scaling)
 
-            lse_fa_f32 = lse_fa.float()  # [B, H, T]
-            diag_f32 = diag_logits.float()  # [B, H, T, step_idx]
-            diag_lse = torch.logsumexp(diag_f32, dim=-1)  # [B, H, T]
-            lse_full = torch.logaddexp(lse_fa_f32, diag_lse)  # [B, H, T]
-
-            w1 = torch.exp(lse_fa_f32 - lse_full).to(q.dtype)  # [B, H, T]
-            w2 = torch.exp(diag_f32 - lse_full.unsqueeze(-1)).to(q.dtype)  # [B, H, T, step_idx]
-
-            attn_output_bhtd = attn_output_bhtd * w1.unsqueeze(-1)
-            later_v = torch.stack(cache_v[1:], dim=0)  # [step_idx, B, H, T, D]
-            attn_output_bhtd = attn_output_bhtd + torch.einsum("bhts,sbhtd->bhtd", w2, later_v)
-
-        return attn_output_bhtd.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
+        return out_fa.contiguous().view(batch_size, seq_len, -1)
 
     def _flash_block1_varlen(
         self,
@@ -612,7 +912,7 @@ class Eagle3LlamaAttention(_PeagleAttentionMixin, nn.Module):
         """Document-level causal Block 1 via ``flash_attn_varlen_func``.
 
         Flattens ``(B, T, H, D)`` to varlen ``(total_tokens, H, D)`` and reshapes
-        outputs back to ``[B, H, T, D]`` / ``[B, H, T]`` for the dense-path merge.
+        outputs back to ``[B, T, H, D]`` and FP32 ``[B, T, H]`` for the merge.
         Note varlen ``softmax_lse`` is ``[H, total_tokens]`` (head-major), unlike
         the dense ``[B, H, T]`` -- hence the explicit reshape + shape check.
         ``window_size`` is FlashAttention's ``(left, right)`` Block-1 window.
@@ -639,16 +939,14 @@ class Eagle3LlamaAttention(_PeagleAttentionMixin, nn.Module):
             window_size=window_size,
             return_attn_probs=True,
         )
-        # out_flat: [total_tokens, H, D] -> [B, H, T, D]
-        attn_output_bhtd = out_flat.reshape(batch_size, seq_len, num_heads, head_dim).transpose(1, 2)
-        # lse_flat: [H, total_tokens] -> [B, H, T]
+        out_fa = out_flat.reshape(batch_size, seq_len, num_heads, head_dim)
         if lse_flat.shape != (num_heads, total_tokens):
             raise RuntimeError(
                 f"Unexpected varlen softmax_lse shape {tuple(lse_flat.shape)}; "
                 f"expected {(num_heads, total_tokens)}. Verify the installed flash-attn version."
             )
-        lse_fa = lse_flat.transpose(0, 1).reshape(batch_size, seq_len, num_heads).permute(0, 2, 1)
-        return attn_output_bhtd, lse_fa
+        lse_fa_bth = lse_flat.transpose(0, 1).reshape(batch_size, seq_len, num_heads).float()
+        return out_fa, lse_fa_bth
 
     def _block1_window(self, step_idx: int) -> int | None:
         """Context keys Block 1 exposes to each query at TTT depth ``step_idx`` (None = unbounded).
