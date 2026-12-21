@@ -477,7 +477,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             return self._packing_reader().packed_logits(prompts or row.prompts)
 
     @torch.no_grad()
-    def _evaluate_packed(self, split: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    def _evaluate_packed(self, split: str) -> tuple[EvaluationSummary, list[PredictionRow]]:
         """:meth:`evaluate` with one packed read per row: one prediction per question, metrics per question and state.
 
         The evaluator's ``exact_match`` is the share of states (records) with every labelled question correct.
