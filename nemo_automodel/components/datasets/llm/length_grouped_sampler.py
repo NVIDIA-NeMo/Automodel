@@ -89,6 +89,7 @@ class LengthGroupedSampler(Sampler[int]):
         self.rank = rank
         self.drop_last = drop_last
         self.epoch = 0
+        self._epoch_pending = False
         self.yielded = 0
         self._next_yielded: int | None = None
 
@@ -165,8 +166,12 @@ class LengthGroupedSampler(Sampler[int]):
         return lengths
 
     def set_epoch(self, epoch: int) -> None:
-        """Set the epoch for deterministic per-epoch shuffling."""
+        """Select the shuffle epoch. Positions only carry over within the same epoch."""
+        if self.epoch != epoch:
+            self.yielded = 0
+            self._next_yielded = None
         self.epoch = epoch
+        self._epoch_pending = True
 
     def state_dict(self) -> Dict[str, Any]:
         # __iter__ consumes the restored cursor only on the first next().
@@ -175,10 +180,17 @@ class LengthGroupedSampler(Sampler[int]):
         return {"yielded": yielded, "epoch": self.epoch}
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        # StatefulDataLoader may restore the sampler lazily, after the training
+        # loop has already called set_epoch for the next pass.
+        if self._epoch_pending and self.epoch > state_dict["epoch"] and state_dict["yielded"] == len(self):
+            self._next_yielded = None
+            self.yielded = 0
+            return
         self._next_yielded = state_dict["yielded"]
         self.epoch = state_dict["epoch"]
 
     def __iter__(self) -> Iterator[int]:
+        self._epoch_pending = False
         self.yielded = 0
         if self._next_yielded is not None:
             self.yielded = self._next_yielded
