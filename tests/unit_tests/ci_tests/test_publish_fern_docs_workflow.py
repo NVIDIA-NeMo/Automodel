@@ -77,10 +77,11 @@ def _replies(
     release: str = "diverged",
     other: str = "diverged",
     other_name: str = "nemo-rl-bump-x",
+    release_name: str = "r0.8.0",
     main_protected: bool = True,
 ) -> dict[str, str]:
-    """Build replies for a tag commit compared with main, release branch r0.8.0 and one other protected branch."""
-    protected = [f"r0.8.0 {RELEASE_SHA}", f"{other_name} {OTHER_SHA}"]
+    """Build replies for a tag commit compared with main, one release branch and one other protected branch."""
+    protected = [f"{release_name} {RELEASE_SHA}", f"{other_name} {OTHER_SHA}"]
     if main_protected:
         protected.insert(0, f"main {MAIN_SHA}")
     return {
@@ -99,6 +100,7 @@ def _replies(
         (_replies(main="identical"), True),
         (_replies(main="ahead"), True),
         (_replies(release="ahead"), True),
+        (_replies(release="ahead", release_name="r0.10.0"), True),
         (_replies(release="identical", main_protected=False), True),
         (_replies(main="behind", release="diverged"), False),
         (_replies(), False),

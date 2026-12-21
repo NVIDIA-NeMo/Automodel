@@ -102,7 +102,6 @@ jobs:
               - tools/docs/**
               - tests/unit_tests/tools/docs/**
               - .github/workflows/fern-docs-ci.yml
-              - .github/workflows/fern-docs-preview.yml
       - name: Report docs preview gate
         env:
           DOCS_CHANGED: ${{ steps.changed-files.outputs.docs_any_changed }}
@@ -449,3 +448,27 @@ jobs:
             [[ "$comment" =~ ^[1-9][0-9]*$ ]]
             gh api "repos/$GITHUB_REPOSITORY/issues/comments/$comment" -X DELETE
           done < "$RUNNER_TEMP/fern-preview-comments"
+
+  report:
+    needs: [validate-inputs, changed-files, preview, clear-preview]
+    if: always() && needs.validate-inputs.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      statuses: write
+    steps:
+      - name: Report the preview on the pull request commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_SHA: ${{ inputs.sha }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+          CONTEXT: ${{ github.workflow }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case " $RESULTS " in
+            *" failure "*) state=failure ;;
+            *" cancelled "*) state=error ;;
+            *) state=success ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$PR_SHA" \
+            -f state="$state" -f context="$CONTEXT" -f target_url="$TARGET_URL" > /dev/null
