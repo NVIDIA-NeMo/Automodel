@@ -46,6 +46,46 @@ from nemo_automodel.components.datasets.vlm.utils import (
 logger = logging.getLogger(__name__)
 
 
+_recorded_size_mismatch_reported = False
+
+
+def _report_recorded_size_mismatch(idx: int, conversation: Sequence[dict]) -> None:
+    """Warn, once per process, when a loaded image differs from the size its record states.
+
+    Image records may state ``height`` and ``width`` so that packing plans without
+    opening the image. A wrong size mis-fills the packs that hold the sample.
+
+    Args:
+        idx: Dataset index of the sample, for the message.
+        conversation: The sample's messages after its images were loaded as PIL images.
+    """
+    global _recorded_size_mismatch_reported
+    if _recorded_size_mismatch_reported:
+        return
+    for message in conversation:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "image":
+                continue
+            image, height, width = item.get("image"), item.get("height"), item.get("width")
+            if not (isinstance(image, Image.Image) and type(height) is int and type(width) is int):
+                continue
+            if image.size != (width, height):
+                _recorded_size_mismatch_reported = True
+                logger.warning(
+                    "Sample %d: an image is %dx%d (width x height) but its record states %dx%d. Packing "
+                    "plans from recorded sizes, so packs holding such samples are mis-filled. "
+                    "Later mismatches in this process are not reported.",
+                    idx,
+                    *image.size,
+                    width,
+                    height,
+                )
+                return
+
+
 def _replacement_rng(idx: int) -> random.Random:
     """Per-sample RNG for picking a substitute when sample ``idx`` is unusable.
 
@@ -1216,6 +1256,11 @@ def make_meta_dataset(
         - media_dir (str): Directory prefix for media files.
         - sample_ratio (float): Sampling ratio (0.0 to 1.0, default 1.0).
 
+    A record's image entries are paths or ``{"path": ..., **extra}`` objects whose extra
+    keys are copied onto the image's content item. An entry may state the image's size
+    as ``"height"`` and ``"width"`` in pixels, as stored in the file; a processor that
+    counts packed tokens may then plan without opening the image.
+
     When ``shard_data=True``, each rank loads only its ``1/world_size`` slice of
     every dataset file (interleaved: ``raw_data[rank::world_size]``).  This
     reduces per-rank memory and I/O.  The caller should use a local sampler
@@ -1630,6 +1675,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                     preserve_video_metadata=True,
                 )
                 conversation = example["conversation"]
+                _report_recorded_size_mismatch(idx, conversation)
 
                 # Inject fake image into pure-text samples for FSDP/Zero3.
                 mask_fake = False

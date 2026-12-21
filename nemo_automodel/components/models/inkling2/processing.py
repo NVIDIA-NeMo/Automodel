@@ -74,10 +74,20 @@ def _image_size(image: Any) -> tuple[int, int]:
     return height, width
 
 
-def _render_messages(messages: Sequence[dict[str, Any]], add_image: Callable[[Any], int]) -> list[dict[str, Any]]:
+def _recorded_image_size(item: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Return the (height, width) an image item records, or None unless both are positive integers."""
+    height, width = item.get("height"), item.get("width")
+    if type(height) is int and type(width) is int and height > 0 and width > 0:
+        return height, width
+    return None
+
+
+def _render_messages(
+    messages: Sequence[dict[str, Any]], add_image: Callable[[Mapping[str, Any]], int]
+) -> list[dict[str, Any]]:
     """Convert HF role/content records to the template's records, one per message.
 
-    ``add_image`` receives each input image and returns its number of image-body tokens.
+    ``add_image`` receives each input image's content item and returns its number of image-body tokens.
     """
     output = []
     for message in messages:
@@ -94,7 +104,7 @@ def _render_messages(messages: Sequence[dict[str, Any]], add_image: Callable[[An
                     raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
                 parts.append({"type": "text", "text": item["text"]})
             elif item["type"] == "image" and role != "assistant":
-                parts.append({"type": "image", "num_tokens": add_image(item.get("image"))})
+                parts.append({"type": "image", "num_tokens": add_image(item)})
             else:
                 raise ValueError("Inkling2 SFT supports input images and text only")
         output.append({"role": role, "content": parts})
@@ -231,7 +241,8 @@ class Inkling2Processor(ProcessorMixin):
         conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
         prepared, all_patches, all_grids, counts = [], [], [], []
 
-        def add_image(image: Any) -> int:
+        def add_image(item: Mapping[str, Any]) -> int:
+            image = item.get("image")
             if not isinstance(image, Image.Image):
                 raise TypeError("Inkling2 images must be decoded PIL images")
             patches, grid = image_patches(image)
@@ -276,7 +287,9 @@ class Inkling2Processor(ProcessorMixin):
 
         Sequence packing calls this for every sample before training to fill packs.
         Images are not resized, so each one costs ceil(height / 40) * ceil(width / 40)
-        body tokens plus its header; only the image's size is read.
+        body tokens plus its header. An image item's own ``height`` and ``width``, when
+        both are positive integers, give its size, so the image is not opened; otherwise
+        only the image's header is read.
 
         Args:
             conversation: Chat messages as consumed by apply_chat_template. Images may be
@@ -290,12 +303,15 @@ class Inkling2Processor(ProcessorMixin):
         """
         media_tokens = 0
 
-        def add_image(image: Any) -> int:
+        def add_image(item: Mapping[str, Any]) -> int:
             nonlocal media_tokens
-            try:
-                rows, columns = image_grid(*_image_size(image))
-            except (OSError, ValueError, Image.DecompressionBombError):
-                return 0
+            size = _recorded_image_size(item)
+            if size is None:
+                try:
+                    size = _image_size(item.get("image"))
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    return 0
+            rows, columns = image_grid(*size)
             media_tokens += rows * columns
             return rows * columns
 

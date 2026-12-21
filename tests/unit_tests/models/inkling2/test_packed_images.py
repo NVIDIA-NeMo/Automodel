@@ -14,17 +14,21 @@
 
 """Image samples go through the shared pretokenize -> pack -> THD collate path unchanged."""
 
+import json
+import logging
 from pathlib import Path
 
 import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.datasets.vlm import datasets as vlm_datasets
 from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater, pad_collate_fn
-from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper
+from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import PackedDatasetWrapper, neat_pack_dataset_vlm
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.inkling2 import processing as inkling2_processing
 from nemo_automodel.components.models.inkling2.config import Inkling2Config
 from nemo_automodel.components.models.inkling2.multimodal import Inkling2ForConditionalGeneration
 from nemo_automodel.components.models.inkling2.processing import Inkling2Processor
@@ -67,6 +71,10 @@ def test_estimate_packed_tokens_is_exact_for_every_image_form(tmp_path: Path) ->
     assert processor.estimate_packed_tokens(text_only) == (_render(processor, text_only)["input_ids"].shape[1], 0)
     # An unreadable image costs only its header; tokenizing the sample fails on it later.
     assert processor.estimate_packed_tokens(_conversation(str(tmp_path / "missing.png"))) == (expected[0] - 6, 0)
+    # A recorded size stands in for the image, which is then not opened.
+    recorded = _conversation(str(tmp_path / "missing.png"))
+    recorded[0]["content"][0].update(height=41, width=81)
+    assert processor.estimate_packed_tokens(recorded) == expected
 
 
 def test_pretokenized_wrapper_accepts_images_and_rejects_bodies_lost_to_truncation() -> None:
@@ -120,6 +128,58 @@ def test_packer_fills_a_pack_from_exact_image_counts(tmp_path: Path) -> None:
     )
     assert sorted(sorted(bin_) for bin_ in packed.bins) == [[0, 1]]
     assert packed[0]["input_ids"].shape[0] == sum(lengths) - 2
+
+
+def test_recorded_image_sizes_plan_packs_without_opening_images(tmp_path: Path, monkeypatch) -> None:
+    processor = Inkling2Processor(released_tokenizer())
+    sizes = [(81, 41), (41, 121)]
+    records = []
+    for index, size in enumerate(sizes):
+        _save(tmp_path, f"{index}.png", size, (200, 30, 30))
+        records.append(
+            {
+                "messages": [
+                    {"role": "user", "content": "<image>describe this image"},
+                    {"role": "assistant", "content": "a red square"},
+                ],
+                "images": [{"path": f"{index}.png", "width": size[0], "height": size[1]}],
+            }
+        )
+    (tmp_path / "data.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    (tmp_path / "meta.json").write_text(json.dumps({"src": {"file_name": "data.jsonl", "media_dir": str(tmp_path)}}))
+    raw = make_meta_dataset(str(tmp_path / "meta.json"))
+    image_item = raw[0]["conversation"][0]["content"][0]
+    assert image_item == {"type": "image", "image": str(tmp_path / "0.png"), "width": 81, "height": 41}
+    inner = PreTokenizedDatasetWrapper(raw, processor, inject_fake_images=False, max_retries=1)
+    lengths = [inner[index]["input_ids"].shape[0] for index in range(len(raw))]
+
+    def refuse(image: object) -> None:
+        raise AssertionError(f"packing opened {image!r}")
+
+    monkeypatch.setattr(inkling2_processing, "_image_size", refuse)
+    packed = neat_pack_dataset_vlm(
+        inner,
+        pack_size=sum(lengths) - 2,
+        padding_idx=processor.tokenizer.pad_token_id,
+        drop_long_samples=True,
+        ds_raw=raw,
+        processor=processor,
+        balance_media_tokens=False,
+    )
+    assert sorted(sorted(bin_) for bin_ in packed.bins) == [[0, 1]]
+    assert packed[0]["input_ids"].shape[0] == sum(lengths) - 2
+
+
+def test_wrapper_reports_a_recorded_size_that_differs_from_the_image(tmp_path: Path, monkeypatch, caplog) -> None:
+    processor = Inkling2Processor(released_tokenizer())
+    path = _save(tmp_path, "0.png", (81, 41), (200, 30, 30))
+    monkeypatch.setattr(vlm_datasets, "_recorded_size_mismatch_reported", False)
+    for height, reported in ((41, False), (40, True)):
+        conversation = _conversation(path)
+        conversation[0]["content"][0].update(height=height, width=81)
+        with caplog.at_level(logging.WARNING):
+            PreTokenizedDatasetWrapper([{"conversation": conversation}], processor, max_retries=1)[0]
+        assert ("an image is 81x41 (width x height) but its record states 81x40" in caplog.text) is reported
 
 
 def _tiny_multimodal_model() -> Inkling2ForConditionalGeneration:
