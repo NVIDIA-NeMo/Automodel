@@ -16,6 +16,7 @@
 
 # ruff: noqa: E741
 
+import copy
 import functools
 import types
 
@@ -379,6 +380,31 @@ def _lora_grads(mlp):
         if getattr(mlp, proj, None) is not None
         for ab in ("lora_A", "lora_B")
     }
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("activation", ["swiglu", "relu2"])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_deepcopied_fused_mlp_uses_its_own_adapters(activation: str, fallback: bool) -> None:
+    """A copied pipeline stage must use its own weights and receive its own gradients."""
+    source = _mixed_precision_mlp(activation, memory_efficient=True).float()
+    stage = copy.deepcopy(source)
+    nn.init.normal_(stage.down_proj.lora_B.weight, std=0.1)
+    if fallback:
+        stage.up_proj.use_memory_efficient_lora = False
+
+    reference = _mixed_precision_mlp(activation, memory_efficient=False).float()
+    reference.load_state_dict(stage.state_dict())
+    x = torch.randn(2, 3, 32)
+    upstream = torch.randn_like(x)
+    actual = stage(x)
+    expected = reference(x)
+    actual.backward(upstream)
+    expected.backward(upstream)
+
+    torch.testing.assert_close(actual, expected)
+    assert all(p.grad is None for p in source.parameters())
+    torch.testing.assert_close(_lora_grads(stage), _lora_grads(reference))
 
 
 def _autocast_backward(mlp, x0, gout):
