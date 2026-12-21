@@ -226,7 +226,7 @@ def _build_diffusion_mesh_context(
     )
 
     if cp_ulysses_degree is None:
-        # Default to pure Ulysses: ring-attention backward is broken in diffusers<=0.39.
+        # Default to pure Ulysses when cp_ulysses_degree is unset.
         cp_ulysses_degree = max(1, parsed["cp_size"] // cp_ring_degree)
 
     return MeshContext.build(
