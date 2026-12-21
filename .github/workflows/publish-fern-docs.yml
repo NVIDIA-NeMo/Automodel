@@ -39,7 +39,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Docs tag to publish (refs/tags/docs/v...) whose commit is on main or another protected branch; empty publishes the selected branch
+        description: Docs tag to publish (refs/tags/docs/v...) whose commit is on main or a release branch; empty publishes the selected branch
         required: false
         type: string
 
@@ -57,7 +57,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - name: Verify docs tag commit is on a protected branch
+      - name: Verify docs tag commit is on main or a release branch
         id: tag
         if: inputs.tag != ''
         env:
@@ -65,6 +65,7 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          release_branch='^[rv][0-9]+\.[0-9]+\.[0-9]+$'
           if [[ ! "$TAG" =~ ^refs/tags/docs/v ]]; then
             echo "::error::Input tag must be a docs tag ref (refs/tags/docs/v...)."
             exit 1
@@ -76,9 +77,15 @@ jobs:
           fi
           main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" \
             --jq 'select(.protected == true) | .commit.sha' 2>/dev/null || true)
-          protected_shas=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true" \
-            --jq '.[].commit.sha' 2>/dev/null || true)
-          for branch_sha in $main_sha $protected_shas; do
+          protected=$(gh api --paginate "repos/$GITHUB_REPOSITORY/branches?protected=true" \
+            --jq '.[] | .name + " " + .commit.sha' 2>/dev/null || true)
+          candidates="$main_sha"
+          while read -r name sha; do
+            if [[ "$name" =~ $release_branch ]]; then
+              candidates+=" $sha"
+            fi
+          done <<< "$protected"
+          for branch_sha in $candidates; do
             [[ "$branch_sha" =~ ^[0-9a-f]{40}$ ]] || continue
             status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$tag_sha...$branch_sha" --jq .status 2>/dev/null || true)
             if [[ "$status" == identical || "$status" == ahead ]]; then
@@ -86,7 +93,7 @@ jobs:
               exit 0
             fi
           done
-          echo "::error::The docs tag must point to a commit on main or another protected branch."
+          echo "::error::The docs tag must point to a commit on main or a release branch."
           exit 1
 
       - name: Checkout repository

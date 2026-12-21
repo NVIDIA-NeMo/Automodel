@@ -31,6 +31,7 @@ TAG = "refs/tags/docs/v1.2.0"
 TAG_SHA = "a" * 40
 MAIN_SHA = "b" * 40
 RELEASE_SHA = "c" * 40
+OTHER_SHA = "d" * 40
 GH_FIXTURE = """
 gh() {
     [[ $1 == api ]] || return 1
@@ -71,14 +72,24 @@ def _run_guard(
     return result, output.read_text()
 
 
-def _replies(main: str = "diverged", release: str = "diverged", main_protected: bool = True) -> dict[str, str]:
-    """Build replies for a tag commit compared with main and one protected release branch."""
+def _replies(
+    main: str = "diverged",
+    release: str = "diverged",
+    other: str = "diverged",
+    other_name: str = "nemo-rl-bump-x",
+    main_protected: bool = True,
+) -> dict[str, str]:
+    """Build replies for a tag commit compared with main, release branch r0.8.0 and one other protected branch."""
+    protected = [f"r0.8.0 {RELEASE_SHA}", f"{other_name} {OTHER_SHA}"]
+    if main_protected:
+        protected.insert(0, f"main {MAIN_SHA}")
     return {
         f"commits/{TAG}": TAG_SHA,
         "branches/main": MAIN_SHA if main_protected else "",
-        "branches?protected=true": f"{MAIN_SHA}\n{RELEASE_SHA}",
+        "branches?protected=true": "\n".join(protected),
         f"compare/{TAG_SHA}...{MAIN_SHA}": main,
         f"compare/{TAG_SHA}...{RELEASE_SHA}": release,
+        f"compare/{TAG_SHA}...{OTHER_SHA}": other,
     }
 
 
@@ -94,13 +105,22 @@ def _replies(main: str = "diverged", release: str = "diverged", main_protected: 
         ({f"commits/{TAG}": TAG_SHA, "branches/main": MAIN_SHA}, False),
     ],
 )
-def test_docs_tag_publishes_only_commits_on_protected_branches(
+def test_docs_tag_publishes_only_commits_on_main_or_release_branches(
     tmp_path: Path, replies: dict[str, str], accepts: bool
 ) -> None:
-    """A docs tag publishes its commit only when main or another protected branch contains it."""
+    """A docs tag publishes its commit only when protected main or a protected release branch contains it."""
     result, output = _run_guard(tmp_path, TAG, replies)
     assert (result.returncode == 0) == accepts, result.stdout + result.stderr
     assert output == (f"sha={TAG_SHA}\n" if accepts else "")
+
+
+@pytest.mark.parametrize("other_name", ["nemo-rl-bump-x", "deploy-release/x", "fake-release/x", "r0.8.0-preview"])
+def test_docs_tag_refuses_commits_only_on_other_protected_branches(tmp_path: Path, other_name: str) -> None:
+    """A protected automation branch is no release branch, even when it holds the tag commit."""
+    result, output = _run_guard(tmp_path, TAG, _replies(other="identical", other_name=other_name))
+    assert result.returncode != 0
+    assert output == ""
+    assert "::error::" in result.stdout
 
 
 @pytest.mark.parametrize(
