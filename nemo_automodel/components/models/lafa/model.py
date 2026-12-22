@@ -39,6 +39,7 @@ shared adaLN is ``adaln_layers.0`` alone, as in the original.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
@@ -244,7 +245,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         reject_unsupported_tie_word_embeddings(type(self), config)
         flow = config.flow_settings
         # ``LafaConfig.validate_architecture`` has already restricted the backbone to a Qwen2 or Qwen3 configuration.
-        backbone_config = config.backbone_config
+        # A copy: the attention implementation set below must not reach the caller's configuration object.
+        backbone_config = deepcopy(config.backbone_config)
         if flow.two_time:
             raise NotImplementedError("Lafa two-time conditioning (`two_time`, distilled students) is not ported yet.")
         super().__init__(config)

@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from transformers import AutoConfig
 
 from nemo_automodel._transformers.model_capabilities import ModelCapabilities, query_capabilities
 from nemo_automodel._transformers.registry import ModelRegistry
@@ -144,6 +145,31 @@ def test_self_conditioned_forward_matches_reference(attn):
     # Without self-conditioning, the forward is the original's bootstrap pass.
     bootstrap = model(**_inputs(SELF_COND), self_condition=False)
     torch.testing.assert_close(bootstrap.logits, torch.from_numpy(SELF_COND["bootstrap_logits"]), **TOLERANCE)
+
+
+def test_building_a_model_leaves_the_callers_backbone_config_alone():
+    # Two Lafa configurations may share one backbone configuration object. Building the second model must not
+    # change the attention implementation of the shared object, nor of the first model built from it.
+    shared = AutoConfig.for_model("qwen2", **METADATA["backbone_config"])
+    shared._attn_implementation = "eager"
+
+    def build(attn: str) -> LafaForCausalLM:
+        config = LafaConfig(
+            backbone_config=shared, flow_config=FLOW, noise_sigma=METADATA["noise_sigma"], dtype=torch.float32
+        )
+        config._attn_implementation = attn
+        model = LafaForCausalLM(config, BACKEND)
+        model.load_state_dict(_state(REFERENCE), strict=True)
+        return model
+
+    first = build("eager")
+    before = first(**_inputs(REFERENCE)).logits
+    second = build("sdpa")
+
+    assert shared._attn_implementation == "eager"
+    after = first(**_inputs(REFERENCE)).logits
+    assert torch.equal(before, after)
+    assert second.backbone.model.layers[0].self_attn.config._attn_implementation == "sdpa"
 
 
 def test_zero_self_conditioning_is_identity():
