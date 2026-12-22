@@ -30,6 +30,7 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
+from nemo_automodel.components.models.lafa import convert as convert_module
 from nemo_automodel.components.models.lafa.convert import convert_qwen_to_lafa, main
 from nemo_automodel.components.models.lafa.convert import logger as convert_logger
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
@@ -114,6 +115,28 @@ def test_conversion_keeps_the_source_rotary_frequencies_unrounded(qwen_dir, tmp_
         torch.zeros(1, 64, 64), torch.arange(64).unsqueeze(0)
     )
     torch.testing.assert_close(cos.float(), base_cos.float(), atol=0, rtol=0)
+
+
+def test_conversion_builds_the_model_with_plain_pytorch_backends(qwen_dir, tmp_path, monkeypatch):
+    """The default backend adds Transformer Engine `_extra_state` entries when CUDA is visible; conversion avoids it."""
+    built = []
+
+    def spy(config, backend=None):
+        built.append(backend)
+        return LafaForCausalLM(config, backend)
+
+    monkeypatch.setattr(convert_module, "LafaForCausalLM", spy)
+
+    convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)
+
+    (backend,) = built
+    assert (backend.attn, backend.linear, backend.rms_norm, backend.rope, backend.rope_fusion) == (
+        "sdpa",
+        "torch",
+        "torch_fp32",
+        "torch",
+        False,
+    )
 
 
 def test_converted_checkpoint_layout_and_initialisation(qwen_dir, tmp_path):

@@ -53,6 +53,7 @@ import torch
 from safetensors.torch import load_file, save_file
 from transformers import AutoConfig
 
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LAFA_BACKBONE_MODEL_TYPES, LafaConfig, LafaFlowConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
@@ -73,6 +74,9 @@ TOKENIZER_FILES = (
 # A converted checkpoint is trained next as the original trains from an autoregressive model, so these two settings
 # take the original training script's defaults, not the flow wrapper's (100 and 0) that LafaConfig falls back to.
 _FROM_AR_FLOW_DEFAULTS: LafaFlowConfig = {"time_warp_num_bins": 200, "time_warp_start_step": 500}
+# Plain PyTorch modules, whatever hardware is visible. The default backend picks Transformer Engine layers when it and
+# CUDA are present, and those add `_extra_state` entries that a Qwen checkpoint does not have.
+_CONVERSION_BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
 _EMBEDDING_KEY = "model.embed_tokens.weight"
 _LM_HEAD_KEY = "lm_head.weight"
 
@@ -137,7 +141,7 @@ def convert_qwen_to_lafa(
         )
     config.architectures = [LafaForCausalLM.__name__]
 
-    model = LafaForCausalLM(config)
+    model = LafaForCausalLM(config, _CONVERSION_BACKEND)
     result = model.load_state_dict({f"backbone.{key}": value for key, value in weights.items()}, strict=False)
     if result.unexpected_keys:
         raise ValueError(f"{source_dir} has weights the Lafa backbone does not: {sorted(result.unexpected_keys)}.")
