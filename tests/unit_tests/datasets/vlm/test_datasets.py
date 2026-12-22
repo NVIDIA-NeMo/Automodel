@@ -1210,34 +1210,32 @@ class TestMakeMetaDataset:
         return meta_file
 
     def test_shard_data_rank0_of_2(self, tmp_path):
-        """Rank 0 of 2 loads even-indexed samples (0, 2, 4, 6, 8)."""
+        """Rank 0 of 2 loads the lines in the first half of the file's bytes (0 to 4)."""
         meta_file = self._make_10_sample_meta(tmp_path)
         result = ds.make_meta_dataset(str(meta_file), shard_data=True, rank=0, world_size=2)
         assert len(result) == 5
         texts = [r["conversation"][0]["content"][0]["text"] for r in result]
-        assert texts == ["Q0", "Q2", "Q4", "Q6", "Q8"]
+        assert texts == ["Q0", "Q1", "Q2", "Q3", "Q4"]
 
     def test_shard_data_rank1_of_2(self, tmp_path):
-        """Rank 1 of 2 loads odd-indexed samples (1, 3, 5, 7, 9)."""
+        """Rank 1 of 2 loads the lines in the second half of the file's bytes (5 to 9)."""
         meta_file = self._make_10_sample_meta(tmp_path)
         result = ds.make_meta_dataset(str(meta_file), shard_data=True, rank=1, world_size=2)
         assert len(result) == 5
         texts = [r["conversation"][0]["content"][0]["text"] for r in result]
-        assert texts == ["Q1", "Q3", "Q5", "Q7", "Q9"]
+        assert texts == ["Q5", "Q6", "Q7", "Q8", "Q9"]
 
     def test_shard_data_all_ranks_cover_full_dataset(self, tmp_path):
-        """All shards combined cover the dataset with equal counts per rank (tail dropped)."""
+        """All shards combined cover every sample once; counts differ by at most one line."""
         meta_file = self._make_10_sample_meta(tmp_path)
         world_size = 3
-        per_rank = 10 // world_size  # 3
-        all_texts = []
+        all_texts, counts = [], []
         for rank in range(world_size):
             result = ds.make_meta_dataset(str(meta_file), shard_data=True, rank=rank, world_size=world_size)
-            assert len(result) == per_rank
+            counts.append(len(result))
             all_texts.extend(r["conversation"][0]["content"][0]["text"] for r in result)
-        # Tail samples are dropped to ensure equal counts across ranks
-        assert len(all_texts) == per_rank * world_size
-        assert len(set(all_texts)) == len(all_texts)  # no duplicates
+        assert all_texts == [f"Q{i}" for i in range(10)]
+        assert max(counts) - min(counts) <= 1
 
     def test_shard_data_with_sample_ratio(self, tmp_path):
         """sample_ratio is applied before sharding."""

@@ -887,87 +887,86 @@ def _load_json_or_jsonl(file_path):
             raise ValueError(f"Expected a JSON array in {file_path}, got {type(data).__name__}")
 
 
-def _load_jsonl_for_rank(file_path, sample_ratio, rank, world_size):
-    """Load only the JSONL lines needed for this rank, avoiding full json.loads on skipped lines.
+def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[dict]:
+    """Parse the JSONL records that start in this rank's contiguous share of the file's bytes.
 
-    Handles sample_ratio and sharding so that each rank only parses and stores
-    its own subset.  The semantics match the original load-all-then-slice approach:
-        1. Apply ``sample_ratio`` (deterministic ``Random(42).sample``) on the full
-           index range.
-        2. Shard the resulting list with ``[rank::world_size]``.
+    The file is cut into ``world_size`` equal byte ranges; a line belongs to the rank whose
+    range holds its first byte. Each rank reads only its own range (plus the rest of its last
+    line), so the ranks together parse every non-blank line exactly once and none reads the
+    whole file.
+
+    Args:
+        file_path: Path to a JSONL file.
+        rank: This rank's index in ``[0, world_size)``.
+        world_size: Number of ranks sharing the file.
 
     Returns:
-        tuple[list[dict], int]: (parsed examples for this rank, total line count).
+        The parsed records whose lines start in this rank's range, in file order.
+    """
+    size = os.path.getsize(file_path)
+    start, end = size * rank // world_size, size * (rank + 1) // world_size
+    records = []
+    with open(file_path, "rb") as f:
+        if start > 0:
+            f.seek(start - 1)
+            if f.read(1) != b"\n":
+                f.readline()  # The line in progress at ``start`` belongs to an earlier rank.
+        while f.tell() < end:
+            line = f.readline()
+            if not line:
+                break
+            if line.strip():
+                records.append(json.loads(line))
+    return records
+
+
+def _apply_sample_ratio(records: list[dict], sample_ratio: float, rng: random.Random) -> list[dict]:
+    """Subsample (ratio below 1) or repeat (ratio above 1) records as ``make_meta_dataset`` does.
+
+    A ratio above 1 keeps ``floor(ratio)`` full copies plus a random ``ratio - floor(ratio)``
+    share; a ratio below 1 keeps a random ``ratio`` share, at least one record.
+    """
+    if sample_ratio == 1.0 or not records:
+        return records
+    if sample_ratio < 1.0:
+        return rng.sample(records, max(1, math.floor(len(records) * sample_ratio)))
+    n_full_copies = int(sample_ratio)
+    n_extra = math.floor(len(records) * (sample_ratio - n_full_copies))
+    return records * n_full_copies + (rng.sample(records, n_extra) if n_extra > 0 else [])
+
+
+def _load_jsonl_for_rank(file_path, sample_ratio, rank, world_size):
+    """Load the JSONL records this rank needs, applying ``sample_ratio``.
+
+    Without sharding (``world_size`` None or 1) every rank gets the same records:
+    ``sample_ratio`` is applied to the whole file with ``Random(42)``.
+
+    With sharding, a rank reads only the lines that start in its contiguous
+    ``1/world_size`` of the file's bytes (``_read_jsonl_byte_range``) and applies
+    ``sample_ratio`` to those lines with ``Random(42 + rank)``. Every source is spread
+    across all ranks in proportion, no rank reads or holds the whole file, and the
+    ranks' counts differ slightly; the VLM loader trims them to a common length.
+
+    Returns:
+        tuple[list[dict], int]: (examples for this rank, lines read: the file's
+        non-blank lines without sharding, this rank's lines with it).
     """
     do_shard = world_size is not None and world_size > 1
+    if do_shard:
+        lines = _read_jsonl_byte_range(file_path, rank, world_size)
+        return _apply_sample_ratio(lines, sample_ratio, random.Random(42 + rank)), len(lines)
 
-    if sample_ratio == 1.0:
-        # Fast path: single pass – only json.loads lines at idx % world_size == rank
-        results = []
-        total = 0
-        with open(file_path) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                if not do_shard or total % world_size == rank:
-                    results.append(json.loads(line))
-                total += 1
-        # Truncate so every rank has exactly the same count
-        if do_shard:
-            per_rank = total // world_size
-            if per_rank == 0:
-                logger.warning(
-                    "Dataset '%s' has only %d samples but world_size=%d — "
-                    "this dataset contributes 0 samples to every rank.",
-                    file_path,
-                    total,
-                    world_size,
-                )
-            results = results[:per_rank]
-        return results, total
-
-    # sample_ratio != 1.0 — need total count first for deterministic sampling
-    # Single pass: store raw line strings (without JSON parsing), then parse only sampled lines.
+    # Unsharded: every rank keeps the same sample of the whole file. Store raw line strings
+    # first, so only the sampled lines are parsed, and sample their indices with Random(42).
     raw_lines = []
     with open(file_path) as f:
         for line in f:
             if line.strip():
                 raw_lines.append(line)
-
     total = len(raw_lines)
-
-    if sample_ratio < 1.0:
-        n_samples = max(1, math.floor(total * sample_ratio))
-        # Deterministic sample – identical to Random(42).sample(raw_data, n) index-wise
-        sampled_order = random.Random(42).sample(range(total), n_samples)
-    else:
-        # sample_ratio > 1.0 — upsample: floor(ratio) full copies + fractional remainder
-        n_full_copies = int(sample_ratio)
-        frac = sample_ratio - n_full_copies
-        n_extra = math.floor(total * frac)
-        sampled_order = list(range(total)) * n_full_copies
-        if n_extra > 0:
-            sampled_order += random.Random(42).sample(range(total), n_extra)
-
-    n_samples = len(sampled_order)
-
-    if do_shard:
-        per_rank = n_samples // world_size
-        if per_rank == 0:
-            logger.warning(
-                "Dataset '%s' has only %d samples after sampling (ratio=%.2f) "
-                "but world_size=%d — this dataset contributes 0 samples to every rank.",
-                file_path,
-                n_samples,
-                sample_ratio,
-                world_size,
-            )
-        sampled_order = sampled_order[rank * per_rank : (rank + 1) * per_rank]
-
-    # Parse only the sampled lines (no second file read)
+    sampled_order = _apply_sample_ratio(list(range(total)), sample_ratio, random.Random(42))
     results = [json.loads(raw_lines[i]) for i in sampled_order]
     del raw_lines  # free raw strings immediately
-
     return results, total
 
 
@@ -1175,7 +1174,13 @@ class MetaDatasetConfig:
     split: str = "train"
     """Dataset split to load (passed through for API consistency)."""
     shard_data: bool = False
-    """If ``True``, each rank loads only its ``1/world_size`` slice."""
+    """If ``True``, each rank loads only its ``1/world_size`` slice, and the VLM loader
+    samples each rank's own slice instead of splitting it again."""
+
+    @property
+    def partitions_by_rank(self) -> bool:
+        """Whether each rank's built dataset holds only its own share of the samples."""
+        return self.shard_data
 
     def build(self, *, rank: int | None = None, world_size: int | None = None) -> list[ConversationSample]:
         """Build the meta VLM dataset from this config.
@@ -1217,10 +1222,14 @@ def make_meta_dataset(
         - sample_ratio (float): Sampling ratio (0.0 to 1.0, default 1.0).
 
     When ``shard_data=True``, each rank loads only its ``1/world_size`` slice of
-    every dataset file (interleaved: ``raw_data[rank::world_size]``).  This
-    reduces per-rank memory and I/O.  The caller should use a local sampler
-    (e.g. ``RandomSampler``) instead of ``DistributedSampler`` since data is
-    already partitioned.
+    every dataset file. For a JSONL file that is the lines starting in the rank's
+    contiguous ``1/world_size`` of the file's bytes, read without reading the rest
+    of the file, with ``sample_ratio`` applied to those lines; for a JSON array,
+    ``raw_data[rank::world_size]`` after sampling. This reduces per-rank memory and
+    I/O. The caller should use a local sampler (e.g. ``RandomSampler``) instead of
+    ``DistributedSampler`` since data is already partitioned; the VLM loader does.
+    Without ``shard_data`` every rank builds the same samples, ``sample_ratio``
+    included.
 
     Video frame sampling (fps, min_frames, max_frames) should be configured on
     the **processor** rather than here.  For example in YAML::
@@ -1246,7 +1255,7 @@ def make_meta_dataset(
         path_or_dataset (str): Path to the meta JSON file.
         dataset_names (list[str] | None): Which datasets to load. None means all.
         split (str): Unused, kept for API consistency.
-        shard_data (bool): If True, each rank loads only its 1/world_size slice.
+        shard_data (bool): If True, each rank loads only its 1/world_size slice (see above).
         rank (int | None): Data-parallel rank. Inferred from torch.distributed if None.
         world_size (int | None): Data-parallel world size. Inferred from torch.distributed if None.
         **kwargs: Additional arguments (unused).
@@ -1302,11 +1311,12 @@ def make_meta_dataset(
 
         t_io_start = time.monotonic()
         if is_jsonl and (do_shard or sample_ratio != 1.0):
-            # Optimized path: only json.loads the lines this rank needs
-            raw_data, total = _load_jsonl_for_rank(file_name, sample_ratio, rank, world_size)
+            # Optimized path: only json.loads the lines this rank needs. Without shard_data
+            # every rank keeps the same records, so the loader's sampler splits them once.
+            raw_data, total = _load_jsonl_for_rank(file_name, sample_ratio, rank, world_size if do_shard else None)
             if do_shard:
                 logger.info(
-                    "Rank %d/%d: sharded dataset '%s' — %d/%d samples",
+                    "Rank %d/%d: sharded dataset '%s' — %d samples from %d lines in its byte range",
                     rank,
                     world_size,
                     ds_name,
