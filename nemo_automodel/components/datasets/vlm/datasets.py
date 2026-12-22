@@ -1651,8 +1651,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         return_assistant_tokens_mask=True,
                         processor_kwargs=processor_kwargs,
                     )
-                elif type(self.processor).__name__ == "MistralCommonBackend":
-                    # MistralCommonBackend owns the HF token API and takes no media kwargs.
+                elif any(base.__name__ == "MistralCommonBackend" for base in type(self.processor).__mro__):
+                    # MistralCommonBackend and its subclasses own the HF token API and take no media kwargs.
                     result = self.processor.apply_chat_template(
                         [conversation], tokenize=True, return_dict=True, return_tensors="pt"
                     )

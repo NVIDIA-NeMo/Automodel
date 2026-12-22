@@ -160,6 +160,9 @@ class SequentialBucketSampler(Sampler[list[int]]):
 
     def set_epoch(self, epoch: int) -> None:
         """Crucial for reproducibility and different shuffles per epoch."""
+        if epoch != self.epoch:
+            self._batches_to_skip = 0
+            self._batches_yielded = 0
         self.epoch = epoch
 
     def state_dict(self) -> BucketSamplerState:
@@ -173,6 +176,8 @@ class SequentialBucketSampler(Sampler[list[int]]):
         """Restore sampler state; the next __iter__ will skip already-yielded batches."""
         self.epoch = state_dict["epoch"]
         self._batches_to_skip = state_dict["batches_yielded"]
+        # A loader can checkpoint again before the generator runs its first next().
+        self._batches_yielded = self._batches_to_skip
 
     def __iter__(self) -> Iterator[list[int]]:
         # Deterministic generator - SAME seed across all ranks
@@ -185,9 +190,12 @@ class SequentialBucketSampler(Sampler[list[int]]):
             perm = torch.randperm(len(current_bucket_keys), generator=g).tolist()
             current_bucket_keys = [current_bucket_keys[i] for i in perm]
 
-        self._batches_yielded = 0
         batches_to_skip = self._batches_to_skip
         self._batches_to_skip = 0
+        # Batches skipped on resume were consumed before the checkpoint, so they
+        # count toward this epoch's position; otherwise a second mid-epoch resume
+        # would skip too few batches and replay data.
+        self._batches_yielded = batches_to_skip
 
         # 2. Iterate Buckets
         for key in current_bucket_keys:

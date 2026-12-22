@@ -30,19 +30,23 @@ class _BucketGroup(TypedDict):
     aspect_name: str
     aspect_ratio: float
     resolution: tuple[int, int]
+    num_frames: int | None
     pixels: int
 
 
 class BaseMultiresolutionDataset(Dataset, ABC):
     """Abstract base class for multiresolution datasets with bucket-based sampling."""
 
-    def __init__(self, cache_dir: str, quantization: int = 64):
+    def __init__(self, cache_dir: str, quantization: int = 64, bucket_by_num_frames: bool = True):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards)
             quantization: Resolution quantization factor (64 for images, 8 for video)
+            bucket_by_num_frames: Give each ``num_frames`` value its own bucket. False keeps one bucket per
+                resolution, which is enough when every batch holds a single sample.
         """
         self.cache_dir = Path(cache_dir)
+        self.bucket_by_num_frames = bucket_by_num_frames
 
         # Load metadata
         self.metadata = self._load_metadata()
@@ -91,7 +95,12 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             return "square"
 
     def _group_by_bucket(self) -> None:
-        """Group samples by bucket (aspect_ratio + resolution)."""
+        """Group samples by bucket (aspect_ratio + resolution + num_frames).
+
+        Video samples with different frame counts get separate buckets, because their latents cannot be
+        concatenated into one batch. Samples without a ``num_frames`` entry (images, older caches) share a
+        single temporal bucket per resolution, keyed with ``num_frames=None``.
+        """
         self.bucket_groups = {}
 
         # Support both bucket_resolution (video) and crop_resolution (image) keys
@@ -101,7 +110,10 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             aspect_ratio = item.get("aspect_ratio", 1.0)
             aspect_name = self._aspect_ratio_to_name(aspect_ratio)
             resolution = tuple(item[resolution_key])
-            bucket_key = (aspect_name, resolution)
+            num_frames = item.get("num_frames") if self.bucket_by_num_frames else None
+            if num_frames is not None:
+                num_frames = int(num_frames)
+            bucket_key = (aspect_name, resolution, num_frames)
 
             if bucket_key not in self.bucket_groups:
                 group: _BucketGroup = {
@@ -109,28 +121,42 @@ class BaseMultiresolutionDataset(Dataset, ABC):
                     "aspect_name": aspect_name,
                     "aspect_ratio": aspect_ratio,
                     "resolution": resolution,
+                    "num_frames": num_frames,
                     "pixels": resolution[0] * resolution[1],
                 }
                 self.bucket_groups[bucket_key] = group
 
             self.bucket_groups[bucket_key]["indices"].append(idx)
 
-        # Sort buckets by resolution (low to high for optimal memory usage)
-        self.sorted_bucket_keys = sorted(self.bucket_groups.keys(), key=lambda k: self.bucket_groups[k]["pixels"])
+        # Sort buckets by size (low to high for optimal memory usage): pixels times frames, so a longer clip at the
+        # same resolution comes later. Buckets without num_frames count as one frame, which keeps the image order.
+        self.sorted_bucket_keys = sorted(self.bucket_groups.keys(), key=self._bucket_sort_key)
 
         logger.info(f"\nDataset organized into {len(self.bucket_groups)} buckets:")
         for key in self.sorted_bucket_keys:
             bucket = self.bucket_groups[key]
-            aspect_name, resolution = key
-            logger.info(
-                f"  {aspect_name:6s} {resolution[0]:4d}x{resolution[1]:4d}: {len(bucket['indices']):5d} samples"
-            )
+            logger.info(f"  {self._bucket_label(key)}: {len(bucket['indices']):5d} samples")
+
+    def _bucket_sort_key(self, key: tuple[str, tuple[int, int], int | None]) -> int:
+        """Return the sort key of a bucket: its pixel count times its frame count."""
+        bucket = self.bucket_groups[key]
+        frames = bucket["num_frames"] if bucket["num_frames"] is not None else 1
+        return bucket["pixels"] * frames
+
+    @staticmethod
+    def _bucket_label(key: tuple[str, tuple[int, int], int | None]) -> str:
+        """Return a readable bucket name such as ``wide/832x480`` or ``wide/832x480/33f``."""
+        aspect_name, resolution, num_frames = key
+        label = f"{aspect_name}/{resolution[0]}x{resolution[1]}"
+        if num_frames is not None:
+            label += f"/{num_frames}f"
+        return label
 
     def get_bucket_info(self) -> Dict:
         """Get bucket organization information."""
         return {
             "total_buckets": len(self.bucket_groups),
-            "buckets": {f"{k[0]}/{k[1][0]}x{k[1][1]}": len(v["indices"]) for k, v in self.bucket_groups.items()},
+            "buckets": {self._bucket_label(k): len(v["indices"]) for k, v in self.bucket_groups.items()},
         }
 
     def __len__(self) -> int:

@@ -2553,6 +2553,20 @@ def test_te_honors_compile_router_weight(moe_config, fake_native_te, monkeypatch
     assert called == [1]
 
 
+@pytest.mark.parametrize("expert_type", [GroupedExperts, GroupedExpertsDeepEP])
+def test_grouped_experts_honor_compile_nvfp4_dequant(moe_config, monkeypatch, expert_type):
+    """The grouped-GEMM expert classes that hold NVFP4-resident weights compile their dequantization on request."""
+    import nemo_automodel.components.moe.experts as experts_module
+
+    assert BackendConfig().compile_nvfp4_dequant is False
+    called = []
+    monkeypatch.setattr(experts_module, "compile_nvfp4_dequantization", lambda: called.append(1))
+    expert_type(moe_config, backend=BackendConfig(experts="torch_mm", dispatcher="torch"))
+    assert called == []
+    expert_type(moe_config, backend=BackendConfig(experts="torch_mm", dispatcher="torch", compile_nvfp4_dequant=True))
+    assert called == [1]
+
+
 @pytest.mark.parametrize("equal_token_counts", [None, False, True], ids=["omitted", "false", "true"])
 def test_te_passes_equal_token_counts_to_the_hybridep_manager(
     moe_config, fake_native_te, monkeypatch, equal_token_counts

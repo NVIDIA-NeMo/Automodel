@@ -898,7 +898,7 @@ def _build_eagle3_config(attn_implementation: str) -> LlamaConfig:
     config.torch_dtype = torch.bfloat16
     config.draft_vocab_size = 128
     config.target_hidden_size = 256
-    config.attn_implementation = attn_implementation
+    config.draft_attn_implementation = attn_implementation
     return config
 
 

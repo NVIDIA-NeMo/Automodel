@@ -37,7 +37,7 @@ jobs:
         include:
           - target-branch: ${{ needs.get-release-branch-names.outputs.automodel }}
           - target-branch: main
-    uses: ./.github/workflows/_update_dependencies.yml
+    uses: $/.github/workflows/_update_dependencies.yml
     with:
       target-branch: ${{ matrix.target-branch }}
     secrets:
@@ -49,7 +49,7 @@ jobs:
     if: failure()
     needs: [bump-tags]
     permissions: {}
-    uses: ./.github/workflows/_notify-ci-failure.yml
+    uses: $/.github/workflows/_notify-ci-failure.yml
     secrets:
       SLACK_CI_CHANNEL_WEBHOOK: ${{ secrets.SLACK_CI_CHANNEL_WEBHOOK }}
       SLACK_TEAM_GROUP_ID: ${{ secrets.SLACK_TEAM_GROUP_ID }}
