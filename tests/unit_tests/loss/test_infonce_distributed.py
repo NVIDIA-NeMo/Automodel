@@ -265,7 +265,7 @@ def test_zero_hard_negatives_raises_value_error_on_every_rank(tmp_path, mode, ex
             assert expected_msg in errors[key]
 
 
-def _mismatched_negatives_step(rank: int, init_file: str) -> None:
+def _mismatched_shapes_step(rank: int, init_file: str) -> None:
     dist.init_process_group(
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=_WORLD_SIZE, timeout=timedelta(seconds=15)
     )
@@ -294,10 +294,29 @@ def _mismatched_negatives_step(rank: int, init_file: str) -> None:
 
         with pytest.raises(ValueError, match="hard negatives"):
             InfoNCELoss()(inputs["s_q"], inputs["s_d"], hard_negatives=student[:1] if rank == 0 else student)
+
+        # Locally valid embeddings can still disagree across ranks. Exercise
+        # the in-batch-only path too, where there are no negatives to pad.
+        query = inputs["s_q"]
+        teacher_query = inputs["t_q"]
+        assert query is not None and teacher_query is not None
+        for short in (query[:1], query[:, :-1]):
+            local = short if rank == 1 else query
+            with pytest.raises(ValueError, match="embedding"):
+                InfoNCELoss()(local, local)
+
+        with pytest.raises(ValueError, match="embedding"):
+            InfoNCELoss()(query, query[:1] if rank == 0 else query)
+        with pytest.raises(ValueError, match="embedding"):
+            local_teacher = teacher_query[:, :-1] if rank == 0 else teacher_query
+            loss(query, query, local_teacher, local_teacher)
+
+        # The rejected steps must leave the process group usable.
+        assert torch.isfinite(loss(query, query, teacher_query, teacher_query, student, teacher))
     finally:
         dist.destroy_process_group()
 
 
 def test_mismatched_hard_negatives_fail_on_every_rank(tmp_path):
-    """An invalid student or teacher tensor on one rank must not strand its peer in a gather."""
-    mp.spawn(_mismatched_negatives_step, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)
+    """Mismatched query, document or hard-negative shapes must fail before a gather."""
+    mp.spawn(_mismatched_shapes_step, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)

@@ -16,10 +16,11 @@ def _pad_hard_negatives_for_gather(
     negatives: list[torch.Tensor | None],
     hard_negatives_mask: torch.Tensor | None,
     queries: list[torch.Tensor],
+    documents: list[torch.Tensor],
 ) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
     """Give hard negatives the same shape on every rank so they can be all-gathered.
 
-    One all-reduce checks the local negative shapes, the min and max negative
+    One all-reduce checks the embedding shapes, the min and max negative
     counts and whether any query has zero unmasked negatives. When every rank passes
     ``None`` (or ``K == 0``), returns ``None`` so pure in-batch scoring proceeds
     without hard negatives. When any rank provides hard negatives (``K >= 1``),
@@ -37,6 +38,8 @@ def _pad_hard_negatives_for_gather(
             for a real negative. None means every negative is real.
         queries: Tensors of shape [batch, hidden_i], one per entry of
             ``negatives``, used for batch size and device.
+        documents: Positive embeddings matching the corresponding query shapes.
+            Each pair must have the same shape on all ranks.
 
     Returns:
         Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
@@ -44,11 +47,18 @@ def _pad_hard_negatives_for_gather(
         negative and 0 for padding. When no rank has negatives, returns Nones and None.
 
     Raises:
-        ValueError: If negative tensors disagree with their local query shapes
-            or negative count, or some ranks provide hard negatives while another
+        ValueError: If embedding shapes disagree locally or across ranks, if
+            negative tensors disagree with the local query shape or count,
+            or if some ranks provide hard negatives while another
             rank passes ``None``/``K == 0`` or a query has zero unmasked negatives.
     """
-    batch = queries[0].shape[0]
+    # all_gather allocates every output like the local input. Only K can
+    # differ across ranks. Student and teacher widths are independent.
+    batch = queries[0].shape[0] if queries[0].ndim == 2 else 0
+    widths = [q.shape[1] if q.ndim == 2 else 0 for q in queries]
+    local_invalid_embeddings = any(
+        q.ndim != 2 or q.shape[0] != batch or d.shape != q.shape for q, d in zip(queries, documents, strict=True)
+    )
     first = negatives[0]
     local_k = first.shape[1] if first is not None and first.ndim == 3 else 0
     # A missing teacher tensor would make one rank skip a gather. Check both
@@ -56,8 +66,7 @@ def _pad_hard_negatives_for_gather(
     local_invalid_negatives = (first is not None and first.ndim != 3) or (
         local_k > 0
         and any(
-            neg is None or neg.shape != (batch, local_k, query.shape[-1])
-            for neg, query in zip(negatives, queries, strict=True)
+            neg is None or neg.shape != (batch, local_k, width) for neg, width in zip(negatives, widths, strict=True)
         )
     )
     local_invalid_mask_shape = (
@@ -75,20 +84,35 @@ def _pad_hard_negatives_for_gather(
         )
         else 0
     )
+    # MAX over (-size, size) gives both bounds without another collective.
+    shape_bounds = [value for size in (batch, *widths) for value in (-size, size)]
     stats = torch.tensor(
-        [-local_k, local_k, local_invalid_mask_shape, local_empty_query, local_invalid_negatives],
+        [
+            -local_k,
+            local_k,
+            local_invalid_mask_shape,
+            local_empty_query,
+            local_invalid_negatives,
+            local_invalid_embeddings,
+            *shape_bounds,
+        ],
         dtype=torch.long,
         device=queries[0].device,
     )
     dist.all_reduce(stats, op=dist.ReduceOp.MAX)
-    neg_min_k, global_k, any_invalid_mask_shape, any_empty_query, any_invalid_negatives = stats.tolist()
+    neg_min_k, global_k, bad_mask, empty_query, bad_negatives, bad_embeddings, *bounds = stats.tolist()
+    if bad_embeddings or any(-neg_min != maximum for neg_min, maximum in zip(bounds[::2], bounds[1::2], strict=True)):
+        raise ValueError(
+            "cross_device_negatives requires matching [B, D] query and document embeddings on every rank "
+            "with a common batch size and a consistent width per encoder"
+        )
     min_k = -neg_min_k
-    if any_invalid_negatives:
+    if bad_negatives:
         raise ValueError(
             "cross_device_negatives requires hard negatives of shape [B, K, D] on every rank "
             "with matching local B and K and each D matching its query embedding width"
         )
-    if any_invalid_mask_shape:
+    if bad_mask:
         if local_invalid_mask_shape:
             got_shape = None if hard_negatives_mask is None else tuple(hard_negatives_mask.shape)
             detail = f"got {got_shape}, expected {(batch, local_k)}"
@@ -99,7 +123,7 @@ def _pad_hard_negatives_for_gather(
         )
     if global_k == 0:
         return [None] * len(negatives), None
-    if min_k == 0 or any_empty_query:
+    if min_k == 0 or empty_query:
         raise ValueError(
             "cross_device_negatives requires at least one unmasked hard negative per query on every rank "
             f"when hard negatives are used; got local K={local_k}, min K={min_k}, max K={global_k}"
@@ -495,7 +519,7 @@ class InfoNCELoss(nn.Module):
             and dist.get_world_size() > 1
         ):
             [hard_negatives], hard_negatives_mask = _pad_hard_negatives_for_gather(
-                [hard_negatives], hard_negatives_mask, [queries]
+                [hard_negatives], hard_negatives_mask, [queries], [documents]
             )
             queries = all_gather_with_grad(queries)
             documents = all_gather_with_grad(documents)
@@ -559,6 +583,7 @@ class InfoNCEDistillLoss(nn.Module):
                 [student_hard_negatives, teacher_hard_negatives],
                 hard_negatives_mask,
                 [student_queries, teacher_queries],
+                [student_documents, teacher_documents],
             )
             student_queries = all_gather_with_grad(student_queries)
             student_documents = all_gather_with_grad(student_documents)
