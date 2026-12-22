@@ -42,3 +42,5 @@ class ConversationSample(TypedDict, total=False):
     _text_tokens: int
     data_augment: bool
     train_on_last_turn_only: bool
+    # Extra keyword arguments for this sample's chat template, such as tools or reasoning_effort.
+    chat_template_kwargs: dict[str, MediaValue]

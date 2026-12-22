@@ -930,11 +930,12 @@ def _convert_conversation_record(
         source: Dataset name for error messages.
 
     Returns:
-        ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta`` and
-        ``_text_tokens`` when present; the input record is not modified.
+        ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta``, ``_text_tokens``
+        and ``chat_template_kwargs`` when present; the input record is not modified.
 
     Raises:
-        ValueError: The conversation is not a non-empty list of messages with a role and content.
+        ValueError: The conversation is not a non-empty list of messages with a role and
+            content, or ``chat_template_kwargs`` is not an object.
     """
     messages = example["conversation"]
     if not isinstance(messages, list) or not messages:
@@ -962,6 +963,11 @@ def _convert_conversation_record(
         result["mm_inputs_meta"] = example["mm_inputs_meta"]
     if "_text_tokens" in example:
         result["_text_tokens"] = example["_text_tokens"]
+    if "chat_template_kwargs" in example:
+        options = example["chat_template_kwargs"]
+        if not isinstance(options, dict):
+            raise ValueError(f"Dataset '{source}': a record's 'chat_template_kwargs' must be an object")
+        result["chat_template_kwargs"] = options
     return result
 
 
@@ -1371,7 +1377,9 @@ def make_meta_dataset(
     its whitespace and any ``<image>`` it contains, images can sit anywhere in a message,
     and message keys such as ``reasoning_content`` reach the processor. Relative
     ``image`` and ``video`` paths are joined to ``media_dir``; an image item may state
-    ``height`` and ``width`` as above. For example::
+    ``height`` and ``width`` as above. Such a record may also carry ``chat_template_kwargs``,
+    extra keyword arguments for its own chat template (for example a conversation's ``tools``
+    or ``reasoning_effort``). For example::
 
         {"conversation": [
             {"role": "user", "content": [
