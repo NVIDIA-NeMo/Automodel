@@ -250,6 +250,15 @@ def _check_text(text: str) -> None:
         raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
 
 
+def _has_reasoning(conversation: Sequence[Mapping[str, object]]) -> bool:
+    """Return whether any assistant message carries reasoning_content beyond whitespace."""
+    for message in conversation:
+        reasoning = message.get("reasoning_content")
+        if message.get("role") == "assistant" and isinstance(reasoning, str) and reasoning.strip():
+            return True
+    return False
+
+
 def _render_messages(
     messages: Sequence[dict[str, Any]],
     add_image: Callable[[_ImageItem], int],
@@ -333,7 +342,8 @@ class Inkling2Processor(ProcessorMixin):
     Conversations render through Inkling-2's published chat template, as served: a
     thinking-effort system line, assistant reasoning_content blocks, tool turns, and
     supervision of whole assistant messages, headers included. Only its image part
-    changes, to write each image's patch tokens.
+    changes, to write each image's patch tokens. The effort level can differ between
+    conversations with and without reasoning; see ``__init__``.
     """
 
     attributes = ["tokenizer"]
@@ -350,6 +360,7 @@ class Inkling2Processor(ProcessorMixin):
         chat_template: str | None = None,
         *,
         reasoning_effort: float | str | None = None,
+        effort_without_reasoning: float | str | None = None,
     ) -> None:
         """Wrap a released Inkling2 tokenizer.
 
@@ -360,9 +371,14 @@ class Inkling2Processor(ProcessorMixin):
             reasoning_effort: The thinking-effort level for every conversation, a name such
                 as "high" or a number in [0, 0.99]; None keeps the template's default, 0.9.
                 Recipe YAML reads ``none`` as null, so the "none" level is written as 0 there.
+            effort_without_reasoning: The level instead for a conversation in which no
+                assistant message has reasoning_content beyond whitespace. Set to 0 so the
+                effort line tells thinking turns from direct answers, as a thinking switch
+                would; None renders such conversations at ``reasoning_effort`` too.
         """
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
         self.reasoning_effort = reasoning_effort
+        self.effort_without_reasoning = effort_without_reasoning
         self.tokenizer.chat_template = self.chat_template
         self.tokenizer.padding_side = "right"
         self.tokenizer.pad_token = "<|content_model_end_sampling|>"
@@ -371,16 +387,22 @@ class Inkling2Processor(ProcessorMixin):
         self.image_body_id = self.tokenizer.convert_tokens_to_ids(_IMAGE_BODY)
         if self.image_body_id != 200054 or self.tokenizer.convert_tokens_to_ids("<|content_image|>") != 200005:
             raise ValueError("Inkling2 requires the released tokenizer's reserved image IDs")
-        # Render one small image now, so an unknown effort level or a template that does
-        # not expand image bodies fails here rather than during packing.
+        # Render one small image at each effort level now, so an unknown level or a
+        # template that does not expand image bodies fails here rather than during packing.
         probe = [{"role": "user", "content": [{"type": "image", "num_tokens": 2}]}]
-        rendered = self.tokenizer.apply_chat_template(probe, tokenize=False, **self._template_kwargs())
-        if rendered.count(_IMAGE_BODY) != 2:
-            raise ValueError("The chat template must write num_tokens image-body placeholders per image")
+        reasoned = [*probe, {"role": "assistant", "content": "", "reasoning_content": "probe"}]
+        for conversation in (probe, reasoned):
+            options = self._template_kwargs(conversation)
+            rendered = self.tokenizer.apply_chat_template(conversation, tokenize=False, **options)
+            if rendered.count(_IMAGE_BODY) != 2:
+                raise ValueError("The chat template must write num_tokens image-body placeholders per image")
 
-    def _template_kwargs(self) -> dict[str, float | str]:
-        """Return the processor's effort setting when configured."""
-        return {} if self.reasoning_effort is None else {"reasoning_effort": self.reasoning_effort}
+    def _template_kwargs(self, conversation: Sequence[Mapping[str, object]]) -> dict[str, float | str]:
+        """Return the effort setting a conversation renders at, when one is configured."""
+        effort = self.reasoning_effort
+        if self.effort_without_reasoning is not None and not _has_reasoning(conversation):
+            effort = self.effort_without_reasoning
+        return {} if effort is None else {"reasoning_effort": effort}
 
     @classmethod
     def from_pretrained(
@@ -393,13 +415,14 @@ class Inkling2Processor(ProcessorMixin):
         revision: str = "main",
         *,
         reasoning_effort: float | str | None = None,
+        effort_without_reasoning: float | str | None = None,
         **kwargs: Any,
     ) -> "Inkling2Processor":
         """Load the released tokenizer and verify its image preprocessing contract.
 
         Conversations render through the published template whether or not the checkpoint
-        has a chat_template.jinja; Inkling-2-Mini-Base has none. ``reasoning_effort`` is
-        passed to the processor; see ``__init__``.
+        has a chat_template.jinja; Inkling-2-Mini-Base has none. ``reasoning_effort`` and
+        ``effort_without_reasoning`` are passed to the processor; see ``__init__``.
         """
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
         if path.is_file():
@@ -426,7 +449,7 @@ class Inkling2Processor(ProcessorMixin):
         )
         if not isinstance(tokenizer, PreTrainedTokenizerBase):
             raise TypeError("Inkling2 requires a Hugging Face tokenizer")
-        return cls(tokenizer, reasoning_effort=reasoning_effort)
+        return cls(tokenizer, reasoning_effort=reasoning_effort, effort_without_reasoning=effort_without_reasoning)
 
     # HF annotates this method as returning str even when return_dict=True.
     # Our SFT contract also keeps template controls keyword-only.
@@ -454,7 +477,8 @@ class Inkling2Processor(ProcessorMixin):
             processor_kwargs: HF tokenizer padding, truncation and maximum-length options.
             add_generation_prompt: Accepted for the HF interface; this renderer adds no prefix.
             kwargs: Additional HuggingFace tokenizer template options, such as
-                ``reasoning_effort``, which overrides the processor's.
+                ``reasoning_effort``, which overrides the processor's levels for every
+                conversation in the call.
 
         Returns:
             HF-compatible token output. Token fields are [batch, sequence]; image patches
@@ -463,10 +487,23 @@ class Inkling2Processor(ProcessorMixin):
             Images cut by truncation are rejected instead of silently misaligning
             features, including an image whose last body token is the final token: the
             training collator drops that position when it shifts inputs against labels.
+            A batch whose conversations render at different effort levels is rendered one
+            conversation at a time and right-padded as the tokenizer pads a batch.
         """
         del add_generation_prompt
         batched = bool(conversation) and isinstance(conversation[0], list)
         conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
+        options = [self._template_kwargs(messages) for messages in conversations]
+        if "reasoning_effort" not in kwargs and any(option != options[0] for option in options):
+            return self._apply_each(
+                conversations,
+                tokenize=tokenize,
+                return_dict=return_dict,
+                return_tensors=return_tensors,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                processor_kwargs=processor_kwargs,
+                **kwargs,
+            )
         prepared, all_patches, all_grids, counts = [], [], [], []
 
         def add_image(item: _ImageItem) -> int:
@@ -495,7 +532,7 @@ class Inkling2Processor(ProcessorMixin):
             return_tensors=return_tensors,
             return_assistant_tokens_mask=return_assistant_tokens_mask,
             **(processor_kwargs or {}),
-            **(self._template_kwargs() | kwargs),
+            **(options[0] | kwargs),
         )
         if not tokenize:
             return result
@@ -514,6 +551,66 @@ class Inkling2Processor(ProcessorMixin):
             result["assistant_masks"] = torch.as_tensor(result["assistant_masks"], dtype=torch.long)
         return BatchFeature(dict(result)) if return_dict else result["input_ids"]
 
+    def _apply_each(
+        self,
+        conversations: list[list[dict[str, Any]]],
+        *,
+        tokenize: bool,
+        return_dict: bool,
+        return_tensors: str | None,
+        return_assistant_tokens_mask: bool,
+        processor_kwargs: dict[str, Any] | None,
+        **kwargs: Any,
+    ) -> BatchFeature | torch.Tensor | list[str]:
+        """Render a batch one conversation at a time, for conversations at different effort levels.
+
+        The template takes one reasoning_effort per call. Tokenized rows are right-padded
+        to the longest row, or to ``max_length`` with ``padding="max_length"``; images
+        keep the batch's order.
+
+        Raises:
+            ValueError: Rows differ in length without padding, or a row is longer than
+                ``max_length`` with ``padding="max_length"``.
+        """
+        options = dict(processor_kwargs or {})
+        padding = options.pop("padding", False)
+        parts = [
+            self.apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                return_dict=True,
+                return_tensors=return_tensors,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                processor_kwargs=options,
+                **kwargs,
+            )
+            for messages in conversations
+        ]
+        if not tokenize:
+            return cast(list[str], parts)
+        rows = cast(list[BatchFeature], parts)
+        lengths = [row["input_ids"].shape[1] for row in rows]
+        length = max(lengths)
+        if padding == "max_length" and options.get("max_length") is not None:
+            if length > options["max_length"]:
+                raise ValueError("An Inkling2 row is longer than max_length; enable truncation or filter it")
+            length = options["max_length"]
+        elif not padding and len(set(lengths)) > 1:
+            raise ValueError("Inkling2 rows of different lengths need padding to form a batch")
+        result: dict[str, torch.Tensor] = {}
+        for key in rows[0]:
+            if key not in ("pixel_values", "image_grid_thw"):
+                fill = self.tokenizer.pad_token_id if key == "input_ids" else 0
+                padded = [
+                    torch.nn.functional.pad(row[key], (0, length - row[key].shape[1]), value=fill) for row in rows
+                ]
+                result[key] = torch.cat(padded)
+        media = [row for row in rows if "pixel_values" in row]
+        if media:
+            result["pixel_values"] = torch.cat([row["pixel_values"] for row in media])
+            result["image_grid_thw"] = torch.cat([row["image_grid_thw"] for row in media])
+        return BatchFeature(result) if return_dict else result["input_ids"]
+
     def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
         """Count a conversation's tokens exactly without decoding image pixels.
 
@@ -523,7 +620,7 @@ class Inkling2Processor(ProcessorMixin):
         augmented_image_size decides. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
         only the image's header is read. The count includes the template's thinking-effort
-        line and reasoning blocks, at the processor's reasoning_effort.
+        line and reasoning blocks, at the level the conversation renders at.
 
         Args:
             conversation: Chat messages as consumed by apply_chat_template. Images may be
@@ -554,7 +651,8 @@ class Inkling2Processor(ProcessorMixin):
             return rows * columns
 
         messages = _render_messages(conversation, add_image)
-        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **self._template_kwargs())
+        options = self._template_kwargs(conversation)
+        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **options)
         return len(ids), media_tokens
 
     def augmented_image_size(self, height: int, width: int, seed: int) -> tuple[int, int]:

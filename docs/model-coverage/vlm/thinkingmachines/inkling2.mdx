@@ -86,11 +86,18 @@ placeholder.
 a number from 0 to 0.99; unset, the template's default of 0.9 applies. In a recipe YAML, write
 the `none` level as `0`: the recipe loader reads `none` as null, which leaves the default.
 
+`effort_without_reasoning` sets a different level for conversations in which no assistant
+message has `reasoning_content` (whitespace does not count). With `0`, the effort line tells a
+conversation that thinks from one that answers directly, as a thinking on/off switch does, so
+the model learns to follow it. Packing estimates use the same level for each conversation, and a
+batch that mixes the two kinds renders each conversation at its own level.
+
 ```yaml
 processor:
   _target_: nemo_automodel.components.models.inkling2.processing.Inkling2Processor.from_pretrained
   pretrained_model_name_or_path: thinkingmachines/Inkling-2-Small
   reasoning_effort: high
+  effort_without_reasoning: 0
 ```
 
 ## Model Reference

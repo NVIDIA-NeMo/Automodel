@@ -18,9 +18,11 @@ import hashlib
 from pathlib import Path
 
 import pytest
+import torch
 from jinja2.exceptions import TemplateError
 from PIL import Image
 
+from nemo_automodel.components.datasets.vlm.collate_fns import default_collate_fn
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper
 from nemo_automodel.components.datasets.vlm.fake_image import inject_fake_image
 from nemo_automodel.components.models.inkling2 import processing
@@ -179,15 +181,85 @@ def test_from_pretrained_renders_through_the_published_template(tmp_path: Path) 
     other.chat_template = "{{ messages[0].role }}"
     other.save_pretrained(tmp_path / "other")
     for path in (tmp_path / "none", tmp_path / "other"):
-        processor = Inkling2Processor.from_pretrained(path, reasoning_effort="medium")
+        processor = Inkling2Processor.from_pretrained(path, reasoning_effort="medium", effort_without_reasoning=0)
         assert processor.chat_template == processing._CHAT_TEMPLATE
         tokens, result = _tokens(processor, _conversation(Image.new("RGB", (81, 41))))
         assert tokens[5] == "0.7" and int(result["mm_token_type_ids"].sum()) == 6
+        assert _tokens(processor, _conversation(Image.new("RGB", (40, 40)), reasoning=None))[0][5] == "0"
+
+
+def test_effort_without_reasoning_follows_each_conversation() -> None:
+    processor = Inkling2Processor(released_tokenizer(), reasoning_effort="high", effort_without_reasoning=0)
+    image = Image.new("RGB", (40, 40))
+    assert _tokens(processor, _conversation(image))[0][5] == "0.9"
+    assert _tokens(processor, _conversation(image, reasoning=None))[0][5] == "0"
+    # Whitespace is no reasoning; reasoning in any assistant message counts.
+    assert _tokens(processor, _conversation(image, reasoning=" \n"))[0][5] == "0"
+    later = [{"role": "user", "content": "describe this image"}, {"role": "assistant", "content": "done"}]
+    assert _tokens(processor, [*_conversation(image), *later])[0][5] == "0.9"
+    # A call's own level applies to every conversation.
+    assert _tokens(processor, _conversation(image, reasoning=None), reasoning_effort="medium")[0][5] == "0.7"
+    # Unset, conversations without reasoning render at reasoning_effort like the rest.
+    uniform = Inkling2Processor(released_tokenizer(), reasoning_effort="high")
+    assert _tokens(uniform, _conversation(image, reasoning=None))[0][5] == "0.9"
+
+
+def test_mixed_batch_renders_each_conversation_at_its_level() -> None:
+    processor = Inkling2Processor(released_tokenizer(), reasoning_effort="high", effort_without_reasoning=0)
+    reasoned = _conversation(Image.new("RGB", (81, 41), (200, 30, 30)))
+    plain = _conversation(Image.new("RGB", (40, 40), (30, 30, 200)), reasoning=None)
+    batch = processor.apply_chat_template(
+        [reasoned, plain],
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+        return_assistant_tokens_mask=True,
+        processor_kwargs={"padding": True},
+    )
+    # Each row is its conversation rendered alone, right-padded; images keep their order.
+    for row, conversation in enumerate((reasoned, plain)):
+        alone = _tokens(processor, conversation)[1]
+        length = alone["input_ids"].shape[1]
+        for key in ("input_ids", "attention_mask", "mm_token_type_ids", "assistant_masks"):
+            torch.testing.assert_close(batch[key][row, :length], alone[key][0], rtol=0, atol=0)
+            fill = processor.tokenizer.pad_token_id if key == "input_ids" else 0
+            assert torch.all(batch[key][row, length:] == fill)
+    assert batch["image_grid_thw"].tolist() == [[1, 2, 3], [1, 1, 1]] and batch["pixel_values"].shape[0] == 7
+    rendered = processor.apply_chat_template([reasoned, plain])
+    assert ["level: 0.9" in rendered[0], "level: 0<" in rendered[1]] == [True, True]
+
+    # The collator gets the same rows, at the longest length or at max_length.
+    collated = default_collate_fn([{"conversation": reasoned}, {"conversation": plain}], processor=processor)
+    torch.testing.assert_close(collated["input_ids"], batch["input_ids"][:, :-1], rtol=0, atol=0)
+    padded = default_collate_fn([{"conversation": reasoned}, {"conversation": plain}], processor, max_length=64)
+    assert padded["input_ids"].shape == (2, 63)
+    with pytest.raises(ValueError, match="different lengths need padding"):
+        processor.apply_chat_template([reasoned, plain], tokenize=True, return_tensors="pt")
+
+
+@pytest.mark.parametrize("reasoning", ["think hard", None])
+def test_estimate_uses_the_conversation_level(reasoning: str | None) -> None:
+    processor = Inkling2Processor(released_tokenizer(), reasoning_effort="high", effort_without_reasoning=0)
+    conversation = _conversation(Image.new("RGB", (81, 41)), reasoning=reasoning)
+    sample = PreTokenizedDatasetWrapper(
+        [{"conversation": conversation}], processor, inject_fake_images=False, max_retries=1
+    )[0]
+    assert processor.estimate_packed_tokens(conversation) == (sample["input_ids"].numel(), 6)
+    # Every level is one token in this tokenizer, so an unknown level for conversations
+    # without reasoning shows which conversations the estimate renders at it.
+    processor.effort_without_reasoning = "extreme"
+    if reasoning is None:
+        with pytest.raises(TemplateError, match="Unknown reasoning_effort"):
+            processor.estimate_packed_tokens(conversation)
+    else:
+        assert processor.estimate_packed_tokens(conversation)[1] == 6
 
 
 def test_messages_and_settings_are_checked() -> None:
     with pytest.raises(TemplateError, match="Unknown reasoning_effort"):
         Inkling2Processor(released_tokenizer(), reasoning_effort="extreme")
+    with pytest.raises(TemplateError, match="Unknown reasoning_effort"):
+        Inkling2Processor(released_tokenizer(), effort_without_reasoning="extreme")
     # The published template unchanged writes one placeholder per image, not its patches.
     with pytest.raises(ValueError, match="num_tokens image-body placeholders"):
         Inkling2Processor(released_tokenizer(), chat_template=processing._PUBLISHED_CHAT_TEMPLATE)
