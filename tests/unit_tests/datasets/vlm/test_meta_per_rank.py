@@ -60,8 +60,11 @@ def test_byte_ranges_parse_every_line_once(tmp_path: Path, world_size: int) -> N
     lines[25:25] = ["   "]
     path = tmp_path / "data.jsonl"
     path.write_text("\n".join(lines), encoding="utf-8")
-    parsed = [record for rank in range(world_size) for record in _read_jsonl_byte_range(str(path), rank, world_size)]
-    assert [record["i"] for record in parsed] == list(range(40))
+    parsed = [line for rank in range(world_size) for line in _read_jsonl_byte_range(str(path), rank, world_size)]
+    assert [record["i"] for _, record in parsed] == list(range(40))
+    # Offsets are each line's position in the file, so they don't depend on the rank count.
+    data = path.read_bytes()
+    assert all(json.loads(data[offset:].split(b"\n", 1)[0]) == record for offset, record in parsed)
 
 
 def test_without_shard_data_every_rank_builds_the_same_samples(tmp_path: Path) -> None:
@@ -83,9 +86,36 @@ def test_each_pass_trains_every_source_at_its_ratio(tmp_path: Path, shard_data: 
         assert isinstance(sampler, RankLocalSampler if shard_data else DistributedSampler)
         trained.update(_source(dataset[index]) for index in sampler)
     # One pass over every rank trains each source at its ratio: 100, 50 and 200 samples.
-    # Within a few: DistributedSampler pads to equal shares, and per-rank sampling floors.
-    for name, ratio in RATIOS.items():
-        assert abs(trained[name] - 100 * ratio) <= world_size
+    # Within a few without shard_data (DistributedSampler pads to equal shares). With it,
+    # each of the 100 "half" lines is kept with probability 0.5, so within three standard
+    # deviations (15); whole ratios are exact.
+    assert trained["full"] == 100 and abs(trained["double"] - 200) <= world_size
+    assert abs(trained["half"] - 50) <= (15 if shard_data else world_size)
+
+
+@pytest.mark.parametrize("ratio", [0.25, 1.5])
+def test_a_small_source_keeps_its_share_however_many_ranks_split_it(tmp_path: Path, ratio: float) -> None:
+    # Per-rank sampling used to keep at least one sample per rank (ratios below 1) and
+    # drop each rank's fractional extra (above 1), so small sources drifted with the
+    # rank count. Each line's copies now depend only on the line.
+    records = [
+        {"messages": [{"role": "user", "content": f"q {i}"}, {"role": "assistant", "content": "ok"}]}
+        for i in range(120)
+    ]
+    (tmp_path / "small.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+    (tmp_path / "meta.json").write_text(json.dumps({"small": {"file_name": "small.jsonl", "sample_ratio": ratio}}))
+    config = MetaDatasetConfig(path_or_dataset=str(tmp_path / "meta.json"), shard_data=True)
+    kept = {
+        world_size: Counter(
+            example["conversation"][0]["content"][0]["text"]
+            for rank in range(world_size)
+            for example in config.build(rank=rank, world_size=world_size)
+        )
+        for world_size in (2, 8, 64, 512)
+    }
+    assert all(counts == kept[2] for counts in kept.values())
+    # 120 lines at the ratio: 30 or 180 in expectation, within three standard deviations.
+    assert abs(sum(kept[2].values()) - 120 * ratio) <= 3 * (120 * (ratio % 1) * (1 - ratio % 1)) ** 0.5
 
 
 def test_rank_local_sampler_reshuffles_each_epoch() -> None:

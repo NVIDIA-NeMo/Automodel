@@ -1263,9 +1263,18 @@ class TestMakeMetaDataset:
             )
         )
 
-        # sample_ratio=0.6 on 10 items -> 6 items, then rank 0/2 gets 3
-        result = ds.make_meta_dataset(str(meta_file), shard_data=True, rank=0, world_size=2)
-        assert len(result) == 3
+        # Each rank keeps each of its lines with probability 0.6, decided per line, so the
+        # two ranks together keep the lines a single decision over the file keeps.
+        kept = [
+            r["conversation"][0]["content"][0]["text"]
+            for rank in range(2)
+            for r in ds.make_meta_dataset(str(meta_file), shard_data=True, rank=rank, world_size=2)
+        ]
+        offsets = [0]
+        for line in data_file.read_bytes().splitlines(keepends=True)[:-1]:
+            offsets.append(offsets[-1] + len(line))
+        expected = [f"Q{i}" for i, offset in enumerate(offsets) if ds._line_copies("ds1", offset, 0.6)]
+        assert kept == expected and 0 < len(kept) < 10
 
     def test_shard_data_with_upsample(self, tmp_path):
         """sample_ratio > 1.0 is applied before sharding."""

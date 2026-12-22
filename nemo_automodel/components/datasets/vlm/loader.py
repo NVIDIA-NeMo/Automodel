@@ -231,7 +231,11 @@ class RankLocalSampler(Sampler[int]):
 
 
 def _fewest_across_ranks(count: int, process_group: dist.ProcessGroup | None) -> int:
-    """Return the smallest ``count`` among the ranks of ``process_group``, or ``count`` alone."""
+    """Return the smallest ``count`` among the ranks of ``process_group``, or ``count`` alone.
+
+    The group's first rank logs how many samples per epoch trimming every rank to that
+    count drops, across all ranks.
+    """
     if not (dist.is_available() and dist.is_initialized()):
         return count
     device = (
@@ -240,14 +244,23 @@ def _fewest_across_ranks(count: int, process_group: dist.ProcessGroup | None) ->
         else torch.device("cpu")
     )
     fewest = torch.tensor(count, dtype=torch.int64, device=device)
+    total = torch.tensor(count, dtype=torch.int64, device=device)
     dist.all_reduce(fewest, op=dist.ReduceOp.MIN, group=process_group)
-    if int(fewest.item()) < count:
+    dist.all_reduce(total, op=dist.ReduceOp.SUM, group=process_group)
+    fewest_count, total_count = int(fewest.item()), int(total.item())
+    if dist.get_rank(process_group) == 0:
+        ranks = dist.get_world_size(process_group)
+        dropped = total_count - fewest_count * ranks
         logger.info(
-            "Rank-partitioned VLM data: using %d of this rank's %d samples per epoch, the fewest on any rank",
-            int(fewest.item()),
-            count,
+            "Rank-partitioned VLM data: each of %d ranks takes %d samples per epoch, the fewest any rank holds; "
+            "trimming drops %d of their %d samples (%.2f%%)",
+            ranks,
+            fewest_count,
+            dropped,
+            total_count,
+            100 * dropped / max(total_count, 1),
         )
-    return int(fewest.item())
+    return fewest_count
 
 
 def _data_parallel_sampler(
