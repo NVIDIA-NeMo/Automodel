@@ -191,7 +191,7 @@ def test_initialisation_matches_original(device):
 
     assert all(torch.isfinite(value).all() for value in model.state_dict().values())
     assert not model.sc_lin_a.weight.any() and not model.sc_lin_b.weight.any()
-    assert not model.get_buffer("_embed_init_norm").any()
+    assert not model._embed_init_norm.any()
     # adaln_init_scale 0: zero weights; no shift: chunks (attn scale, attn gate, mlp scale, mlp gate).
     for adaln in model.adaln_layers:
         projection = adaln.adaLN_modulation[1]

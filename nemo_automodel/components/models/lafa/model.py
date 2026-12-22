@@ -208,6 +208,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
     # FSDP wraps the decoder layers. Structural discovery would pick adaln_layers: it is as long and less nested.
     parallel_layer_groups = {"language": ("backbone.model.layers",)}
+    # Registered in ``__init__``; declared here so the buffer is read by attribute, not by string name.
+    _embed_init_norm: torch.Tensor
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -298,7 +300,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             for linear in (self.sc_lin_a, self.sc_lin_b):
                 if linear is not None:
                     nn.init.zeros_(linear.weight)
-            nn.init.zeros_(self.get_buffer("_embed_init_norm"))
+            nn.init.zeros_(self._embed_init_norm)
         elif isinstance(module, nn.Linear):
             nn.init.normal_(module.weight, std=std)
             if module.bias is not None:
