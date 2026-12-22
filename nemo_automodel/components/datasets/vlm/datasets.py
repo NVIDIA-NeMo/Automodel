@@ -908,6 +908,55 @@ def convert_sharegpt_to_conversation(
 _convert_sharegpt_to_conversation = convert_sharegpt_to_conversation
 
 
+def _convert_conversation_record(example, media_dir=None, source=""):
+    """Take a record already in Automodel conversation format, resolving its media paths.
+
+    The record's ``conversation`` is a list of messages, each with a ``role`` and
+    ``content``: a string or a list of typed items such as ``{"type": "text", "text": ...}``,
+    ``{"type": "image", "image": path, **extra}`` and ``{"type": "video", "video": path, **extra}``.
+    Messages and items are kept as written: text is not split on ``<image>`` placeholders
+    or stripped, and other message keys, such as ``reasoning_content``, are kept.
+
+    Args:
+        example (dict): One record with a ``conversation`` list.
+        media_dir (str | None): Directory prefix for relative image and video paths.
+        source (str): Dataset name for error messages.
+
+    Returns:
+        dict: ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta`` and
+        ``_text_tokens`` when present; the input record is not modified.
+
+    Raises:
+        ValueError: The conversation is not a non-empty list of messages with a role and content.
+    """
+    messages = example["conversation"]
+    if not isinstance(messages, list) or not messages:
+        raise ValueError(f"Dataset '{source}': a record's 'conversation' must be a non-empty list of messages")
+    conversation = []
+    for message in messages:
+        if not isinstance(message, dict) or "role" not in message or "content" not in message:
+            raise ValueError(
+                f"Dataset '{source}': conversation messages need 'role' and 'content' "
+                "(records in another format belong in 'messages' with ShareGPT columns)"
+            )
+        content = message["content"]
+        if isinstance(content, list):
+            items = []
+            for item in content:
+                media_key = item.get("type") if isinstance(item, dict) else None
+                path = item.get(media_key) if media_key in ("image", "video") else None
+                if isinstance(path, str) and media_dir and not os.path.isabs(path):
+                    item = {**item, media_key: os.path.join(media_dir, path)}
+                items.append(item)
+            message = {**message, "content": items}
+        conversation.append(message)
+    result = {"conversation": conversation}
+    for key in ("mm_inputs_meta", "_text_tokens"):
+        if key in example:
+            result[key] = example[key]
+    return result
+
+
 def _load_json_or_jsonl(file_path):
     """Load data from a JSON or JSONL file.
 
@@ -1264,6 +1313,20 @@ def make_meta_dataset(
     as ``"height"`` and ``"width"`` in pixels, as stored in the file; a processor that
     counts packed tokens may then plan without opening the image.
 
+    A record may instead hold a ``conversation`` already in Automodel's format, unless
+    ``conversation`` is the source's ShareGPT messages column: messages with a ``role``
+    and string or typed-item ``content``. Such records are kept as written, so text keeps
+    its whitespace and any ``<image>`` it contains, images can sit anywhere in a message,
+    and message keys such as ``reasoning_content`` reach the processor. Relative
+    ``image`` and ``video`` paths are joined to ``media_dir``; an image item may state
+    ``height`` and ``width`` as above. For example::
+
+        {"conversation": [
+            {"role": "user", "content": [
+                {"type": "image", "image": "charts/0.png", "height": 400, "width": 776},
+                {"type": "text", "text": "Is Pale Green the minimum?"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "No"}]}]}
+
     When ``shard_data=True``, each rank loads only its ``1/world_size`` slice of
     every dataset file (interleaved: ``raw_data[rank::world_size]``).  This
     reduces per-rank memory and I/O.  The caller should use a local sampler
@@ -1404,8 +1467,12 @@ def make_meta_dataset(
         t_io = time.monotonic() - t_io_start
 
         t_convert_start = time.monotonic()
+        # Records already in Automodel's format keep their messages as written.
+        takes_conversation_records = columns.get("messages", "messages") != "conversation"
         examples = [
-            _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
+            _convert_conversation_record(example, media_dir=media_dir, source=ds_name)
+            if takes_conversation_records and "conversation" in example
+            else _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
             for example in raw_data
         ]
         if data_augment:
