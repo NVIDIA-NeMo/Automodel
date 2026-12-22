@@ -900,7 +900,7 @@ def neat_pack_dataset_vlm(
     # this runtime method lookup with an explicit interface.
     token_counter = getattr(processor, "estimate_packed_tokens", None)
     # Exact counts include the fake image the wrapper adds to media-free samples.
-    inject_fake_images = bool(getattr(dataset, "inject_fake_images", False))
+    inject_fake_images = dataset.inject_fake_images
     # Extract processor configs for accurate media token estimation
     image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
     video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None

@@ -19,7 +19,7 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, TypeAlias, TypedDict, cast
 
 import numpy as np
 import torch
@@ -54,7 +54,22 @@ def image_grid(height: int, width: int) -> tuple[int, int]:
     return (height + 39) // 40, (width + 39) // 40
 
 
-def _image_size(image: Any) -> tuple[int, int]:
+# The forms an image takes in a raw conversation: decoded or lazily opened PIL image, local path,
+# raw bytes, open binary file, or an undecoded {"bytes", "path"} record.
+_ImageSource: TypeAlias = (
+    Image.Image | str | os.PathLike[str] | bytes | IO[bytes] | Mapping[str, bytes | str | None] | None
+)
+
+
+class _ImageItem(TypedDict, total=False):
+    """An image content item: the image and, when the record states it, its size in pixels."""
+
+    image: _ImageSource
+    height: int
+    width: int
+
+
+def _image_size(image: _ImageSource) -> tuple[int, int]:
     """Return an image's (height, width), reading only the header of a file or byte string.
 
     Accepts PIL images (lazily opened handles included), local paths, raw bytes and
@@ -74,7 +89,7 @@ def _image_size(image: Any) -> tuple[int, int]:
     return height, width
 
 
-def _recorded_image_size(item: Mapping[str, Any]) -> tuple[int, int] | None:
+def _recorded_image_size(item: _ImageItem) -> tuple[int, int] | None:
     """Return the (height, width) an image item records, or None unless both are positive integers."""
     height, width = item.get("height"), item.get("width")
     if type(height) is int and type(width) is int and height > 0 and width > 0:
@@ -83,7 +98,7 @@ def _recorded_image_size(item: Mapping[str, Any]) -> tuple[int, int] | None:
 
 
 def _render_messages(
-    messages: Sequence[dict[str, Any]], add_image: Callable[[Mapping[str, Any]], int]
+    messages: Sequence[dict[str, Any]], add_image: Callable[[_ImageItem], int]
 ) -> list[dict[str, Any]]:
     """Convert HF role/content records to the template's records, one per message.
 
@@ -104,7 +119,7 @@ def _render_messages(
                     raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
                 parts.append({"type": "text", "text": item["text"]})
             elif item["type"] == "image" and role != "assistant":
-                parts.append({"type": "image", "num_tokens": add_image(item)})
+                parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
             else:
                 raise ValueError("Inkling2 SFT supports input images and text only")
         output.append({"role": role, "content": parts})
@@ -241,7 +256,7 @@ class Inkling2Processor(ProcessorMixin):
         conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
         prepared, all_patches, all_grids, counts = [], [], [], []
 
-        def add_image(item: Mapping[str, Any]) -> int:
+        def add_image(item: _ImageItem) -> int:
             image = item.get("image")
             if not isinstance(image, Image.Image):
                 raise TypeError("Inkling2 images must be decoded PIL images")
@@ -303,7 +318,7 @@ class Inkling2Processor(ProcessorMixin):
         """
         media_tokens = 0
 
-        def add_image(item: Mapping[str, Any]) -> int:
+        def add_image(item: _ImageItem) -> int:
             nonlocal media_tokens
             size = _recorded_image_size(item)
             if size is None:

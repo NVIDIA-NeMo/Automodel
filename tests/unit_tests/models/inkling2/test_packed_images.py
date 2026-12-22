@@ -298,23 +298,22 @@ def test_fake_image_trails_text_only_samples_and_changes_no_trained_logit() -> N
     torch.testing.assert_close(logits[0, :length][first], expected, rtol=1e-5, atol=1e-5)
 
 
-def test_packer_counts_the_fake_image(tmp_path: Path) -> None:
+def test_packer_counts_the_fake_image() -> None:
     processor = Inkling2Processor(released_tokenizer())
-    raw = [
-        {"conversation": [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]},
-        {"conversation": _conversation(_save(tmp_path, "0.png", (81, 41), (200, 30, 30)))},
-    ]
+    text_only = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]
+    raw = [{"conversation": text_only} for _ in range(3)]
     inner = PreTokenizedDatasetWrapper(raw, processor, max_retries=1)
-    lengths = [inner[index]["input_ids"].shape[0] for index in range(2)]
-    # Exact counts include the text-only sample's fake image, so both fill the pack exactly.
+    shifted = inner[0]["input_ids"].shape[0] - 1
+    # Each text-only sample carries its fake image, so two of them fill the pack exactly. Counted without
+    # the fake image, all three would be planned into one pack and one would be dropped when it is built.
     packed = neat_pack_dataset_vlm(
         inner,
-        pack_size=sum(lengths) - 2,
+        pack_size=2 * shifted,
         padding_idx=processor.tokenizer.pad_token_id,
         drop_long_samples=True,
         ds_raw=raw,
         processor=processor,
         balance_media_tokens=False,
     )
-    assert sorted(sorted(bin_) for bin_ in packed.bins) == [[0, 1]]
-    assert packed[0]["input_ids"].shape[0] == sum(lengths) - 2
+    assert sorted(len(bin_) for bin_ in packed.bins) == [1, 2]
+    assert sorted(packed[index]["input_ids"].shape[0] for index in range(2)) == [shifted, 2 * shifted]
