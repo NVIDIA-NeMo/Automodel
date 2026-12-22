@@ -30,15 +30,19 @@ tokenization + media loading is distributed across ``num_workers``.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import logging
 import os
 import time
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
 import torch
+import torch.distributed as dist
 import torch.utils.data
 from datasets import Dataset as HfDataset
 from PIL import Image
@@ -792,6 +796,7 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
+        process_group: dist.ProcessGroup | None = None,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -804,6 +809,8 @@ class NeatPackConfig:
             processor: Optional HuggingFace processor for accurate media token estimation.
             cp_size: Runtime context-parallel size. THD packing aligns every
                 document to ``2 * cp_size`` when greater than one.
+            process_group: Ranks that build this dataset and share its length estimation;
+                None means the default group.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
@@ -831,7 +838,105 @@ class NeatPackConfig:
             raw_image_token_budget=self.raw_image_token_budget,
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
+            process_group=process_group,
         )
+
+
+# Rows converted to Python ints at a time when reading back length estimates.
+_ESTIMATE_READ_CHUNK = 1 << 16
+
+
+def _dataset_fingerprint(ds_raw: Sequence) -> str:
+    """Hash the sample count and up to 16 evenly spaced samples, which tells rank shards apart."""
+    n_samples = len(ds_raw)
+    digest = hashlib.sha256(str(n_samples).encode())
+    for index in sorted({k * (n_samples - 1) // 15 for k in range(16)} if n_samples else ()):
+        digest.update(json.dumps(ds_raw[index], sort_keys=True, default=repr).encode())
+    return digest.hexdigest()
+
+
+def _shared_dataset_ranks(ds_raw: Sequence, process_group: dist.ProcessGroup | None) -> tuple[int, int]:
+    """Return (rank, world size) to split length estimation over, or (0, 1) to estimate locally.
+
+    Ranks split the work only when every rank of ``process_group`` holds the same samples.
+    Ranks that hold their own shards (``shard_data``) estimate them locally.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return 0, 1
+    world_size = dist.get_world_size(process_group)
+    if world_size == 1:
+        return 0, 1
+    fingerprint = _dataset_fingerprint(ds_raw)
+    fingerprints: list[str | None] = [None] * world_size
+    dist.all_gather_object(fingerprints, fingerprint, group=process_group)
+    if any(other != fingerprint for other in fingerprints):
+        logger.info("Neat packing VLM: ranks hold different samples, so each estimates its own lengths.")
+        return 0, 1
+    return dist.get_rank(process_group), world_size
+
+
+def _all_reduce_cpu(tensor: torch.Tensor, op: dist.ReduceOp, process_group: dist.ProcessGroup | None) -> torch.Tensor:
+    """All-reduce a CPU tensor on the group's device and return the result on the CPU."""
+    on_gpu = dist.get_backend(process_group) == "nccl"
+    reduced = tensor.to(torch.device("cuda", torch.cuda.current_device())) if on_gpu else tensor.clone()
+    dist.all_reduce(reduced, op=op, group=process_group)
+    return reduced.cpu()
+
+
+def _estimate_lengths(
+    estimate: Callable[[int], _SampleLengthEstimate],
+    ds_raw: Sequence,
+    process_group: dist.ProcessGroup | None,
+) -> torch.Tensor:
+    """Estimate every sample, splitting the samples across ranks that hold the same dataset.
+
+    Rank r of world size W estimates samples r, r + W, r + 2W, ...; one all-reduce then
+    gives every rank all estimates, so each builds the same packing plan as before.
+
+    Args:
+        estimate: Returns the estimate for one sample index.
+        ds_raw: The raw samples ``estimate`` reads.
+        process_group: Group whose ranks share the work; None means the default group.
+
+    Returns:
+        int32 [samples, 3]: total tokens, media tokens and unsized media items per sample.
+    """
+    n_samples = len(ds_raw)
+    rank, world_size = _shared_dataset_ranks(ds_raw, process_group)
+    indices = range(rank, n_samples, world_size)
+    if world_size > 1:
+        logger.info(
+            "Neat packing VLM: rank %d of %d estimates %d of %d samples.", rank, world_size, len(indices), n_samples
+        )
+    values = array("i")  # Three int32 counts per estimated sample, flat.
+    log_interval = max(1, len(indices) // 10)
+    t0 = time.perf_counter()
+    error: Exception | None = None
+    try:
+        for done, index in enumerate(indices, 1):
+            values.extend(estimate(index))
+            if done % log_interval == 0 or done == len(indices):
+                elapsed = time.perf_counter() - t0
+                logger.info(
+                    "  Length estimation: %d/%d (%.0f%%) | %.0f samples/s",
+                    done,
+                    len(indices),
+                    100.0 * done / len(indices),
+                    done / elapsed if elapsed > 0 else 0,
+                )
+    except Exception as exc:  # Re-raised below, once the other ranks know to stop waiting.
+        error = exc
+    shared = world_size > 1 and n_samples > 0
+    if shared:
+        failed = _all_reduce_cpu(torch.tensor([int(error is not None)]), dist.ReduceOp.MAX, process_group)
+        if error is None and int(failed.item()):
+            raise RuntimeError("Neat packing VLM: length estimation failed on another rank; see that rank's log.")
+    if error is not None:
+        raise error
+    counts = torch.zeros((n_samples, 3), dtype=torch.int32)
+    if values:
+        counts[rank::world_size] = torch.frombuffer(values, dtype=torch.int32).view(-1, 3)
+    return _all_reduce_cpu(counts, dist.ReduceOp.SUM, process_group) if shared else counts
 
 
 def neat_pack_dataset_vlm(
@@ -847,6 +952,7 @@ def neat_pack_dataset_vlm(
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
     raw_image_token_budget: int | None = None,
+    process_group: dist.ProcessGroup | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -884,6 +990,10 @@ def neat_pack_dataset_vlm(
             Processor-provided full conversation token counts take precedence.
         sequence_alignment: Per-document token alignment included in both
             knapsack capacity and lazy materialization.
+        process_group: Ranks that build this dataset. When they all hold the same
+            ``ds_raw``, they split the length estimation and share the results.
+            None means the default group; without torch.distributed each rank
+            estimates every sample.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -941,50 +1051,41 @@ def neat_pack_dataset_vlm(
         valid_indices: list[int] = []
         dropped_count = 0
         unsized_media = 0
-        log_interval = max(1, N // 10)  # log every 10%
         t0 = time.perf_counter()
 
-        for i in range(N):
+        def estimate_sample(i: int) -> _SampleLengthEstimate:
             example = ds_raw[i]
-            if token_counter is not None:
-                conversation = example["conversation"]
-                if example.get("data_augment"):
-                    conversation = attach_image_augment_seeds(conversation, i, processor)
-                if inject_fake_images and not _conversation_has_media(conversation):
-                    conversation, _ = inject_fake_image(conversation, processor)
-                total_tokens, media_tokens = token_counter(conversation)
-                estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
-            else:
-                estimate = _estimate_sample_length(
+            if token_counter is None:
+                return _estimate_sample_length(
                     example,
                     image_cfg=image_cfg,
                     video_cfg=video_cfg,
                     count_image_tokens=count_image_tokens,
                     raw_image_token_budget=raw_image_token_budget,
                 )
-            unsized_media += estimate.unsized_media
-            est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
-            if est_len > pack_size:
-                if drop_long_samples:
-                    dropped_count += 1
-                    continue
-                # Keep it — real length might be shorter; __getitem__ will handle overflow
-            est_len = min(est_len, knapsack_capacity)
-            estimated_lengths.append(est_len)
-            estimated_media_tokens.append(estimate.media_tokens)
-            valid_indices.append(i)
+            conversation = example["conversation"]
+            if example.get("data_augment"):
+                conversation = attach_image_augment_seeds(conversation, i, processor)
+            if inject_fake_images and not _conversation_has_media(conversation):
+                conversation, _ = inject_fake_image(conversation, processor)
+            total_tokens, media_tokens = token_counter(conversation)
+            return _SampleLengthEstimate(total_tokens, media_tokens, 0)
 
-            if (i + 1) % log_interval == 0 or (i + 1) == N:
-                elapsed = time.perf_counter() - t0
-                rate = (i + 1) / elapsed if elapsed > 0 else 0
-                logger.info(
-                    "  Length estimation: %d/%d (%.0f%%) | %.0f samples/s | dropped %d",
-                    i + 1,
-                    N,
-                    100.0 * (i + 1) / N,
-                    rate,
-                    dropped_count,
-                )
+        counts = _estimate_lengths(estimate_sample, ds_raw, process_group)
+        for start in range(0, N, _ESTIMATE_READ_CHUNK):
+            rows = counts[start : start + _ESTIMATE_READ_CHUNK].tolist()
+            for i, (total_tokens, media_tokens, sample_unsized) in enumerate(rows, start):
+                unsized_media += sample_unsized
+                est_len = _aligned_length(max(total_tokens - 1, 0), sequence_alignment)  # -1 for shift
+                if est_len > pack_size:
+                    if drop_long_samples:
+                        dropped_count += 1
+                        continue
+                    # Keep it — real length might be shorter; __getitem__ will handle overflow
+                est_len = min(est_len, knapsack_capacity)
+                estimated_lengths.append(est_len)
+                estimated_media_tokens.append(media_tokens)
+                valid_indices.append(i)
 
         est_elapsed = time.perf_counter() - t0
         n_visual = sum(1 for vt in estimated_media_tokens if vt > 0)

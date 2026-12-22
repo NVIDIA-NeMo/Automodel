@@ -26,6 +26,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader
 from torch.utils.data.distributed import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
@@ -362,6 +363,7 @@ class VlmDataloaderConfig:
         pp_n_microbatches: int | None = None,
         cp_size: int = 1,
         ignore_index: int = -100,
+        process_group: dist.ProcessGroup | None = None,
     ) -> VlmDataloaderBuild:
         """Build the processor, dataset wrappers, sampler, collator, and dataloader.
 
@@ -384,6 +386,8 @@ class VlmDataloaderConfig:
                 THD packing also accounts for per-document CP alignment.
             ignore_index: Stream-backend label exclusion value. Native collators retain
                 their existing configured supervision policy.
+            process_group: Ranks that build this loader. Packing splits its length
+                estimation across them; None means the default group.
 
         Returns:
             Named result containing the stateful dataloader and runtime processor.
@@ -418,6 +422,7 @@ class VlmDataloaderConfig:
                 get_rope_index=get_rope_index,
                 processor=processor,
                 cp_size=cp_size,
+                process_group=process_group,
             )
             if self.packing.packing_format == "thd":
                 logger.info("Configured VLM THD packing (Transformer Engine, qkv_format=thd)")
