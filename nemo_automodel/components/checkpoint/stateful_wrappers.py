@@ -21,6 +21,7 @@ from functools import partial
 from typing import Any, Protocol, runtime_checkable
 
 import torch
+from torch.distributed.checkpoint.stateful import Stateful
 
 from nemo_automodel.shared.import_utils import safe_import_from, safe_import_te
 
@@ -1176,7 +1177,7 @@ class OptimizerState:
             optimizer: Optimizer or per-model-part optimizers whose internal
                 buffers (e.g., momentum, Adam moments, step counters) need to be
                 saved and restored.
-            scheduler (Optional[Any], optional): Learning-rate scheduler to track
+            scheduler (Optional[Any], optional): One stateful learning-rate scheduler or a sequence to track
                 alongside the optimizer. Pass ``None`` if no scheduler is used.
             is_peft (bool): Whether the model uses PEFT adapters (e.g. LoRA/QLoRA).
             cpu_offload: Whether DCP should move sharded tensors to CPU before saving.
@@ -1189,7 +1190,7 @@ class OptimizerState:
         """
         self.model = [model] if isinstance(model, torch.nn.Module) else model
         self.optimizer = [optimizer] if isinstance(optimizer, torch.optim.Optimizer) else optimizer
-        self.scheduler = [scheduler] if isinstance(scheduler, torch.optim.lr_scheduler.LRScheduler) else scheduler
+        self.scheduler = [scheduler] if isinstance(scheduler, Stateful) else scheduler
         self.is_peft = is_peft
         self.cpu_offload = cpu_offload
         self.optimizer_part_ids = optimizer_part_ids

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -447,7 +448,11 @@ def _grouped_adamw_with_scheduler() -> tuple[nn.Module, torch.optim.AdamW, Optim
 
 
 @pytest.mark.parametrize("native", [False, True], ids=["flattened", "native"])
-def test_optimizer_checkpoint_restores_group_mults(tmp_path, native):
+@pytest.mark.parametrize("save_as_list", [False, True], ids=["save_single", "save_list"])
+@pytest.mark.parametrize("load_as_list", [False, True], ids=["load_single", "load_list"])
+def test_optimizer_checkpoint_restores_group_mults(
+    tmp_path: Path, native: bool, save_as_list: bool, load_as_list: bool
+) -> None:
     model, optimizer, scheduler = _grouped_adamw_with_scheduler()
     model(torch.ones(1, 2)).sum().backward()
     optimizer.step()
@@ -461,13 +466,15 @@ def test_optimizer_checkpoint_restores_group_mults(tmp_path, native):
         pp_rank=0,
         moe_mesh=object() if native else None,
     )
-    checkpointer.save_optimizer(optimizer, model, str(tmp_path), [scheduler])
+    checkpointer.save_optimizer(optimizer, model, str(tmp_path), [scheduler] if save_as_list else scheduler)
 
     resumed_model, resumed_optimizer, resumed_scheduler = _grouped_adamw_with_scheduler()
     # A different head lr in the resumed run must not change the saved multiplier.
     for group in resumed_optimizer.param_groups:
         group["lr_mult"] = 1.0
-    checkpointer.load_optimizer(resumed_optimizer, resumed_model, str(tmp_path), [resumed_scheduler])
+    checkpointer.load_optimizer(
+        resumed_optimizer, resumed_model, str(tmp_path), [resumed_scheduler] if load_as_list else resumed_scheduler
+    )
 
     assert resumed_scheduler.num_steps == 1
     assert [g["lr_mult"] for g in resumed_optimizer.param_groups] == pytest.approx([1.0, 1.0, 5.0])
