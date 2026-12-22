@@ -172,6 +172,19 @@ def test_building_a_model_leaves_the_callers_backbone_config_alone():
     assert second.backbone.model.layers[0].self_attn.config._attn_implementation == "sdpa"
 
 
+@pytest.mark.parametrize("freeze_embed", [False, True])
+@pytest.mark.parametrize("freeze_lm_head", [False, True])
+def test_freeze_flags_freeze_the_embedding_and_the_head(freeze_embed, freeze_lm_head):
+    model = _model(freeze_embed=freeze_embed, freeze_lm_head=freeze_lm_head)
+    embedding, head = model.get_input_embeddings().weight, model.get_output_embeddings().weight
+
+    assert (embedding.requires_grad, head.requires_grad) == (not freeze_embed, not freeze_lm_head)
+    model(**_inputs(REFERENCE), self_condition=True).logits.square().mean().backward()
+    # The self-conditioning pass reads the embedding table too; a frozen weight still gets no gradient.
+    assert (embedding.grad is not None, head.grad is not None) == (not freeze_embed, not freeze_lm_head)
+    assert model.backbone.model.layers[0].self_attn.q_proj.weight.grad is not None
+
+
 def test_zero_self_conditioning_is_identity():
     # The reference weights keep the zero initialisation of sc_lin_a and sc_lin_b.
     model = _reference_model(REFERENCE)

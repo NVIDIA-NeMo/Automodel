@@ -276,6 +276,10 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         # Row norms of the embedding table. Every released Lafa checkpoint holds this buffer, so it is persistent;
         # zeros mean the norms are not captured yet.
         self.register_buffer("_embed_init_norm", torch.zeros(backbone_config.vocab_size, 1), persistent=True)
+        # The original freezes these two weights when the flags are set (flow_model.py lines 139-148). The tied
+        # embedding is rejected above, so the two weights are separate parameters.
+        self.backbone.model.embed_tokens.weight.requires_grad_(not flow.freeze_embed)
+        self.backbone.lm_head.weight.requires_grad_(not flow.freeze_lm_head)
 
         self.post_init()
         if config.dtype is not None:
