@@ -70,6 +70,36 @@ Hub and packs it at startup. Both MedPix recipes freeze the vision tower.
 
 W&B is opt-in: set `wandb.enable: true` and configure your entity and project when launching.
 
+### Chat Template
+
+`Inkling2Processor` renders conversations through Inkling-2's published chat template, the
+`chat_template.jinja` released with Inkling-2-Mini, so training sees the format the model is
+served with. The processor carries its own copy, so it applies whether or not the checkpoint
+has a template (Inkling-2-Mini-Base has none). Every conversation gets a thinking-effort system
+line, an assistant message's `reasoning_content` renders as a thinking block, tool declarations
+and tool turns render as published, and loss covers whole assistant messages, headers included.
+Images are accepted in user and tool messages. Only the image part changes: it writes one token
+per 40-pixel patch, the expansion that serving applies to the template's single image
+placeholder.
+
+`reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as
+a number from 0 to 0.99; unset, the template's default of 0.9 applies. In a recipe YAML, write
+the `none` level as `0`: the recipe loader reads `none` as null, which leaves the default.
+
+`effort_without_reasoning` sets a different level for conversations in which no assistant
+message has `reasoning_content` (whitespace does not count). With `0`, the effort line tells a
+conversation that thinks from one that answers directly, as a thinking on/off switch does, so
+the model learns to follow it. Packing estimates use the same level for each conversation, and a
+batch that mixes the two kinds renders each conversation at its own level.
+
+```yaml
+processor:
+  _target_: nemo_automodel.components.models.inkling2.processing.Inkling2Processor.from_pretrained
+  pretrained_model_name_or_path: thinkingmachines/Inkling-2-Small
+  reasoning_effort: high
+  effort_without_reasoning: 0
+```
+
 ## Model Reference
 
 ### Model Architecture

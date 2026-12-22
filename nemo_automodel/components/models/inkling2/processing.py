@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Source of _PUBLISHED_CHAT_TEMPLATE: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+# File: chat_template.jinja at revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c (Apache-2.0).  # pragma: allowlist secret
+# The published text is unchanged. _CHAT_TEMPLATE expands the image expression for training.
 
 """Released Inkling2 image/chat preprocessing for the shared VLM collator."""
 
@@ -29,22 +33,164 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.feature_extraction_utils import BatchFeature
 
 _IMAGE_BODY = "<|unused_200054|>"
-_CHAT_TEMPLATE = """{%- for message in messages -%}
-{%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
-{%- for item in message['content'] -%}
-{{- '<|message_' + role + '|><|content_' + item['type'] + '|>' -}}
-{%- if item['type'] == 'image' -%}
-{{- '<|unused_200054|>' * item['num_tokens'] + '<|end_message|>' -}}
-{%- elif message['role'] == 'assistant' -%}
-{% generation %}{{- item['text'] + '<|end_message|>' -}}{% endgeneration %}
-{%- else -%}
-{{- item['text'] + '<|end_message|>' -}}
+
+# Inkling-2's published chat template, verbatim: chat_template.jinja from
+# thinkingmachines/Inkling-2-Mini (revision 5703cc2, Apache-2.0); the Base checkpoint
+# ships none. Conversations render as served: a thinking-effort system line, assistant
+# reasoning_content blocks, tool declarations and tool turns, and generation spans
+# around whole assistant messages, headers included.
+_PUBLISHED_CHAT_TEMPLATE = """{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
+{%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
+
+{%- macro emit_thinking_effort() -%}
+    {%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort is not none else 0.9 -%}
+    {%- if eff is string -%}
+        {%- set key = eff | trim -%}
+        {%- if key not in effort_map -%}
+            {{- raise_exception("Unknown reasoning_effort: " ~ eff) -}}
+        {%- endif -%}
+        {%- set num = effort_map[key] -%}
+    {%- else -%}
+        {%- set num = eff | float -%}
+    {%- endif -%}
+    {%- if num < 0.0 or num > 0.99 -%}
+        {{- raise_exception("reasoning_effort must be in [0.0, 0.99]") -}}
+    {%- endif -%}
+    {{- "<|message_system|><|content_text|>Thinking effort level: " -}}
+    {%- if num == 0.0 -%}0{%- else -%}{{ num }}{%- endif -%}
+    {{- "<|end_message|>" -}}
+{%- endmacro -%}
+
+{%- if tools -%}
+    {%- set tool_state = namespace(specs=[]) -%}
+    {%- for tool in tools -%}
+        {%- set fn = tool.function if tool.function is defined else tool -%}
+        {%- set spec = {
+            "description": (fn.description if fn.description is defined and fn.description else ""),
+            "name": fn.name,
+            "parameters": (fn.parameters if fn.parameters is defined and fn.parameters else {}),
+            "type": (tool.type if tool.type is defined and tool.type else "function"),
+        } -%}
+        {%- set tool_state.specs = tool_state.specs + [spec] -%}
+    {%- endfor -%}
+    {{- "<|message_system|>tool_declare<|content_xml|>" -}}
+    {{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+    {{- "<|end_message|>" -}}
 {%- endif -%}
+
+{%- set state = namespace(effort_emitted=false) -%}
+{%- for message in messages -%}
+    {%- if message.role not in role_token -%}
+        {{- raise_exception("Unknown message role: " ~ message.role) -}}
+    {%- endif -%}
+    {%- if not state.effort_emitted and message.role != "system" -%}
+        {{- emit_thinking_effort() -}}
+        {%- set state.effort_emitted = true -%}
+    {%- endif -%}
+
+    {%- set header = namespace(text=role_token[message.role]) -%}
+    {%- if message.role == "tool" -%}
+        {%- if message.name is defined and message.name -%}
+            {%- set header.text = header.text ~ message.name -%}
+        {%- elif message.tool_call_id is defined and message.tool_call_id -%}
+            {%- for prev in messages -%}
+                {%- if prev.role == "assistant" and prev.tool_calls -%}
+                    {%- for tc in prev.tool_calls -%}
+                        {%- if tc.id is defined and tc.id == message.tool_call_id and tc.function.name is defined -%}
+                            {%- set header.text = header.text ~ tc.function.name -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- elif message.role == "assistant" and message.name is defined and message.name -%}
+        {%- set header.text = header.text ~ message.name -%}
+    {%- endif -%}
+    {%- set rtok = header.text -%}
+    {%- set rendered -%}
+
+    {%- if message.role == "assistant" and message.reasoning_content is defined and message.reasoning_content -%}
+        {{- rtok ~ "<|content_thinking|>" ~ message.reasoning_content ~ "<|end_message|>" -}}
+    {%- endif -%}
+
+    {%- if message.content is string and (message.content or not (message.role == "assistant" and (message.tool_calls or message.reasoning_content))) -%}
+        {{- rtok ~ "<|content_text|>" ~ message.content ~ "<|end_message|>" -}}
+    {%- elif message.content -%}
+        {%- for part in message.content -%}
+            {%- if part is string -%}
+                {{- rtok ~ "<|content_text|>" ~ part ~ "<|end_message|>" -}}
+            {%- elif part.type is not defined or part.type in ("text", "input_text") -%}
+                {%- set text_part = (part.text if part.text is defined and part.text is string else "") -%}
+                {{- rtok ~ "<|content_text|>" ~ text_part ~ "<|end_message|>" -}}
+            {%- elif part.type in ("image", "input_image", "image_url") -%}
+                {%- if message.role not in ("user", "tool") -%}
+                    {{- raise_exception("Image content is only supported for user and tool messages") -}}
+                {%- endif -%}
+                {{- rtok ~ "<|content_image|><|unused_200054|><|end_message|>" -}}
+            {%- elif part.type in ("audio", "input_audio", "audio_url") -%}
+                {{- raise_exception("Inkling 2 does not accept audio input") -}}
+            {%- else -%}
+                {{- raise_exception("Unsupported content part type: " ~ part.type) -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+
+    {%- if message.role == "assistant" and message.tool_calls -%}
+        {%- for tc in message.tool_calls -%}
+            {%- set fn = tc.function -%}
+            {%- if fn.name is not defined or fn.name is not string -%}
+                {{- raise_exception("tool call function name must be a string") -}}
+            {%- endif -%}
+            {%- if message.name is defined and message.name and message.name != fn.name -%}
+                {{- raise_exception("assistant name " ~ message.name ~ " does not match its tool call " ~ fn.name) -}}
+            {%- endif -%}
+            {%- set args = fn.arguments if fn.arguments is defined and fn.arguments else {} -%}
+            {%- if args is string -%}
+                {{- raise_exception("tool call arguments must be a parsed object, not a JSON string; canonicalize upstream") -}}
+            {%- endif -%}
+            {%- if args is not mapping -%}
+                {{- raise_exception("tool call arguments must be an object") -}}
+            {%- endif -%}
+            {{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
+            {{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}
+            {{- "{" -}}
+            {%- for key, value in args | dictsort(case_sensitive=true) -%}
+                {{- (key | tojson) ~ ":" ~ (value | tojson(separators=(",", ":"))) -}}
+                {%- if not loop.last -%},{%- endif -%}
+            {%- endfor -%}
+            {{- "}}<|end_message|>" -}}
+        {%- endfor -%}
+    {%- endif -%}
+
+    {%- if message.role == "assistant" -%}
+        {{- "<|content_model_end_sampling|>" -}}
+    {%- endif -%}
+    {%- endset -%}
+    {%- if message.role == "assistant" -%}
+        {%- generation -%}{{- rendered -}}{%- endgeneration -%}
+    {%- else -%}
+        {{- rendered -}}
+    {%- endif -%}
 {%- endfor -%}
-{%- if message['role'] == 'assistant' -%}
-{% generation %}{{- '<|content_model_end_sampling|>' -}}{% endgeneration %}
+
+{%- if not state.effort_emitted -%}
+    {{- emit_thinking_effort() -}}
 {%- endif -%}
-{%- endfor -%}"""
+"""
+
+# The published template renders one image-body placeholder per image, and serving
+# expands it to one token per 40-pixel patch after rendering. Training needs the
+# expanded sequence, so that one expression repeats the placeholder num_tokens times.
+# A part without num_tokens still renders one placeholder, so this template, which
+# checkpoints save with the tokenizer, renders served conversations as published.
+_PUBLISHED_IMAGE_PART = '"<|content_image|><|unused_200054|><|end_message|>"'
+_EXPANDED_IMAGE_PART = (
+    '"<|content_image|>" ~ ("<|unused_200054|>" * (part.num_tokens if part.num_tokens is defined else 1))'
+    ' ~ "<|end_message|>"'
+)
+_CHAT_TEMPLATE = _PUBLISHED_CHAT_TEMPLATE.replace(_PUBLISHED_IMAGE_PART, _EXPANDED_IMAGE_PART)
+# Message fields the template renders besides role and content.
+_MESSAGE_KEYS = ("reasoning_content", "tool_calls", "name", "tool_call_id")
 
 
 def image_grid(height: int, width: int) -> tuple[int, int]:
@@ -99,33 +245,60 @@ def _recorded_image_size(item: _ImageItem) -> tuple[int, int] | None:
     return None
 
 
+def _check_text(text: str) -> None:
+    if _IMAGE_BODY in text:
+        raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
+
+
+def _has_reasoning(conversation: Sequence[Mapping[str, object]]) -> bool:
+    """Return whether any assistant message carries reasoning_content beyond whitespace."""
+    for message in conversation:
+        reasoning = message.get("reasoning_content")
+        if message.get("role") == "assistant" and isinstance(reasoning, str) and reasoning.strip():
+            return True
+    return False
+
+
 def _render_messages(
-    messages: Sequence[dict[str, Any]], add_image: Callable[[_ImageItem], int]
+    messages: Sequence[dict[str, Any]],
+    add_image: Callable[[_ImageItem], int],
 ) -> list[dict[str, Any]]:
     """Convert HF role/content records to the template's records, one per message.
 
     ``add_image`` receives each input image's content item, which may carry an
-    ``augment_seed``, and returns its number of image-body tokens.
+    ``augment_seed``, and returns its number of image-body tokens. As in the published
+    template, images are accepted only in user and tool messages. String or missing
+    content is passed as is, and each message keeps its reasoning_content, tool_calls,
+    name and tool_call_id.
     """
     output = []
     for message in messages:
         role = message["role"]
-        if role not in ("user", "assistant", "system"):
-            raise ValueError("Inkling2 SFT currently supports user, assistant and system roles")
-        content = message["content"]
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        parts = []
-        for item in content:
-            if item["type"] == "text":
-                if _IMAGE_BODY in item["text"]:
-                    raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
-                parts.append({"type": "text", "text": item["text"]})
-            elif item["type"] == "image" and role != "assistant":
-                parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
-            else:
-                raise ValueError("Inkling2 SFT supports input images and text only")
-        output.append({"role": role, "content": parts})
+        if role not in ("user", "assistant", "system", "tool"):
+            raise ValueError("Inkling2 supports user, assistant, system and tool roles")
+        content = message.get("content")
+        if content is None or isinstance(content, str):
+            _check_text(content or "")
+            record = {"role": role, "content": content}
+        else:
+            parts = []
+            for item in content:
+                if item["type"] == "text":
+                    _check_text(item["text"])
+                    parts.append({"type": "text", "text": item["text"]})
+                elif item["type"] == "image" and role in ("user", "tool"):
+                    parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
+                elif item["type"] == "image":
+                    raise ValueError("Inkling2's chat template accepts images only in user and tool messages")
+                else:
+                    raise ValueError("Inkling2 SFT supports input images and text only")
+            record = {"role": role, "content": parts}
+        for key in _MESSAGE_KEYS:
+            if key in message:
+                record[key] = message[key]
+        if isinstance(message.get("reasoning_content"), str):
+            _check_text(message["reasoning_content"])
+        output.append(record)
     return output
 
 
@@ -164,7 +337,14 @@ def image_patches(image: Image.Image) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class Inkling2Processor(ProcessorMixin):
-    """Image/text processor with explicit image-body ownership and assistant masks."""
+    """Image/text processor with explicit image-body ownership and assistant masks.
+
+    Conversations render through Inkling-2's published chat template, as served: a
+    thinking-effort system line, assistant reasoning_content blocks, tool turns, and
+    supervision of whole assistant messages, headers included. Only its image part
+    changes, to write each image's patch tokens. The effort level can differ between
+    conversations with and without reasoning; see ``__init__``.
+    """
 
     attributes = ["tokenizer"]
     tokenizer_class = "PreTrainedTokenizerBase"
@@ -174,8 +354,31 @@ class Inkling2Processor(ProcessorMixin):
     image_augment_probability = 0.4
     image_augment_step = 640
 
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, chat_template: str | None = None) -> None:
+    def __init__(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        chat_template: str | None = None,
+        *,
+        reasoning_effort: float | str | None = None,
+        effort_without_reasoning: float | str | None = None,
+    ) -> None:
+        """Wrap a released Inkling2 tokenizer.
+
+        Args:
+            tokenizer: The released tokenizer. Its own chat template, if any, is replaced.
+            chat_template: A template to use instead of the published one. It must write
+                each image part's ``num_tokens`` body placeholders.
+            reasoning_effort: The thinking-effort level for every conversation, a name such
+                as "high" or a number in [0, 0.99]; None keeps the template's default, 0.9.
+                Recipe YAML reads ``none`` as null, so the "none" level is written as 0 there.
+            effort_without_reasoning: The level instead for a conversation in which no
+                assistant message has reasoning_content beyond whitespace. Set to 0 so the
+                effort line tells thinking turns from direct answers, as a thinking switch
+                would; None renders such conversations at ``reasoning_effort`` too.
+        """
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
+        self.reasoning_effort = reasoning_effort
+        self.effort_without_reasoning = effort_without_reasoning
         self.tokenizer.chat_template = self.chat_template
         self.tokenizer.padding_side = "right"
         self.tokenizer.pad_token = "<|content_model_end_sampling|>"
@@ -184,6 +387,22 @@ class Inkling2Processor(ProcessorMixin):
         self.image_body_id = self.tokenizer.convert_tokens_to_ids(_IMAGE_BODY)
         if self.image_body_id != 200054 or self.tokenizer.convert_tokens_to_ids("<|content_image|>") != 200005:
             raise ValueError("Inkling2 requires the released tokenizer's reserved image IDs")
+        # Render one small image at each effort level now, so an unknown level or a
+        # template that does not expand image bodies fails here rather than during packing.
+        probe = [{"role": "user", "content": [{"type": "image", "num_tokens": 2}]}]
+        reasoned = [*probe, {"role": "assistant", "content": "", "reasoning_content": "probe"}]
+        for conversation in (probe, reasoned):
+            options = self._template_kwargs(conversation)
+            rendered = self.tokenizer.apply_chat_template(conversation, tokenize=False, **options)
+            if rendered.count(_IMAGE_BODY) != 2:
+                raise ValueError("The chat template must write num_tokens image-body placeholders per image")
+
+    def _template_kwargs(self, conversation: Sequence[Mapping[str, object]]) -> dict[str, float | str]:
+        """Return the effort setting a conversation renders at, when one is configured."""
+        effort = self.reasoning_effort
+        if self.effort_without_reasoning is not None and not _has_reasoning(conversation):
+            effort = self.effort_without_reasoning
+        return {} if effort is None else {"reasoning_effort": effort}
 
     @classmethod
     def from_pretrained(
@@ -194,9 +413,17 @@ class Inkling2Processor(ProcessorMixin):
         local_files_only: bool = False,
         token: str | bool | None = None,
         revision: str = "main",
+        *,
+        reasoning_effort: float | str | None = None,
+        effort_without_reasoning: float | str | None = None,
         **kwargs: Any,
     ) -> "Inkling2Processor":
-        """Load the released tokenizer and verify its image preprocessing contract."""
+        """Load the released tokenizer and verify its image preprocessing contract.
+
+        Conversations render through the published template whether or not the checkpoint
+        has a chat_template.jinja; Inkling-2-Mini-Base has none. ``reasoning_effort`` and
+        ``effort_without_reasoning`` are passed to the processor; see ``__init__``.
+        """
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
         if path.is_file():
             config = json.loads(path.read_text())
@@ -222,7 +449,7 @@ class Inkling2Processor(ProcessorMixin):
         )
         if not isinstance(tokenizer, PreTrainedTokenizerBase):
             raise TypeError("Inkling2 requires a Hugging Face tokenizer")
-        return cls(tokenizer)
+        return cls(tokenizer, reasoning_effort=reasoning_effort, effort_without_reasoning=effort_without_reasoning)
 
     # HF annotates this method as returning str even when return_dict=True.
     # Our SFT contract also keeps template controls keyword-only.
@@ -249,7 +476,9 @@ class Inkling2Processor(ProcessorMixin):
             return_assistant_tokens_mask: Include the template's assistant supervision mask.
             processor_kwargs: HF tokenizer padding, truncation and maximum-length options.
             add_generation_prompt: Accepted for the HF interface; this renderer adds no prefix.
-            kwargs: Additional HuggingFace tokenizer template options.
+            kwargs: Additional HuggingFace tokenizer template options, such as
+                ``reasoning_effort``, which overrides the processor's levels for every
+                conversation in the call.
 
         Returns:
             HF-compatible token output. Token fields are [batch, sequence]; image patches
@@ -258,10 +487,23 @@ class Inkling2Processor(ProcessorMixin):
             Images cut by truncation are rejected instead of silently misaligning
             features, including an image whose last body token is the final token: the
             training collator drops that position when it shifts inputs against labels.
+            A batch whose conversations render at different effort levels is rendered one
+            conversation at a time and right-padded as the tokenizer pads a batch.
         """
         del add_generation_prompt
         batched = bool(conversation) and isinstance(conversation[0], list)
         conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
+        options = [self._template_kwargs(messages) for messages in conversations]
+        if "reasoning_effort" not in kwargs and any(option != options[0] for option in options):
+            return self._apply_each(
+                conversations,
+                tokenize=tokenize,
+                return_dict=return_dict,
+                return_tensors=return_tensors,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                processor_kwargs=processor_kwargs,
+                **kwargs,
+            )
         prepared, all_patches, all_grids, counts = [], [], [], []
 
         def add_image(item: _ImageItem) -> int:
@@ -290,7 +532,7 @@ class Inkling2Processor(ProcessorMixin):
             return_tensors=return_tensors,
             return_assistant_tokens_mask=return_assistant_tokens_mask,
             **(processor_kwargs or {}),
-            **kwargs,
+            **(options[0] | kwargs),
         )
         if not tokenize:
             return result
@@ -309,6 +551,66 @@ class Inkling2Processor(ProcessorMixin):
             result["assistant_masks"] = torch.as_tensor(result["assistant_masks"], dtype=torch.long)
         return BatchFeature(dict(result)) if return_dict else result["input_ids"]
 
+    def _apply_each(
+        self,
+        conversations: list[list[dict[str, Any]]],
+        *,
+        tokenize: bool,
+        return_dict: bool,
+        return_tensors: str | None,
+        return_assistant_tokens_mask: bool,
+        processor_kwargs: dict[str, Any] | None,
+        **kwargs: Any,
+    ) -> BatchFeature | torch.Tensor | list[str]:
+        """Render a batch one conversation at a time, for conversations at different effort levels.
+
+        The template takes one reasoning_effort per call. Tokenized rows are right-padded
+        to the longest row, or to ``max_length`` with ``padding="max_length"``; images
+        keep the batch's order.
+
+        Raises:
+            ValueError: Rows differ in length without padding, or a row is longer than
+                ``max_length`` with ``padding="max_length"``.
+        """
+        options = dict(processor_kwargs or {})
+        padding = options.pop("padding", False)
+        parts = [
+            self.apply_chat_template(
+                messages,
+                tokenize=tokenize,
+                return_dict=True,
+                return_tensors=return_tensors,
+                return_assistant_tokens_mask=return_assistant_tokens_mask,
+                processor_kwargs=options,
+                **kwargs,
+            )
+            for messages in conversations
+        ]
+        if not tokenize:
+            return cast(list[str], parts)
+        rows = cast(list[BatchFeature], parts)
+        lengths = [row["input_ids"].shape[1] for row in rows]
+        length = max(lengths)
+        if padding == "max_length" and options.get("max_length") is not None:
+            if length > options["max_length"]:
+                raise ValueError("An Inkling2 row is longer than max_length; enable truncation or filter it")
+            length = options["max_length"]
+        elif not padding and len(set(lengths)) > 1:
+            raise ValueError("Inkling2 rows of different lengths need padding to form a batch")
+        result: dict[str, torch.Tensor] = {}
+        for key in rows[0]:
+            if key not in ("pixel_values", "image_grid_thw"):
+                fill = self.tokenizer.pad_token_id if key == "input_ids" else 0
+                padded = [
+                    torch.nn.functional.pad(row[key], (0, length - row[key].shape[1]), value=fill) for row in rows
+                ]
+                result[key] = torch.cat(padded)
+        media = [row for row in rows if "pixel_values" in row]
+        if media:
+            result["pixel_values"] = torch.cat([row["pixel_values"] for row in media])
+            result["image_grid_thw"] = torch.cat([row["image_grid_thw"] for row in media])
+        return BatchFeature(result) if return_dict else result["input_ids"]
+
     def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
         """Count a conversation's tokens exactly without decoding image pixels.
 
@@ -317,7 +619,8 @@ class Inkling2Processor(ProcessorMixin):
         at its own size unless its item's ``augment_seed`` resizes it as
         augmented_image_size decides. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
-        only the image's header is read.
+        only the image's header is read. The count includes the template's thinking-effort
+        line and reasoning blocks, at the level the conversation renders at.
 
         Args:
             conversation: Chat messages as consumed by apply_chat_template. Images may be
@@ -348,7 +651,8 @@ class Inkling2Processor(ProcessorMixin):
             return rows * columns
 
         messages = _render_messages(conversation, add_image)
-        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
+        options = self._template_kwargs(conversation)
+        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **options)
         return len(ids), media_tokens
 
     def augmented_image_size(self, height: int, width: int, seed: int) -> tuple[int, int]:
