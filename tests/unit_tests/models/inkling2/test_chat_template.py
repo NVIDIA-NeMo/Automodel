@@ -31,7 +31,7 @@ from .test_multimodal import released_tokenizer
 pytestmark = pytest.mark.cpu_only
 
 # Git blob ID of chat_template.jinja in thinkingmachines/Inkling-2-Mini, revision 5703cc2.
-PUBLISHED_TEMPLATE_BLOB = "cae99e08917fe3d9ff21551a7c9a835981c69032"
+PUBLISHED_TEMPLATE_BLOB = "cae99e08917fe3d9ff21551a7c9a835981c69032"  # pragma: allowlist secret
 
 MODEL_TURN = [
     "<|message_model|>",
