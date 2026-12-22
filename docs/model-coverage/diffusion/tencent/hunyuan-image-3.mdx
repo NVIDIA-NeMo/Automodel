@@ -85,7 +85,7 @@ uv run torchrun --nnodes=4 --node-rank=NODE_RANK --nproc-per-node=8 \
   -c examples/diffusion/finetune/hunyuan_image3_t2i_flow.yaml
 ```
 
-Both recipes keep the router in fp32 (`gate_precision: float32`), train with `flow_shift: 3.0` (the value the release samples with) and use Transformer Engine's `FusedAdam` with fp32 master weights (`master_weights: true` with 16-bit remainders), since plain AdamW on bf16 parameters rounds away most small updates. The LoRA recipe adapts the attention projections and the shared expert, and its checkpoints hold only the adapter (`adapter_model.safetensors` plus its config). `fsdp.ep_size: 1` is also supported; the experts are then sharded by FSDP2.
+Both recipes use the default FP32 router computation, train with `flow_shift: 3.0` (the value the release samples with) and use Transformer Engine's `FusedAdam` with fp32 master weights (`master_weights: true` with 16-bit remainders), since plain AdamW on bf16 parameters rounds away most small updates. The LoRA recipe adapts the attention projections and the shared expert, and its checkpoints hold only the adapter (`adapter_model.safetensors` plus its config). `fsdp.ep_size: 1` is also supported; the experts are then sharded by FSDP2.
 
 ## Generate
 

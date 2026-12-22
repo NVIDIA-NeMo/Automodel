@@ -55,7 +55,6 @@ model:
     # Serve the combine output from the checkpoint forward in the backward recompute.
     dispatcher_recompute_cache: combine
     compile_router_weight: true
-    gate_precision: float32
     fake_balanced_gate: false
     rope_fusion: false
 distributed:

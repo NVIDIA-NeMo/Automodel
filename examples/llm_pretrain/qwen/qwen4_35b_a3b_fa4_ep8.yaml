@@ -67,6 +67,8 @@ model:
   torch_dtype: bfloat16
   use_liger_kernel: false
   use_sdpa_patching: false
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: fa4
@@ -84,7 +86,6 @@ model:
     compile_hc: true
     rope_fusion: false
     fake_balanced_gate: false
-    gate_precision: float32
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
 

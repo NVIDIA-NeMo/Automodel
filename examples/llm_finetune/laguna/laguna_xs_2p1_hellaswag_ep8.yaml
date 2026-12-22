@@ -46,6 +46,8 @@ model:
   trust_remote_code: false
   torch_dtype: bfloat16
   attn_implementation: sdpa
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: sdpa
@@ -54,7 +56,6 @@ model:
     experts: torch_mm
     dispatcher: torch
     fake_balanced_gate: false
-    gate_precision: float32
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
 

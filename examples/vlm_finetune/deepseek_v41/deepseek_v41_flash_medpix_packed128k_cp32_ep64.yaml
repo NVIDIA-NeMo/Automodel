@@ -49,7 +49,6 @@ model:
     rms_norm: te
     experts: torch_mm
     dispatcher: hybridep
-    gate_precision: float32
     rope: triton
     rope_fusion: false
     compile_hc: true

@@ -33,7 +33,6 @@ model:
     rope_fusion: false # Use unfused RoPE for packed THD inputs, matching the existing packed recipes.
     experts: torch_mm  # Ignored by MoK; retained for parity with HybridEP recipes.
     dispatcher: mok
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

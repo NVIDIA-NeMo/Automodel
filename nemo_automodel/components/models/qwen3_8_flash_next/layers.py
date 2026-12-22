@@ -884,6 +884,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
             raise ValueError(f"Unsupported Qwen3.8-Flash-Next layer type {self.layer_type!r}")
 
         self.mlp = MoE(moe_config, backend)
+        # Dispatch in the activation dtype even when recipes request an FP32 projection.
+        self.mlp.gate.output_dtype = None
         dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         hc_kwargs = {
             "hidden_size": self.hidden_size,

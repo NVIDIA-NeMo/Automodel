@@ -552,6 +552,8 @@ class LagunaBlock(nn.Module):
         )
         if is_moe_layer:
             self.mlp = MoE(moe_config, backend)
+            # Dispatch in the activation dtype even when recipes request an FP32 projection.
+            self.mlp.gate.output_dtype = None
         else:
             self.mlp = MLP(
                 config.hidden_size,

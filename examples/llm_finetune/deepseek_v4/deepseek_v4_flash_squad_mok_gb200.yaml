@@ -48,6 +48,8 @@ model:
   # DeepSeek-V4 uses 0.3 for most pretraining, then 0.1 during LR decay.
   # Keep finetuning/RL conservative unless explicitly reproducing pretraining.
   mtp_loss_scaling_factor: 0.1
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: tilelang  # DeepSeek-V4 trains on packed THD batches only through the TileLang kernels
@@ -56,7 +58,6 @@ model:
     rope_fusion: false
     experts: torch_mm  # Ignored by MoK; retained for parity with HybridEP recipes.
     dispatcher: mok
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

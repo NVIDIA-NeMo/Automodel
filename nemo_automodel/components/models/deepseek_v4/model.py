@@ -263,6 +263,8 @@ class DeepseekV4Block(nn.Module):
             )
         elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
             replace_moe_gate(self.mlp, DeepseekV4HashGate(config, moe_config))
+        # Match the hash router: dispatch in the activation dtype even with FP32 logits.
+        self.mlp.gate.output_dtype = None
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )

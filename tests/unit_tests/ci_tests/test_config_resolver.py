@@ -346,7 +346,8 @@ def test_glm_4_7_flash_uses_hf_aligned_router_precision(tmp_path):
     _run_resolver(["--base", str(recipe_path), "--phase", "checkpoint_robustness", "--output", str(out)], env=env)
 
     resolved = yaml.load(out.open())
-    assert resolved["model"]["backend"]["gate_precision"] == "float32"
+    assert "gate_precision" not in resolved["model"]["backend"]
+    assert "gate_compute_dtype" not in resolved["model"].get("moe_overrides", {})
     assert resolved["ci"]["checkpoint_robustness"]["parity_tolerance_profile_overrides"] == {
         "source_load": "relaxed",
         "hf_reload": "relaxed",

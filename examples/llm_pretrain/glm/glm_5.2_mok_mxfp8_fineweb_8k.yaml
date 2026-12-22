@@ -71,7 +71,6 @@ model:
     experts: torch_mm
     dispatcher: mok
     dispatcher_num_sms: 20
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

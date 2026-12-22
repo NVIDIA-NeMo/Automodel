@@ -75,7 +75,6 @@ model:
     rms_norm: torch_fp32
     experts: torch_mm
     dispatcher: hybridep
-    gate_precision: float32
     rope_fusion: false
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true

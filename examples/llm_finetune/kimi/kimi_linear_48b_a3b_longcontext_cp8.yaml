@@ -67,7 +67,6 @@ model:
     rms_norm: torch_fp32
     experts: torch
     dispatcher: torch
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

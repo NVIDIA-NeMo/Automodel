@@ -43,7 +43,6 @@ model:
     rope_fusion: false
     experts: torch_mm
     dispatcher: hybridep
-    gate_precision: null
     enable_fsdp_optimizations: false
 distributed:
   strategy: fsdp2

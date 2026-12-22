@@ -56,7 +56,6 @@ model:
     linear: torch
     rms_norm: torch_fp32
     # Router scoring runs in fp32 (selection is precision-sensitive).
-    gate_precision: float32
     # Grouped-GEMM routed experts; EP is driven by distributed.ep_size below.
     experts: torch_mm
     dispatcher: torch

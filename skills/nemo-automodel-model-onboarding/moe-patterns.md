@@ -262,10 +262,6 @@ class NewMoEForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         super().__init__()
         self.config = config
         self.backend = backend or BackendConfig()
-        # Router scoring is selection-sensitive and HF computes it in fp32; default the gate to
-        # fp32 unless the user overrides it (the gate is tiny, so the cost is negligible).
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
         self.model = NewMoEModel(config, backend=self.backend, moe_config=moe_config)
         self.lm_head = initialize_linear_module(
             self.backend.linear, config.hidden_size, config.vocab_size, bias=False,
@@ -474,7 +470,7 @@ In addition to the standard checklist in SKILL.md:
 - [ ] ForCausalLM has `update_moe_gate_bias()` method
 - [ ] ForCausalLM has `initialize_weights()` method
 - [ ] `initialize_weights()` wraps init in `yield_fp32_model(self, dtype)` (fp32 init, then cast)
-- [ ] Gate defaults to fp32 (`gate_precision`) if routing is precision-sensitive (sigmoid/softmax)
+- [ ] Check the checkpoint gate storage and HF projection, scoring and dispatch dtypes. The shared gate defaults to FP32. Set `MoEConfig.gate_compute_dtype=None` for input-dtype projection and dispatch with FP32 scoring.
 - [ ] Forward handles `thd` format via `squeeze_input_for_thd`
 - [ ] Forward passes `padding_mask` to MoE layers
 - [ ] State dict adapter handles expert weight stacking/unstacking
