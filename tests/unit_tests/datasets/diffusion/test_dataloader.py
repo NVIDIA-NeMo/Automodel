@@ -25,6 +25,7 @@ GPU tests are skipped when CUDA is not available.
 import json
 import tempfile
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Dict, List
 
@@ -693,6 +694,20 @@ class TestSequentialBucketSamplerCPU:
         consumed.extend(run3)
 
         assert consumed == full_batches
+
+    @pytest.mark.cpu_only
+    def test_restored_position_belongs_to_its_epoch(self, simple_dataset) -> None:
+        """A pending cursor replaces earlier progress and cannot carry into a different epoch."""
+        sampler = SequentialBucketSampler(simple_dataset, base_batch_size=2, num_replicas=1, rank=0)
+        next(iter(sampler))
+        state = {"epoch": 3, "batches_yielded": 2}
+        sampler.load_state_dict(state)
+        sampler.set_epoch(3)
+        assert sampler.state_dict() == state
+
+        sampler.set_epoch(4)
+        assert sampler.state_dict() == {"epoch": 4, "batches_yielded": 0}
+        assert len(list(sampler)) == len(sampler)
 
     def test_batches_yielded_resets_each_iteration(self, simple_dataset):
         """Test _batches_yielded resets to 0 at the start of each __iter__."""
@@ -1430,7 +1445,8 @@ class TestDataloaderIntegration:
         for i, (expected, actual) in enumerate(zip(full_latents, all_latents)):
             assert torch.equal(expected, actual), f"Batch {i} latents differ after resume"
 
-    def test_stateful_dataloader_resume_twice_within_epoch(self, simple_dataset):
+    @pytest.mark.parametrize("k2", [pytest.param(0, marks=pytest.mark.cpu_only), 2])
+    def test_stateful_dataloader_resume_twice_within_epoch(self, simple_dataset, k2: int) -> None:
         """Test two mid-epoch save/load cycles replay every batch exactly once."""
 
         def make_dataloader():
@@ -1447,7 +1463,7 @@ class TestDataloaderIntegration:
             return dataloader
 
         full_paths = [tuple(batch["image_path"]) for batch in make_dataloader()]
-        k1, k2 = 3, 2
+        k1 = 3
         assert len(full_paths) > k1 + k2
 
         seen = []
@@ -1460,10 +1476,8 @@ class TestDataloaderIntegration:
 
         run2 = make_dataloader()
         run2.load_state_dict(state)
-        for batch in run2:
-            seen.append(tuple(batch["image_path"]))
-            if len(seen) == k1 + k2:
-                break
+        if k2:
+            seen.extend(tuple(batch["image_path"]) for batch in islice(run2, k2))
         state = run2.state_dict()
 
         run3 = make_dataloader()
