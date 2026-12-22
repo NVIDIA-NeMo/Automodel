@@ -447,6 +447,26 @@ def _grouped_adamw_with_scheduler() -> tuple[nn.Module, torch.optim.AdamW, Optim
     return model, optimizer, scheduler
 
 
+def test_stateful_scheduler_list_restores_members() -> None:
+    class SchedulerList(list[OptimizerParamScheduler]):
+        cursor = 0
+
+        def state_dict(self) -> dict[str, int]:
+            return {"cursor": self.cursor}
+
+        def load_state_dict(self, state: dict[str, int]) -> None:
+            self.cursor = state["cursor"]
+
+    model, optimizer, scheduler = _grouped_adamw_with_scheduler()
+    scheduler.step(5)
+    state = OptimizerState(model, optimizer, SchedulerList([scheduler])).state_dict()
+
+    resumed_model, resumed_optimizer, first = _grouped_adamw_with_scheduler()
+    _, _, second = _grouped_adamw_with_scheduler()
+    OptimizerState(resumed_model, resumed_optimizer, SchedulerList([first, second])).load_state_dict(state)
+    assert first.num_steps == second.num_steps == 5
+
+
 @pytest.mark.parametrize("native", [False, True], ids=["flattened", "native"])
 @pytest.mark.parametrize("save_as_list", [False, True], ids=["save_single", "save_list"])
 @pytest.mark.parametrize("load_as_list", [False, True], ids=["load_single", "load_list"])
