@@ -540,7 +540,7 @@ def test_router_bias_selects_but_does_not_weight_and_norm_is_per_expert() -> Non
     from nemo_automodel.components.moe.layers import Gate
 
     config = tiny_config()
-    gate = Gate(config.build_moe_config(torch.float32), gate_precision=torch.float32)
+    gate = Gate(config.build_moe_config(torch.float32))
     with torch.no_grad():
         gate.e_score_correction_bias.copy_(torch.tensor([0.0, 0.0, 2.0, 3.0]))
     logits = torch.tensor([[2.0, 1.0, -1.0, -2.0]], requires_grad=True)

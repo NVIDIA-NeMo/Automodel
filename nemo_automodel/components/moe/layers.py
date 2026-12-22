@@ -284,18 +284,8 @@ class Gate(nn.Module):
         bias (Optional[torch.nn.Parameter]): Optional bias term for the gate.
     """
 
-    def __init__(
-        self,
-        config: MoEConfig,
-        gate_precision: torch.dtype | None = None,
-    ):
-        """
-        Initializes the Gate module.
-
-        Args:
-            config (MoEConfig): Model configuration containing gating parameters.
-            gate_precision: Legacy backend override for projection and scoring.
-        """
+    def __init__(self, config: MoEConfig) -> None:
+        """Initialize the gate from the model's routing configuration."""
         super().__init__()
         self.dim = config.dim
         self.n_experts = config.n_routed_experts
@@ -310,9 +300,7 @@ class Gate(nn.Module):
         self.bias_update_factor = config.gate_bias_update_factor
         self.aux_loss_coeff = config.aux_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
-        # A non-null legacy backend override controls arithmetic only. Keep the
-        # model's dispatch contract even for recipes that override the projection.
-        self.gate_compute_dtype = gate_precision or config.gate_compute_dtype
+        self.gate_compute_dtype = config.gate_compute_dtype
         self.output_dtype = config.gate_compute_dtype
 
         if self.bias_update_factor > 0:
@@ -882,7 +870,7 @@ class MoE(nn.Module):
         if backend.fake_balanced_gate:
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
-            self.gate = Gate(config, gate_precision=backend.gate_precision)
+            self.gate = Gate(config)
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         if backend.dispatcher == "mok":
             world_size = get_world_size_safe()

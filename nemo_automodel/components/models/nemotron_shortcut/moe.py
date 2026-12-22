@@ -147,7 +147,7 @@ class Nemotron4MoE(MoE):
                 f"dispatcher), got experts={backend.experts!r} with dispatcher={backend.dispatcher!r}"
             )
         if config.moe_router_bias_space == "logit" and not backend.fake_balanced_gate:
-            self.gate = Nemotron4LogitBiasGate(moe_config, gate_precision=backend.gate_precision)
+            self.gate = Nemotron4LogitBiasGate(moe_config)
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         self.shared_experts = Nemotron4MLP(
             config.hidden_size,

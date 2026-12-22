@@ -44,7 +44,6 @@ def _backend(**overrides: Any) -> BackendConfig:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=None,
         fake_balanced_gate=False,
     )
     settings.update(overrides)
@@ -387,7 +386,6 @@ def test_outer_cpu_autocast_preserves_fp32_sink_math_and_gradients() -> None:
         dict(rope="triton"),
         dict(experts="torch_mm_mxfp8"),
         dict(experts="te", dispatcher="deepep"),
-        dict(gate_precision=torch.float32),
         dict(fake_balanced_gate=True),
     ],
 )

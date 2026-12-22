@@ -340,10 +340,8 @@ class TestDeepseekV32ForCausalLM:
         model = DeepseekV32ForCausalLM.from_config(cfg, backend=backend)
 
         assert isinstance(model, DeepseekV32ForCausalLM)
-        # V3.2 installs the model-owned fp32 router default on a copy; the caller's
-        # backend is otherwise threaded through unchanged and is never mutated.
         assert model.backend == backend
-        assert backend.gate_precision is None
+        assert model.model.moe_config.gate_compute_dtype is torch.float32
 
     def test_from_config_with_moe_config(self):
         """Test from_config with explicit MoE config."""

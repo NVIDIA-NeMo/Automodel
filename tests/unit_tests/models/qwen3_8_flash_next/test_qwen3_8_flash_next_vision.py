@@ -241,9 +241,9 @@ def _build_am(
             rms_norm="torch_fp32",
             experts="torch",
             dispatcher="torch",
-            gate_precision="float32",
             enable_hf_state_dict_adapter=True,
         ),
+        moe_overrides={"gate_compute_dtype": "float32"},
         engram_table_config=Qwen3_8_FlashNextEngramTableConfig(
             num_embeddings=padded_rows,
             embedding_dim=text.ple_embed_dim // ngram_heads,

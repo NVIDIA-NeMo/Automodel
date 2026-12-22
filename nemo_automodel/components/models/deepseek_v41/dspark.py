@@ -235,7 +235,6 @@ class _DeepseekV41DSparkBlock(nn.Module):
                 DeepseekV4VisionGate(
                     DeepseekV4Config(vocab_size=config.vocab_size),
                     moe_config,
-                    gate_precision=torch.float32,
                     hash_routing=False,
                 ),
             )

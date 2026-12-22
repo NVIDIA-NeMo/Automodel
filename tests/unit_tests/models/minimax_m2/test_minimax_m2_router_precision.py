@@ -58,7 +58,6 @@ def test_router_fp32_contract_is_model_owned():
     config = AutoConfig.for_model("minimax_m2", torch_dtype="bfloat16", **TINY)
     model = MiniMaxM2ForCausalLM(config, backend=_cpu_backend()).eval()
 
-    assert model.model.backend.gate_precision is None
     assert model.model.moe_config.gate_compute_dtype is torch.float32
     assert "mlp.gate.weight" in MiniMaxM2ForCausalLM._keep_in_fp32_modules_strict
     assert "mlp.gate.e_score_correction_bias" in MiniMaxM2ForCausalLM._keep_in_fp32_modules_strict
@@ -115,9 +114,8 @@ def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping(monkeypatch):
     )
 
 
-def test_explicit_gate_precision_override_is_preserved():
+def test_explicit_gate_compute_dtype_override_is_preserved():
     config = AutoConfig.for_model("minimax_m2", torch_dtype="bfloat16", **TINY)
     backend = _cpu_backend()
-    backend.gate_precision = torch.bfloat16
-    model = MiniMaxM2ForCausalLM(config, backend=backend).eval()
-    assert model.model.backend.gate_precision == torch.bfloat16
+    model = MiniMaxM2ForCausalLM(config, backend=backend, moe_overrides={"gate_compute_dtype": torch.bfloat16})
+    assert model.model.moe_config.gate_compute_dtype == torch.bfloat16

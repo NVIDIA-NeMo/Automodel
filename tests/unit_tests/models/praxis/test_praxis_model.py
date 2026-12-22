@@ -141,7 +141,6 @@ def cpu_backend() -> BackendConfig:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=torch.float32,
         enable_hf_state_dict_adapter=True,
     )
 

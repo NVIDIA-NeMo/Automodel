@@ -112,7 +112,6 @@ def test_shared_backend_upgrade_keeps_every_shared_value() -> None:
         fake_balanced_gate=True,
         enable_fsdp_optimizations=True,
         shared_expert_overlap=True,
-        gate_precision=torch.float16,
     )
     for upgraded in (
         Glm5NextBackendConfig.from_backend(shared),

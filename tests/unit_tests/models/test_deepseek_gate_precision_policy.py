@@ -54,7 +54,7 @@ def _config() -> SimpleNamespace:
     )
 
 
-def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
+def _backend() -> BackendConfig:
     return BackendConfig(
         linear="torch",
         attn="sdpa",
@@ -64,32 +64,19 @@ def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
         rope_fusion=False,
         fake_balanced_gate=False,
         enable_hf_state_dict_adapter=False,
-        gate_precision=gate_precision,
     )
 
 
 @pytest.mark.parametrize(("model_cls", "inner_model_path"), _DEEPSEEK_MODEL_CASES)
-def test_deepseek_gate_defaults_leave_backend_unchanged(model_cls, inner_model_path):
+def test_deepseek_forwards_gate_compute_override(model_cls, inner_model_path):
     backend = _backend()
+    overrides = {"gate_compute_dtype": torch.bfloat16}
 
     with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
-
-    assert backend.gate_precision is None
-    assert model.backend.gate_precision is None
-    assert inner_model_cls.call_args.kwargs["backend"] is model.backend
-
-
-@pytest.mark.parametrize(("model_cls", "inner_model_path"), _DEEPSEEK_MODEL_CASES)
-def test_deepseek_gate_precision_respects_explicit_override(model_cls, inner_model_path):
-    backend = _backend(gate_precision=torch.bfloat16)
-
-    with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
+        model = model_cls(_config(), backend=backend, moe_overrides=overrides)
 
     assert model.backend is backend
-    assert model.backend.gate_precision is torch.bfloat16
-    assert inner_model_cls.call_args.kwargs["backend"] is backend
+    assert inner_model_cls.call_args.kwargs["moe_overrides"] == overrides
 
 
 @pytest.mark.parametrize("model_cls", [DeepseekV3ForCausalLM, DeepseekV32ForCausalLM])
@@ -169,9 +156,9 @@ def _router_config(**overrides) -> MoEConfig:
     return MoEConfig(**base)
 
 
-def _run_gate(moe_config, gate_precision):
+def _run_gate(moe_config):
     torch.manual_seed(0)
-    gate = Gate(moe_config, gate_precision=gate_precision)
+    gate = Gate(moe_config)
     gate.weight.data.normal_(std=0.02)
     x = torch.randn(16, moe_config.dim, dtype=torch.bfloat16)
     token_mask = torch.ones(16, dtype=torch.bool)
@@ -180,7 +167,7 @@ def _run_gate(moe_config, gate_precision):
 
 def test_gate_hands_fp32_weights_to_expert_compute():
     """Out stage: with the DeepSeek policy, bf16 in still yields fp32 weights."""
-    gate, (weights, indices, _) = _run_gate(_router_config(), torch.float32)
+    gate, (weights, indices, _) = _run_gate(_router_config())
 
     assert gate.score_dtype is torch.float32
     assert weights.dtype is torch.float32
@@ -189,14 +176,14 @@ def test_gate_hands_fp32_weights_to_expert_compute():
 
 def test_gate_input_dtype_opt_out():
     """The input-dtype opt-out hands BF16 weights to expert compute."""
-    _, (weights, _, _) = _run_gate(_router_config(gate_compute_dtype=None), None)
+    _, (weights, _, _) = _run_gate(_router_config(gate_compute_dtype=None))
 
     assert weights.dtype is torch.bfloat16
 
 
-def test_explicit_gate_precision_also_moves_scoring():
+def test_explicit_gate_compute_dtype_also_moves_scoring():
     """Score has no separate knob: overriding Proj to bf16 takes Score with it."""
-    gate, _ = _run_gate(_router_config(), torch.bfloat16)
+    gate, _ = _run_gate(_router_config(gate_compute_dtype=torch.bfloat16))
 
     assert gate.score_dtype is torch.bfloat16
 
@@ -291,7 +278,7 @@ def test_deepseek_gate_matches_hf_reference_router_grouped(bias_mean, bias_std, 
     from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE
 
     cfg = _router_config(**router_overrides)
-    gate = Gate(cfg, gate_precision=torch.float32).eval()
+    gate = Gate(cfg).eval()
     torch.manual_seed(0)
     gate.weight.data.normal_(std=0.02)
     gate.e_score_correction_bias.normal_(mean=bias_mean, std=bias_std)

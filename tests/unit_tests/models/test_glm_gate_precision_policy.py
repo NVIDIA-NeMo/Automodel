@@ -48,7 +48,7 @@ def _config() -> SimpleNamespace:
     )
 
 
-def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
+def _backend() -> BackendConfig:
     return BackendConfig(
         linear="torch",
         attn="sdpa",
@@ -58,32 +58,19 @@ def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
         rope_fusion=False,
         fake_balanced_gate=False,
         enable_hf_state_dict_adapter=False,
-        gate_precision=gate_precision,
     )
 
 
 @pytest.mark.parametrize(("model_cls", "inner_model_path"), _GLM_MODEL_CASES)
-def test_glm_gate_defaults_leave_backend_unchanged(model_cls, inner_model_path):
+def test_glm_forwards_gate_compute_override(model_cls, inner_model_path):
     backend = _backend()
+    overrides = {"gate_compute_dtype": torch.bfloat16}
 
     with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
-
-    assert backend.gate_precision is None
-    assert model.backend.gate_precision is None
-    assert inner_model_cls.call_args.kwargs["backend"] is model.backend
-
-
-@pytest.mark.parametrize(("model_cls", "inner_model_path"), _GLM_MODEL_CASES)
-def test_glm_gate_precision_respects_explicit_override(model_cls, inner_model_path):
-    backend = _backend(gate_precision=torch.bfloat16)
-
-    with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
+        model = model_cls(_config(), backend=backend, moe_overrides=overrides)
 
     assert model.backend is backend
-    assert model.backend.gate_precision is torch.bfloat16
-    assert inner_model_cls.call_args.kwargs["backend"] is backend
+    assert inner_model_cls.call_args.kwargs["moe_overrides"] == overrides
 
 
 @pytest.mark.parametrize("model_cls", [Glm4MoeForCausalLM, Glm4MoeLiteForCausalLM, GlmMoeDsaForCausalLM])

@@ -105,7 +105,6 @@ def tiny_backend(attn: str = "eager") -> BackendConfig:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=None,
     )
 
 

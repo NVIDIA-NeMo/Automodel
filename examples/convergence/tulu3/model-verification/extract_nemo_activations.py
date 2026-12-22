@@ -61,7 +61,7 @@ def main():
     parser.add_argument("--output-file", required=True, help="Path to save activations (.pt)")
     parser.add_argument("--num-prompts", type=int, default=10)
     parser.add_argument("--prompts-file", type=str, default=None)
-    parser.add_argument("--gate-precision", type=str, default=None)
+    parser.add_argument("--gate-compute-dtype", type=str, default=None)
     parser.add_argument("--lm-head-precision", type=str, default=None)
     args, extra = parser.parse_known_args()
 
@@ -71,9 +71,9 @@ def main():
         "fp64": "torch.float64",
         "bf16": "torch.bfloat16",
     }
-    if args.gate_precision:
-        val = _dtype_alias.get(args.gate_precision, args.gate_precision)
-        extra += [f"--model.backend.gate_precision={val}"]
+    if args.gate_compute_dtype:
+        val = _dtype_alias.get(args.gate_compute_dtype, args.gate_compute_dtype)
+        extra += [f"--model.moe_overrides.gate_compute_dtype={val}"]
     if args.lm_head_precision:
         val = _dtype_alias.get(args.lm_head_precision, args.lm_head_precision)
         extra += [f"--distributed.moe.lm_head_precision={val}"]

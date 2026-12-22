@@ -447,7 +447,6 @@ class TestGlmMoeDsaClassmethods:
         assert isinstance(model, GlmMoeDsaForCausalLM)
         assert model.config == config
         assert model.backend == backend_config
-        assert backend_config.gate_precision is None
 
     def test_from_pretrained_classmethod(self, config):
         with patch(

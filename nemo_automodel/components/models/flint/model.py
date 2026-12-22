@@ -201,7 +201,6 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
             rope_fusion=False,
             experts="torch",
             dispatcher="torch",
-            gate_precision=None,
         )
         self.cp_mesh: DeviceMesh | None = None
         self.model = FlintModel(config, self.backend)

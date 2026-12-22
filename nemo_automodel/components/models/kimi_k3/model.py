@@ -1653,7 +1653,7 @@ class KimiK3MoE(MoE):
             # collapsing all traffic onto each EP group's first rank.
             self.gate = FakeBalancedGate(moe_config, noise=backend.fake_gate_noise)
         else:
-            self.gate = KimiK3Gate(moe_config, gate_precision=torch.float32)
+            self.gate = KimiK3Gate(moe_config)
         if backend.compile_situ:
             _compile_situ_cores()
         situ_backend = getattr(config, "situ_backend", "torch")

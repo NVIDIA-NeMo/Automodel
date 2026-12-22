@@ -474,7 +474,6 @@ class TestGlm4MoeModelClassmethods:
         assert isinstance(model, Glm4MoeForCausalLM)
         assert model.config == glm_config
         assert model.backend == backend_config
-        assert backend_config.gate_precision is None
 
     def test_from_pretrained_classmethod(self):
         """Ensure classmethod from_pretrained builds config then delegates to from_config."""

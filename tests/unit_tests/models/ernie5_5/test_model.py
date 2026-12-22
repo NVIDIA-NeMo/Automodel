@@ -447,8 +447,6 @@ def test_other_attention_backends_are_rejected(attn):
         ("sparse_attn", "msa", "generic"),
         ("dispatcher_num_sms", 24, 20),
         ("fake_balanced_gate", True, False),
-        # BackendConfig turns the string into the dtype.
-        ("gate_precision", torch.float32, None),
         ("compile_attn", True, False),
         ("compile_situ", True, False),
         ("compile_norm", True, False),

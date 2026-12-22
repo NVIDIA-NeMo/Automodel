@@ -16,7 +16,7 @@
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import torch
@@ -311,11 +311,8 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 "Inkling2 requires eager, flex or triton attention, Torch linear/norm, and torch or torch_mm experts "
                 "with the torch dispatcher, or torch_mm experts with the hybridep dispatcher"
             )
-        # fake_balanced_gate replaces the router for throughput runs: random weights route unevenly.
-        if backend.gate_precision not in (None, torch.float32):
-            raise ValueError("Inkling2 requires the FP32 sigmoid router")
         self.cp_mesh: DeviceMesh | None = None
-        self.backend = replace(backend, gate_precision=torch.float32)
+        self.backend = backend
         self.config = config
         self.text_config = config
         self.name_or_path = config.name_or_path

@@ -46,7 +46,7 @@ def _hf_router(cfg, seed, device, weight_scale=1.0):
 
 
 def _native_gate(cfg, hf_router, device, gate_cls=BeamGate):
-    gate = gate_cls(beam_moe_config(cfg, torch.bfloat16), gate_precision=torch.float32).to(device)
+    gate = gate_cls(beam_moe_config(cfg, torch.bfloat16)).to(device)
     with torch.no_grad():
         gate.weight.copy_(hf_router.weight)
         gate.e_score_correction_bias.copy_(hf_router.e_score_correction_bias)

@@ -28,9 +28,8 @@ class MoEConfig:
 
     The shared gate stores parameters in `gate_dtype` (defaults to `dtype`) and
     computes and dispatches in `gate_compute_dtype` (defaults to FP32). Pass
-    None for input-dtype projection and dispatch with FP32 scoring. A legacy
-    `BackendConfig.gate_precision` override takes precedence for projection
-    and scoring only. Some architectures fix the dispatch dtype independently.
+    None for input-dtype projection and dispatch with FP32 scoring. Some
+    architectures fix the dispatch dtype independently.
     """
 
     n_routed_experts: int

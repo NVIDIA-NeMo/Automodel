@@ -61,6 +61,8 @@ class Block(nn.Module):
         )
         if is_moe_layer:
             self.mlp = MoE(moe_config, backend)
+            # Keep Qwen dispatch in the activation dtype even when comparing FP32 projections.
+            self.mlp.gate.output_dtype = None
         else:
             self.mlp = MLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
 

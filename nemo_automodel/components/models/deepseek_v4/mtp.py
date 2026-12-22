@@ -102,7 +102,6 @@ class DeepseekV4MTPBlock(nn.Module):
                 DeepseekV4VisionGate(
                     config,
                     moe_config,
-                    gate_precision=backend.gate_precision,
                     hash_routing=False,
                 ),
             )

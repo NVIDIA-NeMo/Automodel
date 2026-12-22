@@ -34,7 +34,6 @@ from torch.distributed.tensor.experimental import register_sharding
 from nemo_automodel.components.moe.config import NcclEpConfig
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
-from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
@@ -778,8 +777,6 @@ class BackendConfig:
             routing). Only used when fake_balanced_gate=True.
         enable_hf_state_dict_adapter: Whether to enable HuggingFace state dict adapter.
         enable_fsdp_optimizations: Whether to enable FSDP2 optimizations.
-        gate_precision: Legacy arithmetic override. Prefer MoEConfig.gate_compute_dtype. Accepts
-            torch.dtype or string (e.g., "torch.float32", "float32").
         compile_attn: torch.compile(fullgraph) the attention module's forward — both the
             DeepSeek-V3 MLA and standard GQA attention (e.g. Qwen3-MoE) honor it. Requires
             attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False.
@@ -894,7 +891,6 @@ class BackendConfig:
     enable_fsdp_optimizations: bool = False
     te_fp8: TEFp8Config | None = None
     te_nvfp4: TENvfp4Config | None = None
-    gate_precision: str | torch.dtype | None = None
     # When True, torch.compile(fullgraph=True) the attention module's forward to fuse its many
     # small ops (projections, RoPE, reshapes, SDPA). Applies to both the DeepSeek-V3 MLA and
     # standard GQA attention (e.g. Qwen3-MoE). The compiled region must contain no TE
@@ -1005,9 +1001,6 @@ class BackendConfig:
             self.mok = MoKBackendConfig(**self.mok)
         elif not isinstance(self.mok, MoKBackendConfig):
             raise TypeError("mok must be a MoKBackendConfig or mapping")
-
-        if isinstance(self.gate_precision, str):
-            self.gate_precision = dtype_from_str(self.gate_precision, default=None)
 
         if self.experts == "gmm":
             warnings.warn(

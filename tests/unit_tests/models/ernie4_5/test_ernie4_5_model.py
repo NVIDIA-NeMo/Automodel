@@ -217,11 +217,8 @@ class TestErnie4_5Model:
 # MoE model
 # ---------------------------------------------------------------------------
 class TestErnie4_5_MoeModel:
-    def test_gate_precision_defaults_to_fp32(self, moe_hf_config, backend_config):
-        assert backend_config.gate_precision is None
+    def test_gate_compute_dtype_defaults_to_fp32(self, moe_hf_config, backend_config):
         model = Ernie4_5_MoeModel(moe_hf_config, backend_config)
-        assert backend_config.gate_precision is None
-        assert model.backend.gate_precision is None
         gate = model.layers["1"].mlp.gate
         assert gate.gate_compute_dtype == torch.float32
         x = torch.randn(8, moe_hf_config.hidden_size, dtype=torch.bfloat16)
@@ -232,9 +229,8 @@ class TestErnie4_5_MoeModel:
         expected = scores.gather(1, ids)
         torch.testing.assert_close(weights, (expected / expected.sum(-1, keepdim=True)).to(x.dtype))
 
-    def test_gate_precision_respects_explicit_override(self, moe_hf_config, backend_config):
-        backend_config.gate_precision = torch.bfloat16
-        model = Ernie4_5_MoeModel(moe_hf_config, backend_config)
+    def test_gate_compute_dtype_respects_explicit_override(self, moe_hf_config, backend_config):
+        model = Ernie4_5_MoeModel(moe_hf_config, backend_config, moe_overrides={"gate_compute_dtype": torch.bfloat16})
         assert model.layers["1"].mlp.gate.gate_compute_dtype == torch.bfloat16
 
     def test_moe_config_defaults_from_hf_config(self, moe_hf_config, backend_config):

@@ -287,15 +287,14 @@ class TestStep3p5ForCausalLM:
 
         assert hasattr(model, "state_dict_adapter")
 
-    def test_need_fp32_gate_sets_gate_precision(self, config, sdpa_backend):
-        """Test that need_fp32_gate config sets gate_precision to float32."""
+    def test_need_fp32_gate_sets_gate_compute_dtype(self, config, sdpa_backend):
+        """Test that need_fp32_gate config sets gate_compute_dtype to float32."""
         import torch
 
         config.need_fp32_gate = True
         config.moe_layers_enum = "1"  # Layer 1 is MoE
         model = Step3p5ForCausalLM(config, backend=sdpa_backend)
         assert model.model.layers["1"].moe.gate.gate_compute_dtype == torch.float32
-        assert sdpa_backend.gate_precision is None
 
     def test_router_correction_bias_stays_fp32_after_dtype_cast(self, config, sdpa_backend):
         config.use_moe_router_bias = True

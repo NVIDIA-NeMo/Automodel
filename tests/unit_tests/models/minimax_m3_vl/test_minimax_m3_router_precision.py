@@ -56,7 +56,6 @@ def test_router_fp32_contract_is_model_owned():
     config = MiniMaxM3VLTextConfig(torch_dtype="bfloat16", **TINY_CFG)
     model = MiniMaxM3SparseForCausalLM(config, backend=_cpu_backend()).eval()
 
-    assert model.model.backend.gate_precision is None
     for cls in (MiniMaxM3SparseForCausalLM, MiniMaxM3SparseForConditionalGeneration):
         assert "mlp.gate.weight" in cls._keep_in_fp32_modules_strict
         assert "mlp.gate.e_score_correction_bias" in cls._keep_in_fp32_modules_strict

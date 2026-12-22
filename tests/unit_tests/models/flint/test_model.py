@@ -83,7 +83,6 @@ def _backend() -> BackendConfig:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=None,
     )
 
 
@@ -649,7 +648,6 @@ def test_public_peft_load_train_real_checkpoint_reload(tmp_path: Path) -> None:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=None,
     )
 
     def load() -> FlintForCausalLM:
@@ -735,7 +733,6 @@ def test_right_padding_mask_fix_preserves_valid_ce_and_every_gradient(tmp_path):
             rope_fusion=False,
             experts="torch",
             dispatcher="torch",
-            gate_precision=None,
             enable_fsdp_optimizations=False,
         )
     )

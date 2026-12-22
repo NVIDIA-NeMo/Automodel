@@ -75,9 +75,7 @@ def _build_gate(kind: str, enable_routing_replay: bool = True) -> DeepseekV4Hash
     if kind == "hash":
         gate = DeepseekV4HashGate(config, moe_config)
     else:
-        gate = DeepseekV4VisionGate(
-            config, moe_config, gate_precision=torch.float32, hash_routing=kind == "vision_hash"
-        )
+        gate = DeepseekV4VisionGate(config, moe_config, hash_routing=kind == "vision_hash")
     gate.init_weights() if kind == "hash" else gate.init_dsv4_weights()
     with torch.no_grad():
         gate.weight.normal_()

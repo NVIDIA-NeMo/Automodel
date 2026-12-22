@@ -706,7 +706,6 @@ def main() -> None:
             "rope_fusion": False,
             "experts": manifest["experts_backend"],
             "dispatcher": manifest["dispatcher_backend"],
-            "gate_precision": None,
             "enable_fsdp_optimizations": False,
         }
         manifest["stage"] = "public_from_pretrained"

@@ -32,35 +32,6 @@ class TestBackendConfigSparseAttention:
             BackendConfig(sparse_attn="unknown")
 
 
-class TestBackendConfigGatePrecision:
-    """Test BackendConfig gate_precision field."""
-
-    def test_gate_precision_string_input_fp32(self):
-        """Test that BackendConfig gate_precision accepts string input and converts to torch.dtype."""
-        backend_config = BackendConfig(gate_precision="torch.float32")
-        assert backend_config.gate_precision == torch.float32
-
-    def test_gate_precision_string_input_fp64(self):
-        """Test that BackendConfig gate_precision accepts fp64 string input."""
-        backend_config = BackendConfig(gate_precision="torch.float64")
-        assert backend_config.gate_precision == torch.float64
-
-    def test_gate_precision_string_input_short_form(self):
-        """Test that BackendConfig gate_precision accepts short form string input."""
-        backend_config = BackendConfig(gate_precision="float32")
-        assert backend_config.gate_precision == torch.float32
-
-    def test_gate_precision_none_default(self):
-        """Test that BackendConfig gate_precision defaults to None."""
-        backend_config = BackendConfig()
-        assert backend_config.gate_precision is None
-
-    def test_gate_precision_torch_dtype_input(self):
-        """Test that BackendConfig gate_precision accepts torch.dtype directly."""
-        backend_config = BackendConfig(gate_precision=torch.float32)
-        assert backend_config.gate_precision == torch.float32
-
-
 class TestBackendConfigExpertsDispatcherValidation:
     """Test BackendConfig validation for experts and dispatcher fields."""
 

@@ -18,7 +18,7 @@ preserves HF names; BeamStateDictAdapter converts the grouped expert weights."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -144,18 +144,6 @@ def beam_moe_config(config: BeamConfig, model_dtype: torch.dtype, overrides: dic
 FP32_SKIP_MODULES = ("gate",)
 
 
-def resolve_backend_gate_precision(backend: BackendConfig) -> BackendConfig:
-    """Default router compute to fp32 and reject lower precision to preserve HF expert selection."""
-    if backend.gate_precision is None:
-        return replace(backend, gate_precision=torch.float32)
-    if backend.gate_precision != torch.float32:
-        raise ValueError(
-            f"Beam routes in fp32 to match the reference model; backend.gate_precision must be float32 or unset, "
-            f"got {backend.gate_precision}."
-        )
-    return backend
-
-
 class BeamModel(nn.Module):
     """Embedding, decoder layers and final norm (the ``model.`` subtree of the HF checkpoint)."""
 
@@ -174,6 +162,8 @@ class BeamModel(nn.Module):
         self.config = config
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.moe_config = moe_config or beam_moe_config(config, model_dtype, moe_overrides)
+        if self.moe_config.gate_compute_dtype != torch.float32:
+            raise ValueError("Beam requires gate_compute_dtype=torch.float32 to match HF expert selection")
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=model_dtype)
         self.layers = torch.nn.ModuleDict()
@@ -305,7 +295,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     _cp_enabled: bool = False
     cp_mesh: DeviceMesh | None = None
     # fp32 router contract (HF ``_keep_in_fp32_modules_strict``): the router weight and the correction bias keep
-    # their original fp32 values through the model cast and the checkpoint load, compute in fp32 (``gate_precision``),
+    # their original fp32 values through the model cast and the checkpoint load, compute in fp32,
     # and get their own fp32 FSDP unit (see ``beam.parallelization``), so they stay F32 in checkpoints and exports.
     _keep_in_fp32_modules_strict: list[str] = ["mlp.gate.weight", "e_score_correction_bias"]
 
@@ -350,7 +340,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
-        self.backend = resolve_backend_gate_precision(backend or BackendConfig())
+        self.backend = backend or BackendConfig()
         self._owns_cp_attention = self.backend.attn == "fa4"
         if self._owns_cp_attention:
             self._packed_cp_attn_backends = ("fa4",)

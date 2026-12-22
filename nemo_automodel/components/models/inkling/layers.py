@@ -198,10 +198,8 @@ class InklingShortConvolution(nn.Module):
 def build_inkling_moe_config(text_config, backend: BackendConfig) -> MoEConfig:
     """Build the routed-expert :class:`MoEConfig` from an ``InklingTextConfig``.
 
-    Only the fields consumed by :class:`GroupedExperts` matter here (routing and
-    shared experts are handled by :class:`InklingGate` / :class:`InklingSharedExperts`),
-    so ``n_shared_experts`` is set to 0 and the gate-specific fields are left at
-    neutral defaults.
+    The grouped experts and the custom gate share the MoE configuration.
+    Inkling handles shared experts separately, so ``n_shared_experts`` is zero.
 
     Args:
         text_config: Local ``InklingTextConfig``.
@@ -256,7 +254,7 @@ class InklingGate(nn.Module):
     shared logits, scaled by ``route_scale * global_scale``.
     """
 
-    def __init__(self, config, gate_precision: torch.dtype | None = torch.float32) -> None:
+    def __init__(self, config, gate_compute_dtype: torch.dtype | None = torch.float32) -> None:
         super().__init__()
         self.num_experts = config.n_routed_experts
         self.n_shared_experts = config.n_shared_experts
@@ -264,7 +262,7 @@ class InklingGate(nn.Module):
         self.hidden_dim = config.hidden_size
         self.route_scale = config.route_scale
         self.top_k = config.num_experts_per_tok
-        self.gate_precision = gate_precision
+        self.gate_compute_dtype = gate_compute_dtype
 
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.weight = nn.Parameter(torch.empty(self.n_total_experts, config.hidden_size, dtype=model_dtype))
@@ -289,15 +287,12 @@ class InklingGate(nn.Module):
             ``topk_weights`` and ``topk_indices`` have shape ``[num_tokens, top_k]``
             and ``shared_gammas`` has shape ``[num_tokens, n_shared_experts]``.
         """
-        compute_dtype = self.gate_precision
-        flat = hidden_states.reshape(-1, self.hidden_dim)
-        weight = self.weight
-        if compute_dtype is not None:
-            flat = flat.to(compute_dtype)
-            weight = weight.to(compute_dtype)
+        compute_dtype = self.gate_compute_dtype or hidden_states.dtype
+        flat = hidden_states.reshape(-1, self.hidden_dim).to(compute_dtype)
+        weight = self.weight.to(compute_dtype)
         # Explicit gate precision must override an enclosing model autocast.
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            router_logits = F.linear(flat, weight)
+            router_logits = F.linear(flat, weight).to(self.gate_compute_dtype or torch.float32)
 
         scores = router_logits.sigmoid()
         routed_scores = scores[..., : -self.n_shared_experts]
@@ -310,7 +305,7 @@ class InklingGate(nn.Module):
         topk_log_probs = F.logsigmoid(topk_logits)
         topk_weights = torch.exp(topk_log_probs - torch.logsumexp(topk_log_probs, dim=-1, keepdim=True))
 
-        topk_weights = topk_weights * self.route_scale * self.global_scale.to(topk_weights.dtype)
+        topk_weights = (topk_weights * self.route_scale * self.global_scale.to(topk_weights.dtype)).to(compute_dtype)
 
         shared_gammas = topk_weights[..., -self.n_shared_experts :].contiguous()
         topk_weights = topk_weights[..., : self.top_k].contiguous()
@@ -430,8 +425,7 @@ class InklingMoE(MoE):
         self.moe_config = moe_config or build_inkling_moe_config(config, backend)
         super().__init__(self.moe_config, backend)
 
-        gate_precision = backend.gate_precision if backend.gate_precision is not None else torch.float32
-        self.gate = InklingGate(config, gate_precision=gate_precision)
+        self.gate = InklingGate(config, self.moe_config.gate_compute_dtype)
         self.shared_experts = InklingSharedExperts(config)
         self.shared_expert_gate = None
 

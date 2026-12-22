@@ -734,7 +734,7 @@ class TestGate:
         moe_config.aux_loss_coeff = 0
         moe_config.force_e_score_correction_bias = True
         moe_config.dtype = torch.float32
-        gate = Gate(moe_config, gate_precision=torch.float32).to(device)
+        gate = Gate(moe_config).to(device)
 
         torch.manual_seed(1234)
         with torch.no_grad():
@@ -776,7 +776,7 @@ class TestGate:
         moe_config.aux_loss_coeff = 0.0
         moe_config.force_e_score_correction_bias = False
         moe_config.dtype = torch.float32
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         with torch.no_grad():
             logits = [-100.0, -101.0, -120.0] if normalize else [-110.0, 0.0, -120.0]
             gate.weight.copy_(torch.tensor(logits).unsqueeze(1))
@@ -974,8 +974,8 @@ class TestGate:
         assert aux_loss.numel() == 1  # Scalar loss
         assert aux_loss.requires_grad
 
-    @pytest.mark.parametrize("gate_precision", [None, torch.float32])
-    def test_gate_aux_loss_under_activation_checkpointing(self, moe_config, device, gate_precision):
+    @pytest.mark.parametrize("gate_compute_dtype", [None, torch.float32])
+    def test_gate_aux_loss_under_activation_checkpointing(self, moe_config, device, gate_compute_dtype):
         """Aux-loss path must be activation-checkpoint safe: saved tensors that AC
         observes during forward must match dtype on backward recompute. Regression
         test for the case where Gate cast `original_scores` back to bf16 right
@@ -986,7 +986,7 @@ class TestGate:
         Exercise both the shared FP32 default and the input-dtype opt-out.
         """
         moe_config.aux_loss_coeff = 0.01
-        gate = Gate(replace(moe_config, gate_compute_dtype=gate_precision))
+        gate = Gate(replace(moe_config, gate_compute_dtype=gate_compute_dtype))
         gate = gate.to(device)
         gate.train()
 
@@ -1020,8 +1020,8 @@ class TestGate:
         assert x.grad is not None
 
     @pytest.mark.skipif(not HAVE_CUDA, reason="bf16-true reproduction needs CUDA for parity with cluster")
-    @pytest.mark.parametrize("gate_precision", [None, torch.float32])
-    def test_aux_loss_under_bf16_true_default_and_ac(self, moe_config, gate_precision):
+    @pytest.mark.parametrize("gate_compute_dtype", [None, torch.float32])
+    def test_aux_loss_under_bf16_true_default_and_ac(self, moe_config, gate_compute_dtype):
         """Faithful reproduction of the production crash. Lightning's
         `bf16-true` precision toggles `torch.set_default_dtype(bf16)` for
         the duration of the forward only, so intermediate tensors created
@@ -1042,7 +1042,7 @@ class TestGate:
 
         moe_config.aux_loss_coeff = 0.01
         # bf16-true: master params are bf16, no fp32 master copy.
-        gate = Gate(replace(moe_config, gate_compute_dtype=gate_precision)).to(device).to(torch.bfloat16)
+        gate = Gate(replace(moe_config, gate_compute_dtype=gate_compute_dtype)).to(device).to(torch.bfloat16)
         gate.train()
 
         num_tokens = 16
@@ -1160,19 +1160,9 @@ class TestGate:
         with pytest.raises(ValueError, match="gate_compute_dtype"):
             replace(moe_config, gate_compute_dtype="int32")
 
-    @pytest.mark.cpu_only
-    def test_legacy_gate_precision_preserves_dispatch_dtype(self, moe_config: MoEConfig) -> None:
-        gate = Gate(replace(moe_config, gate_compute_dtype=None), gate_precision=torch.float32)
-        assert gate.gate_compute_dtype == gate.score_dtype == torch.float32
-        x = torch.randn(8, moe_config.dim, dtype=torch.bfloat16)
-        with torch.no_grad():
-            gate.weight.normal_(std=0.02)
-            weights, _, _ = gate(x, torch.ones(len(x), dtype=torch.bool), None)
-        assert weights.dtype == x.dtype
-
     def test_gate_init_with_precision(self, moe_config):
-        """Test Gate initialization with gate_precision set."""
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        """Test Gate initialization with gate_compute_dtype set."""
+        gate = Gate(moe_config)
         assert gate.gate_compute_dtype == torch.float32
 
         gate = Gate(replace(moe_config, gate_compute_dtype=torch.float64))
@@ -1189,7 +1179,7 @@ class TestGate:
     def test_gate_forward_with_fp32_precision(self, moe_config, device):
         """Test Gate forward pass with fp32 precision."""
         moe_config.score_func = "softmax"
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
 
         with torch.no_grad():
@@ -1224,13 +1214,13 @@ class TestGate:
         assert indices.shape == (num_tokens, moe_config.n_activated_experts)
         assert weights.dtype == torch.float64
 
-    def test_gate_precision_output_dtype_matches_compute(self, moe_config, device):
+    def test_gate_output_dtype_matches_compute(self, moe_config, device):
         """Test concrete compute dtypes and the activation-dtype opt-out."""
         moe_config.score_func = "softmax"
 
         for input_dtype in [torch.float32, torch.float16, torch.bfloat16]:
-            for gate_precision in [None, torch.float32, torch.float64]:
-                gate = Gate(replace(moe_config, gate_compute_dtype=gate_precision))
+            for gate_compute_dtype in [None, torch.float32, torch.float64]:
+                gate = Gate(replace(moe_config, gate_compute_dtype=gate_compute_dtype))
                 gate = gate.to(device)
 
                 with torch.no_grad():
@@ -1242,7 +1232,7 @@ class TestGate:
 
                 weights, indices, aux_loss = gate(x, token_mask, cp_mesh=None)
 
-                assert weights.dtype == (gate_precision or input_dtype)
+                assert weights.dtype == (gate_compute_dtype or input_dtype)
 
     def test_gate_default_keeps_fp32_output(self, moe_config, device):
         """Default routing preserves FP32 selected weights on BF16 input."""
@@ -1282,7 +1272,7 @@ class TestGate:
             router_weight_uses_score_correction_bias=True,
             dtype=torch.float32,
         )
-        gate = Gate(config, gate_precision=torch.float32).to(device)
+        gate = Gate(config).to(device)
         with torch.no_grad():
             gate.weight.zero_()
             gate.e_score_correction_bias.copy_(torch.tensor([10.0, 0.0], device=device))
@@ -1295,10 +1285,10 @@ class TestGate:
         torch.testing.assert_close(indices, torch.zeros_like(indices))
         torch.testing.assert_close(weights, torch.full_like(weights, 10.5))
 
-    def test_gate_precision_with_sigmoid(self, moe_config, device):
+    def test_gate_compute_dtype_with_sigmoid(self, moe_config, device):
         """Test Gate precision with sigmoid score function."""
         moe_config.score_func = "sigmoid"
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
 
         with torch.no_grad():
@@ -1315,11 +1305,11 @@ class TestGate:
         weights_detached = weights.detach()
         assert (weights_detached >= 0).all() and (weights_detached <= 1).all()
 
-    def test_gate_precision_with_correction_bias(self, moe_config, device):
+    def test_gate_compute_dtype_with_correction_bias(self, moe_config, device):
         """Test Gate precision with correction bias enabled."""
         moe_config.score_func = "sigmoid"
         moe_config.gate_bias_update_factor = 0.1
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
 
         with torch.no_grad():
@@ -1334,11 +1324,11 @@ class TestGate:
         assert weights.shape == (num_tokens, moe_config.n_activated_experts)
         assert weights.dtype == torch.float32
 
-    def test_gate_precision_with_norm_topk_prob(self, moe_config, device):
+    def test_gate_compute_dtype_with_norm_topk_prob(self, moe_config, device):
         """Test Gate precision with norm_topk_prob enabled."""
         moe_config.score_func = "softmax"
         moe_config.norm_topk_prob = True
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
 
         with torch.no_grad():
@@ -1353,11 +1343,11 @@ class TestGate:
         assert weights.shape == (num_tokens, moe_config.n_activated_experts)
         assert weights.dtype == torch.float32
 
-    def test_gate_precision_with_softmax_before_topk(self, moe_config, device):
+    def test_gate_compute_dtype_with_softmax_before_topk(self, moe_config, device):
         """Test Gate precision with softmax_before_topk enabled."""
         moe_config.score_func = "softmax"
         moe_config.softmax_before_topk = True
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
 
         with torch.no_grad():
@@ -1372,10 +1362,10 @@ class TestGate:
         assert weights.shape == (num_tokens, moe_config.n_activated_experts)
         assert weights.dtype == torch.float32
 
-    def test_gate_precision_consistency_across_calls(self, moe_config, device):
+    def test_gate_compute_dtype_consistency_across_calls(self, moe_config, device):
         """Test that Gate with precision produces consistent results across calls."""
         moe_config.score_func = "softmax"
-        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate = Gate(moe_config)
         gate = gate.to(device)
         gate.eval()
 
@@ -1415,8 +1405,8 @@ class TestGate:
 
         assert config.dtype == torch.float16
 
-    def test_gate_forward_with_string_precision_via_backend(self, device):
-        """Test Gate forward pass with string precision input via BackendConfig."""
+    def test_gate_forward_with_string_compute_dtype(self, device):
+        """Test Gate forward pass with a string compute dtype in MoEConfig."""
         config = MoEConfig(
             n_routed_experts=8,
             n_shared_experts=0,
@@ -1433,12 +1423,10 @@ class TestGate:
             moe_inter_dim=256,
             norm_topk_prob=False,
             dtype="bfloat16",
+            gate_compute_dtype="float32",
         )
 
-        backend_config = BackendConfig(gate_precision="float32")
-        assert backend_config.gate_precision == torch.float32
-
-        gate = Gate(config, gate_precision=backend_config.gate_precision)
+        gate = Gate(config)
         gate = gate.to(device)
 
         with torch.no_grad():

@@ -211,17 +211,12 @@ class Step5ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         text = config.text_config if isinstance(config, Step5VLConfig) else config
-        self.backend = (
-            replace(backend, gate_precision=torch.float32)
-            if backend is not None
-            else BackendConfig(
-                attn="fa4",
-                linear="torch",
-                rms_norm="torch_fp32",
-                experts="torch_mm",
-                dispatcher="torch",
-                gate_precision=torch.float32,
-            )
+        self.backend = backend or BackendConfig(
+            attn="fa4",
+            linear="torch",
+            rms_norm="torch_fp32",
+            experts="torch_mm",
+            dispatcher="torch",
         )
         dtype = dtype_from_str(text.dtype, torch.bfloat16)
         self.cp_mesh: DeviceMesh | None = None
