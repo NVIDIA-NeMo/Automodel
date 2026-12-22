@@ -28,6 +28,7 @@ from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetW
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import PackedDatasetWrapper, neat_pack_dataset_vlm
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packing import validate_thd_packing_support
 from nemo_automodel.components.models.inkling2 import processing as inkling2_processing
 from nemo_automodel.components.models.inkling2.config import Inkling2Config
 from nemo_automodel.components.models.inkling2.multimodal import Inkling2ForConditionalGeneration
@@ -229,10 +230,16 @@ def test_packed_image_batch_matches_separate_forwards(tmp_path: Path) -> None:
     assert "mm_token_type_ids" not in packed_sequence_thd_vlm_collater([packs[1]], padding_idx=pad_id)
 
     model = _tiny_multimodal_model()
+    # The recipe checks before building the loader that the model takes THD lengths.
+    validate_thd_packing_support([model])
+    # The THD batch as collated, its document lengths given to the model directly.
+    thd = {key: value for key, value in batch.items() if key != "labels"}
+    assert {"seq_lens", "seq_lens_padded"} <= filter_forward_kwargs(model, thd).keys()
     with torch.no_grad():
         _, sharded = ContextParallelSharder(model, None, batch).shard(batch)
         sharded.pop("labels")
         packed = _logits(model(**filter_forward_kwargs(model, sharded)))
+        direct = _logits(model(**filter_forward_kwargs(model, thd)))
         alone = [
             _logits(
                 model(
@@ -247,6 +254,7 @@ def test_packed_image_batch_matches_separate_forwards(tmp_path: Path) -> None:
     starts = [(0, 0), (0, lengths[0]), (1, 0)]
     for (row, start), length, expected in zip(starts, lengths, alone):
         torch.testing.assert_close(packed[row, start : start + length], expected, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(direct[row, start : start + length], expected, rtol=1e-5, atol=1e-5)
     assert bool(sharded["padding_mask"][1, lengths[2] :].all())
 
 

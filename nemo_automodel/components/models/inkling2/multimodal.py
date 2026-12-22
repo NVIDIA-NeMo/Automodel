@@ -145,10 +145,12 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        seq_lens_padded: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | CausalLMOutputWithPast:
-        """Fuse images into unpacked image/text sequences.
+        """Fuse images into image/text sequences, unpacked or THD-packed.
 
         Args:
             input_ids: Integer [batch, sequence] tokens, including image markers and bodies.
@@ -168,6 +170,9 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             attention_mask: Optional [batch, sequence] real-token validity.
             padding_mask: Optional boolean [batch, sequence], true for padding.
             position_ids: Optional integer [batch, sequence] consecutive positions.
+            seq_lens: Optional packer real lengths [batch, documents] of a THD pack,
+                passed to the text decoder.
+            seq_lens_padded: Corresponding padded lengths covering each physical row.
             logits_to_keep: Tail length or sequence indices for the shared loss path.
             output_hidden_states: Return final decoder features for external loss.
 
@@ -186,6 +191,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 position_ids=position_ids,
+                seq_lens=seq_lens,
+                seq_lens_padded=seq_lens_padded,
                 logits_to_keep=logits_to_keep,
                 output_hidden_states=output_hidden_states,
             )
@@ -267,6 +274,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             attention_mask=attention_mask,
             padding_mask=padding_mask,
             position_ids=position_ids,
+            seq_lens=seq_lens,
+            seq_lens_padded=seq_lens_padded,
             logits_to_keep=logits_to_keep,
             output_hidden_states=output_hidden_states,
         )
