@@ -41,6 +41,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -66,9 +67,9 @@ from nemo_automodel.components.models.lafa.layers import (
     LafaDecoderLayer,
     LafaModulation,
     LafaQwen3DecoderLayer,
+    LafaRotaryEmbedding,
     LafaTimestepEmbedder,
 )
-from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
 
 __all__ = ["LafaForCausalLM", "LafaOutput"]
 
@@ -81,12 +82,18 @@ class LafaModel(nn.Module):
     ``model.*`` weights load unchanged. The stack does not compute the modulation; its caller passes one per layer.
     """
 
-    def __init__(self, config: Qwen2Config | Qwen3Config, backend: BackendConfig) -> None:
+    def __init__(
+        self,
+        config: Qwen2Config | Qwen3Config,
+        backend: BackendConfig,
+        rotary_buffer_dtype: Literal["model", "float32"],
+    ) -> None:
         """Build the stack.
 
         Args:
             config: The backbone configuration.
             backend: Selects the attention, RMSNorm and RoPE kernels.
+            rotary_buffer_dtype: ``LafaConfig.rotary_buffer_dtype``, the rounding of the RoPE frequencies.
         """
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
@@ -99,7 +106,7 @@ class LafaModel(nn.Module):
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, device=None
         )
-        self.rotary_emb = Qwen2RotaryEmbedding(config=config, rope_fusion=backend.rope_fusion)
+        self.rotary_emb = LafaRotaryEmbedding(config, rotary_buffer_dtype, backend.rope_fusion)
 
     def forward(
         self,
@@ -130,6 +137,7 @@ class LafaModel(nn.Module):
                 f"Lafa needs one modulation per decoder layer ({len(self.layers)}), got {len(modulations)}."
             )
         hidden_states = inputs_embeds
+        self.rotary_emb.set_weight_dtype(self.embed_tokens.weight.dtype)
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         for layer, modulation in zip(self.layers, modulations):
             hidden_states = layer(
@@ -146,17 +154,23 @@ class LafaBackbone(nn.Module):
     """The wrapped causal LM: the decoder stack and its untied LM head, as the original's ``backbone``."""
 
     def __init__(
-        self, config: Qwen2Config | Qwen3Config, backend: BackendConfig, *, logits_dtype: torch.dtype | None
+        self,
+        config: Qwen2Config | Qwen3Config,
+        backend: BackendConfig,
+        rotary_buffer_dtype: Literal["model", "float32"],
+        *,
+        logits_dtype: torch.dtype | None,
     ) -> None:
         """Build the stack and the head.
 
         Args:
             config: The backbone configuration.
             backend: Selects the decoder stack's kernels.
+            rotary_buffer_dtype: ``LafaConfig.rotary_buffer_dtype``, the rounding of the RoPE frequencies.
             logits_dtype: Dtype of the logits; None keeps the head weight's dtype.
         """
         super().__init__()
-        self.model = LafaModel(config, backend)
+        self.model = LafaModel(config, backend, rotary_buffer_dtype)
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
 
     def forward(
@@ -256,7 +270,9 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         self.flow: LafaFlowSettings = flow
         hidden_size = backbone_config.hidden_size
 
-        self.backbone = LafaBackbone(backbone_config, self.backend, logits_dtype=logits_dtype)
+        self.backbone = LafaBackbone(
+            backbone_config, self.backend, config.rotary_buffer_dtype, logits_dtype=logits_dtype
+        )
         self.time_embed = LafaTimestepEmbedder(hidden_size, self.backend)
         self.adaln_layers = nn.ModuleList(
             [

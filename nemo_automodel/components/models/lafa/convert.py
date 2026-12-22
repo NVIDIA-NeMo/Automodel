@@ -124,6 +124,8 @@ def convert_qwen_to_lafa(
         backbone_config=backbone_config,
         flow_config={**_FROM_AR_FLOW_DEFAULTS, **flow_config},
         noise_sigma=embedding.to(torch.bfloat16).std().item(),
+        # The Qwen checkpoint's RoPE frequencies stay unrounded, so the converted model predicts as the base model.
+        rotary_buffer_dtype="float32",
         dtype=backbone_config.dtype,
     )
     flow = config.flow_settings

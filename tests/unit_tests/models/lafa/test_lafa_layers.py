@@ -35,6 +35,7 @@ from nemo_automodel.components.models.lafa.layers import (
     LafaAdaLN,
     LafaDecoderLayer,
     LafaQwen3DecoderLayer,
+    LafaRotaryEmbedding,
     LafaTimestepEmbedder,
 )
 from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
@@ -180,3 +181,77 @@ def test_identity_adaln_layer_equals_plain_layer(no_shift, make_config, plain_cl
     plain_grads = dict(plain.named_parameters())
     for name, parameter in lafa.named_parameters():
         torch.testing.assert_close(parameter.grad, plain_grads[name].grad, atol=0, rtol=0, msg=name)
+
+
+def _analytic_angles(config: Qwen2Config, length: int, *, round_to: torch.dtype | None) -> torch.Tensor:
+    """Return the rotary angles [length, head_dim] from the textbook formula, with the frequencies optionally rounded."""
+    head_dim = config.hidden_size // config.num_attention_heads
+    theta = config.rope_parameters["rope_theta"]
+    inv_freq = 1.0 / theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
+    if round_to is not None:
+        inv_freq = inv_freq.to(round_to).float()
+    freqs = torch.outer(torch.arange(length, dtype=torch.float32), inv_freq)
+    return torch.cat((freqs, freqs), dim=-1)
+
+
+def _rotary_config(theta: float = 10000.0) -> Qwen2Config:
+    return Qwen2Config(
+        hidden_size=64,
+        num_attention_heads=4,
+        num_hidden_layers=1,
+        vocab_size=16,
+        rope_parameters={"rope_type": "default", "rope_theta": theta},
+    )
+
+
+def _tables(rotary: LafaRotaryEmbedding, length: int, weight_dtype: torch.dtype):
+    position_ids = torch.arange(length).unsqueeze(0)
+    rotary.set_weight_dtype(weight_dtype)
+    cos, sin = rotary(torch.zeros(1, length, 64), position_ids)
+    return cos[0], sin[0]
+
+
+@pytest.mark.parametrize("theta", [10000.0, 1000000.0])
+@pytest.mark.parametrize(
+    ("policy", "weight_dtype", "round_to"),
+    [
+        ("model", torch.bfloat16, torch.bfloat16),  # the released checkpoints: bf16 weights, rounded frequencies
+        ("model", torch.float32, None),  # fp32 weights: the model dtype does not round anything
+        ("float32", torch.bfloat16, None),  # float32: never rounded
+        ("float32", torch.float32, None),
+    ],
+)
+def test_rotary_tables_follow_the_rotary_buffer_dtype(theta, policy, weight_dtype, round_to):
+    config = _rotary_config(theta)
+    rotary = LafaRotaryEmbedding(config, policy, rope_fusion=False)
+
+    cos, sin = _tables(rotary, 256, weight_dtype)
+
+    angles = _analytic_angles(config, 256, round_to=round_to)
+    torch.testing.assert_close(cos, angles.cos(), atol=1e-6, rtol=0)
+    torch.testing.assert_close(sin, angles.sin(), atol=1e-6, rtol=0)
+    assert cos.dtype == sin.dtype == torch.float32
+
+
+def test_rounding_the_frequencies_changes_the_tables():
+    config = _rotary_config()
+    rounded = _tables(LafaRotaryEmbedding(config, "model", rope_fusion=False), 256, torch.bfloat16)
+    unrounded = _tables(LafaRotaryEmbedding(config, "float32", rope_fusion=False), 256, torch.bfloat16)
+
+    assert not torch.equal(rounded[0], unrounded[0])
+    # The unrounded tables are the shared Qwen2 embedding's.
+    shared = Qwen2RotaryEmbedding(config=config, rope_fusion=False)
+    cos, _ = shared(torch.zeros(1, 256, 64), torch.arange(256).unsqueeze(0))
+    assert torch.equal(unrounded[0], cos[0])
+
+
+def test_rotary_tables_are_rebuilt_when_the_weight_dtype_changes():
+    config = _rotary_config()
+    rotary = LafaRotaryEmbedding(config, "model", rope_fusion=False)
+
+    in_bf16 = _tables(rotary, 64, torch.bfloat16)
+    in_fp32 = _tables(rotary, 64, torch.float32)
+    back_in_bf16 = _tables(rotary, 64, torch.bfloat16)
+
+    assert not torch.equal(in_bf16[0], in_fp32[0])
+    assert torch.equal(in_bf16[0], back_in_bf16[0])

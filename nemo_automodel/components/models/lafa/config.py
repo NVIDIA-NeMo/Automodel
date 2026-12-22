@@ -150,8 +150,8 @@ class LafaConfig(PreTrainedConfig):
     setting it leaves out takes the original FlowModelWrapper default. ``noise_sigma`` is the standard deviation of
     the embedding table, which scales the flow noise. ``weight_variant`` says whether the saved weights are the raw
     training weights or their EMA. ``provenance`` is free-form export metadata. ``rotary_buffer_dtype`` is the
-    original's choice between rotary buffers in the model dtype (``"model"``) and in float32. NeMo keeps them in
-    float32 whichever is set, so a bfloat16 run differs slightly from the original's with ``"model"``.
+    original's choice between rotary frequencies rounded to the embedding weight's dtype (``"model"``, as the
+    released checkpoints set it) and left in float32. The cos/sin tables are float32 either way.
 
     ``tie_word_embeddings`` defaults to the backbone's value and must agree with it.
     """

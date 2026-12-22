@@ -30,7 +30,7 @@ plain layer computes.
 from __future__ import annotations
 
 import math
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn as nn
@@ -40,6 +40,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module, initialize_rms_norm_module
+from nemo_automodel.components.models.llama.rope_utils import Qwen2RotaryEmbedding
 from nemo_automodel.components.models.qwen2.model import Qwen2Attention, Qwen2SeparateMLP
 from nemo_automodel.components.models.qwen3.model import Qwen3DecoderLayer
 
@@ -364,3 +365,53 @@ class LafaQwen3DecoderLayer(Qwen3DecoderLayer):
             cache_position=cache_position,
             attention_kwargs=kwargs,
         )
+
+
+class LafaRotaryEmbedding(Qwen2RotaryEmbedding):
+    """Qwen2 rotary tables that follow Lafa's ``rotary_buffer_dtype`` setting.
+
+    The released checkpoints set it to ``"model"``: the original then rounds the inverse frequencies to the dtype of
+    the embedding weight when it loads the model (``modeling_lafa.py`` lines 70-78) and builds the angles from the
+    rounded values in float32. ``"float32"`` keeps the frequencies unrounded, as the shared Qwen2 embedding does. The
+    cos/sin tables stay float32 either way.
+
+    ``_keep_in_fp32_modules`` keeps this module's own buffers in float32, so the caller passes the weight dtype through
+    ``set_weight_dtype`` before each forward.
+    """
+
+    def __init__(
+        self, config: Qwen2Config, rotary_buffer_dtype: Literal["model", "float32"], rope_fusion: bool
+    ) -> None:
+        """Build the embedding.
+
+        Args:
+            config: The backbone configuration.
+            rotary_buffer_dtype: ``"model"`` rounds the inverse frequencies to the embedding weight's dtype;
+                ``"float32"`` leaves them unrounded.
+            rope_fusion: Whether the fused RoPE kernel reads the raw angles.
+        """
+        super().__init__(config=config, rope_fusion=rope_fusion)
+        self.rotary_buffer_dtype = rotary_buffer_dtype
+        self._rounding_dtype = torch.float32
+        # The shared class recomputes the inverse frequencies from this function whenever it builds its tables.
+        self._unrounded_inv_freq = self._inv_freq_compute_fn
+        self._inv_freq_compute_fn = self._rounded_inv_freq
+
+    def _rounded_inv_freq(self, config: Qwen2Config, device: torch.device) -> tuple[torch.Tensor, float]:
+        """Return the inverse frequencies rounded to ``self._rounding_dtype``, and the attention scaling."""
+        inv_freq, attention_scaling = self._unrounded_inv_freq(config, device)
+        return inv_freq.to(self._rounding_dtype), attention_scaling
+
+    def set_weight_dtype(self, weight_dtype: torch.dtype) -> None:
+        """Say which dtype the token embedding weight has; call it before ``forward`` on every pass.
+
+        Under ``"model"`` the frequencies are rounded to ``weight_dtype``, and the cached tables are rebuilt if that
+        rounding changed. Under ``"float32"`` the argument has no effect.
+
+        Args:
+            weight_dtype: Dtype of the token embedding weight.
+        """
+        rounding_dtype = weight_dtype if self.rotary_buffer_dtype == "model" else torch.float32
+        if rounding_dtype != self._rounding_dtype:
+            self._rounding_dtype = rounding_dtype
+            self._cos_cache = None  # the cached tables carry the old rounding; the next forward rebuilds them

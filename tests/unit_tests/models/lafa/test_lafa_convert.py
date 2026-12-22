@@ -98,6 +98,24 @@ def test_converted_model_predicts_as_base_model(qwen_dir, tmp_path, self_conditi
     torch.testing.assert_close(logits[:, : input_ids.shape[1]], expected, atol=ATOL, rtol=0)
 
 
+def test_conversion_keeps_the_source_rotary_frequencies_unrounded(qwen_dir, tmp_path):
+    """A bf16 source still gets float32 RoPE frequencies, so the converted model predicts as the base model."""
+    bf16_dir = tmp_path / "qwen_bf16"
+    Qwen2ForCausalLM.from_pretrained(qwen_dir, dtype=torch.bfloat16).save_pretrained(bf16_dir)
+
+    config = convert_qwen_to_lafa(bf16_dir, tmp_path / "lafa", RELEASED_FLOW)
+
+    assert config.rotary_buffer_dtype == "float32"
+    assert LafaConfig.from_pretrained(tmp_path / "lafa").rotary_buffer_dtype == "float32"
+    rotary = LafaForCausalLM(config, BACKEND).backbone.model.rotary_emb
+    rotary.set_weight_dtype(torch.bfloat16)
+    cos, _ = rotary(torch.zeros(1, 64, 64), torch.arange(64).unsqueeze(0))
+    base_cos, _ = Qwen2ForCausalLM.from_pretrained(bf16_dir).model.rotary_emb(
+        torch.zeros(1, 64, 64), torch.arange(64).unsqueeze(0)
+    )
+    torch.testing.assert_close(cos.float(), base_cos.float(), atol=0, rtol=0)
+
+
 def test_converted_checkpoint_layout_and_initialisation(qwen_dir, tmp_path):
     """The checkpoint has the released lafa-0.5B layout, the base weights, an untied head and identity Lafa modules."""
     config = convert_qwen_to_lafa(qwen_dir, tmp_path / "lafa", RELEASED_FLOW)

@@ -185,6 +185,28 @@ def test_freeze_flags_freeze_the_embedding_and_the_head(freeze_embed, freeze_lm_
     assert model.backbone.model.layers[0].self_attn.q_proj.weight.grad is not None
 
 
+def _logits_with_rotary_policy(policy: str, dtype: torch.dtype) -> torch.Tensor:
+    config = LafaConfig(
+        backbone_config={"model_type": "qwen2", **METADATA["backbone_config"]},
+        flow_config=FLOW,
+        noise_sigma=METADATA["noise_sigma"],
+        rotary_buffer_dtype=policy,
+        dtype=dtype,
+    )
+    config._attn_implementation = "eager"
+    model = LafaForCausalLM(config, BACKEND).eval()
+    model.load_state_dict(_state(REFERENCE), strict=True)
+    with torch.no_grad():
+        return model(**_inputs(REFERENCE)).logits
+
+
+def test_rotary_buffer_dtype_reaches_the_forward():
+    # "model" rounds the RoPE frequencies to the weight dtype, so bf16 weights see different tables under the two
+    # policies; fp32 weights see the same ones.
+    assert not torch.equal(_logits_with_rotary_policy("model", torch.bfloat16), _logits_with_rotary_policy("float32", torch.bfloat16))
+    assert torch.equal(_logits_with_rotary_policy("model", torch.float32), _logits_with_rotary_policy("float32", torch.float32))
+
+
 def test_zero_self_conditioning_is_identity():
     # The reference weights keep the zero initialisation of sc_lin_a and sc_lin_b.
     model = _reference_model(REFERENCE)
