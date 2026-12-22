@@ -72,21 +72,23 @@ W&B is opt-in: set `wandb.enable: true` and configure your entity and project wh
 
 ### Chat Template
 
-By default, `Inkling2Processor` renders conversations through a built-in template that covers
-user, assistant, and system text and images. To train in the format the checkpoint is served
-with, set `released_chat_template: true` on the processor. Conversations then render through the
-checkpoint's `chat_template.jinja`: a thinking-effort system line in every conversation, an
-assistant message's `reasoning_content` as a thinking block, tool turns, and loss on whole
-assistant messages, headers included. Only the image part changes: it writes one token per
-40-pixel patch, the expansion that serving applies to the template's single image placeholder.
-`reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as a
-number from 0 to 0.99; unset, the template's default applies (0.9 in the published template).
+`Inkling2Processor` renders conversations through Inkling-2's published chat template, the
+`chat_template.jinja` released with Inkling-2-Mini, so training sees the format the model is
+served with. The processor carries its own copy, so it applies whether or not the checkpoint
+has a template (Inkling-2-Mini-Base has none). Every conversation gets a thinking-effort system
+line, an assistant message's `reasoning_content` renders as a thinking block, tool declarations
+and tool turns render as published, and loss covers whole assistant messages, headers included.
+Images are accepted in user and tool messages. Only the image part changes: it writes one token
+per 40-pixel patch, the expansion that serving applies to the template's single image
+placeholder.
+
+`reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as
+a number from 0 to 0.99; unset, the template's default of 0.9 applies.
 
 ```yaml
 processor:
   _target_: nemo_automodel.components.models.inkling2.processing.Inkling2Processor.from_pretrained
   pretrained_model_name_or_path: thinkingmachines/Inkling-2-Small
-  released_chat_template: true
   reasoning_effort: high
 ```
 
