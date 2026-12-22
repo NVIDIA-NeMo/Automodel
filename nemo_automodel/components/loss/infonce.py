@@ -12,6 +12,95 @@ import torch.nn.functional as F
 from nemo_automodel.components.loss.dist_utils import all_gather_no_grad, all_gather_with_grad
 
 
+def _pad_hard_negatives_for_gather(
+    negatives: list[torch.Tensor | None],
+    hard_negatives_mask: torch.Tensor | None,
+    queries: list[torch.Tensor],
+) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
+    """Give hard negatives the same shape on every rank so they can be all-gathered.
+
+    Ranks agree on the min and max negatives counts and whether any query has
+    zero unmasked negatives with one all-reduce. When every rank passes
+    ``None`` (or ``K == 0``), returns ``None`` so pure in-batch scoring proceeds
+    without hard negatives. When any rank provides hard negatives (``K >= 1``),
+    every query on every rank must have at least one unmasked hard negative;
+    otherwise every rank raises ``ValueError`` synchronously rather than hanging
+    in the gather or masking an upstream FSDP2 skipped-forward mismatch. When
+    valid, each rank pads its negatives to the global maximum count with ones
+    and marks padded columns 0 in the returned mask so they score ``-inf``.
+
+    Args:
+        negatives: Tensors of shape [batch, negatives, hidden_i] that share the
+            negatives axis and the mask. The first one decides this rank's local
+            negatives count.
+        hard_negatives_mask: Optional Tensor of shape [batch, negatives], nonzero
+            for a real negative. None means every negative is real.
+        queries: Tensors of shape [batch, hidden_i], one per entry of
+            ``negatives``, used for batch size and device.
+
+    Returns:
+        Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
+        and an int64 mask of shape [batch, max_negatives] with 1 for a real
+        negative and 0 for padding. A None entry of ``negatives`` stays None while
+        the first one is set. When no rank has negatives, returns Nones and None.
+
+    Raises:
+        ValueError: If some ranks provide hard negatives (``K >= 1``) while
+            another rank passes ``None``/``K == 0`` or any query row has zero
+            unmasked hard negatives.
+    """
+    batch = queries[0].shape[0]
+    local_k = 0 if negatives[0] is None else negatives[0].shape[1]
+    local_invalid_mask_shape = (
+        1
+        if (local_k > 0 and hard_negatives_mask is not None and tuple(hard_negatives_mask.shape) != (batch, local_k))
+        else 0
+    )
+    local_empty_query = (
+        1
+        if (
+            local_k > 0
+            and not local_invalid_mask_shape
+            and hard_negatives_mask is not None
+            and bool((hard_negatives_mask.ne(0).sum(dim=1) == 0).any().item())
+        )
+        else 0
+    )
+    stats = torch.tensor(
+        [-local_k, local_k, local_invalid_mask_shape, local_empty_query],
+        dtype=torch.long,
+        device=queries[0].device,
+    )
+    dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+    min_k = -int(stats[0].item())
+    global_k = int(stats[1].item())
+    any_invalid_mask_shape = int(stats[2].item()) > 0
+    any_empty_query = int(stats[3].item()) > 0
+    if any_invalid_mask_shape:
+        if local_invalid_mask_shape:
+            got_shape = None if hard_negatives_mask is None else tuple(hard_negatives_mask.shape)
+            detail = f"got {got_shape}, expected {(batch, local_k)}"
+        else:
+            detail = "another rank received a malformed hard_negatives_mask shape"
+        raise ValueError(
+            f"cross_device_negatives requires hard_negatives_mask to have shape [B, K] on every rank; {detail}"
+        )
+    if global_k == 0:
+        return [None] * len(negatives), None
+    if min_k == 0 or any_empty_query:
+        raise ValueError(
+            "cross_device_negatives requires at least one unmasked hard negative per query on every rank "
+            f"when hard negatives are used; got local K={local_k}, min K={min_k}, max K={global_k}"
+        )
+
+    if hard_negatives_mask is None:
+        hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
+    pad = global_k - local_k
+    # Pad with ones, not zeros: F.normalize of an all-zero row gives NaN gradients in fp16.
+    negatives = [None if n is None else F.pad(n, (0, 0, 0, pad), value=1.0) for n in negatives]
+    return negatives, F.pad(hard_negatives_mask.ne(0).long(), (0, pad))
+
+
 def infonce_loss(
     queries: torch.Tensor,
     documents: torch.Tensor,
@@ -393,6 +482,9 @@ class InfoNCELoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            [hard_negatives], hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [hard_negatives], hard_negatives_mask, [queries]
+            )
             queries = all_gather_with_grad(queries)
             documents = all_gather_with_grad(documents)
             if hard_negatives is not None:
@@ -451,6 +543,11 @@ class InfoNCEDistillLoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            (student_hard_negatives, teacher_hard_negatives), hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [student_hard_negatives, teacher_hard_negatives],
+                hard_negatives_mask,
+                [student_queries, teacher_queries],
+            )
             student_queries = all_gather_with_grad(student_queries)
             student_documents = all_gather_with_grad(student_documents)
             teacher_queries = all_gather_no_grad(teacher_queries)

@@ -16,6 +16,7 @@
 
 import json
 import re
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -23,6 +24,7 @@ from torch.distributed.checkpoint.api import CheckpointException
 
 from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoRANVFP4
+from nemo_automodel.components.checkpoint import checkpointing
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, to_empty_parameters_only
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_moe_config
@@ -395,7 +397,7 @@ def test_from_hf_skips_rebuild_of_destinations_loaded_in_place(beam_config, nvfp
             _assert_same_bytes(model.state_dict()[key], value, key)  # written through the views
 
 
-@pytest.mark.parametrize("route", ["dcp", "dcp_quantized_config", "full_cpu"])
+@pytest.mark.parametrize("route", ["dcp", "dcp_quantized_config", "dcp_quantized_config_one_rank"])
 @pytest.mark.parametrize("lora", [False, True])
 def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     beam_config, nvfp4_checkpoint, tmp_path, monkeypatch, route, lora
@@ -403,7 +405,8 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
     """The standard base load fills the packed experts (and everything else) from a ModelOpt NVFP4 checkpoint.
 
     ``dcp``: the low-memory DCP path. ``dcp_quantized_config``: the same path when the checkpoint's config
-    declares a quantization method (several ranks). ``full_cpu``: the one-rank full-state conversion.
+    declares a quantization method (several ranks). ``dcp_quantized_config_one_rank``: that checkpoint on one
+    rank, which must not read and convert the whole checkpoint in host memory.
     """
     from safetensors.torch import save_file
 
@@ -419,6 +422,8 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
         model.config.quantization_config = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
     if route == "dcp_quantized_config":
         monkeypatch.setenv("WORLD_SIZE", "8")
+    full_cpu_read = Mock()
+    monkeypatch.setattr(checkpointing, "_load_hf_checkpoint_preserving_dtype", full_cpu_read)
     _materialize(model)
     checkpointer = Checkpointer(
         CheckpointingConfig(
@@ -438,6 +443,7 @@ def test_checkpointer_loads_nvfp4_experts_through_the_base_load(
 
     checkpointer.load_model(model, model_path=str(checkpoint_dir), is_init_step=True)
 
+    full_cpu_read.assert_not_called()
     _assert_packed_dtypes(model)
     loaded = model.state_dict()
     for key, value in _expected_packed(parts, beam_config).items():

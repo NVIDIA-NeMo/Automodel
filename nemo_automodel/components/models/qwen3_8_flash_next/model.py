@@ -834,7 +834,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     packed_mask_type: PackedMaskType = "document_ids"
     # Packed training and packed CP are owned by the model's
     # route-indexed QSA path for the listed CUDA backends.
-    _packed_cp_attn_backends = ("flex", "fa4")
+    _packed_cp_attn_backends = ("flex", "fa4", "triton")
     # Pipeline stages run this forward unchanged: a later stage receives the
     # flattened HC state in place of token IDs and routes it as inputs_embeds.
     _pp_keep_self_forward: bool = True

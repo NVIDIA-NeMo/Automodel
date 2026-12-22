@@ -13,9 +13,23 @@
 # limitations under the License.
 
 import logging
-from typing import Dict, List, Tuple
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
+    from PIL.Image import Image as PILImage
 
 logger = logging.getLogger(__name__)
+
+
+class ResolutionBucket(TypedDict):
+    """Resolution metadata returned by the bucket calculator (width, height)."""
+
+    id: int
+    resolution: tuple[int, int]
+    aspect_ratio: float
+    pixels: int
 
 
 class MultiTierBucketCalculator:
@@ -51,7 +65,7 @@ class MultiTierBucketCalculator:
         "1536p": 1536 * 1536,  # 2,359,296 pixels
     }
 
-    def __init__(self, quantization: int = 64, max_pixels: int | None = None, debug_mode: bool = False):
+    def __init__(self, quantization: int = 64, max_pixels: int | None = None, debug_mode: bool = False) -> None:
         """
         Args:
             quantization: Resolution must be multiple of this (64 for Flux)
@@ -61,7 +75,7 @@ class MultiTierBucketCalculator:
         self.max_pixels = max_pixels if max_pixels is not None else 256 * 256
 
         # Generate all buckets
-        self.buckets = self._generate_all_buckets()
+        self.buckets: list[ResolutionBucket] = self._generate_all_buckets()
 
         # Create lookup structures
         self._build_lookup_structures()
@@ -70,10 +84,10 @@ class MultiTierBucketCalculator:
             logger.info(f"Generated {len(self.buckets)} resolution buckets (max {self.max_pixels} pixels):")
             self._print_bucket_summary()
 
-    def _generate_all_buckets(self) -> List[Dict]:
+    def _generate_all_buckets(self) -> list[ResolutionBucket]:
         """Generate all unique resolution buckets within the pixel budget."""
         # First, calculate resolutions for all aspect ratios
-        resolution_to_aspects: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+        resolution_to_aspects: dict[tuple[int, int], list[tuple[int, int]]] = {}
 
         for aspect_w, aspect_h in self.ASPECT_RATIOS:
             aspect_ratio = aspect_w / aspect_h
@@ -88,7 +102,7 @@ class MultiTierBucketCalculator:
                 resolution_to_aspects[resolution].append((aspect_w, aspect_h))
 
         # Now create unique buckets, one per unique resolution
-        buckets = []
+        buckets: list[ResolutionBucket] = []
         bucket_id = 0
 
         # Sort resolutions by aspect ratio (width/height) for consistent ordering
@@ -114,7 +128,7 @@ class MultiTierBucketCalculator:
     def _calculate_max_resolution(
         self,
         aspect_ratio: float,
-    ) -> Tuple[int, int] | None:
+    ) -> tuple[int, int] | None:
         """
         Calculate the maximum resolution for an aspect ratio within the pixel budget.
 
@@ -153,15 +167,15 @@ class MultiTierBucketCalculator:
         """Round value to nearest quantization multiple."""
         return round(value / self.quantization) * self.quantization
 
-    def _build_lookup_structures(self):
+    def _build_lookup_structures(self) -> None:
         """Build efficient lookup structures."""
         # Group by resolution
-        self.buckets_by_resolution = {}
+        self.buckets_by_resolution: dict[tuple[int, int], ResolutionBucket] = {}
         for bucket in self.buckets:
             res = bucket["resolution"]
             self.buckets_by_resolution[res] = bucket
 
-    def _print_bucket_summary(self):
+    def _print_bucket_summary(self) -> None:
         """Print summary of generated buckets."""
         logger.info("\n=== Unique Resolution Buckets ===")
         for bucket in sorted(self.buckets, key=lambda x: x["aspect_ratio"]):
@@ -170,7 +184,7 @@ class MultiTierBucketCalculator:
             ar = bucket["aspect_ratio"]
             logger.info(f"  {w:4d}x{h:4d} (AR={ar:.3f}, {pixels_k:.1f}K pixels)")
 
-    def get_bucket_for_image(self, image_width: int, image_height: int) -> Dict:
+    def get_bucket_for_image(self, image_width: int, image_height: int) -> ResolutionBucket:
         """
         Get the best bucket for an image.
 
@@ -189,25 +203,25 @@ class MultiTierBucketCalculator:
 
         return best_bucket
 
-    def get_bucket_by_resolution(self, width: int, height: int) -> Dict | None:
+    def get_bucket_by_resolution(self, width: int, height: int) -> ResolutionBucket | None:
         """Get bucket by exact resolution."""
         return self.buckets_by_resolution.get((width, height))
 
-    def get_bucket_by_id(self, bucket_id: int) -> Dict:
+    def get_bucket_by_id(self, bucket_id: int) -> ResolutionBucket:
         """Get bucket by ID."""
         return self.buckets[bucket_id]
 
-    def get_all_buckets(self) -> List[Dict]:
+    def get_all_buckets(self) -> list[ResolutionBucket]:
         """Get all buckets."""
         return self.buckets
 
     def resize_and_crop(
         self,
-        image,  # PIL Image or numpy array
+        image: "PILImage | NDArray[np.generic]",
         target_width: int,
         target_height: int,
         crop_mode: str = "center",
-    ) -> Tuple:
+    ) -> "tuple[PILImage, tuple[int, int]]":
         """
         Resize and crop image to target resolution.
 
@@ -218,7 +232,7 @@ class MultiTierBucketCalculator:
             crop_mode: 'center', 'random', or 'smart'
 
         Returns:
-            (resized_image, crop_offset_x, crop_offset_y)
+            (resized_image, (crop_offset_x, crop_offset_y))
         """
         from PIL import Image
 
@@ -234,7 +248,7 @@ class MultiTierBucketCalculator:
         # Resize
         new_width = int(orig_width * scale)
         new_height = int(orig_height * scale)
-        image = image.resize((new_width, new_height), Image.LANCZOS)
+        image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         # Calculate crop position
         if crop_mode == "center":
@@ -263,9 +277,9 @@ class MultiTierBucketCalculator:
 
     def get_dynamic_batch_size(
         self,
-        resolution: Tuple[int, int],
+        resolution: tuple[int, int],
         base_batch_size: int = 32,
-        base_resolution: Tuple[int, int] = (512, 512),
+        base_resolution: tuple[int, int] = (512, 512),
     ) -> int:
         """
         Calculate dynamic batch size based on resolution.
