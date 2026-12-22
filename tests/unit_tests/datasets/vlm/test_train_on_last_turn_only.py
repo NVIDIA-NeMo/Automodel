@@ -144,3 +144,46 @@ def test_meta_dataset_flags_every_sample_of_a_flagged_source(tmp_path):
     (tmp_path / "meta.json").write_text(json.dumps(meta))
     with pytest.raises(ValueError, match="must be a boolean"):
         make_meta_dataset(str(tmp_path / "meta.json"))
+
+
+def test_fewer_spans_without_truncation_are_rejected():
+    # Two assistant messages labelled as one span: the final turn cannot be told apart.
+    turns = [{"role": role} for role in ("user", "assistant", "assistant")]
+    with pytest.raises(ValueError, match="one labelled span per assistant turn"):
+        mask_labels_to_last_assistant_turn(torch.tensor([-100, 7, 8, -100]), turns)
+    # The same count after truncation is the cut: right removed the final turn, left an earlier one.
+    labels = torch.tensor([-100, 7, 8, -100])
+    assert mask_labels_to_last_assistant_turn(labels, turns, truncation_side="right").eq(-100).all()
+    labels = torch.tensor([-100, 7, 8, -100])
+    assert mask_labels_to_last_assistant_turn(labels, turns, truncation_side="left").tolist() == [-100, 7, 8, -100]
+
+
+def test_an_uncut_sample_padded_to_max_length_keeps_its_final_turn(processor):
+    # Padding to max_length is not truncation: the row does not fill it, so its turns are all there.
+    examples = [{"conversation": _conversation(), "train_on_last_turn_only": True}]
+    batch = default_collate_fn(examples, processor=processor, max_length=512)
+    assert _targets(processor, batch["labels"][0]) == LAST_TURN
+
+
+@pytest.mark.parametrize(
+    "collate_name",
+    [
+        "phi4_mm_collate_fn",
+        "qwen2_5_collate_fn",
+        "qwen3_omni_collate_fn",
+        "kimi_vl_collate_fn",
+        "kimi_k25_vl_collate_fn",
+        "nemotron_parse_collate_fn",
+        "nemotron_omni_collate_fn",
+        "llava_onevision_collate_fn",
+        "dspark_vlm_collate_fn",
+    ],
+)
+def test_collate_functions_without_the_flag_refuse_flagged_samples(collate_name):
+    from nemo_automodel.components.datasets.vlm import collate_fns, dspark_collate
+
+    module = dspark_collate if collate_name.startswith("dspark") else collate_fns
+    examples = [{"conversation": _conversation(image=False), "train_on_last_turn_only": True}]
+    with pytest.raises(ValueError, match=f"{collate_name} does not apply train_on_last_turn_only"):
+        extra = {"max_length": 512} if collate_name.startswith("dspark") else {}
+        getattr(module, collate_name)(examples, None, **extra)
