@@ -216,8 +216,9 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     global_scale[2] = 1e-38  # products below the normal numbers
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    monkeypatch.setattr(nvfp4_module, "_compiled_for", Mock(return_value=nvfp4_module._dequant_rows))
-    out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
+    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", nvfp4_module._NVFP4Compiler())
+    with patch("torch.compile", return_value=nvfp4_module._dequant_rows), torch.autocast("cpu"):
+        out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
 
     # The bits, so that a zero and a negative zero are told apart.
     assert out.dtype == dtype
@@ -226,9 +227,7 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
 
 def _track_compiled(monkeypatch: pytest.MonkeyPatch, *, min_elems: int = K) -> list[int]:
     """Record the row counts of successful compiled calls, starting with a fresh cache."""
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", None)
-    monkeypatch.setattr(nvfp4_module, "_compiled_shapes", set())
-    monkeypatch.setattr(nvfp4_module, "_refused_shapes", set())
+    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", nvfp4_module._NVFP4Compiler())
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", min_elems)
     # Dynamo keeps the specializations with the code object of ``_dequant_rows``, not with the wrapper.
     torch.compiler.reset()
@@ -264,10 +263,12 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def test_cpu_tensors_take_the_loop(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     inputs = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cpu"))
-    calls = _track_compiled(monkeypatch)
+    compile_rows = Mock()
+    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", compile_rows)
+    monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
     dequantize_nvfp4(*inputs, torch.bfloat16)
-    assert not calls and not _warnings(caplog)
-    assert nvfp4_module._dequant_rows_dispatch is None
+    assert not _warnings(caplog)
+    compile_rows.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -275,7 +276,8 @@ def test_ineligible_weights_silently_take_the_loop_on_cuda(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cuda"))
-    calls = _track_compiled(monkeypatch)
+    compile_rows = Mock()
+    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", compile_rows)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K + 1)
     expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K)
@@ -285,8 +287,8 @@ def test_ineligible_weights_silently_take_the_loop_on_cuda(
     dequantize_nvfp4(packed, scales, global_scale, torch.int32)
     out = dequantize_nvfp4(packed, scales, global_scale.requires_grad_(True), torch.bfloat16)
     assert out.requires_grad
-    assert not calls and not _warnings(caplog)
-    assert nvfp4_module._dequant_rows_dispatch is None
+    assert not _warnings(caplog)
+    compile_rows.assert_not_called()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
@@ -327,8 +329,10 @@ def test_compilation_failure_warns_once_and_uses_the_loop_on_cuda(
 def test_kernel_errors_propagate_on_cuda(monkeypatch: pytest.MonkeyPatch, error: type[RuntimeError]) -> None:
     inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cuda"))
     _track_compiled(monkeypatch)
-    monkeypatch.setattr(nvfp4_module, "_dequant_rows_dispatch", Mock(side_effect=error("kernel failed")))
-    with pytest.raises(error, match="kernel failed"):
+    with (
+        patch("torch.compile", return_value=Mock(side_effect=error("kernel failed"))),
+        pytest.raises(error, match="kernel failed"),
+    ):
         dequantize_nvfp4(*inputs, torch.bfloat16)
 
 
@@ -385,8 +389,10 @@ def test_shape_limit_counts_dtype_and_inference_separately(
     with patch("torch.compile") as compile_rows:
         for dtype in (torch.bfloat16, torch.float32):
             for inference in (False, True):
-                assert nvfp4_module._compiled_for((8, K, dtype, device, inference)) is compile_rows.return_value
-        assert nvfp4_module._compiled_for((8, K, torch.float16, device, False)) is None
+                with nvfp4_module.nvfp4_compile((8, K, dtype, device, inference)) as dispatch:
+                    assert dispatch is compile_rows.return_value
+        with nvfp4_module.nvfp4_compile((8, K, torch.float16, device, False)) as dispatch:
+            assert dispatch is None
         compile_rows.assert_called_once()
     (warning,) = _warnings(caplog)
     assert "torch.float16" in warning and "shape limit" in warning

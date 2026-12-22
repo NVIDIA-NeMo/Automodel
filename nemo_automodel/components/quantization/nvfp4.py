@@ -30,7 +30,8 @@ operand, on Hopper or Blackwell alike.
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Protocol
 
 import torch
@@ -101,107 +102,86 @@ def _dequant_rows(
         the same shape; two values of ``dtype`` in each element, the first in the lowest bits. For ``float64``,
         ``float64`` tensor of shape ``[rows, blocks, 8, 2]``.
     """
-    block_scales = torch.index_select(e4m3_table, 0, scales.reshape(-1).to(torch.int32)).view(scales.shape)
-    scale = (block_scales * row_scales.unsqueeze(-1)).unsqueeze(-1)
-    pair = ((codes.unsqueeze(-1) >> shifts) & 0xFF).to(torch.int32)
-    words, values = [], []
-    for code in (pair & 0xF, pair >> 4):
-        halves = (_E2M1_HALVES >> ((code & 7) * 4)) & 0xF
-        product = (halves.to(torch.float32) * 0.5) * scale
-        # Bit 3 of the code is the sign; the code 8 alone, a negative zero, is a plain zero in the loop's table.
-        sign = code & ((code & 7) + 7) & 8
+    with torch.no_grad(), torch.autocast(codes.device.type, enabled=False):
+        block_scales = torch.index_select(e4m3_table, 0, scales.reshape(-1).to(torch.int32)).view(scales.shape)
+        scale = (block_scales * row_scales.unsqueeze(-1)).unsqueeze(-1)
+        pair = ((codes.unsqueeze(-1) >> shifts) & 0xFF).to(torch.int32)
+        words, values = [], []
+        for code in (pair & 0xF, pair >> 4):
+            halves = (_E2M1_HALVES >> ((code & 7) * 4)) & 0xF
+            product = (halves.to(torch.float32) * 0.5) * scale
+            # Bit 3 of the code is the sign; the code 8 alone, a negative zero, is a plain zero in the loop's table.
+            sign = code & ((code & 7) + 7) & 8
+            if dtype.itemsize == 2:
+                rounded = product.to(dtype).view(torch.int16).to(torch.int32)
+                words.append((rounded ^ (sign << 12)) & 0xFFFF)
+            elif dtype.itemsize == 4:
+                words.append((product.view(torch.int32).to(torch.int64) ^ (sign.to(torch.int64) << 28)) & 0xFFFFFFFF)
+            else:
+                # The product is exact in the wider dtype.
+                values.append(torch.where(sign != 0, -product, product).to(dtype))
         if dtype.itemsize == 2:
-            rounded = product.to(dtype).view(torch.int16).to(torch.int32)
-            words.append((rounded ^ (sign << 12)) & 0xFFFF)
-        elif dtype.itemsize == 4:
-            words.append((product.view(torch.int32).to(torch.int64) ^ (sign.to(torch.int64) << 28)) & 0xFFFFFFFF)
-        else:
-            # The product is exact in the wider dtype.
-            values.append(torch.where(sign != 0, -product, product).to(dtype))
-    if dtype.itemsize == 2:
-        return words[0] | (words[1] << 16)
-    if dtype.itemsize == 4:
-        return words[0] | (words[1] << 32)
-    return torch.stack(values, dim=-1)
+            return words[0] | (words[1] << 16)
+        if dtype.itemsize == 4:
+            return words[0] | (words[1] << 32)
+        return torch.stack(values, dim=-1)
 
 
 # Per-process specializations shared by forward and autograd's backward thread.
 _WeightKey = tuple[int, int, torch.dtype, torch.device, bool]  # rows, K, output dtype, device, inference
-_dequant_rows_dispatch: _DequantRows | None = None
-_compiled_shapes: set[_WeightKey] = set()
-_refused_shapes: set[_WeightKey] = set()
-_shapes_lock = threading.Lock()
 
 
-def _refuse_shape(key: _WeightKey, reason: str) -> None:
-    """Remember and log a fallback once per key. Caller holds ``_shapes_lock``."""
-    if key not in _refused_shapes:
-        _compiled_shapes.discard(key)
-        _refused_shapes.add(key)
-        rows, k, dtype, device, _ = key
-        message = reason.partition("\n")[0]
-        logger.warning("NVFP4 dequantization using the loop for [%d, %d] %s on %s: %s", rows, k, dtype, device, message)
+class _NVFP4Compiler:
+    """Share a lazy compiled kernel and its shape budget across forward and backward."""
 
+    def __init__(self) -> None:
+        self._dispatch: _DequantRows | None = None
+        self._compiled: set[_WeightKey] = set()
+        self._refused: set[_WeightKey] = set()
+        self._lock = threading.Lock()
 
-def _compiled_for(key: _WeightKey) -> _DequantRows | None:
-    """Create one lazy wrapper and admit at most ``_COMPILED_MAX_SHAPES`` specializations."""
-    global _dequant_rows_dispatch
-    with _shapes_lock:
-        if key in _compiled_shapes:
-            return _dequant_rows_dispatch
-        if key in _refused_shapes:
-            return None
-        if len(_compiled_shapes) >= _COMPILED_MAX_SHAPES:
-            _refuse_shape(key, f"compiled shape limit ({_COMPILED_MAX_SHAPES}) reached")
-            return None
-        if _dequant_rows_dispatch is None:
-            # Fullgraph raises at the recompile limit instead of running eager over the whole weight.
-            # Timing multiple configurations can pin a host copy of the output for the life of the process.
-            try:
-                _dequant_rows_dispatch = torch.compile(
-                    _dequant_rows, dynamic=False, fullgraph=True, options={"triton.autotune_pointwise": False}
-                )
-            except torch.OutOfMemoryError:
-                raise
-            except (ImportError, RuntimeError) as exc:
-                _refuse_shape(key, f"torch.compile setup failed: {exc}")
-                return None
-        _compiled_shapes.add(key)
-        return _dequant_rows_dispatch
-
-
-def _dequantize_compiled(
-    codes: torch.Tensor, scales: torch.Tensor, row_scales: torch.Tensor, dtype: torch.dtype
-) -> torch.Tensor | None:
-    """Dequantize a weight with one call of the compiled function.
-
-    The inputs dynamo guards on beside the shape are made the same for every call: contiguous scales without
-    autograd, ``float32`` row scales, autocast off. A shape that still meets dynamo's recompile limit is refused.
-
-    Args:
-        codes: ``uint8`` tensor of shape ``[rows, K // 2]``, its first byte at a multiple of 8 of its storage.
-        scales: ``float8_e4m3fn`` tensor of shape ``[rows, K // 16]``.
-        row_scales: ``float32`` tensor of shape ``[rows]``.
-        dtype: Output dtype: ``bfloat16``, ``float16``, ``float32`` or ``float64``.
-
-    Returns:
-        Tensor of shape ``[rows, K]`` in ``dtype``, or ``None`` if the shape was refused; the loop then serves it.
-    """
-    key = (codes.shape[0], codes.shape[1] * 2, dtype, codes.device, codes.is_inference())
-    dispatch = _compiled_for(key)
-    if dispatch is None:
-        return None
-    e4m3_bytes = torch.arange(256, dtype=torch.uint8, device=codes.device)
-    with torch.no_grad(), torch.autocast(codes.device.type, enabled=False):
-        try:
-            pairs = dispatch(
-                codes.view(torch.int64),
-                scales.detach().contiguous().view(torch.uint8),
-                row_scales.detach().to(torch.float32).contiguous(),
-                e4m3_bytes.view(torch.float8_e4m3fn).to(torch.float32),
-                torch.arange(0, 64, 8, dtype=torch.int64, device=codes.device),
-                dtype,
+    def _refuse_shape(self, key: _WeightKey, reason: str) -> None:
+        """Remember and log a fallback once per key. Caller holds ``self._lock``."""
+        if key not in self._refused:
+            self._compiled.discard(key)
+            self._refused.add(key)
+            rows, k, dtype, device, _ = key
+            message = reason.partition("\n")[0]
+            logger.warning(
+                "NVFP4 dequantization using the loop for [%d, %d] %s on %s: %s", rows, k, dtype, device, message
             )
+
+    def _admit(self, key: _WeightKey) -> _DequantRows | None:
+        """Create one lazy wrapper and admit at most ``_COMPILED_MAX_SHAPES`` specializations."""
+        with self._lock:
+            if key in self._compiled:
+                return self._dispatch
+            if key in self._refused:
+                return None
+            if len(self._compiled) >= _COMPILED_MAX_SHAPES:
+                self._refuse_shape(key, f"compiled shape limit ({_COMPILED_MAX_SHAPES}) reached")
+                return None
+            if self._dispatch is None:
+                # Fullgraph raises at the recompile limit instead of running eager over the whole weight.
+                # Timing multiple configurations can pin a host copy of the output for the life of the process.
+                try:
+                    self._dispatch = torch.compile(
+                        _dequant_rows, dynamic=False, fullgraph=True, options={"triton.autotune_pointwise": False}
+                    )
+                except torch.OutOfMemoryError:
+                    raise
+                except (ImportError, RuntimeError) as exc:
+                    self._refuse_shape(key, f"torch.compile setup failed: {exc}")
+                    return None
+            self._compiled.add(key)
+            return self._dispatch
+
+    @contextmanager
+    def __call__(self, key: _WeightKey) -> Iterator[_DequantRows | None]:
+        """Yield the kernel outside the lock and fall back only for compiler failures."""
+        dispatch = self._admit(key)
+        try:
+            yield dispatch
         except FailOnRecompileLimitHit:
             reason = "Dynamo recompile limit reached"
         except BackendCompilerFailed as exc:
@@ -213,9 +193,44 @@ def _dequantize_compiled(
         except TorchDynamoException as exc:
             reason = f"compilation failed ({type(exc).__name__}): {exc}"
         else:
-            return pairs.view(dtype).view(codes.shape[0], -1)
-    with _shapes_lock:
-        _refuse_shape(key, reason)
+            return
+        with self._lock:
+            self._refuse_shape(key, reason)
+
+
+nvfp4_compile = _NVFP4Compiler()
+
+
+def _dequantize_compiled(
+    codes: torch.Tensor, scales: torch.Tensor, row_scales: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Dequantize a weight with one call of the compiled function.
+
+    Normalize the scale inputs to limit Dynamo specializations. The row kernel disables autograd and autocast.
+
+    Args:
+        codes: ``uint8`` tensor of shape ``[rows, K // 2]``, its first byte at a multiple of 8 of its storage.
+        scales: ``float8_e4m3fn`` tensor of shape ``[rows, K // 16]``.
+        row_scales: ``float32`` tensor of shape ``[rows]``.
+        dtype: Output dtype: ``bfloat16``, ``float16``, ``float32`` or ``float64``.
+
+    Returns:
+        Tensor of shape ``[rows, K]`` in ``dtype``, or ``None`` if the shape was refused; the loop then serves it.
+    """
+    key = (codes.shape[0], codes.shape[1] * 2, dtype, codes.device, codes.is_inference())
+    with nvfp4_compile(key) as dispatch:
+        if dispatch is None:
+            return None
+        e4m3_bytes = torch.arange(256, dtype=torch.uint8, device=codes.device)
+        pairs = dispatch(
+            codes.view(torch.int64),
+            scales.detach().contiguous().view(torch.uint8),
+            row_scales.detach().to(torch.float32).contiguous(),
+            e4m3_bytes.view(torch.float8_e4m3fn).to(torch.float32),
+            torch.arange(0, 64, 8, dtype=torch.int64, device=codes.device),
+            dtype,
+        )
+        return pairs.view(dtype).view(codes.shape[0], -1)
     return None
 
 
