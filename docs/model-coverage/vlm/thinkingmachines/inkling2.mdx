@@ -83,7 +83,8 @@ per 40-pixel patch, the expansion that serving applies to the template's single 
 placeholder.
 
 `reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as
-a number from 0 to 0.99; unset, the template's default of 0.9 applies.
+a number from 0 to 0.99; unset, the template's default of 0.9 applies. In a recipe YAML, write
+the `none` level as `0`: the recipe loader reads `none` as null, which leaves the default.
 
 ```yaml
 processor:

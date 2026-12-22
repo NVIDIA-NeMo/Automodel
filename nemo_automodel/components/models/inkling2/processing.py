@@ -355,6 +355,7 @@ class Inkling2Processor(ProcessorMixin):
                 each image part's ``num_tokens`` body placeholders.
             reasoning_effort: The thinking-effort level for every conversation, a name such
                 as "high" or a number in [0, 0.99]; None keeps the template's default, 0.9.
+                Recipe YAML reads ``none`` as null, so the "none" level is written as 0 there.
         """
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
         self.reasoning_effort = reasoning_effort
@@ -373,12 +374,9 @@ class Inkling2Processor(ProcessorMixin):
         if rendered.count(_IMAGE_BODY) != 2:
             raise ValueError("The chat template must write num_tokens image-body placeholders per image")
 
-    def _template_kwargs(self, kwargs: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Return template options with this processor's reasoning_effort unless a call sets one."""
-        options = dict(kwargs or {})
-        if self.reasoning_effort is not None:
-            options.setdefault("reasoning_effort", self.reasoning_effort)
-        return options
+    def _template_kwargs(self) -> dict[str, float | str]:
+        """Return the processor's effort setting when configured."""
+        return {} if self.reasoning_effort is None else {"reasoning_effort": self.reasoning_effort}
 
     @classmethod
     def from_pretrained(
@@ -493,7 +491,7 @@ class Inkling2Processor(ProcessorMixin):
             return_tensors=return_tensors,
             return_assistant_tokens_mask=return_assistant_tokens_mask,
             **(processor_kwargs or {}),
-            **self._template_kwargs(kwargs),
+            **(self._template_kwargs() | kwargs),
         )
         if not tokenize:
             return result

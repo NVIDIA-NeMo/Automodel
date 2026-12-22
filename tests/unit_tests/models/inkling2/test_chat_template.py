@@ -121,9 +121,17 @@ def test_renders_effort_reasoning_and_every_image_body() -> None:
 def test_processor_effort_applies_unless_a_call_sets_one() -> None:
     conversation = _conversation(Image.new("RGB", (40, 40)), reasoning=None)
     assert _tokens(Inkling2Processor(released_tokenizer()), conversation)[0][5] == "0.9"
-    processor = Inkling2Processor(released_tokenizer(), reasoning_effort="high")
-    assert _tokens(processor, conversation, reasoning_effort="medium")[0][5] == "0.7"
+    processor = Inkling2Processor(released_tokenizer(), reasoning_effort="medium")
+    assert _tokens(processor, conversation)[0][5] == "0.7"
+    assert _tokens(processor, conversation, reasoning_effort="high")[0][5] == "0.9"
+    # A call's explicit None also wins, leaving the template's default.
+    assert _tokens(processor, conversation, reasoning_effort=None)[0][5] == "0.9"
     assert _tokens(Inkling2Processor(released_tokenizer(), reasoning_effort="none"), conversation)[0][5] == "0"
+    # Packing estimates render at the processor's effort too. Every level is one token
+    # in this tokenizer, so an unknown level shows that the estimate passes it.
+    processor.reasoning_effort = "extreme"
+    with pytest.raises(TemplateError, match="Unknown reasoning_effort"):
+        processor.estimate_packed_tokens(conversation)
 
 
 @pytest.mark.parametrize("form", ["recorded size", "file", "tool image", "fake image"])
