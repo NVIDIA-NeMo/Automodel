@@ -202,19 +202,21 @@ def _dequantize_compiled(
                 torch.arange(0, 64, 8, dtype=torch.int64, device=codes.device),
                 dtype,
             )
-        except (FailOnRecompileLimitHit, TorchDynamoException) as exc:
-            cause = exc.inner_exception if isinstance(exc, BackendCompilerFailed) else exc
+        except FailOnRecompileLimitHit:
+            reason = "Dynamo recompile limit reached"
+        except BackendCompilerFailed as exc:
+            # Dynamo exposes a backend OOM only through the wrapped exception.
+            cause = exc.inner_exception
             if isinstance(cause, torch.OutOfMemoryError):
                 raise
-            reason = (
-                "Dynamo recompile limit reached"
-                if isinstance(exc, FailOnRecompileLimitHit)
-                else f"compilation failed ({type(cause).__name__}): {cause}"
-            )
-            with _shapes_lock:
-                _refuse_shape(key, reason)
-            return None
-        return pairs.view(dtype).view(codes.shape[0], -1)
+            reason = f"compilation failed ({type(cause).__name__}): {cause}"
+        except TorchDynamoException as exc:
+            reason = f"compilation failed ({type(exc).__name__}): {exc}"
+        else:
+            return pairs.view(dtype).view(codes.shape[0], -1)
+    with _shapes_lock:
+        _refuse_shape(key, reason)
+    return None
 
 
 def _check_last_dim(k: int) -> None:
