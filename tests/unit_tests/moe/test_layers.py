@@ -2031,3 +2031,47 @@ class TestSigmoidGateScoringPrecision:
         # HF reference's top_k_weights.to(router_logits.dtype).
         assert weights.dtype == x.dtype
         assert torch.equal(weights, ref_weights.to(x.dtype))
+
+
+class TestExpertClasses:
+    """A model passes the expert classes of a layer whose checkpoint stores its experts packed."""
+
+    @pytest.mark.parametrize("dispatcher", ["torch", "hybridep"])
+    def test_moe_builds_the_classes_it_is_given(self, moe_config, dispatcher):
+        from nemo_automodel.components.moe.quantized_experts import (
+            NVFP4_EXPERTS,
+            GroupedExpertsDeepEPNVFP4,
+            GroupedExpertsNVFP4,
+        )
+
+        backend = BackendConfig(linear="torch", rms_norm="torch", experts="torch_mm", dispatcher=dispatcher)
+        with patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4):
+            with torch.device("meta"):
+                packed = MoE(moe_config, backend, expert_classes=NVFP4_EXPERTS)
+                unquantized = MoE(moe_config, backend)
+        expected, default = (
+            (GroupedExpertsNVFP4, GroupedExperts)
+            if dispatcher == "torch"
+            else (GroupedExpertsDeepEPNVFP4, GroupedExpertsDeepEP)
+        )
+        assert type(packed.experts) is expected
+        assert type(unquantized.experts) is default
+        assert not hasattr(packed.experts, "gate_and_up_projs")
+
+    def test_a_dispatcher_that_builds_its_own_experts_is_refused(self, moe_config):
+        """MoK builds its own unquantized experts: a layer whose checkpoint stores them packed cannot use it."""
+        from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
+
+        class OtherExperts(torch.nn.Module):
+            def __init__(self, config, backend):
+                super().__init__()
+
+        backend = BackendConfig(linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="mok")
+        with (
+            patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=4),
+            patch("nemo_automodel.components.moe.layers.GroupedExpertsMoK", OtherExperts),
+            torch.device("meta"),
+        ):
+            assert type(MoE(moe_config, backend).experts) is OtherExperts
+            with pytest.raises(NotImplementedError, match="the 'mok' dispatcher builds OtherExperts"):
+                MoE(moe_config, backend, expert_classes=NVFP4_EXPERTS)
