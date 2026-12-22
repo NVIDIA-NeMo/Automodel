@@ -97,7 +97,7 @@ def test_kimi_moe_uses_hf_routing_numerics():
     model = KimiLinear48BForCausalLM(_tiny_kimi_config(), backend=_backend_config())
     moe_layer = model.model.layers["1"].mlp
 
-    assert moe_layer.gate.router_weights_fp32
+    assert moe_layer.gate.output_dtype is torch.float32
     assert moe_layer.gate.router_weight_uses_score_correction_bias
     assert moe_layer.experts.config.apply_router_weight_after_down
 
@@ -109,7 +109,7 @@ def test_kimi_defaults_gate_precision_without_mutating_backend_config():
 
     assert backend.gate_precision is None
     assert model.backend is not backend
-    assert model.backend.gate_precision == torch.float32
+    assert model.model.moe_config.gate_compute_dtype == torch.float32
 
 
 def test_initialize_weights_respects_explicit_buffer_device_on_cpu():

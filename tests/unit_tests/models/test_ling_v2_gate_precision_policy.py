@@ -14,17 +14,8 @@
 
 """Ling / Bailing MoE V2 owns one router precision policy.
 
-The policy has three parts: the dtype of the router projection
-(``gate_precision``), the dtype of the selected routing weights handed to
-expert compute (``router_weights_fp32``), and the fp32 score-correction
-bias. Unlike DeepSeek, one class serves all three published checkpoints, so
-the axis here is the config rather than the construction path: Ling-mini-2.0,
-Ling-flash-2.0 and Ling-1T differ in their dense/MoE split and rope
-convention, but share one router geometry and one ``route_scale``.
-
-Param and Score already matched the reference on main; this PR moves Proj and
-Out. All four are pinned so a later shared-router change cannot silently move
-them back.
+The shared FP32 projection and dispatch defaults must survive each model
+construction path, including correction bias and explicit overrides.
 """
 
 from pathlib import Path
@@ -71,14 +62,14 @@ def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
     )
 
 
-def test_ling_gate_precision_defaults_to_fp32_without_mutating_backend():
+def test_ling_gate_defaults_leave_backend_unchanged():
     backend = _backend()
 
     with patch(_INNER_MODEL) as inner_model_cls:
         model = BailingMoeV2ForCausalLM(_config(), backend=backend)
 
     assert backend.gate_precision is None
-    assert model.backend.gate_precision is torch.float32
+    assert model.backend.gate_precision is None
     assert inner_model_cls.call_args.kwargs["backend"] is model.backend
 
 
@@ -213,7 +204,6 @@ def _router_config(**overrides) -> MoEConfig:
         score_func="sigmoid",
         route_scale=2.5,
         norm_topk_prob=True,
-        router_weights_fp32=True,
         dtype=torch.bfloat16,
     )
     base.update(overrides)
@@ -241,9 +231,9 @@ def test_gate_returns_fp32_weights():
     assert indices.shape == (16, 2)
 
 
-def test_gate_without_policy_downcasts_weights():
-    """The bug this PR fixes: type_as(x) hands bf16 weights to expert compute."""
-    _, (weights, _, _) = _run_gate(_router_config(router_weights_fp32=False), None)
+def test_gate_input_dtype_opt_out():
+    """The input-dtype opt-out hands BF16 weights to expert compute."""
+    _, (weights, _, _) = _run_gate(_router_config(gate_compute_dtype=None), None)
 
     assert weights.dtype is torch.bfloat16
 
@@ -267,7 +257,7 @@ _LING_MOE_CONFIG_CASES = (
 @pytest.mark.parametrize(("config_fn", "first_moe_layer"), _LING_MOE_CONFIG_CASES)
 def test_ling_selected_router_weights_default_to_fp32(config_fn, first_moe_layer):
     model = BailingMoeV2ForCausalLM(config_fn(), backend=_backend())
-    assert model.model.layers[str(first_moe_layer)].mlp.gate.router_weights_fp32 is True
+    assert model.model.layers[str(first_moe_layer)].mlp.gate.gate_compute_dtype is torch.float32
 
 
 @pytest.mark.parametrize(("config_fn", "first_moe_layer"), _LING_MOE_CONFIG_CASES)
@@ -275,9 +265,9 @@ def test_ling_selected_router_weights_are_overridable(config_fn, first_moe_layer
     model = BailingMoeV2ForCausalLM(
         config_fn(),
         backend=_backend(),
-        moe_overrides={"router_weights_fp32": False},
+        moe_overrides={"gate_compute_dtype": None},
     )
-    assert model.model.layers[str(first_moe_layer)].mlp.gate.router_weights_fp32 is False
+    assert model.model.layers[str(first_moe_layer)].mlp.gate.gate_compute_dtype is None
 
 
 def test_ling_router_param_stays_in_model_dtype():
@@ -295,9 +285,9 @@ def test_ling_router_stages_on_constructed_model(config_fn, first_moe_layer):
 
     assert gate.weight.dtype is torch.bfloat16  # Param: model dtype, cast at use
     assert gate.e_score_correction_bias.dtype is torch.float32
-    assert gate.gate_precision is torch.float32  # Proj
+    assert gate.gate_compute_dtype is torch.float32  # Proj
     assert gate.score_dtype is torch.float32  # Score
-    assert gate.router_weights_fp32 is True
+    assert gate.output_dtype is torch.float32
 
     torch.manual_seed(0)
     gate.weight.data.normal_(std=0.02)
@@ -702,7 +692,7 @@ def test_ling_gate_gradients_diverge_without_out_policy():
     """
     torch.manual_seed(1)
     cfg_on = _router_config(dtype=torch.float32)
-    cfg_off = _router_config(dtype=torch.float32, router_weights_fp32=False)
+    cfg_off = _router_config(dtype=torch.float32, gate_compute_dtype=None)
     x = torch.randn(64, cfg_on.dim, dtype=torch.bfloat16)
     g = torch.randn(64, cfg_on.n_activated_experts)
 
@@ -728,12 +718,7 @@ def test_ling_gate_gradients_diverge_without_out_policy():
 
 
 def test_ling_v2_has_a_single_construction_path():
-    """No Ling sibling bypasses this __init__ the way DeepseekV32ForCausalLM does.
-
-    V3.2 needed its own copy of the fp32 gate_precision default because it skips
-    DeepseekV3ForCausalLM.__init__. If a Ling sibling class ever appears, it will
-    need the same treatment, and this test fails at that moment.
-    """
+    """Check that the registry still uses the construction path tested here."""
     from nemo_automodel._transformers.registry import ModelRegistry, resolve_custom_config_cls
 
     assert resolve_custom_config_cls("bailing_moe") is BailingMoeV2Config

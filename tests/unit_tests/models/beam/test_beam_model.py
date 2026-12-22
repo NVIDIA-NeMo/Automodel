@@ -309,7 +309,7 @@ class TestFp32Router:
         assert model.backend.gate_precision == torch.float32  # defaulted from None
         gate = model.model.layers["1"].mlp.gate
         assert gate.weight.dtype == torch.float32 and gate.e_score_correction_bias.dtype == torch.float32
-        assert gate.gate_precision == torch.float32 and gate.router_weights_fp32
+        assert gate.gate_compute_dtype == torch.float32 and gate.output_dtype is torch.float32
 
     def test_rejects_lower_gate_precision(self, beam_config, backend_config):
         from dataclasses import replace

@@ -268,7 +268,7 @@ def test_moe_overrides_and_moe_config_wire_routing_replay() -> None:
             assert model.moe_config.enable_routing_replay is True
             assert model.moe_config.score_func == "sigmoid"
             assert model.moe_config.norm_topk_prob is True
-            assert model.moe_config.router_weights_fp32 is True
+            assert model.moe_config.gate_compute_dtype is torch.float32
             assert len(RouterReplay.instances()) == text_config.num_hidden_layers
             assert all(layer.mlp.gate.router_replay is not None for layer in model.layers.values())
 
@@ -315,12 +315,12 @@ def test_moe_overrides_and_moe_config_wire_routing_replay() -> None:
                 {"force_e_score_correction_bias": not text_config.use_gate_bias},
                 "capped SwiGLU with FP32 routing weights",
             ),
-            ({"router_weights_fp32": False}, "capped SwiGLU with FP32 routing weights"),
+            ({"gate_compute_dtype": None}, "capped SwiGLU with FP32 routing weights"),
         ):
             with pytest.raises(ValueError, match=pattern):
                 Inkling2ForCausalLM(text_config, moe_overrides=bad_overrides)
         for bad_factory in (
-            lambda: Inkling2ForCausalLM.from_config(text_config, moe_overrides={"router_weights_fp32": False}),
+            lambda: Inkling2ForCausalLM.from_config(text_config, moe_overrides={"gate_compute_dtype": None}),
             lambda: _init_model(
                 Inkling2ForCausalLM,
                 pretrained_model_name_or_path_or_config=text_config,
@@ -329,10 +329,10 @@ def test_moe_overrides_and_moe_config_wire_routing_replay() -> None:
                 quantization_config=None,
                 force_hf=False,
                 device_map=None,
-                moe_overrides={"router_weights_fp32": False},
+                moe_overrides={"gate_compute_dtype": None},
             ),
             lambda: Inkling2ForConditionalGeneration.from_config(
-                vlm_config, moe_overrides={"router_weights_fp32": False}
+                vlm_config, moe_overrides={"gate_compute_dtype": None}
             ),
         ):
             with pytest.raises(ValueError, match="capped SwiGLU with FP32 routing weights"):

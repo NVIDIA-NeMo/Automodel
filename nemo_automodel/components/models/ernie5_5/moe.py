@@ -148,7 +148,7 @@ class Ernie5_5Gate(Gate):
             raise ValueError("ERNIE 5.5 currently supports one expert group")
         if config.score_func != "sigmoid" or config.router_weight_uses_score_correction_bias:
             raise ValueError("ERNIE 5.5 requires sigmoid scores and selection-only correction bias")
-        if not config.router_weights_fp32:
+        if config.gate_compute_dtype != torch.float32:
             raise ValueError("ERNIE 5.5 requires FP32 routing weights")
         if config.aux_loss_coeff != 0 or config.router_bias or config.enable_routing_replay:
             raise ValueError("Auxiliary loss, gate bias and routing replay are not supported")

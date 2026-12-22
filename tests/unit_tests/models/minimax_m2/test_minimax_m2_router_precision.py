@@ -58,8 +58,8 @@ def test_router_fp32_contract_is_model_owned():
     config = AutoConfig.for_model("minimax_m2", torch_dtype="bfloat16", **TINY)
     model = MiniMaxM2ForCausalLM(config, backend=_cpu_backend()).eval()
 
-    assert model.model.backend.gate_precision == torch.float32
-    assert model.model.moe_config.router_weights_fp32 is True
+    assert model.model.backend.gate_precision is None
+    assert model.model.moe_config.gate_compute_dtype is torch.float32
     assert "mlp.gate.weight" in MiniMaxM2ForCausalLM._keep_in_fp32_modules_strict
     assert "mlp.gate.e_score_correction_bias" in MiniMaxM2ForCausalLM._keep_in_fp32_modules_strict
 

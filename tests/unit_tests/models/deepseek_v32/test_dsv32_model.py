@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import replace
 from unittest.mock import patch
 
 import torch
@@ -343,7 +342,7 @@ class TestDeepseekV32ForCausalLM:
         assert isinstance(model, DeepseekV32ForCausalLM)
         # V3.2 installs the model-owned fp32 router default on a copy; the caller's
         # backend is otherwise threaded through unchanged and is never mutated.
-        assert model.backend == replace(backend, gate_precision=torch.float32)
+        assert model.backend == backend
         assert backend.gate_precision is None
 
     def test_from_config_with_moe_config(self):

@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import inspect
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -123,7 +122,7 @@ class TestDeepseekV3GatePrecision:
         backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
         model = DeepseekV3ForCausalLM(self._tiny_config(), backend=backend)
 
-        assert model.backend == replace(backend, gate_precision=torch.float32)
+        assert model.backend == backend
         assert backend.gate_precision is None
 
 

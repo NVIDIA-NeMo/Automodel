@@ -136,7 +136,7 @@ def test_laguna_moe_defaults_match_checkpoint_routing():
     assert model.model.moe_config.route_scale == 2.5
     assert model.model.moe_config.n_shared_experts == 1
     assert sparse_layer.gate.e_score_correction_bias is not None
-    assert model.backend.gate_precision is torch.float32
+    assert sparse_layer.gate.gate_compute_dtype is None
 
 
 def test_laguna_rejects_unsupported_swa_attention_sink():

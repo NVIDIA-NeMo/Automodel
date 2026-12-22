@@ -244,7 +244,6 @@ class Step5ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
             swiglu_limit=7.0,
             swiglu_clamp_after_activation=True,
             apply_router_weight_after_down=True,
-            router_weights_fp32=True,
             dtype=dtype,
             gate_dtype=torch.float32,
         )

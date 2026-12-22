@@ -118,11 +118,11 @@ def test_cuda_precision_matches_independent_reference(precision: str, tmp_path: 
                 """Record valid learned routing outputs without mutating the graph.
 
                 Args:
-                    module: Shared learned Gate, with gate_precision=None.
+                    module: Shared learned Gate, with gate_compute_dtype=None.
                     inputs: Activations [tokens,hidden], validity [tokens], and optional mesh.
                     output: FP32 weights and int64 IDs [tokens,top_k], plus None auxiliary loss.
                 """
-                assert module.gate_precision is None and module.e_score_correction_bias is None
+                assert module.gate_compute_dtype is None and module.e_score_correction_bias is None
                 assert output[0].dtype == torch.float32 and output[2] is None
                 actual_routes[index] = output[0].detach().clone(), output[1].detach().clone()
 

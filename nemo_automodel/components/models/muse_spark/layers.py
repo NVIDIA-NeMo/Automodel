@@ -685,7 +685,6 @@ def build_muse_spark_moe_config(
         "expert_bias": False,
         "expert_activation": "swiglu",
         "apply_router_weight_after_down": True,
-        "router_weights_fp32": True,
         "gate_dtype": torch.float32,
         "force_e_score_correction_bias": True,
         "moe_latent_size": config.expert_hidden_size,

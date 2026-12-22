@@ -197,6 +197,10 @@ class Mistral4Block(Block):
 
     def __init__(self, layer_idx, config, moe_config, backend):
         super().__init__(layer_idx, config, moe_config, backend)
+        if self.is_moe_layer and moe_config.gate_compute_dtype is None:
+            # Preserve the native projection and the FP32 softmax weights used by
+            # the Mistral4 checkpoint-robustness reference.
+            self.mlp.gate.output_dtype = torch.float32
         # Replace the MLA with Mistral4MLA
         self.self_attn = Mistral4MLA(config, backend)
 
@@ -204,6 +208,7 @@ class Mistral4Block(Block):
 def _build_moe_config(config, moe_overrides: dict | None = None) -> MoEConfig:
     """Build MoEConfig from a Mistral4 text config."""
     moe_defaults = dict(
+        gate_compute_dtype=None,
         dim=config.hidden_size,
         inter_dim=config.intermediate_size,
         moe_inter_dim=config.moe_intermediate_size,
@@ -223,9 +228,6 @@ def _build_moe_config(config, moe_overrides: dict | None = None) -> MoEConfig:
         route_scale=config.routed_scaling_factor,
         aux_loss_coeff=0,
         norm_topk_prob=config.norm_topk_prob,
-        # vLLM's Mistral router retains FP32 selected probabilities. Preserve
-        # our FP32 scoring result through dispatch instead of rounding to BF16.
-        router_weights_fp32=True,
         dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
     )
     if moe_overrides:

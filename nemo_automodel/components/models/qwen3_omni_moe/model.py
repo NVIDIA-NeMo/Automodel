@@ -113,6 +113,7 @@ class Qwen3OmniMoeThinkerTextModel(
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
 
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=getattr(config, "moe_intermediate_size", config.intermediate_size),

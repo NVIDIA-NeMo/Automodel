@@ -144,7 +144,7 @@ class TestBeamMoEInstallation:
             assert isinstance(layer.mlp.gate, BeamGate) and isinstance(layer.mlp.gate, Gate)
             assert torch.isfinite(layer.mlp.gate.weight).all() and layer.mlp.gate.weight.std() > 0
             assert layer.mlp.gate.use_routing_core is False
-            assert layer.mlp.gate.weight.dtype == torch.float32 and layer.mlp.gate.gate_precision == torch.float32
+            assert layer.mlp.gate.weight.dtype == torch.float32 and layer.mlp.gate.gate_compute_dtype == torch.float32
         keys = set(model.state_dict().keys())
         assert {"model.layers.1.mlp.gate.weight", "model.layers.1.mlp.gate.e_score_correction_bias"} <= keys
 

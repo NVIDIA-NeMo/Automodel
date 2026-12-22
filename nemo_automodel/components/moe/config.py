@@ -24,7 +24,14 @@ from nemo_automodel.shared.utils import dtype_from_str
 
 @dataclass(kw_only=True)
 class MoEConfig:
-    """Configuration for routed and shared MoE expert modules."""
+    """Configuration for routed and shared MoE expert modules.
+
+    The shared gate stores parameters in `gate_dtype` (defaults to `dtype`) and
+    computes and dispatches in `gate_compute_dtype` (defaults to FP32). Pass
+    None for input-dtype projection and dispatch with FP32 scoring. A legacy
+    `BackendConfig.gate_precision` override takes precedence for projection
+    and scoring only. Some architectures fix the dispatch dtype independently.
+    """
 
     n_routed_experts: int
     n_shared_experts: int
@@ -55,7 +62,6 @@ class MoEConfig:
     # Step-5 clamps silu(gate); DeepSeek V4 clamps gate before SiLU.
     swiglu_clamp_after_activation: bool = False
     softmax_before_topk: bool = False
-    router_weights_fp32: bool = False
     router_weight_uses_score_correction_bias: bool = False
     dtype: str | torch.dtype = torch.bfloat16
     # Storage dtype for the router gate parameters. None inherits ``dtype``.
@@ -63,6 +69,7 @@ class MoEConfig:
     # this so the gate is fp32 from allocation on every construction path,
     # keeping FSDP dtype groups uniform with the fp32 correction-bias buffer.
     gate_dtype: str | torch.dtype | None = None
+    gate_compute_dtype: str | torch.dtype | None = torch.float32
     shared_expert_gate: bool = False
     shared_expert_inter_dim: int | None = None
     shared_expert_activation: str = "swiglu"  # Activation for shared experts ("swiglu" or "relu2")
@@ -97,6 +104,12 @@ class MoEConfig:
     def __post_init__(self):
         if isinstance(self.dtype, str):
             self.dtype = dtype_from_str(self.dtype, default=torch.bfloat16)
+        if isinstance(self.gate_compute_dtype, str):
+            self.gate_compute_dtype = dtype_from_str(self.gate_compute_dtype)
+        if self.gate_compute_dtype is not None and (
+            not isinstance(self.gate_compute_dtype, torch.dtype) or not self.gate_compute_dtype.is_floating_point
+        ):
+            raise ValueError("gate_compute_dtype must be a floating-point dtype or None")
         if isinstance(self.gate_dtype, str):
             self.gate_dtype = dtype_from_str(self.gate_dtype, default=torch.bfloat16)
 

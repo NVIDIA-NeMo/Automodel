@@ -257,14 +257,27 @@ def test_reference_attention_uses_fp32_tables_and_restores_native_dispatch(inter
 
 
 def test_mistral4_gate_retains_fp32_selected_weights_and_reference_gradients():
+    from nemo_automodel.components.models.common import BackendConfig
     from nemo_automodel.components.models.mistral4.configuration import Mistral4Config as AMConfig
-    from nemo_automodel.components.models.mistral4.model import _build_moe_config
-    from nemo_automodel.components.moe.layers import Gate
+    from nemo_automodel.components.models.mistral4.model import Mistral4Block, _build_moe_config
 
     reference = _router()
-    config = AMConfig(hidden_size=16, n_routed_experts=8, num_experts_per_tok=2, n_group=1, topk_group=1)
-    assert _build_moe_config(config, {"router_weights_fp32": False}).router_weights_fp32 is False
-    gate = Gate(_build_moe_config(config))
+    config = AMConfig(
+        hidden_size=16,
+        num_attention_heads=2,
+        q_lora_rank=8,
+        kv_lora_rank=8,
+        qk_nope_head_dim=4,
+        qk_rope_head_dim=4,
+        v_head_dim=8,
+        moe_intermediate_size=16,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+    )
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False, experts="torch_mm")
+    gate = Mistral4Block(0, config, _build_moe_config(config), backend).mlp.gate
     with torch.no_grad():
         gate.weight.copy_(reference.weight)
         gate.e_score_correction_bias.zero_()

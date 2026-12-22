@@ -303,7 +303,6 @@ def build_moe_config(
         router_bias=False,
         expert_bias=False,
         expert_activation="swiglu",
-        router_weights_fp32=True,
         force_e_score_correction_bias=True,
         dtype=dtype,
     )

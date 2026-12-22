@@ -435,9 +435,6 @@ class MiMoV2Model(nn.Module):
         self.moe_config = moe_config
         self.backend = backend
 
-        if backend.gate_precision is None:
-            backend.gate_precision = torch.float32
-
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
         self.layers = nn.ModuleDict(

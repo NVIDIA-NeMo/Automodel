@@ -778,7 +778,7 @@ class BackendConfig:
             routing). Only used when fake_balanced_gate=True.
         enable_hf_state_dict_adapter: Whether to enable HuggingFace state dict adapter.
         enable_fsdp_optimizations: Whether to enable FSDP2 optimizations.
-        gate_precision: Optional dtype override for the gate computation. Accepts
+        gate_precision: Legacy arithmetic override. Prefer MoEConfig.gate_compute_dtype. Accepts
             torch.dtype or string (e.g., "torch.float32", "float32").
         compile_attn: torch.compile(fullgraph) the attention module's forward — both the
             DeepSeek-V3 MLA and standard GQA attention (e.g. Qwen3-MoE) honor it. Requires

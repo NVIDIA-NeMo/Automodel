@@ -202,7 +202,7 @@ def configure_lightning_quantization(model: "NemotronHForCausalLM", config: Ligh
                 dense[f"{path}.shared_experts.{proj}"] = "W4A16_NVFP4"
                 routed.update(f"{path}.experts.{i}.{proj}" for i in range(block.mixer.experts.config.n_routed_experts))
             block.mixer.gate.float()
-            block.mixer.gate.gate_precision = torch.float32
+            block.mixer.gate.gate_compute_dtype = torch.float32
         elif block.block_type != "attention":
             raise ValueError(f"Unsupported mixed-precision Lightning layer {index}: {block.block_type}")
 

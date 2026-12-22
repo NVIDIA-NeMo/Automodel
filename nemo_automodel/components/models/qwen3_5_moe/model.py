@@ -693,6 +693,7 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
         # Qwen3.5-MoE has MoE on every layer, with a shared expert + sigmoid gate.
         # No ``decoder_sparse_step`` — defaults to 1 so every layer is MoE.
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.hidden_size,  # unused — no dense MLP layers
             moe_inter_dim=config.moe_intermediate_size,

@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import Any, Union
 
 import torch
@@ -211,6 +210,8 @@ class Ernie4_5MoeBlock(nn.Module):
         )
         if is_moe_layer:
             self.mlp = MoE(moe_config, backend)
+            # Ernie4_5_MoeTopKRouter casts the selected probabilities back to the input dtype.
+            self.mlp.gate.output_dtype = None
         else:
             self.mlp = MLP(
                 config.hidden_size,
@@ -357,11 +358,6 @@ class Ernie4_5_MoeModel(nn.Module):
     ):
         super().__init__()
         self.config = config
-        # HF disables autocast for ERNIE's router projection and computes the
-        # routing probabilities in fp32. Keep the same default while preserving
-        # an explicit backend override.
-        if backend.gate_precision is None:
-            backend = replace(backend, gate_precision=torch.float32)
         self.backend = backend
         if moe_config is not None and moe_overrides is not None:
             raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")

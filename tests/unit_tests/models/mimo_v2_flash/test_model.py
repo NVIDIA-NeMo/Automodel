@@ -255,11 +255,12 @@ class TestMiMoV2FlashModel:
         model = MiMoV2FlashModel(tiny_config, backend_config)
         assert model.moe_config.score_func == "softmax"
 
-    def test_sets_backend_gate_precision_to_fp32(self, tiny_config, backend_config):
-        """MiMo follows Pattern A — gate compute in fp32 via backend.gate_precision."""
+    def test_gate_compute_defaults_to_fp32(self, tiny_config, backend_config):
+        """MiMo uses the shared FP32 default without modifying the caller."""
         assert backend_config.gate_precision is None
-        MiMoV2FlashModel(tiny_config, backend_config)
-        assert backend_config.gate_precision == torch.float32
+        model = MiMoV2FlashModel(tiny_config, backend_config)
+        assert model.moe_config.gate_compute_dtype == torch.float32
+        assert backend_config.gate_precision is None
 
     def test_respects_existing_gate_precision(self, tiny_config, backend_config):
         backend_config.gate_precision = torch.bfloat16

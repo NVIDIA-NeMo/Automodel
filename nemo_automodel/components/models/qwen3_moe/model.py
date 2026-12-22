@@ -136,6 +136,7 @@ class Qwen3MoeModel(nn.Module):
         # Qwen config fields from example config:
         # - hidden_size, intermediate_size, moe_intermediate_size, num_experts, num_experts_per_tok, norm_topk_prob
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=getattr(config, "moe_intermediate_size", config.intermediate_size),

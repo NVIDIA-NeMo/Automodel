@@ -101,7 +101,6 @@ def build_glm5_next_moe_config(
         apply_router_weight_after_down=True,
         swiglu_limit=config.swiglu_limit,
         softmax_before_topk=False,
-        router_weights_fp32=True,
         router_weight_uses_score_correction_bias=False,
         shared_expert_gate=False,
         shared_expert_inter_dim=config.moe_intermediate_size,
@@ -365,8 +364,6 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
         # generation defaults even for this native nn.Module implementation.
         self.generation_config = generation_config_from_model_config(config)
         self.backend = Glm5NextBackendConfig.from_backend(backend) if backend is not None else Glm5NextBackendConfig()
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
         self.model = Glm5NextModel(
             config,
             self.backend,

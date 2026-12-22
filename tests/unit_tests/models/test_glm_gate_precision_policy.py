@@ -63,14 +63,14 @@ def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
 
 
 @pytest.mark.parametrize(("model_cls", "inner_model_path"), _GLM_MODEL_CASES)
-def test_glm_gate_precision_defaults_to_fp32_without_mutating_backend(model_cls, inner_model_path):
+def test_glm_gate_defaults_leave_backend_unchanged(model_cls, inner_model_path):
     backend = _backend()
 
     with patch(inner_model_path) as inner_model_cls:
         model = model_cls(_config(), backend=backend)
 
     assert backend.gate_precision is None
-    assert model.backend.gate_precision is torch.float32
+    assert model.backend.gate_precision is None
     assert inner_model_cls.call_args.kwargs["backend"] is model.backend
 
 

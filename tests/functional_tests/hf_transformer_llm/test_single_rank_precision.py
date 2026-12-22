@@ -132,7 +132,7 @@ def _check_router(module, inputs, output):
     # Native routing must retain the values and selections computed outside AMP.
     with torch.no_grad(), torch.autocast("cuda", enabled=False):
         expected = type(module).forward(module, *inputs)
-    assert module.gate_precision == output[0].dtype == torch.float32
+    assert module.gate_compute_dtype == output[0].dtype == torch.float32
     for actual, oracle in zip(output, expected):
         if oracle is not None:
             torch.testing.assert_close(actual, oracle, rtol=0, atol=0)
@@ -147,9 +147,7 @@ def test_native_router_precision_and_training(checkpoint, single_rank_group, tmp
         use_liger_kernel=False,
         use_sdpa_patching=False,
         backend=BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False),
-        moe_overrides=dict(
-            router_weights_fp32=True, force_e_score_correction_bias=True, gate_bias_update_factor=0, aux_loss_coeff=0
-        ),
+        moe_overrides=dict(force_e_score_correction_bias=True, gate_bias_update_factor=0, aux_loss_coeff=0),
         distributed_setup=DistributedSetup.build(
             strategy=FSDP2Config(), world_size=1, activation_checkpointing=checkpointing
         ),

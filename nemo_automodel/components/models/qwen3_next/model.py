@@ -164,6 +164,7 @@ class Qwen3NextModel(nn.Module):
 
         # Map HF Qwen3Next MoE config -> our MoE wrapper
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=config.moe_intermediate_size,

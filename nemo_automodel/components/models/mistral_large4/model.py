@@ -336,7 +336,6 @@ class MistralLarge4Block(nn.Module):
                 # Selected softmax gives exactly one for top-1, as required by
                 # Mistral's normalized routing. For top-k retain full-softmax rounding.
                 softmax_before_topk=config.num_experts_per_tok > 1,
-                router_weights_fp32=True,
                 gate_dtype=torch.float32,
                 apply_router_weight_after_down=True,
                 dtype=dtype,

@@ -434,7 +434,7 @@ class FlintDecoderLayer(nn.Module):
                 score_func="sigmoid_with_bias",
                 route_scale=1.0,
                 norm_topk_prob=True,
-                router_weights_fp32=True,
+                gate_compute_dtype=None,
                 router_bias=False,
                 expert_bias=False,
                 force_e_score_correction_bias=False,
@@ -444,6 +444,8 @@ class FlintDecoderLayer(nn.Module):
                 dtype=dtype,
             )
             self.mlp = MoE(self.moe_config, backend)
+            # Flint keeps the selected sigmoid probabilities in FP32.
+            self.mlp.gate.output_dtype = torch.float32
 
     def forward(
         self,

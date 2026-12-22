@@ -51,7 +51,6 @@ def _gate_config() -> MoEConfig:
         moe_inter_dim=4,
         norm_topk_prob=True,
         gate_dtype=torch.float32,
-        router_weights_fp32=True,
     )
 
 
@@ -94,7 +93,7 @@ def test_gate_rejects_incompatible_score_contract() -> None:
     with pytest.raises(ValueError, match="selection-only"):
         Ernie5_5Gate(config)
     config.router_weight_uses_score_correction_bias = False
-    config.router_weights_fp32 = False
+    config.gate_compute_dtype = None
     with pytest.raises(ValueError, match="FP32 routing weights"):
         Ernie5_5Gate(config)
 
@@ -170,7 +169,6 @@ def _moe_config() -> MoEConfig:
         force_e_score_correction_bias=True,
         dtype=torch.float32,
         gate_dtype=torch.float32,
-        router_weights_fp32=True,
     )
 
 

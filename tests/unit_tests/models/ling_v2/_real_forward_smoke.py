@@ -77,10 +77,7 @@ def main(argv: list[str] | None = None) -> int:
     # infrastructure layer (FSDP2 manager, mesh) and lands tensors on GPU early,
     # which OOMs the expert stack on a single 80 GB device.
     #
-    # No moe_config on purpose: BailingMoeV2Model resolves
-    # ``moe_config or MoEConfig(**moe_defaults)``, so passing one bypasses
-    # moe_defaults and silently restores router_weights_fp32=False -- the bug this
-    # run exists to disprove. The adapter reuses the model's resolved config below.
+    # Exercise the model defaults and reuse the resolved config in the adapter.
     print("\nbuilding empty NeMo model on CPU ...")
     model = BailingMoeV2ForCausalLM(cfg, backend=backend)
     # Not model.to(dtype=...): raw .to() casts every float buffer and would demote
@@ -136,15 +133,15 @@ def main(argv: list[str] | None = None) -> int:
     router_stages = {
         "Param(weight)": gate.weight.dtype is torch.bfloat16,
         "Param(bias)": gate.e_score_correction_bias.dtype is torch.float32,
-        "Proj": gate.gate_precision is torch.float32,
+        "Proj": gate.gate_compute_dtype is torch.float32,
         "Score": gate.score_dtype is torch.float32,
-        "Out": bool(gate.router_weights_fp32),
+        "Out": gate.output_dtype is torch.float32,
     }
     router_ok = all(router_stages.values())
     print(f"\nrouter policy @ layer {first_moe_layer} (first MoE layer):")
     print(
         f"  weight={gate.weight.dtype} bias={gate.e_score_correction_bias.dtype} "
-        f"proj={gate.gate_precision} score={gate.score_dtype} out_fp32={gate.router_weights_fp32}"
+        f"proj={gate.gate_compute_dtype} score={gate.score_dtype} out_fp32={gate.output_dtype is torch.float32}"
     )
     if not router_ok:
         print(f"  FAILED stages: {[k for k, v in router_stages.items() if not v]}")

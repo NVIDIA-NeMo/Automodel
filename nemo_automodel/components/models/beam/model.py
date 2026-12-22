@@ -133,7 +133,6 @@ def beam_moe_config(config: BeamConfig, model_dtype: torch.dtype, overrides: dic
         softmax_before_topk=False,
         force_e_score_correction_bias=True,
         gate_dtype=torch.float32,
-        router_weights_fp32=True,
         dtype=model_dtype,
     )
     if overrides:

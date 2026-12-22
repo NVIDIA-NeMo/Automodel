@@ -373,7 +373,6 @@ class DeepseekV41DSparkBackbone(nn.Module):
             score_func="sqrtsoftplus",
             route_scale=config.routed_scaling_factor,
             norm_topk_prob=config.norm_topk_prob,
-            router_weights_fp32=True,
             force_e_score_correction_bias=True,
             swiglu_limit=config.swiglu_limit,
             dtype=dtype,

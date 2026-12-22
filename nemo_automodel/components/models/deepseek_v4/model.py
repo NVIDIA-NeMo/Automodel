@@ -663,6 +663,7 @@ class DeepseekV4Model(nn.Module):
             raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
 
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.moe_intermediate_size,
             moe_inter_dim=config.moe_intermediate_size,

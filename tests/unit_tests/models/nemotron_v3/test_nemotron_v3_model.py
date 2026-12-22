@@ -112,6 +112,31 @@ class TestNemotronV3Model:
             enable_hf_state_dict_adapter=False,
         )
 
+    @pytest.mark.cpu_only
+    def test_router_matches_hf_on_bf16_input(self, backend: BackendConfig) -> None:
+        from transformers.models.nemotron_h.modeling_nemotron_h import NemotronHTopkRouter
+
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+        config = MockNemotronV3Config(num_hidden_layers=1, layers_block_type=["moe"], num_local_experts=4)
+        gate = NemotronV3Model(config, backend=backend).layers["0"].mixer.gate
+        reference = NemotronHTopkRouter(config).bfloat16()
+        torch.manual_seed(42)
+        with torch.no_grad():
+            gate.weight.normal_(std=0.02)
+            reference.weight.copy_(gate.weight)
+        x = torch.randn(8, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+        y = x.detach().clone().requires_grad_()
+        weights, ids, _ = gate(x, torch.ones(8, dtype=torch.bool), None)
+        _, expected, experts = reference(y)
+        assert weights.dtype == torch.float32
+        torch.testing.assert_close(ids.sort().values, experts.sort().values)
+        torch.testing.assert_close(weights.gather(1, ids.argsort()), expected.gather(1, experts.argsort()))
+        weights.sum().backward()
+        expected.sum().backward()
+        torch.testing.assert_close(x.grad, y.grad)
+        torch.testing.assert_close(gate.weight.grad, reference.weight.grad)
+
     def test_model_init(self, config, backend):
         """Test NemotronV3Model initialization."""
         from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
@@ -418,7 +443,10 @@ class TestNemotronHForCausalLM:
         # An attention-only Lightning model packs its LM head and leaves its Q projection dense.
         q_proj = "backbone.layers.0.mixer.q_proj"
         w4 = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
-        group = {"weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16}, "targets": ["lm_head"]}
+        group = {
+            "weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16},
+            "targets": ["lm_head"],
+        }
         manifest = {
             "quant_method": "modelopt",
             "quant_algo": "MIXED_PRECISION",
@@ -426,7 +454,9 @@ class TestNemotronHForCausalLM:
             "quantized_layers": {"lm_head": w4, q_proj: w4},
             "config_groups": {"packed": group},
         }
-        config = MockNemotronV3Config(num_hidden_layers=1, layers_block_type=["attention"], quantization_config=manifest)
+        config = MockNemotronV3Config(
+            num_hidden_layers=1, layers_block_type=["attention"], quantization_config=manifest
+        )
         with pytest.raises(ValueError, match="quantized_layers does not match"):
             NemotronHForCausalLM(config, backend=backend)
 

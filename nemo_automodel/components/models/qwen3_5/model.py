@@ -445,6 +445,7 @@ def _dense_moe_config(config: Qwen3_5TextConfig, dtype: torch.dtype) -> MoEConfi
     """
     inter = config.intermediate_size
     return MoEConfig(
+        gate_compute_dtype=None,
         dim=config.hidden_size,
         inter_dim=inter,
         moe_inter_dim=inter,

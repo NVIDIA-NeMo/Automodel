@@ -641,11 +641,10 @@ class LagunaModel(nn.Module):
             raise NotImplementedError("Laguna moe_apply_router_weight_on_input=True is not supported in Automodel.")
         if float(config.moe_router_logit_softcapping or 0.0) > 0.0:
             raise NotImplementedError("Laguna router logit softcapping is not supported in Automodel.")
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
 
         dtype = get_dtype(config.torch_dtype, torch.bfloat16)
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=config.moe_intermediate_size,

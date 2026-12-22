@@ -761,10 +761,6 @@ class NemotronV3Block(nn.Module):
         elif self.block_type == "moe":
             from nemo_automodel.components.moe.layers import MoE
 
-            # Use float32 for gate computation (numerical stability)
-            if backend.gate_precision is None:
-                backend.gate_precision = torch.float32
-
             self.mixer = MoE(moe_config, backend)
         else:
             raise ValueError(f"Invalid block_type: {self.block_type}")
