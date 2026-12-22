@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Source of _PUBLISHED_CHAT_TEMPLATE: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+# File: chat_template.jinja at revision 5703cc202c340ac1bfcaa761345d5fd4cfc1d21c (Apache-2.0).  # pragma: allowlist secret
+# The published text is unchanged. _CHAT_TEMPLATE expands the image expression for training.
 
 """Released Inkling2 image/chat preprocessing for the shared VLM collator."""
 
