@@ -28,7 +28,10 @@ from torch.utils.checkpoint import checkpoint
 from transformers import PretrainedConfig
 
 from nemo_automodel.components.speculative.eagle.core import Eagle3StepMetrics, _shift_left_with_zero
-from nemo_automodel.components.speculative.eagle.draft_llama import LlamaEagle3DraftModel
+from nemo_automodel.components.speculative.eagle.draft_llama import (
+    LlamaEagle3DraftModel,
+    validate_draft_attn_implementation,
+)
 
 
 @dataclass(frozen=True)
@@ -50,9 +53,14 @@ class ReconsiderationStep:
 class LlamaParallelReconsiderationDraftModel(LlamaEagle3DraftModel):
     """The EAGLE-3.1 layer and LM head with a feature query and a shared halt gate."""
 
+    _supports_flash_attn = False
+
     def __init__(self, config: PretrainedConfig) -> None:
-        if (getattr(config, "attn_implementation", None) or "eager") != "eager":
-            raise ValueError("Parallel Reconsideration requires eager draft attention")
+        validate_draft_attn_implementation(
+            getattr(config, "draft_attn_implementation", None),
+            draft_cls=type(self),
+            has_parallel_reconsideration=True,
+        )
         if not (getattr(config, "fc_norm", False) and getattr(config, "norm_output", False)):
             raise ValueError("Parallel Reconsideration requires EAGLE-3.1 fc_norm and norm_output")
         super().__init__(config)

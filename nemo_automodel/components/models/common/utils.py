@@ -680,7 +680,9 @@ class BackendConfig:
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
             CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
             selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
-            and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
+            and CP=1. "triton" reads selected token IDs directly on SM90+ (BF16, head dimension 256,
+            up to 16 query heads per KV head), including local queries over global K/V with CP.
+            Its backward uses non-deterministic FP32 atomic adds. CPU execution retains the PyTorch
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
@@ -812,11 +814,12 @@ class BackendConfig:
             numerics are allclose to eager but not bitwise-identical.
         compile_nvfp4_dequant: torch.compile the dequantization of NVFP4-resident expert weights
             (``peft.expert_weight_format: nvfp4``; ``GroupedExperts`` / ``GroupedExpertsDeepEP``) that the
-            grouped GEMMs run in every forward and backward pass: on CUDA the gather, scaling, cast and
-            write are one fused kernel instead of the eager loop's five passes and a copy. Static shapes
-            over fixed-size pieces, so the number of compilations does not grow with the weight shapes; a
-            weight stack under 2**21 blocks of 16 values keeps the loop. Same lazy once-per-process
-            pattern as ``compile_situ``; numerics are bitwise-identical to eager.
+            grouped GEMMs run in every forward and backward pass: on CUDA the decoding, scaling, cast and
+            write are one fused kernel that writes two values at a time, instead of the eager loop's five
+            passes and a copy. Static shapes, for the first four weight shapes of the process; a weight stack of
+            a further shape or under 2**25 values keeps the loop, as does an output dtype that is not 16 bits
+            wide. Same lazy once-per-process pattern as ``compile_situ``; numerics are bitwise-identical to
+            eager, but for the sign bit of a NaN.
         cp_query_layout: Which global query positions each context-parallel rank owns for models
             whose attention gathers K/V inside the model (GLM-5.x DSA). ``"contiguous"`` (default):
             rank r keeps tokens ``[r * T/cp, (r + 1) * T/cp)``. ``"head_tail"``: the sequence is cut
