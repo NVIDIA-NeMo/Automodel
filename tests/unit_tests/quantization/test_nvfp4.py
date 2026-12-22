@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from inspect import unwrap
 from unittest.mock import Mock, patch
 
 import pytest
@@ -216,8 +217,9 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
     global_scale[2] = 1e-38  # products below the normal numbers
     expected = dequantize_nvfp4(packed, scales, global_scale, dtype)
 
-    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", nvfp4_module._NVFP4Compiler())
-    with patch("torch.compile", return_value=nvfp4_module._dequant_rows), torch.autocast("cpu"):
+    kernel = unwrap(nvfp4_module._dequant_rows)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows", nvfp4_module.nvfp4_compile(kernel))
+    with patch("torch.compile", return_value=kernel), torch.autocast("cpu"):
         out = nvfp4_module._dequantize_compiled(packed, scales, global_scale, dtype)
 
     # The bits, so that a zero and a negative zero are told apart.
@@ -227,7 +229,8 @@ def test_row_function_matches_the_loop_bit_for_bit(monkeypatch, dtype):
 
 def _track_compiled(monkeypatch: pytest.MonkeyPatch, *, min_elems: int = K) -> list[int]:
     """Record the row counts of successful compiled calls, starting with a fresh cache."""
-    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", nvfp4_module._NVFP4Compiler())
+    kernel = unwrap(nvfp4_module._dequant_rows)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows", nvfp4_module.nvfp4_compile(kernel))
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", min_elems)
     # Dynamo keeps the specializations with the code object of ``_dequant_rows``, not with the wrapper.
     torch.compiler.reset()
@@ -264,7 +267,7 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 def test_cpu_tensors_take_the_loop(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     inputs = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cpu"))
     compile_rows = Mock()
-    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", compile_rows)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows", compile_rows)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", K)
     dequantize_nvfp4(*inputs, torch.bfloat16)
     assert not _warnings(caplog)
@@ -277,7 +280,7 @@ def test_ineligible_weights_silently_take_the_loop_on_cuda(
 ) -> None:
     packed, scales, global_scale = _packed_like_a_checkpoint(rows=4, k=K, device=torch.device("cuda"))
     compile_rows = Mock()
-    monkeypatch.setattr(nvfp4_module, "nvfp4_compile", compile_rows)
+    monkeypatch.setattr(nvfp4_module, "_dequant_rows", compile_rows)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K + 1)
     expected = dequantize_nvfp4(packed, scales, global_scale, torch.bfloat16)
     monkeypatch.setattr(nvfp4_module, "_COMPILED_MIN_ELEMS", 4 * K)
@@ -385,14 +388,13 @@ def test_shape_limit_counts_dtype_and_inference_separately(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _track_compiled(monkeypatch)
-    device = torch.device("cuda")
-    with patch("torch.compile") as compile_rows:
+    with patch("torch.compile", return_value=unwrap(nvfp4_module._dequant_rows)) as compile_rows:
         for dtype in (torch.bfloat16, torch.float32):
             for inference in (False, True):
-                with nvfp4_module.nvfp4_compile((8, K, dtype, device, inference)) as dispatch:
-                    assert dispatch is compile_rows.return_value
-        with nvfp4_module.nvfp4_compile((8, K, torch.float16, device, False)) as dispatch:
-            assert dispatch is None
+                with torch.inference_mode(inference):
+                    inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cpu"))
+                    assert nvfp4_module._dequantize_compiled(*inputs, dtype) is not None
+        assert nvfp4_module._dequantize_compiled(*inputs, torch.float16) is None
         compile_rows.assert_called_once()
     (warning,) = _warnings(caplog)
     assert "torch.float16" in warning and "shape limit" in warning
