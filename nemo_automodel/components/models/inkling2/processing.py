@@ -356,9 +356,10 @@ class Inkling2Processor(ProcessorMixin):
 
         A dynamic-resolution augmentation in Inkling2's grid. With probability
         ``image_augment_probability`` one side changes by ``image_augment_step`` pixels,
-        stretching the image: half of the time a side longer than the step shrinks,
-        either one at random when both are; otherwise a random side grows. Inkling2 has
-        no image-token budget, so growth always applies.
+        stretching the image: half of the time a side that keeps at least one step
+        shrinks, either one at random when both do; otherwise a random side grows. A
+        side shorter than twice the step never shrinks, so no image is cut to a strip.
+        Inkling2 has no image-token budget, so growth always applies.
 
         Args:
             height: Image height in pixels.
@@ -373,10 +374,10 @@ class Inkling2Processor(ProcessorMixin):
             return height, width
         step = self.image_augment_step
         if rng.random() < 0.5:
-            if height > step and width > step:
+            if height - step >= step and width - step >= step:
                 shrink_width = rng.random() < 0.5
-            elif width > step or height > step:
-                shrink_width = width > step
+            elif width - step >= step or height - step >= step:
+                shrink_width = width - step >= step
             else:
                 return height, width
             return (height, width - step) if shrink_width else (height - step, width)

@@ -30,7 +30,7 @@ from .test_multimodal import released_tokenizer
 
 pytestmark = pytest.mark.cpu_only
 
-HEIGHT, WIDTH = 681, 700  # Both sides exceed the 640-pixel step, so either may shrink.
+HEIGHT, WIDTH = 1321, 1340  # Both sides keep at least one 640-pixel step, so either may shrink.
 
 
 def _changes(processor: Inkling2Processor, height: int, width: int) -> Counter:
@@ -46,16 +46,17 @@ def test_augmented_size_follows_the_resize_rule() -> None:
     processor = Inkling2Processor(released_tokenizer())
     assert processor.augmented_image_size(1000, 800, 5) == processor.augmented_image_size(1000, 800, 5)
     # 60% unchanged; shrink and grow 20% each, split evenly between the two sides.
-    both = _changes(processor, 1000, 800)
+    both = _changes(processor, 2000, 1600)
     assert set(both) == {(0, 0), (-640, 0), (0, -640), (640, 0), (0, 640)}
     assert both[(0, 0)] == pytest.approx(0.6, abs=0.03)
     for change in ((-640, 0), (0, -640), (640, 0), (0, 640)):
         assert both[change] == pytest.approx(0.1, abs=0.02)
-    # Only a side longer than the step shrinks, and it takes the whole shrink share.
-    tall = _changes(processor, 1000, 500)
+    # Only a side that keeps at least one step shrinks, and it takes the whole shrink share.
+    tall = _changes(processor, 2000, 500)
     assert set(tall) == {(0, 0), (-640, 0), (640, 0), (0, 640)}
     assert tall[(-640, 0)] == pytest.approx(0.2, abs=0.03)
-    small = _changes(processor, 600, 500)
+    # Sides shorter than twice the step never shrink, so no image is cut to a strip.
+    small = _changes(processor, 1000, 800)
     assert set(small) == {(0, 0), (640, 0), (0, 640)}
     assert small[(0, 0)] == pytest.approx(0.8, abs=0.03)
 
@@ -113,7 +114,7 @@ def test_flagged_samples_keep_their_geometry_and_pack_exactly(tmp_path: Path) ->
     ]
     grids = [sample["image_grid_thw"].tolist() for sample in samples]
     assert grids == expected
-    assert [[1, *image_grid(HEIGHT, WIDTH)]] in grids and any(grid != [[1, 18, 18]] for grid in grids)
+    assert [[1, *image_grid(HEIGHT, WIDTH)]] in grids and any(grid != [[1, 34, 34]] for grid in grids)
     # A sample's geometry is the same on every access, e.g. in every epoch.
     assert torch.equal(inner[3]["input_ids"], samples[3]["input_ids"])
 
@@ -130,3 +131,20 @@ def test_flagged_samples_keep_their_geometry_and_pack_exactly(tmp_path: Path) ->
     # The packer predicts every augmented size, so all eight fill the pack exactly.
     assert sorted(sorted(bin_) for bin_ in packed.bins) == [list(range(8))]
     assert packed[0]["input_ids"].shape[0] == sum(lengths) - len(lengths)
+
+    # A pack one token too short for the longest sample, which the augmentation grew: knowing its augmented
+    # size, the packer leaves it out when it plans. Counted at the file's size it would be planned and then
+    # lost when its pack is built.
+    longest = max(lengths) - 1
+    assert longest > processor.estimate_packed_tokens(_conversation(str(path)))[0] - 1
+    tight = neat_pack_dataset_vlm(
+        inner,
+        pack_size=longest - 1,
+        padding_idx=processor.tokenizer.pad_token_id,
+        drop_long_samples=True,
+        ds_raw=raw,
+        processor=processor,
+        balance_media_tokens=False,
+    )
+    planned = sorted(index for bin_ in tight.bins for index in bin_)
+    assert planned == [index for index in range(8) if lengths[index] - 1 < longest]

@@ -29,7 +29,10 @@ independently.
 import hashlib
 import logging
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from transformers import ProcessorMixin
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +46,7 @@ def image_augment_seed(sample_index: int, image_index: int) -> int:
 
 
 def attach_image_augment_seeds(
-    conversation: Sequence[dict[str, Any]], sample_index: int, processor: Any
+    conversation: Sequence[dict[str, Any]], sample_index: int, processor: "ProcessorMixin | None"
 ) -> list[dict[str, Any]]:
     """Return a copy of ``conversation`` in which every image item carries an ``augment_seed``.
 
