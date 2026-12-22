@@ -17,6 +17,7 @@
 import io
 import json
 import os
+import random
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, Any, TypeAlias, TypedDict, cast
@@ -62,11 +63,12 @@ _ImageSource: TypeAlias = (
 
 
 class _ImageItem(TypedDict, total=False):
-    """An image content item: the image and, when the record states it, its size in pixels."""
+    """An image content item: the image, its recorded size in pixels, and its data_augment seed."""
 
     image: _ImageSource
     height: int
     width: int
+    augment_seed: int
 
 
 def _image_size(image: _ImageSource) -> tuple[int, int]:
@@ -102,7 +104,8 @@ def _render_messages(
 ) -> list[dict[str, Any]]:
     """Convert HF role/content records to the template's records, one per message.
 
-    ``add_image`` receives each input image's content item and returns its number of image-body tokens.
+    ``add_image`` receives each input image's content item, which may carry an
+    ``augment_seed``, and returns its number of image-body tokens.
     """
     output = []
     for message in messages:
@@ -165,6 +168,11 @@ class Inkling2Processor(ProcessorMixin):
 
     attributes = ["tokenizer"]
     tokenizer_class = "PreTrainedTokenizerBase"
+    # data_augment: probability of resizing an image, and the pixels one side changes by.
+    # 640 px is 32 native 20-pixel ViT patches (16 image tokens), so the step is the
+    # same 32-patch change that 14-pixel-patch VLM pipelines use, in this grid.
+    image_augment_probability = 0.4
+    image_augment_step = 640
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, chat_template: str | None = None) -> None:
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
@@ -257,9 +265,13 @@ class Inkling2Processor(ProcessorMixin):
         prepared, all_patches, all_grids, counts = [], [], [], []
 
         def add_image(item: _ImageItem) -> int:
-            image = item.get("image")
+            image, augment_seed = item.get("image"), item.get("augment_seed")
             if not isinstance(image, Image.Image):
                 raise TypeError("Inkling2 images must be decoded PIL images")
+            if augment_seed is not None:
+                height, width = self.augmented_image_size(image.height, image.width, augment_seed)
+                if (height, width) != (image.height, image.width):
+                    image = image.resize((width, height), Image.Resampling.BICUBIC)
             patches, grid = image_patches(image)
             all_patches.append(patches)
             all_grids.append(grid)
@@ -301,8 +313,9 @@ class Inkling2Processor(ProcessorMixin):
         """Count a conversation's tokens exactly without decoding image pixels.
 
         Sequence packing calls this for every sample before training to fill packs.
-        Images are not resized, so each one costs ceil(height / 40) * ceil(width / 40)
-        body tokens plus its header. An image item's own ``height`` and ``width``, when
+        Each image costs ceil(height / 40) * ceil(width / 40) body tokens plus its header,
+        at its own size unless its item's ``augment_seed`` resizes it as
+        augmented_image_size decides. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
         only the image's header is read.
 
@@ -326,13 +339,49 @@ class Inkling2Processor(ProcessorMixin):
                     size = _image_size(item.get("image"))
                 except (OSError, ValueError, Image.DecompressionBombError):
                     return 0
-            rows, columns = image_grid(*size)
+            height, width = size
+            augment_seed = item.get("augment_seed")
+            if augment_seed is not None:
+                height, width = self.augmented_image_size(height, width, augment_seed)
+            rows, columns = image_grid(height, width)
             media_tokens += rows * columns
             return rows * columns
 
         messages = _render_messages(conversation, add_image)
         ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
         return len(ids), media_tokens
+
+    def augmented_image_size(self, height: int, width: int, seed: int) -> tuple[int, int]:
+        """Return the size an image is resized to under data_augment, as (height, width).
+
+        A dynamic-resolution augmentation in Inkling2's grid. With probability
+        ``image_augment_probability`` one side changes by ``image_augment_step`` pixels,
+        stretching the image: half of the time a side that keeps at least one step
+        shrinks, either one at random when both do; otherwise a random side grows. A
+        side shorter than twice the step never shrinks, so no image is cut to a strip.
+        Inkling2 has no image-token budget, so growth always applies.
+
+        Args:
+            height: Image height in pixels.
+            width: Image width in pixels.
+            seed: The image's ``augment_seed``; the same seed always gives the same size.
+
+        Returns:
+            The augmented (height, width), or the input size when this image is not augmented.
+        """
+        rng = random.Random(seed)
+        if rng.random() >= self.image_augment_probability:
+            return height, width
+        step = self.image_augment_step
+        if rng.random() < 0.5:
+            if height - step >= step and width - step >= step:
+                shrink_width = rng.random() < 0.5
+            elif width - step >= step or height - step >= step:
+                shrink_width = width - step >= step
+            else:
+                return height, width
+            return (height, width - step) if shrink_width else (height - step, width)
+        return (height, width + step) if rng.random() < 0.5 else (height + step, width)
 
     def inject_fake_image(self, conversation: Sequence[dict[str, Any]], image: Image.Image) -> list[dict[str, Any]]:
         """Append a fake image after a media-free conversation's last turn.
