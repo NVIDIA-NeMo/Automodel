@@ -35,7 +35,7 @@ from PIL import Image
 from transformers import ProcessorMixin
 
 from nemo_automodel.components.datasets.llm.formatting_utils import GENERATION_REGEX
-from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
+from nemo_automodel.components.datasets.vlm.conversation import ConversationMessage, ConversationSample, MediaValue
 from nemo_automodel.components.datasets.vlm.utils import (
     _build_video_metadata,
     _lmdb_env_cache,
@@ -908,7 +908,9 @@ def convert_sharegpt_to_conversation(
 _convert_sharegpt_to_conversation = convert_sharegpt_to_conversation
 
 
-def _convert_conversation_record(example, media_dir=None, source=""):
+def _convert_conversation_record(
+    example: ConversationSample, media_dir: str | None = None, source: str = ""
+) -> ConversationSample:
     """Take a record already in Automodel conversation format, resolving its media paths.
 
     The record's ``conversation`` is a list of messages, each with a ``role`` and
@@ -918,12 +920,12 @@ def _convert_conversation_record(example, media_dir=None, source=""):
     or stripped, and other message keys, such as ``reasoning_content``, are kept.
 
     Args:
-        example (dict): One record with a ``conversation`` list.
-        media_dir (str | None): Directory prefix for relative image and video paths.
-        source (str): Dataset name for error messages.
+        example: One record with a ``conversation`` list.
+        media_dir: Directory prefix for relative image and video paths.
+        source: Dataset name for error messages.
 
     Returns:
-        dict: ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta`` and
+        ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta`` and
         ``_text_tokens`` when present; the input record is not modified.
 
     Raises:
@@ -932,7 +934,7 @@ def _convert_conversation_record(example, media_dir=None, source=""):
     messages = example["conversation"]
     if not isinstance(messages, list) or not messages:
         raise ValueError(f"Dataset '{source}': a record's 'conversation' must be a non-empty list of messages")
-    conversation = []
+    conversation: list[ConversationMessage] = []
     for message in messages:
         if not isinstance(message, dict) or "role" not in message or "content" not in message:
             raise ValueError(
@@ -941,7 +943,7 @@ def _convert_conversation_record(example, media_dir=None, source=""):
             )
         content = message["content"]
         if isinstance(content, list):
-            items = []
+            items: list[dict[str, MediaValue]] = []
             for item in content:
                 media_key = item.get("type") if isinstance(item, dict) else None
                 path = item.get(media_key) if media_key in ("image", "video") else None
@@ -950,10 +952,11 @@ def _convert_conversation_record(example, media_dir=None, source=""):
                 items.append(item)
             message = {**message, "content": items}
         conversation.append(message)
-    result = {"conversation": conversation}
-    for key in ("mm_inputs_meta", "_text_tokens"):
-        if key in example:
-            result[key] = example[key]
+    result = ConversationSample(conversation=conversation)
+    if "mm_inputs_meta" in example:
+        result["mm_inputs_meta"] = example["mm_inputs_meta"]
+    if "_text_tokens" in example:
+        result["_text_tokens"] = example["_text_tokens"]
     return result
 
 
