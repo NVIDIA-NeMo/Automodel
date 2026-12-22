@@ -28,10 +28,12 @@ during LoRA training. No FP4 tensor cores are needed: the GEMM runs on the dequa
 operand, on Hopper or Blackwell alike.
 """
 
+import threading
 from collections.abc import Callable
 from typing import Protocol
 
 import torch
+import torch._dynamo.exc
 from torch.autograd.function import FunctionCtx
 
 from nemo_automodel.components.quantization.mxfp4 import (
@@ -52,86 +54,173 @@ E4M3_MIN_SUBNORMAL = 2.0**-9
 # materializes a full-size fp32 copy.
 _DEQUANT_CHUNK_ELEMS = 2**27
 
-# Blocks per call of the compiled function, largest first. It is compiled with static shapes, so only these
-# counts are passed to it: a tensor goes in pieces of the largest count it holds.
-_COMPILED_PIECE_BLOCKS = (_DEQUANT_CHUNK_ELEMS // NVFP4_BLOCK_SIZE, _DEQUANT_CHUNK_ELEMS // NVFP4_BLOCK_SIZE // 4)
-_DequantBlocks = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], None]
+# A weight of fewer values takes the loop: its kernels are short beside the call of a compiled function.
+_COMPILED_MIN_ELEMS = 2**25
+# Weight shapes the compiled function is given; a weight of any further shape takes the loop. Dynamo allows
+# ``recompile_limit`` (8) specializations of a function, and a shape can need two: one for the forward pass and one for
+# the backward pass, which autograd runs in a thread of its own. A model has two shapes of packed experts.
+_COMPILED_MAX_SHAPES = 4
+# The e2m1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6 in halves, four bits each from the lowest, as a signed int32.
+_E2M1_HALVES = 0xC8643210 - 2**32
+# Output dtypes of the compiled function.
+_COMPILED_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+_DequantRows = Callable[
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.dtype], torch.Tensor
+]
 
 
-def _dequant_blocks(table: torch.Tensor, codes: torch.Tensor, scale: torch.Tensor, out: torch.Tensor) -> None:
-    """Dequantize a run of 16-value blocks into ``out``: the arithmetic of the loop in ``dequantize_nvfp4``.
+def _dequant_rows(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    row_scales: torch.Tensor,
+    e4m3_table: torch.Tensor,
+    shifts: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Dequantize whole rows, two values at a time: the bits of the loop in ``dequantize_nvfp4``.
 
-    The e2m1 values are exact in fp32 as in bf16, so the fp32 product and its single rounding to the dtype of
-    ``out`` are those of the loop, bit for bit. Compiled, the gather, the product, the cast and the write are
-    one pass where eager PyTorch makes five and a copy. The scales arrive in fp32: the ``float8_e4m3fn``
-    conversion stays in eager PyTorch, outside the compiled graph.
+    The product is the loop's: the e2m1 magnitude, exact in fp32, times the fp32 product of the block scale and
+    the row scale, rounded once to ``dtype``. The sign is put in after the rounding, which is to the nearest and
+    therefore the same for both signs; of a NaN, which only a NaN or infinite scale gives, the sign bit may differ.
+    Compiled, all of it is one pass over the packed weight, scales included. A write of a 16-bit or a 32-bit
+    ``dtype`` carries two values, as one ``int32`` or one ``int64``.
 
     Args:
-        table: ``float32`` tensor of shape ``[256, 2]`` with the two e2m1 values of every byte.
-        codes: ``uint8`` tensor of shape ``[blocks, 8]``.
-        scale: ``float32`` tensor of shape ``[blocks]``: the block scale times the row scale.
-        out: Tensor of shape ``[blocks, 16]`` in the output dtype, written in place.
+        codes: ``int64`` tensor of shape ``[rows, blocks]``: the 16 codes of a block, the first in the lowest bits.
+        scales: ``uint8`` tensor of shape ``[rows, blocks]``: the bytes of the ``float8_e4m3fn`` block scales.
+        row_scales: ``float32`` tensor of shape ``[rows]``.
+        e4m3_table: ``float32`` tensor of shape ``[256]``: the value of every ``float8_e4m3fn`` byte.
+        shifts: ``int64`` tensor of shape ``[8]``: the place in a block's codes of every pair of values.
+        dtype: Output dtype: ``bfloat16``, ``float16``, ``float32`` or ``float64``.
+
+    Returns:
+        For a 16-bit ``dtype``, ``int32`` tensor of shape ``[rows, blocks, 8]``; for ``float32``, ``int64`` tensor of
+        the same shape; two values of ``dtype`` in each element, the first in the lowest bits. For ``float64``,
+        ``float64`` tensor of shape ``[rows, blocks, 8, 2]``.
     """
-    pairs = torch.index_select(table, 0, codes.reshape(-1).to(torch.int32))  # [blocks * 8, 2]
-    out.copy_(pairs.view(scale.shape[0], NVFP4_BLOCK_SIZE) * scale.unsqueeze(-1))
+    block_scales = torch.index_select(e4m3_table, 0, scales.reshape(-1).to(torch.int32)).view(scales.shape)
+    scale = (block_scales * row_scales.unsqueeze(-1)).unsqueeze(-1)
+    pair = ((codes.unsqueeze(-1) >> shifts) & 0xFF).to(torch.int32)
+    words, values = [], []
+    for code in (pair & 0xF, pair >> 4):
+        halves = (_E2M1_HALVES >> ((code & 7) * 4)) & 0xF
+        product = (halves.to(torch.float32) * 0.5) * scale
+        # Bit 3 of the code is the sign; the code 8 alone, a negative zero, is a plain zero in the loop's table.
+        sign = code & ((code & 7) + 7) & 8
+        if dtype.itemsize == 2:
+            rounded = product.to(dtype).view(torch.int16).to(torch.int32)
+            words.append((rounded ^ (sign << 12)) & 0xFFFF)
+        elif dtype.itemsize == 4:
+            words.append((product.view(torch.int32).to(torch.int64) ^ (sign.to(torch.int64) << 28)) & 0xFFFFFFFF)
+        else:
+            # The product is exact in the wider dtype.
+            values.append(torch.where(sign != 0, -product, product).to(dtype))
+    if dtype.itemsize == 2:
+        return words[0] | (words[1] << 16)
+    if dtype.itemsize == 4:
+        return words[0] | (words[1] << 32)
+    return torch.stack(values, dim=-1)
 
 
 # Module-level dispatch target. ``compile_nvfp4_dequantization`` swaps it for a ``torch.compile`` wrapper once
 # per process (``BackendConfig.compile_nvfp4_dequant``); ``dequantize_nvfp4`` then sends CUDA tensors through it.
-_dequant_blocks_dispatch: _DequantBlocks = _dequant_blocks
+_dequant_rows_dispatch: _DequantRows = _dequant_rows
 _DEQUANT_COMPILED = False
+_WeightKey = tuple[int | bool | torch.dtype | torch.device, ...]
+_compiled_shapes: set[_WeightKey] = set()
+# Shapes that met dynamo's recompile limit; they take the loop from then on.
+_refused_shapes: set[_WeightKey] = set()
+_shapes_lock = threading.Lock()
 
 
 def compile_nvfp4_dequantization() -> None:
-    """Wrap the block dequantization with ``torch.compile`` (``BackendConfig.compile_nvfp4_dequant``).
+    """Wrap the dequantization with ``torch.compile`` (``BackendConfig.compile_nvfp4_dequant``).
 
     Runs once per process, same lazy pattern as ``compile_router_weight``. Static shapes (``dynamic=False``)
-    give the fast kernels; every new shape is then a recompilation, and past dynamo's recompile limit a
-    function runs eager. ``_dequantize_compiled`` therefore calls it with the block counts of
-    ``_COMPILED_PIECE_BLOCKS`` only, whatever the shape of the weight: one specialization per block count,
-    output dtype and device. Numerics match the loop bit for bit.
+    give the fast kernels, at the cost of a compilation for every weight shape; ``_takes_compiled`` bounds the
+    shapes. With ``fullgraph=True`` a call past dynamo's recompile limit raises instead of running eager, where the
+    whole weight's transients would be live at once, and ``_dequantize_compiled`` gives that weight to the loop.
+    Numerics match the loop bit for bit.
     """
-    global _dequant_blocks_dispatch, _DEQUANT_COMPILED
+    global _dequant_rows_dispatch, _DEQUANT_COMPILED
     if _DEQUANT_COMPILED:
         return
-    _dequant_blocks_dispatch = torch.compile(_dequant_blocks, dynamic=False)
+    # One kernel configuration and no timing of several. Around the timing Inductor saves the kernel's output, in
+    # pinned host memory when the GPU's peak leaves no room for a copy; for a weight of 10 GiB that is a block of
+    # 16 GiB, and PyTorch keeps it for the life of the process.
+    _dequant_rows_dispatch = torch.compile(
+        _dequant_rows, dynamic=False, fullgraph=True, options={"triton.autotune_pointwise": False}
+    )
     _DEQUANT_COMPILED = True
 
 
-def _dequantize_compiled(
-    codes: torch.Tensor, block_scales: torch.Tensor, row_scales: torch.Tensor, out: torch.Tensor
-) -> None:
-    """Dequantize into ``out`` in pieces of ``_COMPILED_PIECE_BLOCKS`` blocks through the compiled function.
-
-    The pieces do not follow the rows, so the same block counts serve every width. The tensor goes in pieces
-    of the largest count it holds; what is left goes in one piece of the smallest count that covers it, which
-    overlaps the piece before and writes the same values again.
+def _weight_key(codes: torch.Tensor, dtype: torch.dtype) -> _WeightKey:
+    """What tells the specializations of the compiled function apart, beside the guards that ``_dequantize_compiled``
+    holds fixed: the shape, the output dtype, the device and whether the codes are inference tensors.
 
     Args:
-        codes: ``uint8`` tensor of shape ``[blocks, 8]``, of at least ``_COMPILED_PIECE_BLOCKS[-1]`` blocks.
-        block_scales: ``float8_e4m3fn`` tensor of shape ``[blocks]``.
-        row_scales: Tensor of shape ``[rows]``; a row is ``blocks // rows`` blocks.
-        out: Tensor of shape ``[blocks, 16]`` in the output dtype, written in place.
+        codes: ``uint8`` tensor of shape ``[rows, K // 2]``.
+        dtype: Output dtype.
     """
-    dequant_blocks = _dequant_blocks_dispatch
-    total = block_scales.shape[0]
-    n_blocks = total // row_scales.shape[0]
-    table32 = _FP4_BYTE_TABLE.to(device=codes.device, dtype=torch.float32)
-    counts = [count for count in _COMPILED_PIECE_BLOCKS if count <= total]
-    spans = [(start, counts[0]) for start in range(0, total - counts[0] + 1, counts[0])]
-    left = total % counts[0]
-    if left:
-        piece = min(count for count in counts if count >= left)
-        spans.append((total - piece, piece))
-    with torch.no_grad():
-        for t0, piece in spans:
-            r0 = t0 // n_blocks
-            r1 = -(-(t0 + piece) // n_blocks)
-            # The row scale of every block of the rows this piece touches, then the piece's part of it.
-            row = row_scales[r0:r1].unsqueeze(-1).expand(-1, n_blocks).reshape(-1)
-            offset = t0 - r0 * n_blocks
-            scale = block_scales[t0 : t0 + piece].to(torch.float32) * row[offset : offset + piece]
-            dequant_blocks(table32, codes[t0 : t0 + piece], scale, out[t0 : t0 + piece])
+    return (*codes.shape, dtype, codes.device, codes.is_inference())
+
+
+def _takes_compiled(codes: torch.Tensor, scales: torch.Tensor, dtype: torch.dtype) -> bool:
+    """Whether the compiled function serves this weight; the first ``_COMPILED_MAX_SHAPES`` shapes are remembered.
+
+    Args:
+        codes: ``uint8`` tensor of shape ``[rows, K // 2]``.
+        scales: Block scales of shape ``[rows, K // 16]``.
+        dtype: Output dtype.
+    """
+    if not _DEQUANT_COMPILED or codes.device.type != "cuda" or codes.numel() * 2 < _COMPILED_MIN_ELEMS:
+        return False
+    # It reads the codes of a block as one int64 and the scales as e4m3 bytes.
+    if dtype not in _COMPILED_DTYPES or codes.storage_offset() % 8 != 0 or scales.dtype != torch.float8_e4m3fn:
+        return False
+    key = _weight_key(codes, dtype)
+    # The forward pass and autograd's thread of the backward pass both come here.
+    with _shapes_lock:
+        if key not in _compiled_shapes and key not in _refused_shapes and len(_compiled_shapes) < _COMPILED_MAX_SHAPES:
+            _compiled_shapes.add(key)
+        return key in _compiled_shapes
+
+
+def _dequantize_compiled(
+    codes: torch.Tensor, scales: torch.Tensor, row_scales: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Dequantize a weight with one call of the compiled function, which makes no transients.
+
+    The inputs dynamo guards on beside the shape are made the same for every call: contiguous scales without
+    autograd, ``float32`` row scales, autocast off. A shape that still meets dynamo's recompile limit is refused.
+
+    Args:
+        codes: ``uint8`` tensor of shape ``[rows, K // 2]``, its first byte at a multiple of 8 of its storage.
+        scales: ``float8_e4m3fn`` tensor of shape ``[rows, K // 16]``.
+        row_scales: ``float32`` tensor of shape ``[rows]``.
+        dtype: Output dtype: ``bfloat16``, ``float16``, ``float32`` or ``float64``.
+
+    Returns:
+        Tensor of shape ``[rows, K]`` in ``dtype``, or ``None`` if the shape was refused; the loop then serves it.
+    """
+    e4m3_bytes = torch.arange(256, dtype=torch.uint8, device=codes.device)
+    with torch.no_grad(), torch.autocast(codes.device.type, enabled=False):
+        try:
+            pairs = _dequant_rows_dispatch(
+                codes.view(torch.int64),
+                scales.detach().contiguous().view(torch.uint8),
+                row_scales.detach().to(torch.float32).contiguous(),
+                e4m3_bytes.view(torch.float8_e4m3fn).to(torch.float32),
+                torch.arange(0, 64, 8, dtype=torch.int64, device=codes.device),
+                dtype,
+            )
+        except torch._dynamo.exc.FailOnRecompileLimitHit:
+            key = _weight_key(codes, dtype)
+            with _shapes_lock:
+                _compiled_shapes.discard(key)
+                _refused_shapes.add(key)
+            return None
+        return pairs.view(dtype).view(codes.shape[0], -1)
 
 
 def _check_last_dim(k: int) -> None:
@@ -148,8 +237,8 @@ def dequantize_nvfp4(
     Each value decodes as ``e2m1 * float(e4m3 block scale) * row scale`` with fp32 intermediates and a single
     final rounding to ``dtype``; the work runs in row chunks of ``_DEQUANT_CHUNK_ELEMS`` elements to bound the
     transients. After ``compile_nvfp4_dequantization()`` (``BackendConfig.compile_nvfp4_dequant``), a CUDA
-    tensor of at least ``_COMPILED_PIECE_BLOCKS[-1]`` blocks runs through ``torch.compile`` and returns the same
-    bits.
+    tensor of at least ``_COMPILED_MIN_ELEMS`` values runs through ``torch.compile``, whole and without transients,
+    and returns the same bits.
 
     Args:
         packed: ``uint8`` (or ``int8``) tensor of shape ``[..., K // 2]`` holding two e2m1 values per byte
@@ -173,14 +262,13 @@ def dequantize_nvfp4(
     rows = packed_u8.reshape(-1, k // 2)
     scale_rows = scales.reshape(-1, n_blocks)
     global_rows = global_scale.reshape(-1)
+    # The compiled function runs without autograd; a gradient through the scales takes the loop.
+    needs_grad = torch.is_grad_enabled() and (scales.requires_grad or global_scale.requires_grad)
+    if not needs_grad and _takes_compiled(rows, scale_rows, dtype):
+        compiled = _dequantize_compiled(rows, scale_rows, global_rows, dtype)
+        if compiled is not None:
+            return compiled.view(*lead_shape, k)
     out = torch.empty((rows.shape[0], k), dtype=dtype, device=packed_u8.device)
-    if _DEQUANT_COMPILED and packed_u8.device.type == "cuda":
-        # The compiled function runs without autograd; a gradient through the scales takes the loop.
-        needs_grad = torch.is_grad_enabled() and (scales.requires_grad or global_scale.requires_grad)
-        if rows.shape[0] * n_blocks >= _COMPILED_PIECE_BLOCKS[-1] and not needs_grad:
-            codes = rows.reshape(-1, NVFP4_BLOCK_SIZE // 2)
-            _dequantize_compiled(codes, scale_rows.reshape(-1), global_rows, out.view(-1, NVFP4_BLOCK_SIZE))
-            return out.view(*lead_shape, k)
     # One gather over the 256-row byte table yields both e2m1 values per byte, interleaved (low, high) so
     # column indices match the original layout. An int32 index halves the index memory of ``.long()``.
     table = _FP4_BYTE_TABLE.to(device=packed_u8.device, dtype=torch.bfloat16)
