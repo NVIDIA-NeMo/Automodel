@@ -70,6 +70,7 @@ from nemo_automodel.components.models.lafa.layers import (
     LafaRotaryEmbedding,
     LafaTimestepEmbedder,
 )
+from nemo_automodel.components.utils.model_utils import _full_tensor
 
 __all__ = ["LafaForCausalLM", "LafaOutput"]
 
@@ -399,7 +400,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             noise: The noise ``e_0``, already scaled, Tensor of shape [batch, sequence, hidden]; cast to the
                 embedding dtype.
             self_condition: Run the self-conditioning pass: a no-grad forward whose noisy-half predictions are fed
-                back through ``sc_lin_a`` and ``sc_lin_b`` before the main forward. The caller decides per step.
+                back through ``sc_lin_a`` and ``sc_lin_b`` before the main forward. The caller decides per step. Under FSDP2
+                the pass gathers the sharded embedding, a collective, so every rank must pass the same value.
 
         Returns:
             The packed logits and the clean embeddings; see :class:`LafaOutput`.
@@ -452,7 +454,9 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
                     position_ids=position_ids,
                 )
                 probs = F.softmax(bootstrap_logits[:, length:].float(), dim=-1).to(clean.dtype)
-                previous = probs @ embed_tokens.weight
+                # Under FSDP2 the embedding is a sharded DTensor outside its own forward: gather it once for this pass, in
+                # the dtype of `probs`, which is the compute dtype.
+                previous = probs @ _full_tensor(embed_tokens.weight).to(probs.dtype)
             noisy = noisy + sc_lin_a(noisy) + sc_lin_b(previous)
             noisy = torch.where(answer_mask.unsqueeze(-1), noisy, clean)
 

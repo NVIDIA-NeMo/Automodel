@@ -28,6 +28,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.tensor import DTensor
 from transformers import AutoConfig
 
 from nemo_automodel._transformers.model_capabilities import ModelCapabilities, query_capabilities
@@ -205,6 +209,36 @@ def test_rotary_buffer_dtype_reaches_the_forward():
     # policies; fp32 weights see the same ones.
     assert not torch.equal(_logits_with_rotary_policy("model", torch.bfloat16), _logits_with_rotary_policy("float32", torch.bfloat16))
     assert torch.equal(_logits_with_rotary_policy("model", torch.float32), _logits_with_rotary_policy("float32", torch.float32))
+
+
+@pytest.fixture
+def single_rank_mesh(tmp_path):
+    """A one-process gloo group and its device mesh: FSDP2 then shards parameters into DTensors, as on many ranks."""
+    dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=0, world_size=1)
+    yield init_device_mesh("cpu", (1,))
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("param_dtype", [None, torch.bfloat16], ids=["same-dtype", "bf16-compute-fp32-weights"])
+def test_self_conditioning_runs_with_a_sharded_embedding(single_rank_mesh, param_dtype):
+    # Outside its own forward the FSDP2 embedding is a DTensor; the self-conditioning matmul must still work, also
+    # when the compute dtype (the mixed-precision parameter dtype) differs from the stored weight dtype.
+    inputs = _inputs(SELF_COND)
+    with torch.no_grad():
+        expected = _reference_model(SELF_COND)(**inputs, self_condition=True).logits
+    model = _reference_model(SELF_COND)
+    policy = MixedPrecisionPolicy(param_dtype=param_dtype)
+    fully_shard(model.backbone.model.embed_tokens, mesh=single_rank_mesh, mp_policy=policy)
+    fully_shard(model, mesh=single_rank_mesh, mp_policy=policy)
+    assert isinstance(model.backbone.model.embed_tokens.weight, DTensor)
+
+    with torch.no_grad():
+        logits = model(**inputs, self_condition=True).logits
+
+    if param_dtype is None:
+        assert torch.equal(logits, expected)
+    else:
+        torch.testing.assert_close(logits.float(), expected, atol=5e-2, rtol=0)
 
 
 def test_zero_self_conditioning_is_identity():
