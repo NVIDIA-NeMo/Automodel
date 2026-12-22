@@ -233,9 +233,9 @@ tools/retrieval/submit_warm_retrieval_hf_cache_cpu.sh
 The same `CACHE_DIR` should be mounted into GPU training and exported as `HF_HOME`, `HF_DATASETS_CACHE`,
 `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, and `TRANSFORMERS_CACHE`.
 
-HF cache reuse is exact-key based. A warm cache is reused only when the later training run uses the same cache directory
-and the same effective dataset fingerprint. The fingerprint can change if the same source data is referenced through a
-different mount alias, symlink, or config path, for example, `/lustre/fsw/...` compared to `/lustre/fs11/...`.
+A training job can reuse a warm cache only if the cache directory and dataset fingerprint match. A different mount
+alias, symlink, or config path can change the fingerprint. If the cache-warming job read training data from `/mnt/data/train`,
+use that same path during training, even if `/data/train` points to the same files.
 
 For local use without Slurm, run the cache-warming script directly:
 
