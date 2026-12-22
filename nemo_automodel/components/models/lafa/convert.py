@@ -46,22 +46,19 @@ import argparse
 import json
 import logging
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import AutoConfig
 
-from nemo_automodel.components.models.lafa.config import LAFA_BACKBONE_MODEL_TYPES, LafaConfig
+from nemo_automodel.components.models.lafa.config import LAFA_BACKBONE_MODEL_TYPES, LafaConfig, LafaFlowConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
 __all__ = ["convert_qwen_to_lafa"]
 
 logger = logging.getLogger(__name__)
-
-# The value of one flow setting (a field of LafaFlowSettings), as JSON gives it.
-FlowSettingValue = str | int | float | bool | None
 
 # The tokenizer files a Qwen checkpoint carries; those present are copied, so the Lafa checkpoint is self-contained.
 TOKENIZER_FILES = (
@@ -75,7 +72,7 @@ TOKENIZER_FILES = (
 )
 # A converted checkpoint is trained next as the original trains from an autoregressive model, so these two settings
 # take the original training script's defaults, not the flow wrapper's (100 and 0) that LafaConfig falls back to.
-_FROM_AR_FLOW_DEFAULTS: dict[str, FlowSettingValue] = {"time_warp_num_bins": 200, "time_warp_start_step": 500}
+_FROM_AR_FLOW_DEFAULTS: LafaFlowConfig = {"time_warp_num_bins": 200, "time_warp_start_step": 500}
 _EMBEDDING_KEY = "model.embed_tokens.weight"
 _LM_HEAD_KEY = "lm_head.weight"
 
@@ -83,7 +80,7 @@ _LM_HEAD_KEY = "lm_head.weight"
 def convert_qwen_to_lafa(
     source_dir: str | Path,
     output_dir: str | Path,
-    flow_config: Mapping[str, FlowSettingValue],
+    flow_config: LafaFlowConfig,
 ) -> LafaConfig:
     """Write a Lafa checkpoint whose clean-half logits equal those of the Qwen checkpoint in ``source_dir``.
 

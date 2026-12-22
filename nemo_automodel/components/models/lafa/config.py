@@ -31,14 +31,14 @@ remote code (``auto_map``). Registering this class in ``_CUSTOM_CONFIG_REGISTRAT
 
 # No `from __future__ import annotations` here: `@strict` validates field types only from evaluated annotations.
 from dataclasses import dataclass, fields
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
 from huggingface_hub.dataclasses import strict
 from transformers import AutoConfig
 from transformers.configuration_utils import PreTrainedConfig
 
-# Extra `config.json` entries that Transformers forwards to `__post_init__`.
-_JsonValue = str | int | float | bool | list | dict | None
+# A JSON value, as `config.json` holds it. Extra entries that Transformers forwards to `__post_init__` take this type.
+_JsonValue: TypeAlias = str | int | float | bool | None | list["_JsonValue"] | dict[str, "_JsonValue"]
 
 # Backbone families that Lafa wraps.
 LAFA_BACKBONE_MODEL_TYPES = frozenset({"qwen2", "qwen3"})
@@ -93,6 +93,54 @@ LAFA_FLOW_SETTINGS = frozenset(field.name for field in fields(LafaFlowSettings))
 _DISTILL_TWO_TIME_MODES = ("shared_embedding", "source_only")
 
 
+class LafaFlowConfig(TypedDict, total=False):
+    """The settings a ``flow_config`` may hold, each optional; one for every field of ``LafaFlowSettings``.
+
+    Type checkers use this to reject a misspelled setting or a value of the wrong type in a ``flow_config`` literal.
+    ``LafaConfig`` validates the values at run time, and ``LafaFlowSettings`` holds the defaults.
+    """
+
+    bd_size: int
+    noise_scale_mult: float
+    adaln_init_scale: float
+    adaln_no_shift: bool
+    adaln_gate_init: float
+    adaln_share_layers: bool
+    two_time: bool
+    distill_two_time_mode: Literal["shared_embedding", "source_only"]
+    distill_second_time_input: Literal["target"] | None
+    distill_second_time_bias: bool
+    enable_self_cond: bool
+    sc_mode: Literal["residual", "concat", "simple", "mlp", "scale"]
+    sc_drop_rate: float
+    freeze_embed: bool
+    freeze_lm_head: bool
+    embed_norm_project: bool
+    block_causal: bool
+    noisy_causal: bool
+    logit_shift: bool
+    ar_loss: bool
+    ar_loss_weight: float
+    flow_ce_weight: float
+    denoise_mse_weight: float
+    ema_decay: float
+    time_warp_num_bins: int
+    time_warp_per_position: bool
+    time_warp_init_path: str | None
+    flow_ce_enable: bool
+    time_warp_start_step: int
+    warp_uniform_est: bool
+    warp_est_every: int
+    warp_est_samples: int
+
+
+# `@strict` cannot validate a TypedDict, so it sees a plain mapping of JSON values; type checkers see the schema.
+if TYPE_CHECKING:
+    _FlowConfigField: TypeAlias = LafaFlowConfig
+else:
+    _FlowConfigField = dict[str, _JsonValue]
+
+
 @strict
 class LafaConfig(PreTrainedConfig):
     """Configure Lafa: a Qwen2 or Qwen3 causal LM extended for block-wise flow matching in embedding space.
@@ -110,11 +158,11 @@ class LafaConfig(PreTrainedConfig):
 
     model_type = "lafa"
 
-    backbone_config: dict | PreTrainedConfig | None = None
-    flow_config: dict | None = None
+    backbone_config: dict[str, _JsonValue] | PreTrainedConfig | None = None
+    flow_config: _FlowConfigField | None = None
     noise_sigma: float | int = 0.02
     weight_variant: Literal["raw", "ema"] = "raw"
-    provenance: dict | None = None
+    provenance: dict[str, str | None] | None = None
     rotary_buffer_dtype: Literal["model", "float32"] = "model"
     tie_word_embeddings: bool | None = None
 
@@ -134,9 +182,9 @@ class LafaConfig(PreTrainedConfig):
                     f"Lafa `backbone_config` must have `model_type` in {sorted(LAFA_BACKBONE_MODEL_TYPES)}, "
                     f"got {backbone_type!r}."
                 )
-            self.backbone_config = AutoConfig.for_model(backbone_type, **backbone)
-        self.flow_config = dict(self.flow_config or {})
-        self.provenance = dict(self.provenance or {})
+            self.backbone_config = AutoConfig.for_model(str(backbone_type), **backbone)
+        self.flow_config = {} if self.flow_config is None else self.flow_config.copy()
+        self.provenance = {} if self.provenance is None else self.provenance.copy()
         if self.tie_word_embeddings is None:
             self.tie_word_embeddings = self.backbone_config.tie_word_embeddings
         super().__post_init__(**kwargs)
@@ -145,7 +193,7 @@ class LafaConfig(PreTrainedConfig):
     @property
     def flow_settings(self) -> LafaFlowSettings:
         """The flow settings of ``flow_config``, with the original default for each one it leaves out."""
-        return LafaFlowSettings(**self.flow_config)
+        return LafaFlowSettings(**(self.flow_config or {}))
 
     def validate_architecture(self) -> None:
         """Reject settings the original Lafa rejects, and combinations it cannot run.
@@ -175,7 +223,7 @@ class LafaConfig(PreTrainedConfig):
         if not self.noise_sigma > 0:
             raise ValueError(f"Lafa `noise_sigma` must be positive, got {self.noise_sigma}.")
 
-        if unknown := sorted(self.flow_config.keys() - LAFA_FLOW_SETTINGS):
+        if unknown := sorted((self.flow_config or {}).keys() - LAFA_FLOW_SETTINGS):
             raise ValueError(f"Lafa `flow_config` has unknown settings: {unknown}.")
         flow = self.flow_settings
         if not isinstance(flow.bd_size, int) or isinstance(flow.bd_size, bool) or flow.bd_size < 1:

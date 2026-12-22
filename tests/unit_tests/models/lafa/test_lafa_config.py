@@ -32,6 +32,7 @@ import dataclasses
 import json
 import math
 from pathlib import Path
+from typing import Literal, get_args
 
 import pytest
 import torch
@@ -39,7 +40,12 @@ from huggingface_hub.errors import StrictDataclassClassValidationError, StrictDa
 from transformers import LlamaConfig, PreTrainedConfig, Qwen2Config, Qwen3Config
 
 from nemo_automodel._transformers.model_init import get_hf_config
-from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
+from nemo_automodel.components.models.lafa.config import (
+    LAFA_FLOW_SETTINGS,
+    LafaConfig,
+    LafaFlowConfig,
+    LafaFlowSettings,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -265,6 +271,35 @@ ORIGINAL_FLOW_DEFAULTS = {
     "warp_est_every": 4,
     "warp_est_samples": 4,
 }
+
+
+@pytest.mark.parametrize("name", list(RELEASED_CHECKPOINTS))
+def test_released_provenance_loads_unchanged(name):
+    raw = json.loads((RELEASED / name / "config.json").read_text())["provenance"]
+
+    assert get_hf_config(str(RELEASED / name), "eager").provenance == raw
+
+
+def test_provenance_accepts_null_values_and_rejects_other_values():
+    # The 7B and 8B releases hold `"source_weights_sha256": null`.
+    assert LafaConfig(**_with(provenance={"sha": None, "preset": "p"})).provenance == {"sha": None, "preset": "p"}
+    with pytest.raises(StrictDataclassFieldValidationError, match="field 'provenance'"):
+        LafaConfig(**_with(provenance={"preset": 1}))
+
+
+def test_flow_config_schema_matches_the_flow_settings():
+    # `LafaFlowConfig` repeats the field names of `LafaFlowSettings` for type checkers, so the two must not drift.
+    schema = LafaFlowConfig.__annotations__
+    settings = {field.name: field.type for field in dataclasses.fields(LafaFlowSettings)}
+    narrowed = {"distill_two_time_mode", "distill_second_time_input", "sc_mode"}  # a Literal in the schema
+
+    assert set(schema) == LAFA_FLOW_SETTINGS
+    assert {name: schema[name] for name in schema.keys() - narrowed} == {
+        name: settings[name] for name in settings.keys() - narrowed
+    }
+    assert get_args(schema["distill_two_time_mode"]) == ("shared_embedding", "source_only")
+    assert schema["distill_second_time_input"] == Literal["target"] | None
+    assert get_args(schema["sc_mode"]) == ("residual", "concat", "simple", "mlp", "scale")
 
 
 def test_flow_settings_defaults_match_the_original():
