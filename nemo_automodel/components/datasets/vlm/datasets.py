@@ -1850,6 +1850,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 if video_metadata:
                     processor_kwargs["video_metadata"] = [video_metadata]
 
+                # Per-sample chat template options, such as a conversation's tool declarations.
+                template_options = dict(example.get("chat_template_kwargs") or {})
                 chat_template = self.processor.chat_template if isinstance(self.processor, ProcessorMixin) else None
                 if isinstance(chat_template, dict):
                     chat_template = chat_template.get("default")
@@ -1862,14 +1864,17 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         return_tensors="pt",
                         return_assistant_tokens_mask=True,
                         processor_kwargs=processor_kwargs,
+                        **template_options,
                     )
                 elif any(base.__name__ == "MistralCommonBackend" for base in type(self.processor).__mro__):
                     # MistralCommonBackend and its subclasses own the HF token API and take no media kwargs.
+                    if template_options:
+                        raise ValueError("chat_template_kwargs are not supported for Mistral processors")
                     result = self.processor.apply_chat_template(
                         [conversation], tokenize=True, return_dict=True, return_tensors="pt"
                     )
                 else:
-                    text = self.processor.apply_chat_template([conversation], tokenize=False)
+                    text = self.processor.apply_chat_template([conversation], tokenize=False, **template_options)
                     if isinstance(text, list):
                         text = text[0]
                     images, videos = _extract_media_from_conversations([conversation])

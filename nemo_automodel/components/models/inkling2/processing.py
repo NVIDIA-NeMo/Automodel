@@ -611,7 +611,7 @@ class Inkling2Processor(ProcessorMixin):
             result["image_grid_thw"] = torch.cat([row["image_grid_thw"] for row in media])
         return BatchFeature(result) if return_dict else result["input_ids"]
 
-    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
+    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]], **template_kwargs: Any) -> tuple[int, int]:
         """Count a conversation's tokens exactly without decoding image pixels.
 
         Sequence packing calls this for every sample before training to fill packs.
@@ -620,12 +620,15 @@ class Inkling2Processor(ProcessorMixin):
         augmented_image_size decides. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
         only the image's header is read. The count includes the template's thinking-effort
-        line and reasoning blocks, at the level the conversation renders at.
+        line and reasoning blocks, at the level the conversation renders at unless
+        ``template_kwargs`` sets one, and any tool declarations it passes.
 
         Args:
             conversation: Chat messages as consumed by apply_chat_template. Images may be
                 PIL images (lazily opened handles included), local paths, raw bytes or
                 {"bytes", "path"} records.
+            template_kwargs: The sample's chat template options, as apply_chat_template
+                receives them (for example ``tools`` and ``reasoning_effort``).
 
         Returns:
             The unshifted sequence length and the image-body tokens within it. An image
@@ -651,7 +654,7 @@ class Inkling2Processor(ProcessorMixin):
             return rows * columns
 
         messages = _render_messages(conversation, add_image)
-        options = self._template_kwargs(conversation)
+        options = self._template_kwargs(conversation) | template_kwargs
         ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **options)
         return len(ids), media_tokens
 
