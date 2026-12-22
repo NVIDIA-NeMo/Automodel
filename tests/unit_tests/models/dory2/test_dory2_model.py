@@ -1,0 +1,617 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Single-device Dory2 tests: configuration, reference parity, input layouts, generation and training options."""
+
+import copy
+import importlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.dory2 import gdp
+from nemo_automodel.components.models.dory2.config import Dory2Config
+from nemo_automodel.components.models.dory2.model import Dory2ForCausalLM, LoopSchedule
+
+FIXTURES = Path(__file__).parent / "fixtures"
+# CUDA-only tests (fla kernels, Transformer Engine, torch.compile): skipped on the CPU runners.
+requires_cuda = pytest.mark.run_only_on("GPU")
+
+
+def tiny_config(**kwargs) -> Dory2Config:
+    """Small 9-layer Dory2 configuration: 3 input, 3 recurrent and 3 output layers, each block one GDP, one attention
+    and one MLP layer (hidden 32).
+
+    Args:
+        **kwargs: Overrides of the default fields.
+
+    Returns:
+        The validated configuration.
+    """
+    defaults = dict(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=9,
+        layer_types=["linear_attention", "full_attention", "mlp"] * 3,
+        n_input_layers=3,
+        n_recurrent_layers=3,
+        n_output_layers=3,
+        n_recurrent_loops=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        intermediate_size=48,
+        linear_num_value_heads=4,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_num_householder=3,
+        loop_conditioning_hidden_size=16,
+        loop_adapter_rank=8,
+    )
+    defaults.update(kwargs)
+    return Dory2Config(**defaults)
+
+
+def reference_backend(**kwargs) -> BackendConfig:
+    """SDPA attention, torch linears and the torch GDP kernel (CPU-capable).
+
+    Args:
+        **kwargs: Overrides of the backend fields.
+
+    Returns:
+        The backend configuration.
+    """
+    fields = dict(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False, gated_delta_product="torch")
+    fields.update(kwargs)
+    return BackendConfig(**fields)
+
+
+def conditioned_model(config: Dory2Config | None = None, backend: BackendConfig | None = None, **options):
+    """A model whose zero-initialized loop modules are randomized, so tests exercise them.
+
+    Args:
+        config: Model configuration (:func:`tiny_config` if None).
+        backend: Kernel selection (:func:`reference_backend` if None).
+        **options: Training-only constructor arguments.
+
+    Returns:
+        The model (seed 0), on CPU in FP32.
+    """
+    torch.manual_seed(0)
+    model = Dory2ForCausalLM(config or tiny_config(), backend=backend or reference_backend(), **options)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if any(key in name for key in ("loop_conditioning", "loop_seam", "base_alpha_raw", "A_log")):
+                param.normal_(0, 0.1)
+    return model
+
+
+def _documents(lengths, vocab, seed=1):
+    """Random documents and their packed layout.
+
+    Args:
+        lengths: Document lengths.
+        vocab: Vocabulary size.
+        seed: Generator seed.
+
+    Returns:
+        ``(documents, packed, cu_seqlens)``: a list of int64 tensors of shape [length], their concatenation of shape
+        [1, tokens] and the int32 boundaries of shape [documents + 1].
+    """
+    generator = torch.Generator().manual_seed(seed)
+    documents = [torch.randint(0, vocab, (n,), generator=generator) for n in lengths]
+    cu_seqlens = torch.tensor(np.cumsum([0, *lengths]), dtype=torch.int32)
+    return documents, torch.cat(documents)[None], cu_seqlens
+
+
+def test_default_config_is_the_released_layout():
+    config = Dory2Config()
+    assert len(config.layer_types) == 52
+    counts = {t: config.layer_types.count(t) for t in set(config.layer_types)}
+    assert counts == {"linear_attention": 23, "full_attention": 6, "mlp": 23}
+    assert config.layer_types[:4] == ["linear_attention", "mlp", "linear_attention", "mlp"]
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (dict(n_output_layers=2), "n_input_layers"),
+        (dict(layer_types=["linear_attention", "full_attention", "conv"] * 3), "layer types"),
+        (dict(tie_word_embeddings=True), "untied"),
+        (dict(loop_conditioning_hidden_size=15), "even"),
+        (dict(linear_num_value_heads=3), "linear_num_value_heads"),
+    ],
+)
+def test_config_rejects_invalid_architectures(overrides, match):
+    with pytest.raises(Exception, match=match):
+        tiny_config(**overrides)
+
+
+def test_dory2_is_registered_and_a_checkpoint_config_resolves(tmp_path):
+    from transformers import AutoConfig
+
+    from nemo_automodel._transformers.registry import MODEL_ARCH_MAPPING, _register_custom_configs
+
+    module_path, cls_name, *_ = MODEL_ARCH_MAPPING["Dory2ForCausalLM"]
+    assert getattr(importlib.import_module(module_path), cls_name) is Dory2ForCausalLM
+    # The keys of the released config.json (nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16), at test size.
+    released = json.loads((FIXTURES / "reference.json").read_text())["config"]
+    released.update({"bos_token_id": 1, "eos_token_id": 11, "pad_token_id": 11, "dtype": "bfloat16"})
+    (tmp_path / "config.json").write_text(json.dumps(released))
+    _register_custom_configs()
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert isinstance(config, Dory2Config)
+    assert config.layer_types == released["layer_types"]
+    assert (config.n_input_layers, config.n_recurrent_layers, config.n_recurrent_loops) == (3, 3, 3)
+
+
+def test_random_init_is_finite_and_starts_with_identity_loop_modules():
+    """Checkpoint-free init: finite weights, and the zero-initialized loop modules make every extra loop a no-op."""
+    torch.manual_seed(0)
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend())
+    model.initialize_weights()  # as Automodel's loader does for models built without a checkpoint
+    assert all(torch.isfinite(p).all() for p in model.parameters())
+    for name, param in model.named_parameters():
+        if "loop_conditioning" in name or ("loop_seam." in name and "entry_norm" not in name):
+            assert not param.any(), name
+    ids = torch.randint(0, 64, (2, 7))
+    out = model(ids, labels=ids, num_loops=3)
+    assert torch.isfinite(out.loss)
+    out.loss.backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    # Closed exit gates after the first loop: the loop count does not change the output yet.
+    with torch.no_grad():
+        torch.testing.assert_close(model(ids, num_loops=1).logits, model(ids, num_loops=3).logits)
+
+
+@pytest.mark.parametrize("num_loops", [1, 3])
+def test_matches_the_reference_goldens(num_loops):
+    """Logits and gradients against the float64 transcription of vLLM's Dory2 (fixtures/generate_reference.py)."""
+    meta = json.loads((FIXTURES / "reference.json").read_text())
+    reference = np.load(FIXTURES / "reference.npz", allow_pickle=False)
+    config = Dory2Config(**{k: v for k, v in meta["config"].items() if k != "model_type"})
+    model = Dory2ForCausalLM(config, backend=reference_backend())
+    prefix = "weight/"
+    weights = {n[len(prefix) :]: torch.from_numpy(reference[n]) for n in reference.files if n.startswith(prefix)}
+    model.load_state_dict(weights, strict=True)
+    ids = torch.from_numpy(reference["input_ids"])[None]
+    cu_seqlens = torch.tensor(np.cumsum([0, *meta["lengths"]]), dtype=torch.int32)
+    logits = model(ids, qkv_format="thd", cu_seqlens=cu_seqlens, num_loops=num_loops).logits[0]
+    (logits * torch.from_numpy(reference["cotangent"])).sum().backward()
+
+    def relative_error(actual, expected):
+        """Relative Frobenius error of two tensors of the same shape (any layout)."""
+        return ((actual - expected).norm() / expected.norm()).item()
+
+    # The reference runs in float64, the model in float32 (its norms and GDP state always in float32): measured
+    # 8e-6 on the logits and 2e-4 on the gradients. A wrong gate, decay or head mapping gives errors above 1e-1.
+    assert relative_error(logits, torch.from_numpy(reference[f"logits/{num_loops}"])) < 1e-4
+    params = dict(model.named_parameters())
+    for name in meta["gradients"]:
+        expected = torch.from_numpy(reference[f"grad/{num_loops}/{name}"])
+        assert relative_error(params[name].grad, expected) < 2e-3, name
+
+
+def test_padded_document_id_and_packed_inputs_match_separate_sequences():
+    model = conditioned_model().eval()
+    documents, packed, cu_seqlens = _documents([7, 12, 1, 4], 64)
+    with torch.no_grad():
+        alone = torch.cat([model(d[None]).logits[0] for d in documents])
+        # One right-padded row per document.
+        rows = torch.zeros(len(documents), 12, dtype=torch.long)
+        mask = torch.zeros_like(rows)
+        for i, document in enumerate(documents):
+            rows[i, : len(document)], mask[i, : len(document)] = document, 1
+        padded = model(rows, attention_mask=mask).logits
+        torch.testing.assert_close(torch.cat([padded[i, : len(d)] for i, d in enumerate(documents)]), alone)
+        assert not padded[mask == 0].any()
+        # One packed row with per-token document ids, as the neat-packing collater emits them.
+        document_ids = torch.cat([torch.full((len(d),), i + 1) for i, d in enumerate(documents)])[None]
+        torch.testing.assert_close(model(packed, attention_mask=document_ids).logits[0], alone)
+        torch.testing.assert_close(model(packed, _packed_seq_ids=document_ids).logits[0], alone)
+        # Packed THD with -1000 padding in cu_seqlens.
+        padded_cu = torch.cat([cu_seqlens, torch.tensor([-1000, -1000], dtype=torch.int32)])
+        torch.testing.assert_close(model(packed, qkv_format="thd", cu_seqlens=padded_cu).logits[0], alone)
+        # Tokens after the last boundary (collater padding) form their own sequence and leave the rest unchanged.
+        tail = torch.cat([packed, torch.zeros(1, 3, dtype=torch.long)], dim=1)
+        out = model(tail, qkv_format="thd", cu_seqlens=cu_seqlens).logits[0]
+        torch.testing.assert_close(out[: packed.shape[1]], alone)
+
+
+def test_packed_input_requires_cu_seqlens():
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend())
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        model(torch.zeros(1, 4, dtype=torch.long), qkv_format="thd")
+
+
+@pytest.mark.parametrize("use_inputs_embeds", [False, True])
+def test_cached_generation_matches_full_recompute(use_inputs_embeds):
+    """Greedy generation with the per-loop attention and GDP caches equals recomputing the whole prefix."""
+    model = conditioned_model().eval()
+    documents, _, _ = _documents([5, 9], 64)
+    prompt = torch.zeros(2, 9, dtype=torch.long)
+    mask = torch.zeros_like(prompt)
+    prompt[0, 4:], mask[0, 4:] = documents[0], 1  # left padding
+    prompt[1], mask[1] = documents[1], 1
+    inputs = {"inputs_embeds": model.get_input_embeddings()(prompt)} if use_inputs_embeds else {"input_ids": prompt}
+    settings = dict(attention_mask=mask, max_new_tokens=6, do_sample=False, pad_token_id=0, eos_token_id=None)
+    with torch.no_grad():
+        cached = model.generate(**inputs, use_cache=True, **settings)
+        recomputed = model.generate(**inputs, use_cache=False, **settings)
+    assert torch.equal(cached, recomputed)
+    # Every generated token is the argmax of a full forward over its prefix.
+    sequence = torch.cat([prompt, cached[:, -6:]], 1)
+    with torch.no_grad():
+        logits = model(sequence, attention_mask=torch.cat([mask, torch.ones(2, 6, dtype=torch.long)], 1)).logits
+    assert torch.equal(logits[:, -7:-1].argmax(-1), sequence[:, -6:])
+
+
+def test_num_loops_sets_the_recurrent_loop_count():
+    model = conditioned_model().train()
+    ids = torch.randint(0, 64, (1, 6))
+    seen = []
+    handle = model.model.layers[3].register_forward_hook(lambda *_: seen.append(1))  # first recurrent layer
+    try:
+        for num_loops in (1, 4):
+            seen.clear()
+            model(ids, num_loops=num_loops)
+            assert len(seen) == num_loops
+        seen.clear()
+        model(ids)
+        assert len(seen) == 3  # config.n_recurrent_loops
+    finally:
+        handle.remove()
+    with pytest.raises(ValueError, match="num_loops"):
+        model(ids, num_loops=0)
+    with torch.no_grad():
+        assert not torch.allclose(model(ids, num_loops=1).logits, model(ids, num_loops=2).logits)
+
+
+def test_logits_to_keep_and_compute_logits():
+    model = conditioned_model().eval()
+    ids = torch.randint(0, 64, (2, 6))
+    with torch.no_grad():
+        full = model(ids, output_hidden_states=True)
+        last = model(ids, logits_to_keep=1)
+        hidden_only = model(ids, compute_logits=False, output_hidden_states=True)
+    torch.testing.assert_close(last.logits, full.logits[:, -1:])
+    assert hidden_only["logits"] is None
+    torch.testing.assert_close(hidden_only["hidden_states"][-1], full.hidden_states[-1])
+    torch.testing.assert_close(model.lm_head(full.hidden_states[-1]), full.logits)
+    with pytest.raises(ValueError, match="logits_to_keep"):
+        model(ids, labels=ids, logits_to_keep=1)
+
+
+@pytest.mark.parametrize("group_size,free_layers", [(2, 0), (4, 3)])
+def test_grouped_activation_checkpointing_gives_identical_gradients(group_size, free_layers):
+    base = conditioned_model().train()
+    ids = torch.randint(0, 64, (2, 9))
+
+    def gradients(size, free):
+        """Gradients of a copy of ``base`` with checkpoint groups of ``size`` layers (``free`` never checkpointed).
+
+        Returns:
+            The parameter gradients (each of its parameter's shape) keyed by name.
+        """
+        model = copy.deepcopy(base)
+        model.model.checkpoint_group_size, model.model.checkpoint_free_layers = size, free
+        model(ids, labels=ids).loss.backward()
+        return {name: p.grad for name, p in model.named_parameters()}
+
+    expected, actual = gradients(0, 0), gradients(group_size, free_layers)
+    for name, grad in expected.items():
+        assert torch.equal(actual[name], grad), name
+
+
+def test_checkpoint_group_size_rejects_trainer_activation_checkpointing():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend(), checkpoint_group_size=2).train()
+    ids = torch.randint(0, 64, (1, 6))
+    model(ids)
+    model.model.layers[0] = checkpoint_wrapper(model.model.layers[0])
+    with pytest.raises(ValueError, match="checkpoint_group_size replaces per-layer activation checkpointing"):
+        model(ids)
+    with torch.no_grad():
+        model.eval()(ids)  # grouped checkpointing applies to training forwards only
+
+
+def test_training_options_stay_out_of_the_saved_config(tmp_path):
+    model = Dory2ForCausalLM(
+        tiny_config(),
+        backend=reference_backend(),
+        loop_schedule=LoopSchedule(max_loops=4),
+        checkpoint_group_size=2,
+        fsdp_root_layers="3-5",
+    )
+    assert model.fsdp_root_layers == [3, 4, 5]
+    model.config.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())
+    assert saved["n_recurrent_loops"] == 3
+    assert not {"loop_schedule", "checkpoint_group_size", "fsdp_root_layers"} & set(saved)
+    with pytest.raises(ValueError, match=">= 0"):
+        Dory2ForCausalLM(tiny_config(), checkpoint_group_size=-1)
+
+
+def test_gdp_step_kernels_continue_the_packed_kernels():
+    """Decoding token by token from a prefill's final states reproduces the packed kernels on the whole sequence."""
+    torch.manual_seed(0)
+    tokens, m, key_heads, value_heads, key_dim, value_dim, width = 9, 3, 2, 4, 8, 6, 4
+    query = torch.randn(tokens, key_heads, key_dim)
+    key = torch.randn(tokens * m, key_heads, key_dim)
+    value = torch.randn(tokens * m, value_heads, value_dim)
+    log_decay = -torch.rand(tokens, value_heads)
+    beta = torch.rand(tokens * m, value_heads)
+    cu_seqlens = torch.tensor([0, tokens], dtype=torch.int32)
+    expected, _ = gdp.gated_delta_product(query, key, value, log_decay, beta, cu_seqlens, kernel="torch")
+    prefix = 5
+    _, state = gdp.gated_delta_product(
+        query[:prefix],
+        key[: prefix * m],
+        value[: prefix * m],
+        log_decay[:prefix],
+        beta[: prefix * m],
+        torch.tensor([0, prefix], dtype=torch.int32),
+        kernel="torch",
+        output_final_state=True,
+    )
+    for t in range(prefix, tokens):
+        out, state = gdp.gated_delta_product_step(
+            query[t : t + 1],
+            key[t * m : (t + 1) * m][None],
+            value[t * m : (t + 1) * m][None],
+            log_decay[t : t + 1],
+            beta[t * m : (t + 1) * m][None],
+            state,
+        )
+        torch.testing.assert_close(out[0], expected[t])
+
+    x = torch.randn(tokens, 10)
+    weight = torch.randn(10, width)
+    expected = gdp.causal_conv1d(x, weight, cu_seqlens, kernel="torch")
+    state = torch.zeros(1, 10, width - 1)
+    for t in range(tokens):
+        out, state = gdp.causal_conv1d_step(x[t : t + 1], weight, state)
+        torch.testing.assert_close(out[0], expected[t])
+
+
+def test_torch_gdp_kernel_rejects_a_cp_context():
+    query = torch.zeros(1, 1, 4, requires_grad=True)
+    with pytest.raises(ValueError, match="fla"):
+        gdp.gated_delta_product(
+            query,
+            torch.zeros(1, 1, 4),
+            torch.zeros(1, 1, 4),
+            torch.zeros(1, 1),
+            torch.zeros(1, 1),
+            torch.tensor([0, 1], dtype=torch.int32),
+            kernel="torch",
+            cp_context=object(),
+        )
+
+
+def test_context_parallel_needs_document_ids_and_the_fla_kernel():
+    from nemo_automodel.components.models.dory2.streams import _shard_batch_for_cp
+
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend())
+    with pytest.raises(ValueError, match="gated_delta_product='fla'"):
+        model.prepare_model_inputs_for_cp({})
+    mesh = type("Mesh", (), {"size": lambda self: 2})()
+    batch = {"input_ids": torch.zeros(1, 8, dtype=torch.long), "qkv_format": "thd", "cu_seqlens": torch.tensor([0, 8])}
+    with pytest.raises(ValueError, match="_packed_seq_ids"):
+        _shard_batch_for_cp(mesh, None, batch)
+
+
+def test_declares_its_parallelism_and_packing():
+    from types import SimpleNamespace
+
+    from nemo_automodel._transformers.capabilities import ModelSupports
+    from nemo_automodel.components.models.common.packing import get_packing_capabilities
+
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend())
+    supports = ModelSupports(model, SimpleNamespace(cp_size=2, tp_size=2, pp_size=1, ep_size=1))
+    assert supports.supports_tp and supports.supports_cp and supports.supports_cp_with_sequence_packing
+    assert supports.supports_thd
+    assert get_packing_capabilities("sdpa", model=model).packed_mask_type == "document_ids"
+    assert model.requires_thd_batch_preparation
+    model.backend = SimpleNamespace(attn="te")
+    assert not model.requires_thd_batch_preparation
+
+
+@requires_cuda
+def test_automodel_builds_dory2_with_its_training_options():
+    from nemo_automodel import NeMoAutoModelForCausalLM
+
+    model = NeMoAutoModelForCausalLM.from_config(
+        tiny_config(architectures=["Dory2ForCausalLM"]),
+        loop_schedule=LoopSchedule(max_loops=3),
+        checkpoint_group_size=2,
+        fsdp_root_layers="3-5",
+    )
+    assert isinstance(model, Dory2ForCausalLM)
+    assert model.loop_schedule == LoopSchedule(max_loops=3)
+    assert model.model.checkpoint_group_size == 2 and model.fsdp_root_layers == [3, 4, 5]
+
+
+@pytest.mark.parametrize(
+    ("hopper", "triton_fixed", "user_value", "expected"),
+    [
+        (True, True, None, "0"),  # Hopper with a correct Triton kernel: avoid TileLang
+        (True, True, "1", "1"),  # the user's explicit choice is kept
+        (True, False, None, None),  # older Triton: TileLang is fla's only correct kernel
+        (False, True, None, None),  # other GPUs never use TileLang by default
+    ],
+)
+def test_fla_tilelang_backward_is_avoided_only_on_hopper_with_a_fixed_triton(
+    monkeypatch, hopper, triton_fixed, user_value, expected
+):
+    """``FLA_TILELANG`` is set to ``"0"`` only where fla would pick its TileLang backward and Triton's is correct."""
+    fla_utils = pytest.importorskip("fla.utils")
+    monkeypatch.setattr(fla_utils, "IS_NVIDIA_HOPPER", hopper)
+    monkeypatch.setattr(fla_utils, "TRITON_ABOVE_3_7_1", triton_fixed)
+    if user_value is None:
+        monkeypatch.delenv("FLA_TILELANG", raising=False)
+    else:
+        monkeypatch.setenv("FLA_TILELANG", user_value)
+    gdp._prefer_fla_triton_backward()
+    assert os.environ.get("FLA_TILELANG") == expected
+
+
+@requires_cuda
+def test_fla_kernels_match_the_torch_reference():
+    """The fla GDP and convolution kernels (bf16 inside) against the FP32 torch kernels: outputs, final states and
+    gradients over several packed sequences with initial states."""
+    pytest.importorskip("fla")
+    torch.manual_seed(0)
+    lengths, m, key_heads, value_heads, key_dim, value_dim = [5, 70, 33], 3, 2, 6, 16, 8
+    tokens = sum(lengths)
+    cu_seqlens = torch.tensor(np.cumsum([0, *lengths]), dtype=torch.int32, device="cuda")
+
+    def leaf(*shape, scale=1.0):
+        """A random CUDA leaf tensor of ``shape`` that requires gradients."""
+        return (scale * torch.randn(*shape, device="cuda")).requires_grad_()
+
+    inputs = dict(
+        query=leaf(tokens, key_heads, key_dim),
+        key=leaf(tokens * m, key_heads, key_dim),
+        value=leaf(tokens * m, value_heads, value_dim),
+    )
+    a, b = leaf(tokens, value_heads), leaf(tokens * m, value_heads)
+    initial = torch.randn(len(lengths), value_heads, key_dim, value_dim, device="cuda") * 0.1
+    results = {}
+    for kernel in ("torch", "fla"):
+        log_decay, beta = gdp.gdp_gates(
+            a, b, torch.zeros(value_heads, device="cuda"), torch.ones(value_heads, device="cuda"), False
+        )
+        out, final = gdp.gated_delta_product(
+            **inputs,
+            log_decay=log_decay,
+            beta=beta,
+            cu_seqlens=cu_seqlens,
+            kernel=kernel,
+            initial_state=initial,
+            output_final_state=True,
+        )
+        cotangent = torch.randn_like(out, generator=torch.Generator("cuda").manual_seed(1))
+        grads = torch.autograd.grad((out.float() * cotangent).sum(), [*inputs.values(), a, b])
+        results[kernel] = (out.float(), final.float(), grads)
+
+    def relative_error(actual, expected):
+        """Relative Frobenius error of two tensors of the same shape (any layout)."""
+        return ((actual - expected).norm() / expected.norm()).item()
+
+    # fla computes in bf16: measured ~5e-3 on the outputs and ~1e-2 on the key gradients.
+    (out_t, final_t, grads_t), (out_f, final_f, grads_f) = results["torch"], results["fla"]
+    assert relative_error(out_f, out_t) < 2e-2 and relative_error(final_f, final_t) < 2e-2
+    for grad_f, grad_t in zip(grads_f, grads_t):
+        assert relative_error(grad_f, grad_t) < 3e-2
+
+    x = leaf(tokens, 24)
+    weight = leaf(24, 4, scale=0.5)
+    outputs = [gdp.causal_conv1d(x, weight, cu_seqlens, kernel=k) for k in ("torch", "fla")]
+    torch.testing.assert_close(outputs[1], outputs[0], rtol=1e-4, atol=1e-5)
+
+
+@requires_cuda
+@pytest.mark.parametrize("compile_norm", [False, True])
+def test_fla_model_matches_the_torch_model(compile_norm):
+    """The optimized path (fla kernels, optionally compiled element-wise math) against the reference path."""
+    pytest.importorskip("fla")
+    reference = conditioned_model().cuda()
+    model = copy.deepcopy(reference)
+    for layer in model.model.layers:
+        if hasattr(layer.mixer, "kernel"):
+            layer.mixer.kernel, layer.mixer.compiled = "fla", compile_norm
+    documents, packed, cu_seqlens = _documents([40, 7, 1, 23], 64)
+    packed, cu_seqlens = packed.cuda(), cu_seqlens.cuda()
+    outputs = []
+    for m in (reference, model):
+        logits = m(packed, qkv_format="thd", cu_seqlens=cu_seqlens).logits
+        logits.float().square().mean().backward()
+        outputs.append((logits.detach(), {n: p.grad for n, p in m.named_parameters()}))
+    (expected, expected_grads), (actual, grads) = outputs
+    assert ((actual - expected).norm() / expected.norm()) < 1e-3
+    for name, grad in grads.items():
+        assert ((grad - expected_grads[name]).norm() / expected_grads[name].norm()) < 5e-2, name
+
+
+@requires_cuda
+def test_te_attention_linears_and_fp8_run_the_released_path():
+    """Transformer Engine attention and linears match SDPA / torch linears; FP8 trains with grouped checkpointing."""
+    pytest.importorskip("transformer_engine.pytorch")
+    pytest.importorskip("fla")
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import DelayedScaling
+
+    config = tiny_config(hidden_size=128, intermediate_size=256, num_attention_heads=4, head_dim=32)
+    reference = conditioned_model(config).cuda().to(torch.bfloat16)
+    model = conditioned_model(config, reference_backend(attn="te", linear="te", gated_delta_product="fla"))
+    model = model.cuda().to(torch.bfloat16)
+    model.load_state_dict(reference.state_dict(), strict=False)
+    _, packed, cu_seqlens = _documents([48, 16], 64)
+    packed, cu_seqlens = packed.cuda(), cu_seqlens.cuda()
+    with torch.no_grad():
+        expected = reference(packed, qkv_format="thd", cu_seqlens=cu_seqlens, max_seqlen=48).logits
+        actual = model(packed, qkv_format="thd", cu_seqlens=cu_seqlens, max_seqlen=48).logits
+    assert ((actual.float() - expected.float()).norm() / expected.float().norm()) < 3e-2
+
+    model.train()
+    model.model.checkpoint_group_size = 3
+    with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
+        loss = model(packed, qkv_format="thd", cu_seqlens=cu_seqlens, labels=packed).loss
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+
+    # Unpacked rows keep only their valid tokens (32 + 23 = 55): FP8 GEMMs still get a multiple of 16 rows.
+    rows = packed.view(2, 32)
+    mask = torch.ones_like(rows)
+    mask[1, 23 - 32 :] = 0
+    with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
+        logits = model(rows, attention_mask=mask).logits
+    assert torch.isfinite(logits).all()
+
+
+def test_dory2_imports_and_runs_on_cpu_without_fla_and_transformer_engine():
+    """fla and Transformer Engine are optional: blocked at import, Dory2 still builds and runs on CPU."""
+    code = """
+import sys
+import torch
+import transformers.modeling_utils
+for name in ("fla", "transformer_engine"):
+    sys.modules[name] = None
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.dory2 import layers as dory2_layers
+from nemo_automodel.components.models.dory2 import model as dory2_model
+from nemo_automodel.components.models.dory2.config import Dory2Config
+assert not dory2_layers.HAVE_TE
+cfg = Dory2Config(vocab_size=64, hidden_size=32, num_hidden_layers=3, layer_types=["linear_attention",
+    "full_attention", "mlp"], n_input_layers=1, n_recurrent_layers=1, n_output_layers=1, num_attention_heads=2,
+    num_key_value_heads=1, head_dim=16, intermediate_size=48, linear_num_value_heads=2, linear_value_head_dim=8,
+    linear_num_key_heads=1, linear_key_head_dim=8, loop_conditioning_hidden_size=8, loop_adapter_rank=4)
+backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
+out = dory2_model.Dory2ForCausalLM(cfg, backend=backend)(input_ids=torch.randint(0, 64, (2, 7)))
+assert out.logits.shape == (2, 7, 64) and torch.isfinite(out.logits).all()
+print("ok")
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ))
+    assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-2000:]

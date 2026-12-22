@@ -467,6 +467,7 @@ MODEL_ARCH_MAPPING = OrderedDict(
         ),
         ("PraxisPolicy", ("nemo_automodel.components.models.praxis.model", "PraxisPolicy")),
         ("DoryForCausalLM", ("nemo_automodel.components.models.dory.model", "DoryForCausalLM")),
+        ("Dory2ForCausalLM", ("nemo_automodel.components.models.dory2.model", "Dory2ForCausalLM")),
         (
             "Nemotron4ForConditionalGeneration",
             ("nemo_automodel.components.models.nemotron_shortcut.model", "Nemotron4ForConditionalGeneration"),
@@ -495,6 +496,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     # Transformers 5.24+ also ships a "dory" config, which pairs the blocks into decoder layers; ours keeps the
     # released block layout that DoryForCausalLM is built from.
     "dory": ("nemo_automodel.components.models.dory.config", "DoryConfig"),
+    "dory2": ("nemo_automodel.components.models.dory2.config", "Dory2Config"),
     "deepseek_v4": ("nemo_automodel.components.models.deepseek_v4.config", "DeepseekV4Config"),
     "deepseek_v41": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41Config"),
     "deepseek_v41_text": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41TextConfig"),
