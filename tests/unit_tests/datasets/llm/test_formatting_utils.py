@@ -490,3 +490,85 @@ def test_named_chat_template_resolution_is_shared_and_preserves_tool_preference(
     assert resolve({"named": "first", "later": "second"}) == "first"
     assert resolve({"named": "first", "default": "default"}) == "default"
     assert resolve({"default": "default", "tool_use": "tools"}, tools=[]) == "tools"
+
+
+# Mirrors the tool-call line of Qwen2.5 and Llama 3.1 templates: ``arguments | tojson``.
+_TOJSON_ARGUMENTS_TEMPLATE = (
+    "{% for m in messages %}"
+    "{% if m.tool_calls %}{% for tc in m.tool_calls %}"
+    '<tool_call>{"name": "{{ tc.function.name }}", "arguments": {{ tc.function.arguments | tojson }}}</tool_call>'
+    "{% endfor %}"
+    "{% else %}[{{ m.role }}]{{ m.content }}{% endif %}"
+    "{% endfor %}"
+)
+# Mirrors Qwen3: a string is pasted verbatim and only a mapping goes through ``tojson``.
+_STRING_AWARE_ARGUMENTS_TEMPLATE = _TOJSON_ARGUMENTS_TEMPLATE.replace(
+    "{{ tc.function.arguments | tojson }}",
+    "{% if tc.function.arguments is string %}{{ tc.function.arguments }}"
+    "{% else %}{{ tc.function.arguments | tojson }}{% endif %}",
+)
+
+
+def _byte_level_tokenizer(chat_template):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
+    backend = Tokenizer(models.BPE(vocab={c: i for i, c in enumerate(alphabet)}, merges=[]))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>", pad_token="<pad>")
+    tok.chat_template = chat_template
+    return tok
+
+
+def _tool_call_conversation():
+    # The form ChatDataset and the agent datasets produce: OpenAI-style JSON-string arguments.
+    return [
+        {"role": "user", "content": "Weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_0",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": json.dumps({"city": "Paris"})},
+                }
+            ],
+        },
+    ]
+
+
+def _render_formatted(tok, messages):
+    sample = formatting_utils.format_chat_template(tok, messages, tok.eos_token_id, tok.pad_token_id, unshifted=True)
+    ids = [token for token, keep in zip(sample["input_ids"], sample["attention_mask"]) if keep]
+    return tok.decode(ids)
+
+
+@pytest.mark.parametrize("chat_template", [_TOJSON_ARGUMENTS_TEMPLATE, _STRING_AWARE_ARGUMENTS_TEMPLATE])
+def test_format_chat_template_renders_string_tool_arguments_as_an_object(chat_template):
+    tok = _byte_level_tokenizer(chat_template)
+    messages = _tool_call_conversation()
+    snapshot = json.loads(json.dumps(messages))
+
+    text = _render_formatted(tok, messages)
+
+    assert '<tool_call>{"name": "get_weather", "arguments": {"city": "Paris"}}</tool_call>' in text
+    assert "\\" not in text
+    assert messages == snapshot
+
+
+def test_template_json_encodes_string_arguments_probe():
+    from nemo_automodel._transformers.tokenization.tool_call_arguments import (
+        template_json_encodes_string_arguments,
+        wrap_tokenizer,
+    )
+
+    tok = _byte_level_tokenizer(_TOJSON_ARGUMENTS_TEMPLATE)
+    assert template_json_encodes_string_arguments(tok, _TOJSON_ARGUMENTS_TEMPLATE)
+    assert not template_json_encodes_string_arguments(tok, _STRING_AWARE_ARGUMENTS_TEMPLATE)
+    assert not template_json_encodes_string_arguments(tok, "{{ messages[0].content }}")
+    assert not template_json_encodes_string_arguments(tok, "{{ raise_exception('no tools') }}")
+    # A wrapped instance still reports what the template itself does.
+    assert template_json_encodes_string_arguments(wrap_tokenizer(tok), _TOJSON_ARGUMENTS_TEMPLATE)
