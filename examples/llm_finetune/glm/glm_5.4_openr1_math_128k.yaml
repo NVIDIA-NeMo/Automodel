@@ -1,5 +1,5 @@
-# GLM-5.4 LoRA on 32 GB200 GPUs. EP32 and CP32 overlap. PP1, TP1, DP1.
-# Both recipes use four 128K packs per global batch, in the same order.
+# GLM-5.4 full text SFT on 128 GB200 GPUs. EP64 and CP32 overlap. PP1, TP1, DP4.
+# Each global batch contains four 128K packs.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 42
 
@@ -18,9 +18,9 @@ dist_env:
 
 distributed:
   strategy: fsdp2
-  dp_size: 1
+  dp_size: 4
   cp_size: 32
-  ep_size: 32
+  ep_size: 64
   pp_size: 1
   tp_size: 1
   sequence_parallel: false
@@ -61,24 +61,6 @@ model:
 freeze_config:
   freeze_vision_tower: true
 
-peft:
-  _target_: nemo_automodel.components._peft.lora.PeftConfig
-  target_modules:
-    - "model.layers.*.self_attn.q_a_proj"
-    - "model.layers.*.self_attn.q_b_proj"
-    - "model.layers.*.self_attn.kv_a_proj_with_mqa"
-    - "model.layers.*.self_attn.kv_b_proj"
-    - "model.layers.*.self_attn.o_proj"
-    - "model.layers.*.mlp.shared_experts.gate_proj"
-    - "model.layers.*.mlp.shared_experts.up_proj"
-    - "model.layers.*.mlp.shared_experts.down_proj"
-  dim: 8
-  alpha: 32
-  dropout: 0.0
-  use_memory_efficient_lora: true
-  use_triton: false
-  lora_dtype: bfloat16
-
 checkpoint:
   enabled: false
   load_metadata_with_gloo: true
@@ -88,11 +70,13 @@ loss_fn:
 
 dataset:
   _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
-  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  path_or_dataset_id: open-r1/Mixture-of-Thoughts
+  name: math
   split: train
   shuffle_seed: 42
   seq_length: 131072
-  truncation: true
+  truncation: false
+  mask_reasoning_content: false
   padding: do_not_pad
   # The GLM text chat format is shared. Supervise the next-role stop token after each assistant turn.
   chat_template: examples/llm_finetune/glm5_next/glm5_3_flash_training_chat_template.jinja
@@ -121,7 +105,7 @@ optimizer:
   _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
   betas: [0.9, 0.95]
   eps: 1.0e-8
-  lr: 1.0e-4
+  lr: 1.0e-5
   weight_decay: 0
   adam_w_mode: true
   bias_correction: true

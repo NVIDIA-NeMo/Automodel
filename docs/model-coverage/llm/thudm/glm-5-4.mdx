@@ -1,44 +1,44 @@
 ---
 title: "GLM-5.4-BF16"
-description: "Use NeMo AutoModel to fine-tune GLM-5.4-BF16 on Tulu-3 with 128K packed sequences, context-parallel sparse attention, and full text SFT or LoRA."
+description: "Use NeMo AutoModel to fine-tune GLM-5.4-BF16 on Open-R1 math with 128K packed sequences for full text SFT or 8K packed sequences for LoRA."
 slug: model-coverage/large-language-models/thudm/GLM-5.4-BF16
 ---
 
-NeMo AutoModel provides two 128K text fine-tuning recipes for the BF16 release of GLM-5.4. Both load the multimodal `GlmLoopForConditionalGeneration` checkpoint and freeze the vision tower. Use the checkpoint and tokenizer revision pinned in the recipes. [GLM-5.4 BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.4-BF16)
+NeMo AutoModel provides 128K full text SFT and 8K LoRA recipes for the BF16 release of GLM-5.4. Both load the multimodal `GlmLoopForConditionalGeneration` checkpoint and freeze the vision tower. Use the checkpoint and tokenizer revision pinned in the recipes. [GLM-5.4 BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.4-BF16)
 
 ## Choose a recipe
 
 | Recipe | Target GB200 GPUs | FSDP2 data-parallel degree | Context-parallel degree | Expert-parallel degree | Gradient accumulation steps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Full text SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_tulu3_128k.yaml) | 128 | 4 | 32 | 64 | 1 |
-| [LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_tulu3_128k_lora.yaml) | 32 | 1 | 32 | 32 | 4 |
+| [128K full text SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_openr1_math_128k.yaml) | 128 | 4 | 32 | 64 | 1 |
+| [8K LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_openr1_math_8k_lora.yaml) | 32 | 32 | 1 | 32 | 1 |
 
-Both recipes configure PP1 and TP1. Context and expert parallelism overlap on the allocated ranks. The model uses cuDNN Dynamic Sparse Attention (DSA) with head-tail query partitioning, HybridEP for expert dispatch and `torch_mm` for expert computation.
+Both recipes configure PP1 and TP1. They use cuDNN Dynamic Sparse Attention (DSA), HybridEP for expert dispatch and `torch_mm` for expert computation. The 128K SFT recipe partitions queries across context-parallel ranks with the head-tail layout. Its context-parallel and expert-parallel groups overlap.
 
 Both recipes use BF16 model weights and Transformer Engine FusedAdam with FP32 master weights and FP32 first and second moments. LoRA uses rank 8 adapters on the five attention projections and the gate, up and down projections of the shared experts. The router and routed expert weights stay frozen with LoRA. Both recipes preserve the checkpoint's router correction biases.
 
-## Prepare the data and launch
+## Data and launch
 
-Each recipe shuffles Tulu-3 conversations with seed 42 before packing. The training template preserves the GLM generation prompt and supervises each reply through its stop token. Each pack holds 131,072 token positions and retains document boundaries. The dataloader consumes packs in order. Each optimizer step uses four packs globally, with a local batch of one pack and chunked cross-entropy.
+Both recipes load the `train` split of the `math` configuration directly from `open-r1/Mixture-of-Thoughts` with `ChatDataset`. [Open-R1 Mixture-of-Thoughts dataset](https://huggingface.co/datasets/open-r1/Mixture-of-Thoughts)
 
-Select the full SFT or LoRA YAML in the table and launch it through the multi-node launcher at the indicated GPU count. The examples configure 100 steps. [Slurm launcher guide](/job-launchers/slurm-cluster)
+Both recipes shuffle the conversations with seed 42 before THD packing and consume the resulting packs in order. The GLM training template uses its default Max reasoning effort and supervises the original reasoning trace, closing tag, answer and stop token. With truncation disabled, the packer skips an overlong conversation as a whole. Full SFT uses four 131,072-position packs per global batch. LoRA uses 32 packs of 8,192 positions. Both use one pack per local batch and run for 100 optimizer steps. Launch the selected YAML through the multi-node launcher at its indicated GPU count. [Slurm launcher guide](/job-launchers/slurm-cluster)
 
+### 8K full SFT
 
-### 8K LoRA with EP32
+For full SFT with 8K packs on 128 GB200 GPUs, set these fields in the 128K full SFT recipe.
 
-For eight nodes with four GB200 GPUs each, start from the 128K LoRA recipe and set these fields. The 32 ranks form one expert-parallel group. With PP1, TP1 and one pack per data-parallel rank, each optimizer step consumes 32 packs in one microbatch per rank.
-
-| Recipe field | Value |
+| Recipe field | 8K full SFT |
 | --- | ---: |
 | `distributed.dp_size` | 32 |
-| `distributed.cp_size` | 1 |
-| `model.backend.cp_query_layout` | `contiguous` |
+| `distributed.cp_size` | 4 |
 | `dataset.seq_length` | 8192 |
 | `packed_sequence.packed_sequence_size` | 8192 |
 | `packed_sequence.max_packs` | 3200 |
 | `step_scheduler.global_batch_size` | 32 |
 
-Use the recipe's `distributed.ep_size: 32`, `step_scheduler.local_batch_size: 1`, and `step_scheduler.max_steps: 100`. This uses all 3,200 packs in 100 steps.
+### Optional 128K LoRA
+
+The 128K LoRA configuration has been checked only at reduced model depth. To use it on 32 GB200 GPUs, start from the 8K LoRA recipe. Set `distributed.dp_size` to 1, `distributed.cp_size` to 32 and `model.backend.cp_query_layout` to `head_tail`. Set both `dataset.seq_length` and `packed_sequence.packed_sequence_size` to 131072, `packed_sequence.max_packs` to 400 and `step_scheduler.global_batch_size` to 4.
 
 ## Model Reference
 
