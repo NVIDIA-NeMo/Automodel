@@ -33,7 +33,7 @@ automodel examples/llm_finetune/dory2/dory2_0_4b_squad.yaml --nproc-per-node 8
 | Hardware | - |
 | Strategy | FSDP2; `tp_size=1`, `cp_size=1` (TP2 and packed CP2 variants available) |
 | Nodes | - |
-| Features | fp32 parameters and Adam moments, bf16 compute, recurrent block in the root FSDP unit |
+| Features | NEAT sequence packing (2048 tokens; 4096 with CP2), fp32 parameters and Adam moments, bf16 compute, recurrent block in the root FSDP unit |
 | Advanced | - |
 
 <Note>
