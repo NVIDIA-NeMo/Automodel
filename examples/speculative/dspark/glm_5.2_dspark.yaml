@@ -75,8 +75,9 @@ recipe_args:
   num_epochs: 10
   ckpt_every_steps: 500
   save_checkpoint_every_epoch: true
-  # GLM-5.2 ships a chat template in its tokenizer, so recipe_args.chat_template is not
-  # needed here (the messages-format data renders with the tokenizer's own template).
+  # Released GLM-5.2 chat_template.jinja plus {% generation %} spans so each assistant turn's
+  # end-of-turn role token (<|user|> or <|observation|>) is included in loss_mask.
+  chat_template: examples/llm_finetune/glm/glm5_2_training_chat_template.jinja
 
   # --- draft backbone (parallel, dense GLM MLA) ---
   draft_num_hidden_layers: 3          # small dense draft on top of the 78-layer GLM-5.2 target
