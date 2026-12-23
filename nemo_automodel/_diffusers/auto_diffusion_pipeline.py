@@ -947,6 +947,8 @@ class NeMoAutoDiffusionPipeline:
                 raise ValueError(f"transformer_subfolder does not support the loading options {sorted(unsupported)}.")
 
         transformer_dir = _transformer_dir(model_dir, transformer_subfolder or "transformer")
+        if transformer_subfolder is not None and not os.path.isdir(transformer_dir):
+            raise ValueError(f"{model_dir} has no {transformer_subfolder!r} folder to load the transformer from.")
         if _has_custom_model(transformer_dir):
             if components_to_load is not None and set(components_to_load) - {"transformer"}:
                 raise ValueError("Custom-model pipelines load only the `transformer` component.")
@@ -1016,8 +1018,10 @@ class NeMoAutoDiffusionPipeline:
                 class_name, transformer_cls = _index_transformer_class(model_index_path)
                 logger.info("[INFO] Loading %s from subfolder %s", class_name, transformer_subfolder)
                 model_load_kwargs = {k: kwargs[k] for k in _MODEL_LOAD_KWARGS if k in kwargs}
+                # From the folder itself, as DiffusionPipeline loads components: given model_dir and a subfolder
+                # with a single weight file, diffusers prefers a weight file in model_dir (0.40, 0.43).
                 replaced_components["transformer"] = transformer_cls.from_pretrained(
-                    model_dir, subfolder=transformer_subfolder, torch_dtype=torch_dtype, **model_load_kwargs
+                    transformer_dir, torch_dtype=torch_dtype, **model_load_kwargs
                 )
             if transformer_only:
                 # Training needs only the denoiser. Assembling the pipeline would also load the text

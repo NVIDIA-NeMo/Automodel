@@ -1570,7 +1570,6 @@ def test_from_pretrained_transformer_subfolder_applies_loading_options(tmp_path)
         )
 
     load.assert_called_once()
-    assert load.call_args.kwargs["subfolder"] == "transformer_full"
     assert {name: load.call_args.kwargs.get(name) for name in options} == options
     assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
 
@@ -1615,6 +1614,38 @@ def test_from_pretrained_transformer_subfolder_for_training_rejects_options_it_d
             load_for_training=True,
             transformer_subfolder="transformer_full",
             **{option: True},
+        )
+
+
+def test_from_pretrained_transformer_subfolder_ignores_weights_at_the_root(tmp_path):
+    # Given a directory and a subfolder with a single weight file, diffusers prefers a weight file in the directory.
+    import shutil
+
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+    shutil.copy(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors", tmp_path)
+
+    pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        components_to_load=["transformer"],
+        load_for_training=True,
+        transformer_subfolder="transformer_full",
+    )
+
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
+def test_from_pretrained_transformer_subfolder_names_a_missing_folder(tmp_path):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+
+    with pytest.raises(ValueError, match="has no 'transformer_ful' folder"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_ful"
         )
 
 
