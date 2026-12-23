@@ -1,0 +1,285 @@
+---
+title: "Fine-tune Nemotron 4 Lightning and Super for text-to-SQL"
+description: "Compare full SFT and LoRA on Spider 1.0 with NeMo AutoModel. Serve each BF16 model with vLLM and test the generated queries on unseen SQLite databases."
+---
+
+A user supplies a database schema and asks, “How many singers do we have?” An application that sends the response straight to SQLite needs a query it can execute, such as `SELECT count(*) FROM singer`. SQL inside a Markdown code block will fail at that boundary. Two queries with different spelling, on the other hand, can return exactly the same result.
+
+In this tutorial, you train **Nemotron 4 Lightning 95B-A7B** and **Super 422B-A24B** from their midtrained BF16 checkpoints. For each model, compare the original checkpoint, full supervised fine-tuning (SFT) of the language model, and a merged low-rank adapter (LoRA). Run the same 1,034 [Spider 1.0](https://yale-lily.github.io/spider) development questions through vLLM for every checkpoint. Then execute the model outputs against multiple database instances for each of the 20 held-out schemas.
+
+## Before you start
+
+Work from the root of a [NeMo AutoModel checkout](https://github.com/NVIDIA-NeMo/Automodel). The files in `tutorials/nemotron4-spider/` include two training recipes, a data preparation script, a vLLM client and an evaluation script. Use a shared filesystem visible at the same path on every node. Allow space for the original weights, sharded training outputs, consolidated checkpoints and merged adapters. A single copy of Super's weights takes about 811 GiB.
+
+The runs used four NVIDIA GB300 GPUs per node in one NVLink domain per job. The rank group for FSDP2 sharding and the expert parallel (EP) group both spanned the full job. Tensor, pipeline and context parallelism were each 1.
+
+| Run | Nodes | GPUs | EP | Gradient accumulation steps |
+| --- | ---: | ---: | ---: | ---: |
+| Lightning LoRA | 1 | 4 | 4 | 8 |
+| Lightning SFT | 2 | 8 | 8 | 4 |
+| Super LoRA | 2 | 8 | 8 | 4 |
+| Super SFT | 8 | 32 | 32 | 1 |
+
+Use separate environments for training and serving. Keep both on the same checkpoint revisions. These are the versions used for this example.
+
+- **Training and merging.** Follow the [AutoModel installation guide](/get-started/installation). The runs used AutoModel `22f2aa3ed`, Python 3.12, NVIDIA PyTorch `2.14.0a0+4fdf77b940.nv26.08`, Transformers 5.18.0, Transformer Engine 2.19.0 and PEFT 0.20.0. The training image included HybridEP. The attention and gated delta product backends used [FlashAttention 4](https://github.com/Dao-AILab/flash-attention/tree/b038b4974f26ba3bc8ab3c8b840c60b0432ce39b/flash_attn/cute), CUTLASS DSL 4.8.0 and cuDNN frontend 1.30.0. Check the installed versions if you use a newer image or the checkout's default Transformers pin.
+- **Serving.** The runs used vLLM 0.35.0 on the same NVIDIA PyTorch build, Transformers 5.18.0, FlashInfer 0.7.6.post1, CUTLASS DSL 4.8.0, torchcodec 1.0.0, orjson 3.13.0 and a CUDA 13 development toolkit. Allow time for the first MoE kernel compilation. Keep the kernel cache between runs.
+- **Scoring.** Use a Linux host with `/usr/bin/python3` (3.11 or later), `uv`, Bubblewrap, unprivileged user namespaces, `prlimit`, GNU coreutils and `unzip`. You can do this part on CPU.
+
+### Pin the checkpoints
+
+Sign in with an account that has access to both model repositories. The code below downloads the exact snapshots used for this comparison. The merge and serving commands load custom model code. Review the pinned files before enabling `--trust-remote-code`.
+
+```bash
+export TUTORIAL=tutorials/nemotron4-spider
+export LIGHTNING="$PWD/models/lightning"
+export SUPER="$PWD/models/super"
+
+hf download nvidia/NVIDIA-Nemotron-4-Lightning-95B-A7B-Midtrained-BF16 \
+    --revision 240c555b19637c96719259881e535af00a151470 --local-dir "$LIGHTNING"
+hf download nvidia/NVIDIA-Nemotron-4-Super-422B-A24B-Midtrained-BF16 \
+    --revision b70030ff07ddcecd40e7d758a6debb1a84d08078 --local-dir "$SUPER"
+```
+
+Keep these three variables available in subsequent shells. If you already have the snapshots, set `LIGHTNING` and `SUPER` to the directories containing `config.json` and the weight shards.
+
+## Prepare Spider once
+
+```bash
+python "$TUTORIAL/prepare.py"
+wc -l data/spider/{train.jsonl,validation.jsonl,gold.txt}
+```
+
+The script pins the [questions and SQL](https://huggingface.co/datasets/xlangai/spider) and [schemas](https://huggingface.co/datasets/richardr1126/spider-schema). AutoModel's `make_spider_dataset` formats the column types and keys as `CREATE TABLE` statements, followed by the question. The assistant turn contains the reference SQL. The 7,000 training examples are shuffled with seed 42. The 1,034 validation examples and the 1,034 lines of `gold.txt` retain Spider's original order.
+
+The recipes disable thinking in the checkpoint's chat template and mask the prompt. Only the SQL and its turn ending contribute labels. NEAT packs the training conversations into 2,048-token sequences with separate document boundaries. The longest training example used 1,820 positions after the one-token shift. No example needed truncation.
+
+The distributed sampler shuffles the 1,190 packs with seed 1234. Every run uses **36 updates × 32 packs** at one pack per GPU per microbatch. This fixed budget covers 6,774 training examples, 2,341,955 input tokens and 209,805 supervised tokens. To check the comparison, we verified the token IDs, masks, labels and positions in both pack caches and compared the token counts at each update across runs.
+
+## Train the two variants
+
+Both recipes use BF16 model weights, FP32 Adam moments and master weights, and activation checkpointing. They warm up for three steps, keep the learning rate constant after warmup and clip the gradient norm at 1.0. AutoModel includes the checkpoint’s multi-token prediction loss during training. Validation uses next-token loss.
+
+- `sft.yaml` updates the entire language model, including routed experts. It builds and freezes the vision tower and projector to preserve those weights in the exported multimodal checkpoint. FSDP2 reshards after the forward pass.
+- `lora.yaml` keeps the base frozen and trains rank-16 adapters with alpha 32 on `model.language_model.layers.*_proj`. It skips the vision tower during text training and keeps the gathered parameters for backward. Merge with the original multimodal model before serving.
+
+Run the following Bash function inside a Slurm allocation with the number of nodes in the table. Activate the training environment on every node. The example reserves 132 CPU cores per node. Adjust this to your allocation. The function starts one `torchrun` agent per node. Choose a new output directory for each run so the recipe cannot resume another run's state.
+
+```bash
+export OMP_NUM_THREADS=4
+export TOKENIZERS_PARALLELISM=false
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+train_spider() {
+    local size=$1 method=$2 base=$3 nodes=$4 lr=$5
+    local run_name=${6:-$size-$method}
+    local master
+    master=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
+    srun --nodes="$nodes" --ntasks="$nodes" --ntasks-per-node=1 --cpus-per-task=132 --kill-on-bad-exit=1 \
+        torchrun --numa-binding=node --nproc-per-node=4 --nnodes="$nodes" \
+        --rdzv-backend=c10d --rdzv-endpoint="$master:29861" \
+        --rdzv-id="$SLURM_JOB_ID-$size-$method" \
+        --rdzv-conf=read_timeout=1800,join_timeout=1800 --max-restarts=0 \
+        -m nemo_automodel.cli.app "$TUTORIAL/$method.yaml" \
+        --model.pretrained_model_name_or_path "$base" \
+        --distributed.ep_size "$((nodes * 4))" \
+        --optimizer.lr "$lr" \
+        --checkpoint.checkpoint_dir "checkpoints/$run_name"
+}
+```
+
+Select the line for your allocation. The YAML defaults are for Lightning. The commands set the local snapshot, EP size, learning rate and checkpoint location. For Super SFT, start at `1e-6` and name the run `super-sft-low` to match the results table.
+
+```bash
+train_spider lightning lora "$LIGHTNING" 1 2.0e-4
+train_spider lightning sft  "$LIGHTNING" 2 5.0e-6
+train_spider super     lora "$SUPER"     2 2.0e-4
+train_spider super     sft  "$SUPER"     8 1.0e-6 super-sft-low
+```
+
+Watch the loss, gradient norm and label counts in the log. The first and last updates have 6,560 and 5,202 supervised tokens respectively. The logged number of trainable adapter parameters should be 27,934,720 on Lightning and 62,787,584 on Super. The last logged step is 35 because the counter starts at zero. These recipes save a final checkpoint without optimizer state.
+
+### Check the loss curves
+
+![Training loss over 36 updates and validation loss at updates 12, 24 and 36 for Lightning and Super. Lowering the Super SFT learning rate reduces the final validation loss.](./nemotron-4-spider-loss.png)
+
+The chart uses the losses reported by AutoModel. The native distributed sampler drops the last incomplete group even when the validation loader has `drop_last: false`. On 4 or 8 ranks validation covers 1,032 examples (31,437 supervised tokens). On 32 ranks it covers 1,024 (31,197 supervised tokens). Use these curves to diagnose a run. The independent vLLM evaluation below always covers all 1,034 examples.
+
+In the first Super SFT run, the mean training loss fell from 0.3985 over the first five updates to 0.0717 over the last five. Validation loss rose from 0.1375 to 0.2265 between updates 12 and 36. To check sensitivity to the learning rate, we repeated the run from the same Super snapshot with the same batch order and changed only the peak learning rate from `5e-6` to `1e-6`. Validation loss then moved from 0.1379 to 0.1295.
+
+To reproduce the original `5e-6` comparison, run this optional command on 32 GPUs. It writes to `checkpoints/super-sft`, separate from `checkpoints/super-sft-low`.
+
+```bash
+train_spider super sft "$SUPER" 8 5.0e-6
+```
+
+### Prepare the models for vLLM
+
+Full SFT writes Hugging Face weights in `LATEST/model/consolidated`. The LoRA runs produce `adapter_config.json` and `adapter_model.safetensors` under `LATEST/model`. Use the repository's [merge tool](https://github.com/NVIDIA-NeMo/Automodel/blob/main/tools/merge_lora.py) on one four-GPU node. Select the image-to-text class to retain the original model structure. The vLLM runs below all load standalone checkpoints.
+
+The two snapshots set `top_p=0.95` without enabling sampling. Transformers 5.18 rejects this combination when saving the merged model. The merge script creates a temporary directory with symlinks to the base weights and a copy of the generation settings without the unused `top_p`. It invokes `tools/merge_lora.py` and copies the original model, generation and processor metadata into the finished export. The original snapshots remain unchanged.
+
+```bash
+bash "$TUTORIAL/merge.sh" lightning "$LIGHTNING"
+bash "$TUTORIAL/merge.sh" super "$SUPER"
+```
+
+The consolidated SFT exports omit the processor and generation metadata. Copy the missing files from the matching snapshot before serving.
+
+```bash
+complete_metadata() {
+    local base=$1 output=$2 file
+    for file in processor_config.json preprocessor_config.json generation_config.json; do
+        if [[ ! -e "$output/$file" ]]; then
+            cp "$base/$file" "$output/"
+        fi
+    done
+}
+
+complete_metadata "$LIGHTNING" checkpoints/lightning-sft/LATEST/model/consolidated
+complete_metadata "$SUPER" checkpoints/super-sft-low/LATEST/model/consolidated
+if [[ -d checkpoints/super-sft/LATEST/model/consolidated ]]; then
+    complete_metadata "$SUPER" checkpoints/super-sft/LATEST/model/consolidated
+fi
+```
+
+## Run end-to-end evaluation
+
+### Set up the test suite once
+
+[Spider's test suite evaluator](https://github.com/taoyds/test-suite-sql-eval/tree/e97acc546ecbee8fa27fa8dbf025ef61493a876c) runs a prediction and its reference on several versions of the same database. A query that happens to return the right rows on the original database can fail on another instance. Across the 20 development schemas, the archive contains 695 SQLite databases.
+
+Run the following commands on the scoring host from the checkout root. Download `testsuitedatabases.zip` (about 1.2 GiB) from the [evaluator's setup instructions](https://github.com/taoyds/test-suite-sql-eval#setting-up) into `spider-score`. Use the provided checksum to verify the archive.
+
+```bash
+mkdir -p spider-score
+(
+    set -eu
+    cd spider-score
+    uv venv --python /usr/bin/python3 env
+    uv pip install --python env/bin/python nltk==3.9.2 sqlparse==0.5.5 tqdm==4.67.1
+    env/bin/python -m nltk.downloader -d nltk_data punkt_tab
+    git clone https://github.com/taoyds/test-suite-sql-eval.git evaluator
+    git -C evaluator checkout --detach e97acc546ecbee8fa27fa8dbf025ef61493a876c
+    echo '9ec24ea8debc6bd04abfe137b5f1a739b5a8836f32c0464e4dfc94eb7f41da96  testsuitedatabases.zip' | sha256sum -c
+    unzip -q testsuitedatabases.zip 'database/*/*.sqlite'
+)
+```
+
+Treat generated SQL as untrusted input. `score.sh` checks row counts and database instance counts, isolates the process with Bubblewrap, mounts the suite read-only and limits memory and runtime. Its SQLite guard denies writes, database attachments and extension loading, and interrupts long queries. Choose a host that supports the sandbox.
+
+First run a positive control. The references themselves should yield 1,034 executable queries and 1,034 correct answers.
+
+```bash
+cut -f1 data/spider/gold.txt > spider-score/gold.sql
+bash "$TUTORIAL/score.sh" spider-score data/spider/gold.txt spider-score/gold.sql
+```
+
+### Serve each checkpoint
+
+Use the serving environment on a four-GPU node. In one terminal, set `MODEL` to a path from the table and start the server. Wait for `/health` to return successfully.
+
+| Output name | Model path |
+| --- | --- |
+| `lightning-base` | `$LIGHTNING` |
+| `lightning-sft` | `checkpoints/lightning-sft/LATEST/model/consolidated` |
+| `lightning-lora` | `merged/lightning` |
+| `super-base` | `$SUPER` |
+| `super-sft-low` | `checkpoints/super-sft-low/LATEST/model/consolidated` |
+| `super-lora` | `merged/super` |
+| `super-sft` (optional) | `checkpoints/super-sft/LATEST/model/consolidated` |
+
+```bash
+MODEL="$LIGHTNING"
+vllm serve "$MODEL" \
+    --served-model-name spider --host 127.0.0.1 --port 8000 \
+    --trust-remote-code --tensor-parallel-size 4 --dtype bfloat16 \
+    --seed 23 --max-model-len 2560 --max-num-seqs 32 --enforce-eager \
+    --limit-mm-per-prompt '{"image":0,"video":0}' --generation-config vllm
+```
+
+### Generate and score all 1,034 answers
+
+In another terminal on that node, set `NAME` to the matching output name. The client only needs Python's standard library. You can run the last two commands on a separate CPU host with the same files.
+
+```bash
+NAME=lightning-base
+curl -fsS http://127.0.0.1:8000/health
+curl -fsS http://127.0.0.1:8000/v1/models
+python "$TUTORIAL/generate.py" "results/$NAME"
+cat "results/$NAME/counts.json"
+bash "$TUTORIAL/score.sh" spider-score data/spider/gold.txt \
+    "results/$NAME/predictions.sql" > "results/$NAME/scores.txt"
+grep '^execution ' "results/$NAME/scores.txt"
+```
+
+Stop the server after generation and repeat with each remaining path and name. Each run needs a new output directory. `responses.jsonl` preserves the vLLM responses, including prompt token IDs, in dataset order. Only the user turn goes to the API. The client uses greedy decoding, passes `enable_thinking=False` to the chat template and allows up to 256 new tokens. It never extracts SQL from explanations or Markdown. It writes one line per question, marking empty, truncated or unsafe-to-flatten replies as invalid. All questions stay in the denominator.
+
+Read the results as three different checks.
+
+- **Test suite accuracy** is the fraction of questions where the model returns the reference results across the test databases. The evaluator uses `--etype exec --keep_distinct` with the model's own literal values. We leave upstream text processing intact, including its replacement of lowercase `value` with `1`. The last JSON line in `scores.txt` gives the count and zero-based indices of passing questions.
+- **Executable** counts predictions that complete on the original database before the evaluator's text processing. This includes queries that return the wrong rows. The first JSON line in `scores.txt` gives this count, the corresponding indices and SQLite errors for failed statements.
+- **Normalized string match** in `counts.json` compares lowercased text after collapsing whitespace and removing trailing semicolons. It is a formatting diagnostic and differs from Spider's structural exact match.
+
+To compare two runs, count the questions that switched from wrong to right and those that switched from right to wrong. The example prints zero-based indices so you can inspect the same rows of `predictions.sql`, `responses.jsonl` and `data/spider/gold.txt`.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+def passing(name):
+    lines = Path("results", name, "scores.txt").read_text().splitlines()
+    result = json.loads(lines[-1])
+    assert result["total"] == 1034
+    return set(result["correct_indices_zero_based"])
+
+before = passing("lightning-base")
+after = passing("lightning-sft")
+print("Test suite accuracy", f"{len(after) / 1034:.2%}")
+print("Fixed", len(after - before), sorted(after - before))
+print("Regressed", len(before - after), sorted(before - after))
+PY
+```
+
+## Measured results
+
+All rows use the same 1,034 development questions. We checked the actual token IDs from vLLM against the generation prompts rendered with the training tokenizer and chat template. Every prompt matched. The scores describe greedy BF16 serving with tensor parallelism of 4. In this vLLM version, some FP32 shortcut and residual logits load into BF16 parameters.
+
+| Model | Training | Test suite accuracy | Change from base | Executable | Normalized matches | Truncated |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Lightning | Midtrained | 761 (73.60%) | — | 1,028 | 328 | 0 |
+| Lightning | Full SFT | 821 (79.40%) | +5.80 pp | 1,024 | 531 | 0 |
+| Lightning | LoRA | 825 (79.79%) | +6.19 pp | 1,029 | 527 | 0 |
+| Super | Midtrained | 725 (70.12%) | — | 980 | 240 | 33 |
+| Super | Full SFT, `1e-6` | 866 (83.75%) | +13.64 pp | 1,029 | 625 | 0 |
+| Super | LoRA | 860 (83.17%) | +13.06 pp | 1,028 | 603 | 0 |
+| Super | Full SFT, `5e-6` (comparison) | 812 (78.53%) | +8.41 pp | 1,033 | 531 | 0 |
+
+Changes are in percentage points (pp). Each training configuration ran once on the same examples. The development set informed the learning rate choice, so these are development scores.
+
+For a first run, LoRA uses the fewest GPUs on each model. On Super it scored six questions below the best SFT run while using eight GPUs for training instead of 32. The two options use the same four GPUs for serving once merged or consolidated.
+
+For Super SFT, the lower learning rate improved test suite accuracy by 5.22 percentage points even though four fewer queries ran on the original databases. Of the 1,034 questions, 88 went from incorrect to correct and 34 changed in the opposite direction. On the 1,028 questions where both variants produced executable SQL, the lower learning rate raised the number of correct answers from 808 to 865.
+
+### What changed in the SQL?
+
+Lightning SFT fixed 101 questions relative to its baseline and regressed on 41. LoRA fixed 105 and regressed on 41. The two adapted models differed on 48 verdicts, with 22 successes unique to SFT and 26 unique to LoRA. A second generation pass on each exported checkpoint yielded 824 correct for SFT and 825 for LoRA. Eleven SFT verdicts and eight LoRA verdicts flipped. The small gap between the two methods varied from four questions to one. Both Lightning runs gained at least 60 correct answers over the original model.
+
+Look at these zero-based rows in the saved files.
+
+| Row | Question | Lightning baseline | Lightning SFT | Why the verdict changed |
+| ---: | --- | --- | --- | --- |
+| 967 | Count the number of dogs that went through a treatment. | `SELECT COUNT(*) FROM Treatments` | `SELECT count(DISTINCT dog_id) FROM Treatments` | A dog can have several treatments. Counting distinct IDs fixes the overcount. |
+| 866 | Show all the grades of the high schoolers. | `SELECT grade FROM Highschooler` | `SELECT DISTINCT grade FROM Highschooler` | Adding `DISTINCT` loses duplicate grades. The test suite catches this regression with `--keep_distinct`. |
+| 68 | What type of pet is the youngest animal, and how much does it weigh? | `SELECT PetType, weight FROM Pets ORDER BY pet_age LIMIT 1` | `SELECT pet_type , weight FROM pets ORDER BY pet_age LIMIT 1` | SQLite reports a missing column. The schema uses `PetType`. LoRA kept the correct name. |
+
+All ten Lightning SFT execution errors were missing columns (six) or ambiguous column references (four). Some wrong queries even passed the string comparison. At row 180, the Lightning baseline spelled the literal `"Jetblue Airways"` instead of `"JetBlue Airways"`. Lowercasing hides the difference. SQLite distinguished the two strings.
+
+### Check output format and repeatability
+
+In the first Super baseline run, 52 responses contained thinking tags or Markdown fences. None executed directly. All 33 truncated replies included a thinking tag even though the prompt ended in `<think></think>`. Super SFT at `5e-6` fixed 35 of those 52 questions and gained another 52 net correct answers on the other 982.
+
+To investigate the length cap, we retried the 33 cut-off prompts with 1,024 output tokens on the same server. Six passed. All six ended within 41 tokens, and only five of the 33 retries reproduced the first 256 tokens. The retry changed the batch composition, so those six passes cannot be attributed to a larger token budget. We kept the original outputs for scoring.
+
+A second full Super baseline pass at the original 256-token limit scored 734/1,034 (70.99%). With identical prompt IDs, 21 questions switched to correct and 12 switched to incorrect. Greedy decoding and a fixed seed did not guarantee identical answers with 32 concurrent requests. For a repeat, keep the checkpoint and settings fixed and choose a fresh `NAME` before running the evaluation client again.

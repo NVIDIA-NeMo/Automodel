@@ -1061,6 +1061,9 @@ navigation:
           - page: "Nemotron 3.5 Lightning: Text-to-SQL"
             path: ../../guides/llm/nemotron-3-5-lightning-text-to-sql.mdx
             slug: recipes-e2e-examples/nemotron-3-5-lightning-text-to-sql
+          - page: "Nemotron 4 Lightning and Super: Text-to-SQL"
+            path: ../../guides/llm/nemotron-4-spider.mdx
+            slug: recipes-e2e-examples/nemotron-4-spider
           - page: "Nemotron-3-Ultra-550B"
             path: ../../guides/llm/nemotron-3-ultra.mdx
             slug: recipes-e2e-examples/nemotron-3-ultra
