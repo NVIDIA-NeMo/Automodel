@@ -1048,9 +1048,16 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
-        dtype = (
-            x.dtype if not torch.is_grad_enabled() and not self.config.apply_router_weight_after_down else torch.float32
-        )
+        # With at most two BF16 contributions, accumulation rounds only the final sum.
+        dtype = torch.float32
+        if (
+            not torch.is_grad_enabled()
+            and x.dtype == torch.bfloat16
+            and weights.shape[1] <= 2
+            and not self.config.apply_router_weight_after_down
+            and post_expert_output is None
+        ):
+            dtype = x.dtype
         y = torch.zeros(output_shape, dtype=dtype, device=x.device)
 
         active_local_experts = 0
@@ -1150,9 +1157,17 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
-        dtype = (
-            x.dtype if not torch.is_grad_enabled() and not self.config.apply_router_weight_after_down else torch.float32
-        )
+        # With at most two BF16 contributions, accumulation rounds only the final sum.
+        dtype = torch.float32
+        if (
+            not torch.is_grad_enabled()
+            and x.dtype == torch.bfloat16
+            and weights.shape[1] <= 2
+            and not self.config.apply_router_weight_after_down
+            and post_expert_output is None
+            and per_expert_output is None
+        ):
+            dtype = x.dtype
         y = torch.zeros(output_shape, dtype=dtype, device=x.device)
 
         if sorted_token_ids.numel() > 0:
