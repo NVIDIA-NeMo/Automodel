@@ -38,9 +38,11 @@ def test_glm_5_2_lora_config_contract() -> None:
     assert config.dataset.seq_length == 4096
     assert config.dataset.truncation is True
     assert config.dataset.padding is False
+    assert config.dataset.chat_template == "examples/llm_finetune/glm/glm5_2_training_chat_template.jinja"
     assert config.validation_dataset.seq_length == 4096
     assert config.validation_dataset.truncation is True
     assert config.validation_dataset.padding is False
+    assert config.validation_dataset.chat_template == "examples/llm_finetune/glm/glm5_2_training_chat_template.jinja"
     assert config.packed_sequence.packed_sequence_size == 4096
     assert config.distributed.reshard_after_forward is True
     assert (
