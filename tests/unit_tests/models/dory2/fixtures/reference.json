@@ -1,7 +1,6 @@
 {
   "source": "float64 transcription of vLLM's Dory2 (see generate_reference.py)",
   "torch_version": "2.13.0+cu130",
-  "archive_sha256": "2095c994fa7eab05f1060454fa1bc8fdb3eccc9730d69fb4de3d80fb29747039",
   "seed": 2026,
   "lengths": [
     11,

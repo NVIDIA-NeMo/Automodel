@@ -25,7 +25,6 @@ The archive holds random weights under the checkpoint names, the packed input, t
 the gradients of ``sum(logits * cotangent)`` for a few weights. ``reference.json`` records the configuration.
 """
 
-import hashlib
 import json
 import math
 import sys
@@ -303,7 +302,6 @@ def main(path: Path) -> None:
     meta = {
         "source": "float64 transcription of vLLM's Dory2 (see generate_reference.py)",
         "torch_version": torch.__version__,
-        "archive_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
         "seed": SEED,
         "lengths": list(LENGTHS),
         "loop_counts": list(LOOP_COUNTS),
