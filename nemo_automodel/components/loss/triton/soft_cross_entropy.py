@@ -336,7 +336,7 @@ class SoftCrossEntropyFunction(torch.autograd.Function):
         return grad_logits.view(B, S, V), None, None, None, None
 
 
-def _normalize_position_mask(position_mask: torch.Tensor, token_shape: torch.Size) -> torch.Tensor:
+def _normalize_position_mask(position_mask: torch.Tensor, token_shape: tuple[int, ...]) -> torch.Tensor:
     """Validate a mask and return its 2D form.
 
     Args:
