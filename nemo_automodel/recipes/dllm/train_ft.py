@@ -44,10 +44,6 @@ _HAS_MLFLOW, mlflow = safe_import(
     msg="mlflow is not installed. To enable MLflow experiment tracking, run: uv add nemo-automodel[mlflow]. For the full MLflow stack: uv add nemo-automodel[mlflow-full]",
 )
 import torch
-
-_HAS_WANDB, wandb = safe_import(
-    "wandb", msg="wandb is not installed. To enable W&B experiment tracking, run: uv add nemo-automodel[wandb]"
-)
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
@@ -138,6 +134,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
     2. Applying token corruption before each forward pass
     3. Using dLLM-specific loss functions via a pluggable strategy
     """
+
+    # Its optimizer step does not run the OSFT projections, so setup() rejects an ``osft:`` section.
+    supports_osft = False
 
     # Whether the collator uses DiffusionGemma response-window EOS-fill (response-relative,
     # attended) + the single-turn guard. False here = pre-response-window behavior
@@ -239,6 +238,20 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."
             )
         self.mask_token_id = int(self.mask_token_id)
+        self.load_checkpoint(self._deferred_restore_from)
+
+    def load_checkpoint(self, restore_from: str | None = None) -> None:
+        """Resume once the strategy is set up, since ``setup_extra`` may add trainable modules to the model.
+
+        The parent ``setup`` calls this before the strategy exists; that call only records ``restore_from``.
+
+        Args:
+            restore_from: Checkpoint to restore, as accepted by the base recipe's ``load_checkpoint``.
+        """
+        if not hasattr(self, "dllm_strategy"):
+            self._deferred_restore_from = restore_from
+            return
+        super().load_checkpoint(restore_from)
 
     def _wrap_dataloader_collate(self):
         """Replace dataloader collate functions with the dLLM single-pass collater.
@@ -738,8 +751,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 k: sum(d[k] for d in _win) / len(_win) for k in _win[0] if k not in ("step", "epoch", "timestamp")
             }
             self._remote_log_window = []
-            if _HAS_WANDB and wandb.run is not None:
-                wandb.log(remote_metrics, step=self.step_scheduler.step)
+            if self.wandb_run is not None:
+                self.wandb_run.log(remote_metrics, step=self.step_scheduler.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(remote_metrics, step=self.step_scheduler.step)

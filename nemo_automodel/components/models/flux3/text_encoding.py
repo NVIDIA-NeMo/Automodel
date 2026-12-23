@@ -104,9 +104,9 @@ def load_qwen3vl_text_stack(model_name: str, device: str) -> Flux3TextStack:
     )
     text_encoder = text_encoder.to(device)
     text_encoder.eval()
-    # FLUX.3 repos ship a copy of the model config.json inside tokenizer/ to
-    # work around the AutoProcessor+subfolder bug in transformers 4.57.x.
-    tokenizer = AutoProcessor.from_pretrained(model_name, subfolder="tokenizer")
+    # Published FLUX.3 checkpoints have no tokenizer/ folder: their modular_model_index.json
+    # maps the tokenizer to the Qwen3VLProcessor files kept in text_encoder/.
+    tokenizer = AutoProcessor.from_pretrained(model_name, subfolder="text_encoder")
 
     # The number of stacked hidden layers is fixed by the transformer's
     # joint_attention_dim; derive it so tiny test checkpoints work too.

@@ -20,7 +20,7 @@ def test_dependency_update_uses_separate_git_and_pr_credentials() -> None:
     caller = yaml.safe_load((WORKFLOWS / "dependabot.yml").read_text())["jobs"]
     assert caller["get-release-branch-names"]["permissions"] == {"contents": "read"}
     assert caller["get-release-branch-names"]["if"] == "github.ref == 'refs/heads/main'"
-    assert caller["bump-tags"]["uses"] == "./.github/workflows/_update_dependencies.yml"
+    assert caller["bump-tags"]["uses"] == "$/.github/workflows/_update_dependencies.yml"
     assert caller["bump-tags"]["permissions"] == {"contents": "write", "id-token": "write"}
     assert caller["bump-tags"]["secrets"]["OIDC_EXCHANGE_URL"] == "${{ secrets.OIDC_EXCHANGE_URL }}"
     callee = yaml.load((WORKFLOWS / "_update_dependencies.yml").read_text(), Loader=yaml.BaseLoader)

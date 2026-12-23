@@ -29,9 +29,9 @@ VIDEO_OPTIONAL_FIELDS = (
     "text_mask_2",
     "image_embeds",
     # LTX-2 dual-stream cache keys: audio latents [1, 8, L, 16] and the
-    # audio-stream text conditioning [1, T, D_a]. L is constant across a
-    # dataset preprocessed with a fixed num_frames, so torch.cat collation
-    # in collate_optional_video_fields stays valid.
+    # audio-stream text conditioning [1, T, D_a]. L follows the clip's
+    # num_frames, and the dataset buckets samples by num_frames, so torch.cat
+    # collation in collate_optional_video_fields stays valid.
     "audio_latents",
     "audio_text_embeddings",
 )
@@ -65,6 +65,8 @@ class TextToVideoDatasetConfig:
     """Model type for model-specific fields (e.g. 'wan', 'hunyuan')."""
     device: str = "cpu"
     """Device to load tensors to."""
+    bucket_by_num_frames: bool = True
+    """Give each clip length its own bucket (False: one bucket per resolution)."""
     processor: str | None = None
     """``--processor`` the cache must have been preprocessed with, as metadata.json records it. None skips the check."""
 
@@ -74,6 +76,7 @@ class TextToVideoDatasetConfig:
             cache_dir=self.cache_dir,
             model_type=self.model_type,
             device=self.device,
+            bucket_by_num_frames=self.bucket_by_num_frames,
             processor=self.processor,
         )
 
@@ -85,12 +88,21 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
     Compatible with SequentialBucketSampler for multiresolution training.
     """
 
-    def __init__(self, cache_dir: str, model_type: str = "wan", device: str = "cpu", *, processor: str | None = None):
+    def __init__(
+        self,
+        cache_dir: str,
+        model_type: str = "wan",
+        device: str = "cpu",
+        bucket_by_num_frames: bool = True,
+        *,
+        processor: str | None = None,
+    ):
         """
         Args:
             cache_dir: Directory containing preprocessed cache (metadata.json + shards + WxH/*.meta)
             model_type: Model type for model-specific fields ("wan", "hunyuan", etc.)
             device: Device to load tensors to
+            bucket_by_num_frames: Give each ``num_frames`` value its own bucket (False: one bucket per resolution)
             processor: ``--processor`` the cache must have been preprocessed with, as metadata.json
                 records it. Caches of related models can share ``model_type`` and tensor shapes
                 (LTX-2.3's ``ltx2`` and LTX-2.5's ``ltx2.5``), so nothing else catches the wrong one.
@@ -101,7 +113,7 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
         """
         self.model_type = model_type
         self.device = device
-        super().__init__(cache_dir, quantization=8)
+        super().__init__(cache_dir, quantization=8, bucket_by_num_frames=bucket_by_num_frames)
         if processor is not None:
             with open(self.cache_dir / "metadata.json") as f:
                 found = json.load(f).get("processor")

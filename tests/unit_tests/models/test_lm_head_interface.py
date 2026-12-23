@@ -50,7 +50,6 @@ _NO_LM_HEAD = {
 
 # Construction needs an optional module.
 _NEEDS_MODULE = {
-    "BeamForCausalLM": "transformers.models.beam",
     "KimiK31ForConditionalGeneration": "fla",
     "KimiK3ForCausalLM": "fla",
     "KimiK3ForConditionalGeneration": "fla",
@@ -73,6 +72,13 @@ def _mistral_large4_vlm_config() -> PretrainedConfig:
         hidden_size=16, intermediate_size=24, num_hidden_layers=2, num_attention_heads=2, patch_size=2, image_size=16
     )
     return _helper("tests.unit_tests.models.mistral_large4.math_reference:tiny_config")(vision_config=asdict(vision))
+
+
+def _nemochonk_config() -> PretrainedConfig:
+    from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, config_dict_from_params
+
+    params = _helper("tests.unit_tests.models.nemochonk.test_nemochonk:tiny_params")()
+    return NemoChonkConfig(**config_dict_from_params(params))
 
 
 def _registry_config(model_type: str, **kwargs: object) -> PretrainedConfig:
@@ -137,6 +143,10 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "Mistral3ForConditionalGeneration": lambda: Mistral3Config(text_config=_registry_config("mistral4").to_dict()),
     "Mistral4ForCausalLM": lambda: _registry_config("mistral4"),
     "MistralLarge4ForConditionalGeneration": _mistral_large4_vlm_config,
+    "Nemotron4ForConditionalGeneration": lambda: _registry_config(
+        "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron_shortcut.test_nemotron4_model:tiny_text_config")()
+    ),
+    "NemoChonkForCausalLM": _nemochonk_config,
     "NemotronHForCausalLM": NemotronHConfig,
     "NemotronParseForConditionalGeneration": _nemotron_parse_config,
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: _helper(
@@ -144,6 +154,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     )(),
     "Step3p5ForCausalLM": lambda: _registry_config("step3p5", layer_types=["full_attention"] * 2, num_hidden_layers=2),
     "Step3p7ForConditionalGeneration": lambda: _helper("tests.unit_tests.models.step3p7.test_model:small_config")(),
+    "Y2kSwaForCausalLM": lambda: _helper("tests.unit_tests.models.relic_y2k.test_model:_tiny_config")(),
 }
 
 # Constructor arguments for classes whose defaults need a checkpoint.
@@ -164,6 +175,9 @@ _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     # These constructor-only checks must keep the released model sizes on meta.
     "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
     "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    # Nemotron Shortcut runs sparse attention on sdpa or fa4; the default backend on a GPU selects te.
+    "Nemotron4ForConditionalGeneration": lambda: {"backend": BackendConfig(attn="sdpa")},
+    "NemoChonkForCausalLM": lambda: {"backend": BackendConfig(attn="sdpa")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }

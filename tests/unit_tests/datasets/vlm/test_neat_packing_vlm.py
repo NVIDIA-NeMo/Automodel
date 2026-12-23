@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.datasets.vlm.collate_fns import _extract_image_config as collate_extract_image_config
 from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     NeatPackConfig,
@@ -378,7 +379,7 @@ class TestNeatPackedVlmCollater:
         # n_images_per_sample
         assert result["n_images_per_sample"].tolist() == [1, 2]
 
-    def test_flash_emits_varlen_kwargs_and_no_mask(self):
+    def test_flash_emits_document_ids_and_no_mask(self):
         batch = [
             {
                 "input_ids": torch.tensor([1, 2, 3, 0]),
@@ -399,10 +400,12 @@ class TestNeatPackedVlmCollater:
 
         # No attention_mask so HF takes the varlen-kwargs branch (not _upad_input).
         assert "attention_mask" not in result
+        assert "cu_seq_lens_q" not in result
+        flash = get_packing_capabilities("flash_attention_2").prepare_attention_inputs(result["_packed_seq_ids"])
         # row0: doc1(2), doc2(1), pad(1); row1: doc1(4) over the flattened 8 tokens.
-        assert result["cu_seq_lens_q"].tolist() == [0, 2, 3, 4, 8]
-        assert torch.equal(result["cu_seq_lens_q"], result["cu_seq_lens_k"])
-        assert result["max_length_q"] == result["max_length_k"] == 4
+        assert flash["cu_seq_lens_q"].tolist() == [0, 2, 3, 4, 8]
+        assert torch.equal(flash["cu_seq_lens_q"], flash["cu_seq_lens_k"])
+        assert flash["max_length_q"] == flash["max_length_k"] == 4
         # Per-document ids preserved for loss / context-parallel consumers.
         assert result["_packed_seq_ids"].tolist() == [[1, 1, 2, 0], [1, 1, 1, 1]]
 
@@ -728,6 +731,17 @@ def _gemma4_processor():
     return _processor(Gemma4Processor, gemma4_image_processing.Gemma4ImageProcessor())
 
 
+def _pixtral_processor():
+    from transformers.models.pixtral.image_processing_pixtral import PixtralImageProcessor
+    from transformers.models.pixtral.processing_pixtral import PixtralProcessor
+
+    processor = _processor(PixtralProcessor, PixtralImageProcessor())
+    # Pixtral geometry: 16px patches, no merging, one row-break token per patch row.
+    processor.patch_size = 16
+    processor.spatial_merge_size = 1
+    return processor
+
+
 def _png_bytes(height, width):
     buffer = io.BytesIO()
     Image.new("RGB", (width, height)).save(buffer, format="PNG")
@@ -824,6 +838,25 @@ class TestEstimateSampleLength:
         # Planning fallback must leave the rejection to tokenization, which replaces the sample.
         with pytest.raises(ValueError, match="aspect ratio must be smaller than 200"):
             processor.image_processor(images=rejected, return_tensors="pt")
+
+    @pytest.mark.parametrize(("budget", "bins"), [(None, [[0], [1]]), (500, [[0, 1]])])
+    def test_mapping_patch_size_uses_processor_token_count(self, budget, bins):
+        processor = _pixtral_processor()
+        # Pixtral stores a height / width mapping, which is not a smart-resize geometry.
+        assert processor.image_processor.patch_size == {"height": 16, "width": 16}
+        assert collate_extract_image_config(processor) is None
+        # 512x512 is 32 rows of 32 patches plus a row break: 1056 image tokens.
+        ds_raw = [_image_example(Image.new("RGB", (512, 512))) for _ in range(2)]
+
+        packed = NeatPackConfig(pack_size=2048, raw_image_token_budget=budget).build(
+            dataset=_FakeDataset([_make_vlm_sample(1058) for _ in range(2)]),
+            padding_idx=0,
+            ds_raw=ds_raw,
+            processor=processor,
+        )
+
+        # At 1056 tokens per image the planner needs two packs. The fixed budget fits both in one.
+        assert [sorted(bin_indices) for bin_indices in packed.bins] == bins
 
     @pytest.mark.parametrize("form", ["pil", "lazy_bytes", "decode_false_dict", "path"])
     def test_image_tokens_come_from_image_size(self, form, tmp_path):

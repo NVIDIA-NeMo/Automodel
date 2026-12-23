@@ -218,6 +218,9 @@ class LengthGroupedSampler(Sampler):
         if ip is None:
             return None
         patch_size = getattr(ip, "patch_size", 14)
+        if not isinstance(patch_size, int):
+            # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
+            return None
         merge_size = getattr(ip, "merge_size", 2)
         # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
         # fall back to ip.size dict with both Qwen-style and HF-style keys.

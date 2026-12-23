@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import torch
@@ -57,6 +58,10 @@ __all__ = ["Qwen3ForCausalLM"]
 check_model_inputs = get_check_model_inputs_decorator()
 
 
+_Rotation = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+_PositionEmbeddings = tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
 class Qwen3Attention(HFQwen3Attention):
     """HuggingFace Qwen3 attention extended with a packed THD TE path."""
 
@@ -64,6 +69,8 @@ class Qwen3Attention(HFQwen3Attention):
         super().__init__(config=config, layer_idx=layer_idx)
         self.backend = backend
         self.rope_fusion = backend.rope_fusion
+        # Qwen3 rotates in FP32 even if FSDP casts the tables. Backbones can replace the unfused rotation.
+        self.rotate: _Rotation = apply_rotary_pos_emb
         if backend.attn == "te":
             # Ordinary BSHD inputs retain the HuggingFace attention interface.
             self._te_thd_only = True
@@ -80,7 +87,7 @@ class Qwen3Attention(HFQwen3Attention):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        position_embeddings: _PositionEmbeddings,
         attention_mask: torch.Tensor | None,
         past_key_values: Cache | None = None,
         **kwargs: Unpack[TransformersKwargs],
@@ -95,8 +102,8 @@ class Qwen3Attention(HFQwen3Attention):
                 ``[T, H]``. ``B`` is batch, ``S`` is sequence, ``T`` is local
                 total tokens, and ``H`` is hidden size.
             position_embeddings: RoPE tensors ``(cos, sin)`` or fused
-                ``(cos, sin, freqs_cis)`` with FP32 coefficients. Local tensors
-                use ``[B, S, D]`` or ``[T, D]`` and the fused raw table uses
+                ``(cos, sin, freqs_cis)`` with FP32 or activation-dtype coefficients.
+                Local tensors use ``[B, S, D]`` or ``[T, D]`` and the fused raw table uses
                 ``[S, 1, 1, D]``.
             attention_mask: Padded attention mask for BSHD; THD uses cumulative
                 document lengths from ``kwargs``.
@@ -108,6 +115,7 @@ class Qwen3Attention(HFQwen3Attention):
             Attention output shaped like ``hidden_states`` and optional BSHD
             attention weights. THD returns ``None`` for the weights.
         """
+        cos, sin = position_embeddings[:2]
         is_thd = kwargs.get("qkv_format") == "thd"
         if not is_thd:
             input_shape = hidden_states.shape[:-1]
@@ -116,9 +124,7 @@ class Qwen3Attention(HFQwen3Attention):
             key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
             value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
-            # Keep FP32 RoPE arithmetic, then restore the projection compute dtype.
-            cos, sin = position_embeddings[:2]
-            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            query_states, key_states = self.rotate(query_states, key_states, cos, sin)
             query_states = query_states.to(value_states.dtype)
             key_states = key_states.to(value_states.dtype)
             if past_key_values is not None:
@@ -163,12 +169,7 @@ class Qwen3Attention(HFQwen3Attention):
                 cp_rank=kwargs.get("cp_rank", 0),
             )
         else:
-            query_states, key_states = apply_rotary_pos_emb(
-                query_states,
-                key_states,
-                position_embeddings[0],
-                position_embeddings[1],
-            )
+            query_states, key_states = self.rotate(query_states, key_states, cos, sin)
 
         # FP32 Q/K norm weights can promote their outputs under autocast.
         query_states = query_states.to(value_states.dtype)
@@ -235,6 +236,24 @@ class Qwen3Model(Qwen3PreTrainedModel):
         self.gradient_checkpointing = False
         self.has_sliding_layers = "sliding_attention" in self.config.layer_types
         self.post_init()
+
+    def _position_embeddings(
+        self, hidden_states: torch.Tensor, position_ids: torch.Tensor, *, qkv_format: str, cp_size: int
+    ) -> Mapping[str, _PositionEmbeddings]:
+        """Share one rotary table across Qwen3 layer types.
+
+        Args:
+            hidden_states: Tensor of shape [batch, sequence, hidden] or packed [tokens, hidden].
+            position_ids: Tensor of shape [batch, sequence] or packed [tokens].
+            qkv_format: Padded BSHD or packed THD layout.
+            cp_size: Number of context-parallel ranks.
+
+        Returns:
+            Each attention type maps to cosine and sine of shape [batch, sequence, head_dim]
+            or [tokens, head_dim], with an optional fused angle table [global_sequence, 1, 1, head_dim].
+        """
+        tables = self.rotary_emb(hidden_states, position_ids, qkv_format=qkv_format, cp_size=cp_size)
+        return {"full_attention": tables, "sliding_attention": tables}
 
     @check_model_inputs
     def forward(
@@ -348,7 +367,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
                 causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(
+        position_embeddings = self._position_embeddings(
             hidden_states,
             position_ids,
             qkv_format="thd" if is_thd else "bshd",
@@ -365,7 +384,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
                 past_key_values=past_key_values,
                 use_cache=use_cache,
                 cache_position=cache_position,
-                position_embeddings=position_embeddings,
+                position_embeddings=position_embeddings[decoder_layer.attention_type],
                 **kwargs,
             )
 
@@ -391,6 +410,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
 class Qwen3ForCausalLM(HFCheckpointingMixin, Qwen3PreTrainedModel, GenerationMixin):
     """Dense Qwen3 causal LM with packed THD context parallelism."""
 
+    _model_cls: type[Qwen3Model] = Qwen3Model
     tie_word_embeddings_support: TieSupport = TieSupport.BOTH
     _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
     _tp_plan = {"lm_head": "colwise_rep"}
@@ -416,7 +436,7 @@ class Qwen3ForCausalLM(HFCheckpointingMixin, Qwen3PreTrainedModel, GenerationMix
     ) -> None:
         super().__init__(config)
         self.backend = backend or BackendConfig()
-        self.model = Qwen3Model(config=config, backend=self.backend)
+        self.model = self._model_cls(config=config, backend=self.backend)
         self.vocab_size = config.vocab_size
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()

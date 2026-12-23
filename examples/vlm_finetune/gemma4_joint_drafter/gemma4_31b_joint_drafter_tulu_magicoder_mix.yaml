@@ -156,3 +156,5 @@ ci:
   nemo_ci_schedule: release
   cluster_tag: h100
   recipe_owner: athitten
+  # 50 steps take ~3 min; the step-49 save exports ~58 GiB of consolidated safetensors.
+  time: "00:20:00"

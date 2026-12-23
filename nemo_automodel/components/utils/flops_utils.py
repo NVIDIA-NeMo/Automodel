@@ -2064,7 +2064,12 @@ def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = No
     * Engram PLE on ``ple_layer_ids``: ``key_proj`` (ple_embed_dim x hc_count*hidden), ``value_proj``
       (ple_embed_dim x hidden) and the depthwise causal convolution (hc_count*hidden x kernel); the
       table gather, hashing and norms are not GEMMs;
-    * the untied language-model head (hidden x vocab). The checkpoint's MTP head is not loaded.
+    * the untied language-model head (hidden x vocab);
+    * the MTP head when ``mtp_num_hidden_layers`` is nonzero: ``fc_hidden`` on each of the ``hc_count``
+      streams and ``fc_embedding`` (hidden x hidden each), one QSA layer per MTP layer (attention,
+      frozen indexer, MoE and its two HyperConnection mixers, no PLE), the head's own read mixer and a
+      second pass through the language-model head. The released config declares one MTP layer; a model
+      built without the head must have it removed with ``config_without_unbuilt_mtp`` first.
 
     Trainable GEMMs and attention BMMs cost 6 x MACs (forward + backward); activation recomputation
     is excluded (that is HFU). On the released configuration the formula counts 6.14B active GEMM
@@ -2109,10 +2114,12 @@ def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = No
     ple_embed_dim = config.ple_embed_dim
     ple_kernel = config.ple_conv_kernel_size
     num_ple_layers = len(config.ple_layer_ids)
+    mtp_layers = config.mtp_num_hidden_layers
 
     block_types = config.layers_block_type
     num_full_attn_layers = sum(1 for block_type in block_types if block_type == "attention")
     num_gdn_layers = layers - num_full_attn_layers
+    num_qsa_layers = num_full_attn_layers + mtp_layers  # every MTP layer is a QSA layer
 
     # --- trainable GEMM MACs per token (6x) ---
     attn_linear = hs * heads * head_dim * 2 + 2 * hs * kv_heads * head_dim + heads * head_dim * hs
@@ -2123,12 +2130,15 @@ def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = No
     ple = num_ple_layers * (ple_embed_dim * flat_hs + ple_embed_dim * hs + flat_hs * ple_kernel)
     lm_head = hs * vocab_size
     trainable_macs_per_token = (
-        num_full_attn_layers * attn_linear
-        + layers * (experts + router + hyper_connection)
+        num_qsa_layers * attn_linear
+        + (layers + mtp_layers) * (experts + router + hyper_connection)
         + final_mixer
         + ple
         + lm_head
     )
+    if mtp_layers:
+        mtp_fusion = hc_count * hs * hs + hs * hs  # fc_hidden on each stream, fc_embedding once
+        trainable_macs_per_token += mtp_fusion + final_mixer + lm_head
     trainable_flops = 6 * gbs * seq_len * trainable_macs_per_token
 
     # --- GDN layers (already 6x, includes projections and recurrence) ---
@@ -2145,12 +2155,12 @@ def qwen3_8_flash_next_flops(config: Any, gbs: int = 1, seq_len: int | None = No
 
     # --- sparse QSA BMMs (6x), summed over query positions ---
     routed_keys = ratio * _sum_min_floor_div(seq_len, ratio, budget_blocks) + _sum_mod(seq_len, ratio)
-    attention_flops = 6 * gbs * num_full_attn_layers * 2 * heads * head_dim * routed_keys  # QK^T and PV
+    attention_flops = 6 * gbs * num_qsa_layers * 2 * heads * head_dim * routed_keys  # QK^T and PV
 
     # --- frozen indexer: forward only (2x) ---
     indexer_macs = seq_len * hs * (index_heads + index_kv_heads) * index_head_dim
     indexer_macs += index_heads * index_head_dim * _sum_min_floor_div(seq_len, ratio, None)
-    indexer_flops = 2 * gbs * num_full_attn_layers * indexer_macs
+    indexer_flops = 2 * gbs * num_qsa_layers * indexer_macs
 
     return float(trainable_flops + gdn_flops + attention_flops + indexer_flops)
 
@@ -2324,6 +2334,20 @@ def _has_inner_mtp_head(model: "torch.nn.Module") -> bool:
     return any(name.rsplit(".", 1)[-1] == "mtp" for name, _ in named_modules())
 
 
+def _text_config_attributes(config: _CompositeConfig[_ModelConfig], text_config: _ModelConfig) -> list[str]:
+    """Return the attribute names to assign so that ``config.text_config`` changes.
+
+    ``text_config`` is usually a plain attribute. Some composite configs expose it as a
+    read-only property over another attribute (Nemotron-H Omni returns ``llm_config``);
+    then the attributes that hold ``text_config`` are assigned instead. Empty when no
+    attribute holds it.
+    """
+    prop = getattr(type(config), "text_config", None)
+    if not isinstance(prop, property) or prop.fset is not None:
+        return ["text_config"]
+    return [name for name, value in vars(config).items() if value is text_config]
+
+
 def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
     """Drop MTP modules from ``config`` when the built ``model`` does not run an MTP head.
 
@@ -2343,7 +2367,8 @@ def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
 
     Returns:
         ``config`` unchanged, or a shallow copy (with a copied ``text_config``) whose MTP
-        depth fields are zero. The input config is never modified.
+        depth fields are zero. The input config is never modified. When ``text_config`` is
+        a read-only property that no attribute backs, it is left as is and a warning says so.
     """
     mtp_config = getattr(model, "mtp_config", None)
     if mtp_config is not None:
@@ -2357,9 +2382,19 @@ def config_without_unbuilt_mtp(config: Any, model: "torch.nn.Module") -> Any:
     if text_config is not None and text_config is not config:
         new_text_config = _zero_mtp_depth_fields(text_config)
         if new_text_config is not text_config:
+            names = _text_config_attributes(config, text_config)
+            if not names:
+                warnings.warn(
+                    f"{type(config).__name__}.text_config is read-only and no attribute holds it, "
+                    "so the MTP modules it declares stay in the FLOPs count.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                return result
             if result is config:
                 result = copy.copy(config)
-            result.text_config = new_text_config
+            for name in names:
+                setattr(result, name, new_text_config)
     return result
 
 

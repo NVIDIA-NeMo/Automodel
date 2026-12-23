@@ -485,8 +485,6 @@ def test_diffusion_mesh_context_passes_explicit_ring_ulysses_split_through():
             lora_enabled=False,
         )
 
-    # The builder only threads the split through; ring > 1 is rejected later by
-    # _enable_context_parallel, where the diffusers version constraint lives.
     assert build_mesh.call_args.kwargs["cp_ring_degree"] == 2
     assert build_mesh.call_args.kwargs["cp_ulysses_degree"] == 2
 

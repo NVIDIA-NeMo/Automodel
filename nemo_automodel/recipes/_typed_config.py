@@ -690,6 +690,7 @@ class RecipeConfig:
                 "max_packs",
                 "packing_ratio",
                 "balance_media_tokens",
+                "raw_image_token_budget",
                 "collate_max_length",
                 "attn_implementation",
                 "packing_format",
@@ -714,6 +715,7 @@ class RecipeConfig:
                 max_packs=packing_node.get("max_packs", None),
                 packing_ratio=packing_node.get("packing_ratio", 1.0),
                 balance_media_tokens=packing_node.get("balance_media_tokens", True),
+                raw_image_token_budget=packing_node.get("raw_image_token_budget"),
                 collate_max_length=packing_node.get("collate_max_length", None),
                 packing_format=packing_node.get("packing_format", "neat"),
             )
@@ -945,12 +947,12 @@ class RecipeConfig:
         kwargs.pop("restore_from", None)  # consumed separately at load time, not a config field
         model = self._raw.get("model", None)
         # Model-derived values; YAML overrides win if explicitly set.
-        kwargs |= {
+        defaults = {
             "model_repo_id": _model_name_from_cfg(model) if model is not None else None,
             "model_cache_dir": self._raw.get("model.cache_dir", None),
             "is_peft": bool(self._raw.get("peft", None)),
         }
-        return CheckpointingConfig(**kwargs)
+        return CheckpointingConfig(**(defaults | kwargs))
 
     @property
     def _is_benchmark_run(self) -> bool:

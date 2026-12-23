@@ -279,6 +279,36 @@ def test_replace_linear_with_transformer_engine_keeps_excluded_modules_in_high_p
     assert not isinstance(module["add_q_proj"], FakeTransformerEngineLinear)
 
 
+class _StrictRowsLinear(torch.nn.Linear):
+    """Stand-in for a Transformer Engine linear that, like FP8 GEMMs, rejects row counts not divisible by 16."""
+
+    def __init__(self, in_features, out_features, bias=True, device=None, params_dtype=None):
+        super().__init__(in_features, out_features, bias=bias, device=device, dtype=params_dtype)
+
+    def forward(self, inp, is_first_microbatch=None, fp8_output=False, fp8_grad=False):
+        rows = inp.numel() // inp.shape[-1]
+        if rows % 16:
+            raise ValueError(f"rows ({rows}) must be divisible by 16")
+        return super().forward(inp)
+
+
+def test_replace_linear_with_transformer_engine_pads_rows_only_for_fp8_safe_conversion():
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
+
+    fake_transformer_engine = SimpleNamespace(pytorch=SimpleNamespace(Linear=_StrictRowsLinear))
+    with patch(f"{MODULE_PATH}.safe_import_te", return_value=(True, fake_transformer_engine)):
+        fp8_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(fp8_module, "transformer", fp8_safe_only=True)
+        bf16_module = torch.nn.ModuleDict({"proj": torch.nn.Linear(16, 16)})
+        _replace_linear_with_transformer_engine(bf16_module, "transformer")
+
+    odd_rows = torch.randn(1, 21, 16)
+    assert fp8_module["proj"](odd_rows).shape == (1, 21, 16)
+    assert type(bf16_module["proj"]) is _StrictRowsLinear
+    with pytest.raises(ValueError, match="divisible by 16"):
+        bf16_module["proj"](odd_rows)
+
+
 def test_replace_linear_with_transformer_engine_requires_optional_dependency():
     from nemo_automodel._diffusers.auto_diffusion_pipeline import _replace_linear_with_transformer_engine
 
@@ -1125,7 +1155,7 @@ def _cp_module():
     return module
 
 
-def _fsdp2_context(cp_size=1, *, ring_degree=1, ulysses_degree=None):
+def _fsdp2_context(cp_size=1, *, ring_degree=1, ulysses_degree=None, activation_checkpointing=False):
     return SimpleNamespace(
         device_mesh=Mock(),
         cp_size=cp_size,
@@ -1133,6 +1163,7 @@ def _fsdp2_context(cp_size=1, *, ring_degree=1, ulysses_degree=None):
         strategy_config=FSDP2Config(),
         cp_ring_degree=ring_degree,
         cp_ulysses_degree=ulysses_degree,
+        activation_checkpointing=activation_checkpointing,
     )
 
 
@@ -1164,14 +1195,95 @@ def test_enable_context_parallel_rejects_ddp_context():
         _enable_context_parallel(_cp_module(), "transformer", context)
 
 
-def test_enable_context_parallel_rejects_ring_degree():
+@pytest.mark.parametrize(
+    ("cp_size", "ring_degree", "ulysses_degree", "expected_ulysses"),
+    [
+        (2, 2, 1, 1),
+        (2, 2, None, 1),
+        (4, 2, 2, 2),
+    ],
+)
+def test_enable_context_parallel_supports_ring_and_hybrid_splits(
+    monkeypatch, cp_size, ring_degree, ulysses_degree, expected_ulysses
+):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _enable_context_parallel
+    from nemo_automodel.components.distributed import mesh_utils
+
+    cp_mesh = Mock()
+    create_mesh = Mock(return_value=cp_mesh)
+    monkeypatch.setattr(mesh_utils, "create_ring_ulysses_mesh", create_mesh)
+
+    module = _cp_module()
+    context = _fsdp2_context(cp_size=cp_size, ring_degree=ring_degree, ulysses_degree=ulysses_degree)
+    _enable_context_parallel(module, "transformer", context)
+
+    create_mesh.assert_called_once_with(context.device_mesh, ring_degree=ring_degree, ulysses_degree=expected_ulysses)
+    module.enable_parallelism.assert_called_once()
+    config = module.enable_parallelism.call_args.kwargs["config"]
+    assert config.ring_degree == ring_degree
+    assert config.ulysses_degree == expected_ulysses
+    assert config.mesh is cp_mesh
+
+
+@pytest.mark.parametrize(
+    ("cp_size", "ring_degree", "ulysses_degree"),
+    [
+        (2, 0, 1),
+        (2, -2, -1),
+    ],
+)
+def test_enable_context_parallel_rejects_non_positive_split(cp_size, ring_degree, ulysses_degree):
     from nemo_automodel._diffusers.auto_diffusion_pipeline import _enable_context_parallel
 
-    with pytest.raises(ValueError, match="cp_ring_degree > 1 is not supported"):
+    with pytest.raises(ValueError, match="must equal cp_size"):
         _enable_context_parallel(
             _cp_module(),
             "transformer",
-            _fsdp2_context(cp_size=2, ring_degree=2, ulysses_degree=1),
+            _fsdp2_context(cp_size=cp_size, ring_degree=ring_degree, ulysses_degree=ulysses_degree),
+        )
+
+
+def test_enable_context_parallel_allows_ulysses_with_activation_checkpointing(monkeypatch):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _enable_context_parallel
+    from nemo_automodel.components.distributed import mesh_utils
+
+    cp_mesh = Mock()
+    create_mesh = Mock(return_value=cp_mesh)
+    monkeypatch.setattr(mesh_utils, "create_ring_ulysses_mesh", create_mesh)
+
+    module = _cp_module()
+    context = _fsdp2_context(cp_size=2, ring_degree=1, ulysses_degree=2, activation_checkpointing=True)
+    _enable_context_parallel(module, "transformer", context)
+
+    create_mesh.assert_called_once_with(context.device_mesh, ring_degree=1, ulysses_degree=2)
+    module.enable_parallelism.assert_called_once()
+
+
+def test_enable_context_parallel_rejects_ring_degree_above_two():
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _enable_context_parallel
+
+    with pytest.raises(ValueError, match="huggingface/diffusers#15510"):
+        _enable_context_parallel(
+            _cp_module(),
+            "transformer",
+            _fsdp2_context(cp_size=4, ring_degree=4, ulysses_degree=1),
+        )
+
+
+@pytest.mark.parametrize("activation_checkpointing", [True, "selective"])
+def test_enable_context_parallel_rejects_ring_with_activation_checkpointing(activation_checkpointing):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import _enable_context_parallel
+
+    with pytest.raises(ValueError, match="huggingface/diffusers#15687"):
+        _enable_context_parallel(
+            _cp_module(),
+            "transformer",
+            _fsdp2_context(
+                cp_size=2,
+                ring_degree=2,
+                ulysses_degree=1,
+                activation_checkpointing=activation_checkpointing,
+            ),
         )
 
 
@@ -1590,10 +1702,14 @@ def test_modular_inference_loads_components_and_preserves_vae_precision(tmp_path
         )
     assert pipe is modular
     modular.load_components.assert_called_once()
-    assert modular.load_components.call_args.kwargs in (
-        {"dtype": {"default": torch.bfloat16, "vae": torch.float32}},
-        {"torch_dtype": {"default": torch.bfloat16, "vae": torch.float32}},
-    )
+    assert modular.load_components.call_args.kwargs in [
+        {
+            dtype_key: {"default": torch.bfloat16, "vae": torch.float32},
+            "pretrained_model_name_or_path": {},
+            "revision": {},
+        }
+        for dtype_key in ("dtype", "torch_dtype")
+    ]
     assert vae.weight.dtype == torch.float32
     assert torch.equal(vae.weight, original_vae)
     assert transformer.weight.dtype == torch.bfloat16

@@ -1,0 +1,182 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# NemoChonk Nano full fine-tuning on MedPix-VQA (one image per sample), 2 nodes / 8 GB300: EP8 / PP1 /
+# CP1 / TP1, FSDP over the 8 ranks, one 4,096-token pack of whole samples per rank, activation
+# checkpointing on. The vision tower and the projector are frozen. The loss of the three multi-token prediction
+# depths is added to the training loss. The released MXFP4 routed experts are unpacked to BF16 at load and
+# trained in BF16; the optimizer keeps FP32 master weights and FP32 moments.
+#
+# The model loads from the released repository as it is. MedPix-VQA is shuffled with seed 1234, then tokenized and
+# resized while training by the checkpoint's own tokenizer; the training environment needs mistral-common 1.13.0
+# or later and OpenCV (`cv2`).
+#
+#   automodel examples/vlm_finetune/nemochonk/nemochonk_nano_medpix_packed_ep8_gb300.yaml
+
+recipe: FinetuneRecipeForVLM
+seed: 1234
+
+step_scheduler:
+  # 8 ranks, one pack per rank and step.
+  global_batch_size: 8
+  local_batch_size: 1
+  # One checkpoint, at the end.
+  ckpt_every_steps: 1000
+  # The loss of 512 held-out rows.
+  val_every_steps: 50
+  gc_every_steps: 100
+  # The 17,420 rows fill 1,975 packs: about 247 steps per epoch, with the packs reshuffled every epoch.
+  num_epochs: 2
+  max_steps: 460
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  dtype: bfloat16
+  build_vision_tower: true
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # One pack per rank.
+    dispatcher_hybridep_max_tokens_per_rank: 4096
+    compile_hc: false
+    compile_norm: false
+
+freeze_config:
+  freeze_vision_tower: true
+  freeze_language_model: false
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/nemochonk_nano_medpix
+  model_save_format: safetensors
+  save_consolidated: false
+  # The load plans of the ranks are exchanged over a CPU process group: on the GPU backend the first rank keeps
+  # receive buffers for every other rank on its device.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 8
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+processor:
+  # The checkpoint's tokenizer with the checkpoint's image rule. `reasoning_effort` and `empty_thinking_block` are
+  # the rendering the reported runs read, `[/INST][THINK][/THINK]answer</s>` at low effort: a fine-tuning data
+  # choice, not something the checkpoint's reference code defines.
+  _target_: nemo_automodel.components.models.nemochonk.processing.NemoChonkProcessor.from_pretrained
+  pretrained_model_name_or_path: mistralai/NemoChonk-Nano-95B-A7B-Preview
+  mode: finetuning
+  reasoning_effort: low
+  empty_thinking_block: true
+
+dataset:
+  # One image and one question per row; only the assistant turn is supervised.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: train
+  seed: 1234
+
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  pack_size: 4096
+  collate_max_length: 4096
+  # The packs are planned on the exact row lengths, by length alone.
+  packing_ratio: 1.0
+  balance_media_tokens: false
+  drop_long_samples: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  # Shuffles whole packs.
+  shuffle: true
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: "validation[:512]"
+  seed: 1234
+  pretokenize: true
+  packing:
+    enabled: true
+    packing_format: thd
+    pack_size: 4096
+    collate_max_length: 4096
+    packing_ratio: 1.0
+    balance_media_tokens: false
+    drop_long_samples: true
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: false
+  shuffle: false
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  # The decay rates of the gated delta product are never weight-decayed, whatever weight_decay is set to.
+  param_group_overrides:
+    - pattern: '\.(A_log|dt_bias)$'
+      wd_mult: 0.0
+
+# Param-group multipliers are applied by the scheduler, so a scheduler is required.
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 2
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP8 group within one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "2"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node
