@@ -96,7 +96,7 @@ def test_prefix_collate_supervises_only_original_assistant_tokens():
 def test_prefix_collate_truncation_slices_mask_with_tokens():
     processor = _GenerationProcessor([[10, 20, 21, 30, 31]], [[0, 0, 0, 1, 1]])
     batch = gemma4_prefix_collate_fn(_examples(1), processor, max_length=6)
-    # Injection grows the row to 7 tokens; the hook truncates back to 6, keeping
+    # Injection grows the row to 7 tokens; the collator truncates back to 6, keeping
     # target 30 and dropping 31 along with its mask entry.
     assert batch["input_ids"].tolist() == [[10, 20, 21, 40, 41]]
     assert batch["labels"].tolist() == [[-100, -100, -100, -100, 30]]

@@ -18,10 +18,14 @@ import pytest
 import torch
 from PIL import Image
 from tokenizers import Tokenizer, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from transformers import PreTrainedTokenizerFast, ProcessorMixin
+from transformers.feature_extraction_utils import BatchFeature
 
 from nemo_automodel.components.datasets.vlm.collate_fns import (
+    _GEMMA4_MODEL_TURN,
+    _GEMMA4_THINKING_PREFIX,
     default_collate_fn,
+    gemma4_prefix_collate_fn,
     mask_labels_to_last_assistant_turn,
 )
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
@@ -114,6 +118,97 @@ def test_right_truncation_that_removes_the_final_turn_supervises_nothing(process
     assert _targets(processor, plain) == ALL_TURNS[:3]
 
 
+def test_right_truncation_at_the_tokenizer_limit_supervises_nothing(processor):
+    # Without max_length the tokenizer still truncates, to its own model_max_length.
+    conversation = _conversation(image=False)
+    full = processor.apply_chat_template(conversation, tokenize=True, return_dict=True, return_tensors="pt")
+    final_turn = int((full["input_ids"][0] == 200001).nonzero()[-1])
+    processor.tokenizer.model_max_length = final_turn
+    examples = [{"conversation": conversation, "train_on_last_turn_only": True}, {"conversation": conversation}]
+    flagged, plain = default_collate_fn(examples, processor=processor)["labels"]
+    assert flagged.shape[0] == final_turn - 1
+    assert flagged.eq(-100).all()
+    assert _targets(processor, plain) == ALL_TURNS[:3]
+
+
+@pytest.mark.parametrize("spare", [0, 1, None])
+def test_an_uncut_sample_with_a_missing_span_is_rejected_at_any_length(processor, spare):
+    # An empty assistant message right after another one labels no span of its own: 1 span, 2 turns.
+    # Filling max_length exactly (spare 0) is not truncation, so it raises like a padded row.
+    conversation = [*_conversation(image=False)[:2], {"role": "assistant", "content": []}]
+    full = processor.apply_chat_template(conversation, tokenize=True, return_dict=True, return_tensors="pt")
+    max_length = None if spare is None else full["input_ids"].shape[1] + spare
+    with pytest.raises(ValueError, match="got 1 spans for 2 turns"):
+        default_collate_fn(
+            [{"conversation": conversation, "train_on_last_turn_only": True}],
+            processor=processor,
+            max_length=max_length,
+        )
+
+
+class _FixedRowTokenizer:
+    """Tokenizer stub: truncation settings plus the two encodings Gemma 4's prefix injection looks up."""
+
+    pad_token_id = 0
+
+    def __init__(self, truncation_side: str, model_max_length: int):
+        self.truncation_side = truncation_side
+        self.model_max_length = model_max_length
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return {_GEMMA4_MODEL_TURN: [20, 21], _GEMMA4_THINKING_PREFIX: [40, 41]}[text]
+
+
+class _FixedRowProcessor(ProcessorMixin):
+    """Processor stub that renders every conversation to one fixed row and truncates it like a tokenizer."""
+
+    attributes = []
+    chat_template = "{% generation %}{% endgeneration %}"
+
+    def __init__(self, input_ids: list[int], assistant_masks: list[int], side: str = "right", limit: int = 1000):
+        self.tokenizer = _FixedRowTokenizer(side, limit)
+        self._row = (input_ids, assistant_masks)
+
+    def apply_chat_template(self, conversations, *, processor_kwargs, **kwargs):
+        length = len(self._row[0])
+        if processor_kwargs["truncation"]:
+            length = min(length, processor_kwargs.get("max_length", self.tokenizer.model_max_length))
+        kept = slice(-length, None) if self.tokenizer.truncation_side == "left" else slice(length)
+        ids, masks = (torch.tensor([row[kept]]) for row in self._row)
+        return BatchFeature({"input_ids": ids, "attention_mask": torch.ones_like(ids), "assistant_masks": masks})
+
+
+# Two turns of [20, 21, answer, 9], one supervised token each.
+TWO_TURNS = [20, 21, 30, 9, 20, 21, 31, 9]
+TWO_TURN_EXAMPLES = [
+    {
+        "conversation": [{"role": role, "content": "x"} for role in ("user", "assistant", "user", "assistant")],
+        "train_on_last_turn_only": True,
+    }
+]
+
+
+@pytest.mark.parametrize("max_length", [5, None])
+def test_left_truncation_in_the_collator_keeps_the_final_turn(max_length):
+    # The limit of 5 comes from max_length or, without it, from the tokenizer.
+    processor = _FixedRowProcessor(TWO_TURNS, [0, 0, 1, 0, 0, 0, 1, 0], side="left", limit=5)
+    batch = default_collate_fn(TWO_TURN_EXAMPLES, processor, max_length=max_length)
+    assert batch["labels"].tolist() == [[-100, -100, 31, -100]]
+
+
+def test_tokens_cut_after_prefix_injection_count_as_truncation():
+    # Injection grows the 8 rendered tokens to 12. max_length 8 then cuts the second turn,
+    # although the tokenizer itself cut nothing.
+    both_spans = _FixedRowProcessor(TWO_TURNS, [0, 0, 1, 0, 0, 0, 1, 0])
+    assert gemma4_prefix_collate_fn(TWO_TURN_EXAMPLES, both_spans, max_length=8)["labels"].eq(-100).all()
+    kept = gemma4_prefix_collate_fn(TWO_TURN_EXAMPLES, both_spans, max_length=12)["labels"][0]
+    assert kept[kept != -100].tolist() == [31]
+    # One span for two turns in a row that fits max_length 12 exactly: nothing was cut.
+    one_span = _FixedRowProcessor(TWO_TURNS, [0, 0, 1, 0, 0, 0, 0, 0])
+    with pytest.raises(ValueError, match="got 1 spans for 2 turns"):
+        gemma4_prefix_collate_fn(TWO_TURN_EXAMPLES, one_span, max_length=12)
+
+
 def test_left_truncation_keeps_the_final_turn():
     labels = torch.tensor([-100, 7, 8, -100, -100, 9, 10, -100])
     conversation = [{"role": role} for role in ("user", "assistant", "user", "assistant", "user", "assistant")]
@@ -183,7 +278,11 @@ def test_collate_functions_without_the_flag_refuse_flagged_samples(collate_name)
     from nemo_automodel.components.datasets.vlm import collate_fns, dspark_collate
 
     module = dspark_collate if collate_name.startswith("dspark") else collate_fns
-    examples = [{"conversation": _conversation(image=False), "train_on_last_turn_only": True}]
+    # One flagged sample in the batch is enough.
+    examples = [
+        {"conversation": _conversation(image=False)},
+        {"conversation": _conversation(image=False), "train_on_last_turn_only": True},
+    ]
     with pytest.raises(ValueError, match=f"{collate_name} does not apply train_on_last_turn_only"):
         extra = {"max_length": 512} if collate_name.startswith("dspark") else {}
         getattr(module, collate_name)(examples, None, **extra)
