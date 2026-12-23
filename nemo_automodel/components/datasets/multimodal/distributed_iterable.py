@@ -25,10 +25,14 @@ from __future__ import annotations
 import copy
 import logging
 import random
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+WorkerStatus = int | list[int]
 
 
 class DistributedIterableDataset(torch.utils.data.IterableDataset):
@@ -40,20 +44,20 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
     :mod:`packing` for the reseed hook).
     """
 
-    def __init__(self, dataset_name, local_rank=0, world_size=1, num_workers=8):
+    def __init__(self, dataset_name: str, local_rank: int = 0, world_size: int = 1, num_workers: int = 8) -> None:
         self.dataset_name = dataset_name
         self.local_rank = local_rank
         self.world_size = world_size
         self.num_workers = num_workers
         self.rng = random.Random()
-        self.data_paths = None
-        self.data_status = None
-        self._resume_data_status = None
+        self.data_paths: list[str] | list[tuple[str, str]] | list[tuple[str, int]] | None = None
+        self.data_status: list[WorkerStatus | None] | None = None
+        self._resume_data_status: list[WorkerStatus | None] | None = None
         self.num_files_per_rank = 0
-        self.data_paths_per_rank = []
-        self._drop_counters = {}
+        self.data_paths_per_rank: list[str | tuple[str, str] | tuple[str, int]] = []
+        self._drop_counters: dict[str, int] = {}
 
-    def _log_drop(self, reason, message, *args, every=100, exc_info=False):
+    def _log_drop(self, reason: str, message: str, *args: Any, every: int = 100, exc_info: bool = False) -> None:
         count = self._drop_counters.get(reason, 0) + 1
         self._drop_counters[reason] = count
         if count <= 3 or count % every == 0:
@@ -67,35 +71,36 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
                 exc_info=exc_info,
             )
 
-    def set_data_status(self, data_status):
+    def set_data_status(self, data_status: list[WorkerStatus | None] | None) -> None:
         self.data_status = copy.deepcopy(data_status)
         self._resume_data_status = copy.deepcopy(data_status)
 
-    def _get_worker_data_status(self, worker_id):
+    # Any: each subclass reads back only the shape it saved.
+    def _get_worker_data_status(self, worker_id: int) -> Any:
         if self.data_status is None:
             return None
         return self.data_status[worker_id]
 
-    def _set_worker_resume_data_status(self, worker_id, status):
+    def _set_worker_resume_data_status(self, worker_id: int, status: WorkerStatus) -> None:
         if self._resume_data_status is None:
             self._resume_data_status = [None] * max(int(self.num_workers), worker_id + 1)
         while len(self._resume_data_status) <= worker_id:
             self._resume_data_status.append(None)
         self._resume_data_status[worker_id] = copy.deepcopy(status)
 
-    def state_dict(self):
+    def state_dict(self) -> dict[str, list[WorkerStatus | None] | None]:
         return {"data_status": copy.deepcopy(self._resume_data_status)}
 
-    def load_state_dict(self, state_dict):
+    def load_state_dict(self, state_dict: Mapping[str, list[WorkerStatus | None] | None] | None) -> None:
         if state_dict is None:
             self.set_data_status(None)
             return
         self.set_data_status(state_dict.get("data_status"))
 
-    def get_data_paths(self, *args, **kwargs):
+    def get_data_paths(self, *args: Any, **kwargs: Any) -> list[str] | list[tuple[str, str]] | list[tuple[str, int]]:
         raise NotImplementedError
 
-    def set_epoch(self, seed=42):
+    def set_epoch(self, seed: int = 42) -> None:
         if self.data_paths is None:
             return
         if len(self.data_paths) == 0:
@@ -133,7 +138,8 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
         if len(self.data_paths_per_rank) == 0:
             raise ValueError(f"Dataset {self.dataset_name} assigned no data paths to rank {self.local_rank}.")
 
-    def get_data_paths_per_worker(self):
+    # Any: (paths, worker_id), or None before data_paths is set; subclasses unpack it after setting paths.
+    def get_data_paths_per_worker(self) -> Any:
         if self.data_paths is None:
             return None
 
@@ -170,5 +176,5 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
 
         return data_paths_per_worker[::-1], worker_id
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[dict[str, Any]]:
         raise NotImplementedError
