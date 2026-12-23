@@ -120,7 +120,8 @@ class TextToVideoDataset(BaseMultiresolutionDataset):
             if found != processor:
                 raise ValueError(
                     f"{self.cache_dir} was preprocessed with --processor {found!r}, but this config requires "
-                    f"--processor {processor!r}. Preprocess the videos again with --processor {processor}."
+                    f"--processor {processor!r}. Preprocess the videos again with --processor {processor} "
+                    "and a different --output_dir."
                 )
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:

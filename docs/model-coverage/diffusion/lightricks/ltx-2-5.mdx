@@ -57,7 +57,7 @@ uv run python -m tools.diffusion.preprocessing_multiprocess video \
   --caption_format sidecar
 ```
 
-The frame count must have the form `8n+1`, such as 9, 89, or 121. A cache made with `--processor ltx2` holds LTX-2.3's Gemma 3 text conditioning, so preprocess again for LTX-2.5. Each processor checks the checkpoint's text encoder and stops if it belongs to the other model version.
+The frame count must have the form `8n+1`, such as 9, 89, or 121. A cache made with `--processor ltx2` holds LTX-2.3's Gemma 3 text conditioning, so preprocess again for LTX-2.5, into a different `--output_dir`. Each processor checks the checkpoint's text encoder and stops if it belongs to the other model version.
 
 ## Fine-Tune LTX-2.5
 
