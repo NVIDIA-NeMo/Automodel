@@ -1085,8 +1085,12 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             down_proj = down_projs[local_idx]
             expert_down_proj_bias = down_proj_bias[local_idx] if down_proj_bias is not None else None
 
-            # A custom post-expert operation may depend on the full routed batch.
-            chunk_size = idx.numel() if post_expert_output is not None else _MOE_LOOP_EXPERT_CHUNK_TOKENS
+            # Autograd retains chunk activations, and custom callbacks may depend on all routed rows.
+            chunk_size = (
+                idx.numel()
+                if torch.is_grad_enabled() or post_expert_output is not None
+                else _MOE_LOOP_EXPERT_CHUNK_TOKENS
+            )
             for start in range(0, idx.numel(), chunk_size):
                 rows = idx[start : start + chunk_size]
                 slots = top[start : start + chunk_size]
