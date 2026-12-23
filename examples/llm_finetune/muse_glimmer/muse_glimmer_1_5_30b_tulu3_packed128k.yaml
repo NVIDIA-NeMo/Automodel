@@ -1,0 +1,101 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+step_scheduler:
+  global_batch_size: 1
+  local_batch_size: 1
+  ckpt_every_steps: 1000
+  val_every_steps: 1000
+  gc_every_steps: 5
+  num_epochs: null
+  max_steps: 100
+  log_remote_every_steps: 1
+  save_checkpoint_every_epoch: false
+  validate_on_checkpoint: false
+dist_env:
+  backend: nccl
+  timeout_minutes: 15
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: meta-models/Muse-Glimmer-1.5-30B
+  torch_dtype: bfloat16
+  attn_implementation: sdpa
+  backend:
+    attn: te
+  use_liger_kernel: false
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 4
+  pp_size: 1
+  ep_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: true
+  defer_fsdp_grad_sync: false
+checkpoint:
+  enabled: false
+  checkpoint_dir: checkpoints/muse_glimmer_1_5_30b_tulu3_packed128k
+  load_metadata_with_gloo: true
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  logit_softcapping: 20.0
+  reduction: sum
+  impl: cce
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train
+  shuffle_seed: 1234
+  seq_length: 131072
+  truncation: true
+  padding: false
+  tokenizer:
+    pretrained_model_name_or_path: meta-models/Muse-Glimmer-1.5-30B
+  chat_template_kwargs:
+    current_date: '2026-12-18'
+packed_sequence:
+  packed_sequence_size: 131072
+  packing_strategy: thd
+  max_packs: 104
+  pad_to_multiple_of: 64
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 2
+  persistent_workers: true
+  pin_memory: true
+  drop_last: true
+  shuffle: false
+  collate_fn: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-06
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+  weight_decay: 0.1
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: torch.float32
+  exp_avg_dtype: torch.float32
+  exp_avg_sq_dtype: torch.float32
+lr_scheduler:
+  lr_decay_style: constant
+clip_grad_norm:
+  max_norm: 1.0
+  backend: triton
+wandb:
+  enable: false
+
+ci:
+  nemo_ci_schedule: release
+  recipe_owner: HuiyingLi
+  cluster_tag: gb200
+  nodes: 1
+  nproc_per_node: 4
+  time: "02:00:00"
+  max_steps: 2

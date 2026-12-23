@@ -38,7 +38,7 @@ from dataclasses import dataclass
 from enum import Enum
 from io import UnsupportedOperation
 from pathlib import Path
-from typing import IO, Any, Callable, Optional, Union, cast
+from typing import IO, Any, Callable, Union, cast
 
 import torch
 from torch import Tensor
@@ -102,7 +102,7 @@ class _StorageInfo:
     relative_path: str
     offset: int
     length: int
-    transform_descriptors: Optional[Sequence[str]] = None
+    transform_descriptors: Sequence[str] | None = None
 
     def __getstate__(self):
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -137,7 +137,7 @@ def _to_safetensors_dtype_str(dtype: torch.dtype) -> str:
 
 class _TensorLoader(ABC):
     @abstractmethod
-    def add(self, size: int, obj: object) -> None:
+    def add(self, size: int, obj: WriteItem) -> None:
         pass
 
     @abstractmethod
@@ -145,22 +145,22 @@ class _TensorLoader(ABC):
         pass
 
     @abstractmethod
-    def values(self) -> Iterator[tuple[torch.Tensor, object]]:
+    def values(self) -> Iterator[tuple[torch.Tensor, WriteItem]]:
         pass
 
 
 class _SerialCpuLoader(_TensorLoader):
     def __init__(self, resolve_fun: Callable) -> None:
         self.resolve_fun = resolve_fun
-        self.items: list[tuple[int, object]] = []
+        self.items: list[tuple[int, WriteItem]] = []
 
-    def add(self, size: int, obj: object) -> None:
+    def add(self, size: int, obj: WriteItem) -> None:
         self.items.append((size, obj))
 
     def start_loading(self) -> None:
         pass
 
-    def values(self) -> Iterator[tuple[torch.Tensor, object]]:
+    def values(self) -> Iterator[tuple[torch.Tensor, WriteItem]]:
         for _, obj in self.items:
             tensor = self.resolve_fun(obj).detach()
             tensor = tensor.cpu()
@@ -176,11 +176,11 @@ class _OverlappingCpuLoader(_TensorLoader):
     def __init__(
         self,
         resolve_fun: Callable,
-        stream: Optional[torch.Stream] = None,
+        stream: torch.Stream | None = None,
         inflight_threshhold: int = 1_000_000,
     ) -> None:
         self.resolve_fun = resolve_fun
-        self.items: list[tuple[int, object]] = []
+        self.items: list[tuple[int, WriteItem]] = []
         self.inflight_threshhold = inflight_threshhold
         self.in_flight_data = 0
         self.current_items: collections.deque = collections.deque()
@@ -196,7 +196,7 @@ class _OverlappingCpuLoader(_TensorLoader):
     def _done(self) -> bool:
         return self.idx >= len(self.items)
 
-    def _drain(self) -> list[tuple[torch.Tensor, object]]:
+    def _drain(self) -> list[tuple[torch.Tensor, WriteItem]]:
         drained = []
         if self.in_flight_data >= self.inflight_threshhold:
             self.stream.synchronize()
@@ -227,13 +227,13 @@ class _OverlappingCpuLoader(_TensorLoader):
                 )
                 self.in_flight_data += tensor.numel() * tensor.element_size()
 
-    def _finish(self) -> Iterable[tuple[torch.Tensor, object]]:
+    def _finish(self) -> Iterable[tuple[torch.Tensor, WriteItem]]:
         assert self._done
         if len(self.current_items) > 0:
             self.stream.synchronize()
         return self.current_items
 
-    def add(self, size: int, obj: object) -> None:
+    def add(self, size: int, obj: WriteItem) -> None:
         if self.started:
             raise RuntimeError("cannot add items after loading started")
         self.items.append((size, obj))
@@ -245,7 +245,7 @@ class _OverlappingCpuLoader(_TensorLoader):
         self.items.sort(key=operator.itemgetter(0))
         self._refill()
 
-    def values(self) -> Iterator[tuple[torch.Tensor, object]]:
+    def values(self) -> Iterator[tuple[torch.Tensor, WriteItem]]:
         self.start_loading()
         while not self._done:
             drained = self._drain()
@@ -262,7 +262,7 @@ class _StorageWriterTransforms:
     learning and gathering feedback.
     """
 
-    def __init__(self, extensions: Optional[Sequence[StreamTransformExtension]] = None) -> None:
+    def __init__(self, extensions: Sequence[StreamTransformExtension] | None = None) -> None:
         """
         If the extensions arg is None, this means the implementation
         should provide whatever defaults it chooses.  An empty
@@ -690,7 +690,7 @@ class _FileSystemWriter(StorageWriter):
         thread_count: int = 1,
         per_thread_copy_ahead: int = 10_000_000,
         overwrite: bool = True,
-        _extensions: Optional[Sequence[StreamTransformExtension]] = None,
+        _extensions: Sequence[StreamTransformExtension] | None = None,
         serialization_format: SerializationFormat = SerializationFormat.TORCH_SAVE,
         *args: Any,
         **kwargs: Any,
@@ -860,7 +860,7 @@ class _FileSystemWriter(StorageWriter):
 
         self.fs.rename(tmp_path, self.metadata_path)
 
-    def storage_meta(self) -> Optional[StorageMeta]:
+    def storage_meta(self) -> StorageMeta | None:
         return StorageMeta(checkpoint_id=self.checkpoint_id, save_id=self.save_id)
 
     @property
@@ -886,7 +886,7 @@ class _StorageReaderTransforms:
     learning and gathering feedback.
     """
 
-    def __init__(self, extension_registry: Optional[ExtensionRegistry] = None) -> None:
+    def __init__(self, extension_registry: ExtensionRegistry | None = None) -> None:
         self.extension_registry = ExtensionRegistry() if extension_registry is None else extension_registry
 
     def transform_load_stream(
@@ -907,7 +907,7 @@ class FileSystemReader(StorageReader):
     def __init__(
         self,
         path: Union[str, os.PathLike],
-        _extension_registry: Optional[ExtensionRegistry] = None,  # EXPERIMENTAL
+        _extension_registry: ExtensionRegistry | None = None,  # EXPERIMENTAL
     ) -> None:
         super().__init__()
         self.fs = FileSystem()
@@ -1039,7 +1039,7 @@ class FileSystemWriter(_FileSystemWriter, BlockingAsyncStager):
         per_thread_copy_ahead: int = 10_000_000,
         cache_staged_state_dict: bool = False,
         overwrite: bool = True,
-        _extensions: Optional[Sequence[StreamTransformExtension]] = None,
+        _extensions: Sequence[StreamTransformExtension] | None = None,
         serialization_format: SerializationFormat = SerializationFormat.TORCH_SAVE,
     ) -> None:
         """

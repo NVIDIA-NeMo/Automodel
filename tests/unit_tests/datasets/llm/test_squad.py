@@ -14,6 +14,8 @@
 
 import pytest
 from datasets import Dataset
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 import nemo_automodel.components.datasets.llm.squad as mqd
 from nemo_automodel.components.datasets.lazy_mapped_dataset import LazyMappedDataset
@@ -86,6 +88,25 @@ class DummyTokenizer:
                 result["assistant_masks"] = masks
             return result
         return ids
+
+
+class RewritingChatTokenizer(DummyTokenizer):
+    """Tokenizer whose no-generation template rewrites a user-only prefix."""
+
+    def __init__(self):
+        super().__init__(with_chat_template=True)
+        self.chat_template = "{{ messages }}"
+
+    def apply_chat_template(self, messages, return_dict=False, return_assistant_tokens_mask=False, **kwargs):
+        result = super().apply_chat_template(
+            messages,
+            return_dict=return_dict,
+            return_assistant_tokens_mask=return_assistant_tokens_mask,
+            **kwargs,
+        )
+        if len(messages) == 1 and not return_assistant_tokens_mask:
+            result["input_ids"].insert(-1, self._tok_to_id("<generation-prompt>"))
+        return result
 
 
 @pytest.fixture(scope="function")
@@ -225,6 +246,48 @@ def test_chat_template_path():
         assert sum(row["loss_mask"][response_start:]) == len(row["loss_mask"][response_start:])
 
 
+def test_generation_prompt_masking():
+    """Check that masking preserves the answer and end-of-turn token."""
+    vocab = {"unk": 0, "assistant": 1, "<think></think>": 2, "round": 3, "eos": 4, "pad": 5}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="unk"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="eos", pad_token="pad")
+    tok.chat_template = (
+        "{{ messages[0].content }} "
+        "{% if add_generation_prompt or messages|length > 1 %}assistant <think></think> {% endif %}"
+        "{% if messages|length > 1 %}{{ messages[1].content }} {{ eos_token }}{% endif %}"
+    )
+    default = make_squad_dataset(tok)[0]
+    legacy = mqd.SquadConfig(mask_generation_prompt=False).build(tokenizer=tok)[0]
+
+    assert default == mqd.SquadConfig().build(tokenizer=tok)[0]
+    assert legacy == make_squad_dataset(tok, mask_generation_prompt=False)[0]
+    assert default["input_ids"] == legacy["input_ids"]
+    assert [label for label in default["labels"] if label != -100] == [3, 4]
+    assert [label for label in legacy["labels"] if label != -100] == [1, 2, 3, 4]
+
+
+def test_plain_prompt_ignores_generation_prompt_mask():
+    tok = DummyTokenizer()
+    assert make_squad_dataset(tok)[0] == make_squad_dataset(tok, mask_generation_prompt=False)[0]
+
+
+def test_chat_template_override_path(tmp_path):
+    template_path = tmp_path / "chat_template.jinja"
+    template = "{{ messages }}{% generation %}"
+    template_path.write_text(template, encoding="utf-8")
+    tok = RewritingChatTokenizer()
+
+    with pytest.raises(ValueError, match="does not reproduce a prefix"):
+        make_squad_dataset(tok)[0]
+
+    ds = make_squad_dataset(tok, chat_template=str(template_path))
+    row = ds[0]
+
+    assert tok.chat_template == template
+    assert any(label != -100 for label in row["labels"])
+
+
 def test_fp8_flag_is_noop():
     """
     The `fp8` flag exists for future use. Setting it should not alter
@@ -235,3 +298,39 @@ def test_fp8_flag_is_noop():
     # still returns a dataset
     assert isinstance(ds, LazyMappedDataset)
     assert len(ds) == 2
+
+
+def test_chat_template_path_handles_unanswerable_example(monkeypatch):
+    """
+    SQuAD v2-style rows can have no gold answer (``answers["text"] == []``).
+    The plain prompt/completion path already maps that to an empty answer; the
+    chat-template path must do the same instead of raising ``IndexError``.
+    """
+    unanswerable = Dataset.from_dict(
+        {
+            "id": ["0", "1"],
+            "title": ["t0", "t1"],
+            "context": ["Earth is round.", "Sky is blue."],
+            "question": ["Who owns Earth?", "What color is the sky?"],
+            "answers": [
+                {"text": [], "answer_start": []},
+                {"text": ["blue"], "answer_start": [7]},
+            ],
+        }
+    )
+    monkeypatch.setattr(mqd, "load_dataset", lambda name, split=None, **kw: unanswerable)
+
+    # Reference: the plain (no chat template) path accepts the row.
+    plain_row = make_squad_dataset(DummyTokenizer())[0]
+    assert len(plain_row["input_ids"]) == len(plain_row["labels"])
+
+    tok = DummyTokenizer(with_chat_template=True)
+    ds = make_squad_dataset(tok)
+    row = ds[0]
+
+    assert len(row["input_ids"]) == len(row["labels"]) == len(row["attention_mask"])
+    # The (empty) assistant turn is still supervised: its closing EOS is a label.
+    supervised = [label for label in row["labels"] if label != -100]
+    assert supervised == [tok.eos_token_id]
+    # The answerable row in the same dataset is unaffected.
+    assert any(label != -100 for label in ds[1]["labels"])

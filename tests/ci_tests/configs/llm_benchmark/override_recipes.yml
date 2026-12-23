@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Deprecated for 26.10 — skipped in performance (auto-discover) scope.
+# Note: the mistral benchmark folder only contains Mistral Small 4 (not Ministral).
 exempt_models:
+  - mistral
 
 exempt_configs:
+  glm_4.5_air_te_deepep:
+    reason: "Deprecated for 26.10 (GLM-4.5 MoE)"
 
 known_issue:

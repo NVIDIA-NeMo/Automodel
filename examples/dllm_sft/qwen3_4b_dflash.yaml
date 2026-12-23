@@ -43,7 +43,6 @@ seed: 42
 
 wandb:
   enable: false
-  entity: joc
   project: dflash-sft
   name: dflash-qwen3-4b-run
 
@@ -132,3 +131,7 @@ dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   collate_fn: nemo_automodel.components.datasets.utils.default_collater
   group_by_length: false
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

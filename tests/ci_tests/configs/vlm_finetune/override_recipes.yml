@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Models deprecated for 26.10 removal — skipped in every CI scope.
 exempt_models:
+  - gemma3
+  - kimi
+  - cohere_micro_vision
 
 exempt_configs:
-  gemma3_vl_4b_cord_v2_megatron_fsdp:
-    reason: "Known issue megatron fsdp support,PIC: @akoumparouli, 3680"
 
 known_issue:
-

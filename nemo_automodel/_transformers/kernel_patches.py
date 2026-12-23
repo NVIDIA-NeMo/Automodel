@@ -38,14 +38,45 @@ from nemo_automodel.shared.import_utils import safe_import
 HAS_LIGER_KERNEL = importlib.util.find_spec("liger_kernel") is not None
 liger_kernel_trf = None  # lazily populated; tests may inject a stub here
 HAS_FA, _ = safe_import("flash_attn")
+# FA3 ships as dist "flash-attn-3" (module flash_attn_interface); FA4 ships as
+# dist "flash-attn-4" but installs into the same "flash_attn" import namespace
+# as FA2 (subpackage flash_attn.cute), so distribution-aware checks are needed
+# rather than plain module imports. transformers >= 4.56 provides them.
+try:
+    from transformers.utils import is_flash_attn_3_available, is_flash_attn_4_available
+
+    HAS_FA3 = is_flash_attn_3_available()
+    HAS_FA4 = is_flash_attn_4_available()
+except ImportError:  # older transformers without FA3/FA4 support
+    HAS_FA3 = False
+    HAS_FA4 = False
+
+
+def _device_supports_fa3() -> bool:
+    """FA3 kernels are compiled for SM90a only (Hopper ISA).
+
+    They do not run on Blackwell (SM100+) or older architectures, and
+    ``is_flash_attn_3_available()`` only checks the package, not the device.
+    (FA4 JIT-compiles per-arch and supports SM90/SM100+, so no gate is needed there.)
+    """
+    return torch.cuda.get_device_capability()[0] == 9
+
+
+# Gate on the actual device so the fallback ladder routes flash_attention_3
+# requests to flash_attention_2/sdpa on non-Hopper GPUs instead of failing at
+# kernel launch.
+if HAS_FA3 and torch.cuda.is_available() and not _device_supports_fa3():
+    HAS_FA3 = False
+FLASH_ATTN_IMPLEMENTATIONS = ("flash_attention_2", "flash_attention_3", "flash_attention_4")
 DEFAULT_ATTN_IMPLEMENTATION = "flash_attention_2" if HAS_FA else "sdpa"
 
 logger = logging.getLogger(__name__)
 
-# Models build their CP/fp32-gate-aware modules at construction; no load-time
-# runtime patching is registered here. (Qwen3.5 dense/MoE build the native
-# CPAwareGatedDeltaNet + fp32 SSMGate in their model __init__.)
-_MODEL_RUNTIME_PATCHES = {}
+# Compatibility adapters for released remote-code models remain model-owned.
+_MODEL_RUNTIME_PATCHES = {
+    "NemotronFlashForCausalLM": ("nemo_automodel.components.models.nemotron_flash.packing", "apply_packing_adapters"),
+    "DeciLMForCausalLM": ("nemo_automodel.components.models.nemotron_nas.packing", "apply_packing_adapters"),
+}
 
 
 def _set_global_sdpa_backends(sdpa_method):
@@ -155,8 +186,14 @@ def _patch_liger_kernel(model):
 
             liger_kernel_trf = liger_kernel.transformers
 
-        liger_kernel_trf._apply_liger_kernel_to_instance(model=model)
-        logger.info("Applied liger-kernel to model")
+        backbone = getattr(model, "model", model)
+        model_owned_patch = getattr(backbone, "_nemo_apply_liger_kernel", None)
+        if callable(model_owned_patch):
+            model_owned_patch(liger_kernel_trf)
+            logger.info("Applied model-owned Liger kernel patch")
+        else:
+            liger_kernel_trf._apply_liger_kernel_to_instance(model=model)
+            logger.info("Applied liger-kernel to model")
         return model
     except Exception:
         logger.warning("Failed to apply liger-kernels to model; falling back to eager")
@@ -257,6 +294,7 @@ def _get_next_fallback_attn(attn_implementation: str) -> str:
         "sdpa",
         "flash_attention_2",
         "flash_attention_3",
+        "flash_attention_4",
     ]
     if attn_implementation in priorities:
         pos = priorities.index(attn_implementation)
@@ -282,17 +320,10 @@ def _apply_preload_overrides(tp_size, cp_size, has_packed_sequence, attn_impleme
         attn_implementation = "sdpa"
         logger.warning("Packed sequence is supported only with SDPA. Setting model's attn_implementation to sdpa")
 
-    if has_packed_sequence:
-        if cp_size == 1:
-            assert HAS_FA, "Flash Attention is not available"
-            attn_implementation = "flash_attention_2"
-            logger.warning(
-                "Packed sequence is supported only with Flash Attention. "
-                "Setting model's attn_implementation to flash_attention_2"
-            )
-        else:
-            # TODO: support packed sequence with CP size > 1
-            raise ValueError("Packed sequence is only supported with CP size 1")
+    # Packing does not select a kernel: SDPA/eager consume masks and Flash consumes
+    # cumulative lengths. Model-aware packing/CP checks run after construction;
+    # the packing flag must not override the selected backend.
+    del has_packed_sequence
     return attn_implementation, use_liger_kernel
 
 

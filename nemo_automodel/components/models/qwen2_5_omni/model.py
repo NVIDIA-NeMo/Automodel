@@ -27,12 +27,13 @@ this module is intentionally minimal:
   no custom rewrite is needed);
 - adds :class:`HFCheckpointingMixin` for NeMo-compatible save/load;
 - attaches :class:`Qwen2_5OmniStateDictAdapter` for ``thinker.*`` prefix
-  handling;
+  handling and the mapping between the published checkpoint names and the
+  Transformers 5.22 module layout;
 - does NOT inherit ``MoEFSDPSyncMixin`` (dense, no experts).
 """
 
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from typing import Any, Union
 
 import torch
 from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -44,9 +45,12 @@ from transformers.models.qwen2_5_omni.modeling_qwen2_5_omni import (
     Qwen2_5OmniThinkerForConditionalGeneration as HFQwen2_5OmniThinkerForConditionalGeneration,
 )
 
-from nemo_automodel.components.checkpoint.utils import reject_unsupported_tied_word_embeddings
-from nemo_automodel.components.models.common import BackendConfig, compute_lm_head_logits
+from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.tie_word_embeddings import (
+    TieSupport,
+    reject_unsupported_tie_word_embeddings,
+)
 from nemo_automodel.components.models.qwen2_5_omni.state_dict_adapter import Qwen2_5OmniStateDictAdapter
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -64,6 +68,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     HFQwen2_5OmniThinkerForConditionalGeneration,
 ):
     """Qwen2.5-Omni Thinker (audio + image + video + text → text)."""
+
+    tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -99,19 +105,21 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         self,
         config: Qwen2_5OmniConfig | Qwen2_5OmniThinkerConfig,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = None,
     ):
         # Check the controlling top-level flag on the original config before
         # resolving to thinker_config and building the HF parent.
-        reject_unsupported_tied_word_embeddings(config, type(self).__name__)
+        reject_unsupported_tie_word_embeddings(type(self), config)
         thinker_config = _resolve_thinker_config(config)
         super().__init__(thinker_config)
+        self.lm_head = LMHead.from_linear(self.lm_head, logits_dtype=logits_dtype)
 
         # HF Qwen2.5-Omni declares ``audio_tower.audio_bos_eos_token`` as an
-        # ``nn.Embedding(2, output_dim)`` (modeling_qwen2_5_omni.py:751) but it
-        # is never indexed in any forward (audio BOS/EOS are routed through the
-        # text tokenizer's ``embed_tokens`` instead). The unused parameter
-        # still has ``requires_grad=True``, so it ends up in the AdamW
+        # ``nn.Embedding(2, output_dim)`` (``Qwen2_5OmniAudioEncoder.__init__``)
+        # but it is never indexed in any forward (audio BOS/EOS are routed
+        # through the text tokenizer's ``embed_tokens`` instead). The unused
+        # parameter still has ``requires_grad=True``, so it ends up in the AdamW
         # ``param_groups`` and gets no gradients during training -> its AdamW
         # state stays empty -> DCP save omits its ``step``/``exp_avg`` keys ->
         # DCP load template expects them -> ``RuntimeError("Missing key in
@@ -119,9 +127,9 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         # masked as ``TypeError: cannot pickle code objects`` by DCP's
         # exception-propagation tuple. Delete the dead embedding here so it
         # never enters the optimizer; ``Qwen2_5OmniStateDictAdapter.from_hf``
-        # also strips the matching HF checkpoint key.
-        if hasattr(self, "audio_tower") and hasattr(self.audio_tower, "audio_bos_eos_token"):
-            del self.audio_tower.audio_bos_eos_token
+        # also strips the matching HF checkpoint key. Transformers 5.22 keeps
+        # the audio tower on the inner ``Qwen2_5OmniThinkerModel``.
+        del self.model.audio_tower.audio_bos_eos_token
 
         self.backend = backend or BackendConfig()
         text_config = thinker_config.text_config if hasattr(thinker_config, "text_config") else thinker_config
@@ -155,7 +163,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         use_cache: bool | None = None,
         rope_deltas: torch.LongTensor | None = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
-        output_hidden_states: Optional[bool] = None,
+        output_hidden_states: bool | None = None,
         **kwargs: Any,
     ):
         """Multimodal forward that mirrors HF's Thinker but supports cut-CE.
@@ -205,13 +213,13 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
                 return_dict=True,
             ).last_hidden_state
             audio_features = audio_features.to(inputs_embeds.device, inputs_embeds.dtype)
-            _, _, audio_mask = self.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
+            _, _, audio_mask = self.model.get_placeholder_mask(input_ids, inputs_embeds=inputs_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(audio_mask, audio_features)
 
         if pixel_values is not None:
             image_embeds = self.get_image_features(pixel_values, image_grid_thw, return_dict=True).pooler_output
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            image_mask, _, _ = self.get_placeholder_mask(
+            image_mask, _, _ = self.model.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, image_features=image_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
@@ -219,7 +227,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         if pixel_values_videos is not None:
             video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw, return_dict=True).pooler_output
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-            _, video_mask, _ = self.get_placeholder_mask(
+            _, video_mask, _ = self.model.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
             )
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
@@ -264,7 +272,9 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
 
         hidden_states = outputs[0]
 
-        logits = compute_lm_head_logits(self.lm_head, hidden_states, logits_to_keep).logits
+        logits = (
+            hidden_states if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
+        )
 
         loss = None
         if labels is not None:

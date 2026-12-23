@@ -16,27 +16,16 @@
 
 These exercise construction, the single-shared-stack two-pass training forward,
 the END-TO-END leakage invariant on the composed forward (design v2 item 2),
-the frozen router, and the state-dict adapter round-trip. They do NOT need the
-transformers 5.8 fork (unlike the parity test), but they DO need torch + the
-``gemma4_moe`` MoE backend, so they only run where those import (the training
-container), not on a stock-transformers login node.
+the frozen router, and the state-dict adapter round-trip against the supported
+Transformers implementation.
 """
-
-import importlib.util
 
 import pytest
 import torch
 
-# The model reuses the fork's leaf layers + config (transformers.models.diffusion_gemma)
-# and the gemma4_moe MoE backend (transformers.models.gemma4); both ship in the 5.8-dev
-# fork wheel, so gate on the fork being importable.
-_FORK_AVAILABLE = importlib.util.find_spec("transformers.models.diffusion_gemma") is not None
-_GEMMA4_AVAILABLE = importlib.util.find_spec("transformers.models.gemma4") is not None
-
-pytestmark = pytest.mark.skipif(
-    not (_FORK_AVAILABLE and _GEMMA4_AVAILABLE),
-    reason="transformers.models.diffusion_gemma (5.8-dev fork) / gemma4 backend not available",
-)
+# Over the default 5s budget on purpose: this module runs full-model forwards and backwards.
+# Shrink the model fixtures before raising this further.
+pytestmark = pytest.mark.timeout(70)
 
 
 def _tiny_model(self_conditioning=True, freeze_router=True):
@@ -61,7 +50,7 @@ def _tiny_model(self_conditioning=True, freeze_router=True):
         top_k_experts=2,
         moe_intermediate_size=16,
     )
-    # self_conditioning/freeze_router are model-construction flags (not strict fork-config
+    # self_conditioning/freeze_router are model-construction flags (not strict HF-config
     # fields), so they are passed to the model, not the config.
     config = DiffusionGemmaConfig(text_config=text_cfg, vision_config=None, canvas_length=4)
     backend = BackendConfig(
@@ -114,6 +103,36 @@ def test_construct_and_forward_shape():
     out = model(input_ids=clean, canvas_ids=canvas, decoder_attention_mask=masks, do_self_conditioning=True)
     assert out.logits.shape == (b, s, vocab)
     assert torch.isfinite(out.logits).all()
+
+
+@pytest.mark.parametrize(
+    ("weight_dtype", "logits_dtype"),
+    [(torch.float32, torch.float32), (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)],
+)
+def test_forward_returns_the_requested_logits_dtype(weight_dtype, logits_dtype):
+    """The head softcaps its FP32 logits and returns its logits_dtype (FP32 by default), whatever its weights."""
+    torch.manual_seed(0)
+    model, _ = _tiny_model()
+    model.train()
+    assert model.lm_head.logits_dtype == torch.float32  # the default
+    model.to(weight_dtype)
+    model.lm_head.logits_dtype = logits_dtype
+    clean = torch.randint(0, 64, (1, 8))
+    masks = _masks(model, 1, 8, 4, clean.device)
+
+    out = model(input_ids=clean, canvas_ids=clean.clone(), decoder_attention_mask=masks, do_self_conditioning=True)
+
+    assert out.logits.dtype == out.encoder_logits.dtype == logits_dtype
+
+
+def test_tie_weights_restores_lm_head_alias():
+    model, _ = _tiny_model()
+    model.lm_head.weight = torch.nn.Parameter(model.lm_head.weight.detach().clone())
+    assert model.lm_head.weight is not model.model.embed_tokens.weight
+
+    model.tie_weights()
+
+    assert model.lm_head.weight is model.model.embed_tokens.weight
 
 
 def test_top_forward_enters_backbone_call_for_fsdp_hooks():
@@ -267,11 +286,11 @@ def test_no_leakage_on_composed_forward():
             h1 = model.model.decode(
                 canvas, encoder_kv=kv, decoder_position_ids=enc_pos, decoder_masks=masks, self_conditioning_logits=None
             )
-            sc = model._softcap_logits(h1).detach()
+            sc = model.lm_head(h1).detach()
             h2 = model.model.decode(
                 canvas, encoder_kv=kv, decoder_position_ids=enc_pos, decoder_masks=masks, self_conditioning_logits=sc
             )
-            return model._softcap_logits(h2)
+            return model.lm_head(h2)
 
     base = run(clean)
     block1 = slice(blk, 2 * blk)
@@ -290,7 +309,7 @@ def test_no_leakage_on_composed_forward():
 
 
 def test_state_dict_adapter_round_trip_native():
-    """Native -> HF -> native key/value round-trip (no fork needed)."""
+    """Native -> HF -> native key/value round-trip."""
     model, _ = _tiny_model(freeze_router=False)
     adapter = model.state_dict_adapter
     # The adapter downcasts converted weights to its dtype (the ckpt's bf16 in

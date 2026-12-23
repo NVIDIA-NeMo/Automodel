@@ -11,11 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import json
 import logging
-from typing import Dict, List, Optional
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar, Dict, List
 
 from datasets import load_dataset
+
+if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.lazy_mapped_dataset import LazyMappedDataset
 from nemo_automodel.components.datasets.llm.formatting_utils import _add_pad_token, format_chat_template
@@ -35,8 +41,43 @@ _TYPE_MAP = {
     "boolean": "boolean",
     "list": "array",
     "array": "array",
+    "tuple": "array",
+    "set": "array",
+    "dict": "object",
     "object": "object",
 }
+
+
+def _split_top_level(text: str) -> List[str]:
+    """Split ``text`` on the commas that are not inside ``[...]``."""
+    parts, depth, start = [], 0, 0
+    for i, ch in enumerate(text):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return [part.strip() for part in parts]
+
+
+def _parse_param_type(raw_type: str) -> tuple[str, bool]:
+    """Map an xLAM parameter type to a JSON schema type.
+
+    xLAM writes parameter types as Python annotations with docstring qualifiers, e.g. ``"int"``,
+    ``"str, optional"``, ``"List[int]"`` or ``"int, optional, default=100"``. The JSON schema type
+    comes from the annotation's outer name (``List[int]`` -> ``array``); unknown names map to ``string``.
+
+    Returns:
+        The JSON schema type, and whether a qualifier marks the parameter optional
+        (``optional`` or ``default...``).
+    """
+    annotation, *qualifiers = _split_top_level(str(raw_type).lower())
+    base = annotation.split("[", 1)[0].strip()
+    optional = any(q == "optional" or q.startswith("default") for q in qualifiers)
+    return _TYPE_MAP.get(base, "string"), optional
 
 
 def _json_load_if_str(value):
@@ -63,14 +104,13 @@ def _convert_tools(raw_tools: List[Dict]) -> List[Dict]:
         for param_name, param_def in params_raw.items():
             if param_def is None:
                 continue
-            param_type = str(param_def.get("type", "string")).lower()
-            mapped_type = _TYPE_MAP.get(param_type, "string")
+            mapped_type, optional = _parse_param_type(param_def.get("type", "string"))
             prop = {"type": mapped_type, "description": param_def.get("description", "")}
             if "enum" in param_def:
                 prop["enum"] = param_def["enum"]
             if "default" in param_def:
                 prop["default"] = param_def["default"]
-            else:
+            elif not optional:
                 required.append(param_name)
             properties[param_name] = prop
 
@@ -91,7 +131,7 @@ def _convert_tools(raw_tools: List[Dict]) -> List[Dict]:
     return converted
 
 
-def _convert_tool_calls(raw_calls: List[Dict], example_id: Optional[int] = None) -> List[Dict]:
+def _convert_tool_calls(raw_calls: List[Dict], example_id: int | None = None) -> List[Dict]:
     """
     Convert xLAM answers field into OpenAI tool_calls messages.
     """
@@ -199,3 +239,38 @@ def make_xlam_dataset(
     )
 
     return LazyMappedDataset(dataset, fmt_fn)
+
+
+@dataclass
+class XlamConfig:
+    """Construction-time configuration for the xLAM function-calling dataset (tokenizer is a build arg)."""
+
+    accepts_tokenizer: ClassVar[bool] = True
+
+    seq_length: int | None = None
+    """If set, pad/truncate each example to this length."""
+    limit_dataset_samples: int | None = None
+    """If set, limit the number of examples loaded from the split."""
+    fp8: bool = False
+    """Flag reserved for future mixed-precision use (currently unused)."""
+    split: str = "train"
+    """Which split of the dataset to load (e.g. ``train``, ``validation``)."""
+    dataset_name: str = "Salesforce/xlam-function-calling-60k"
+    """Identifier for the HuggingFace dataset to load."""
+    padding: bool | str = False
+    """Optional padding strategy."""
+    truncation: bool | str = False
+    """Optional truncation strategy."""
+
+    def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> LazyMappedDataset:
+        """Build the xLAM :class:`LazyMappedDataset` from this :class:`XlamConfig` and a runtime tokenizer."""
+        return make_xlam_dataset(
+            tokenizer=tokenizer,
+            seq_length=self.seq_length,
+            limit_dataset_samples=self.limit_dataset_samples,
+            fp8=self.fp8,
+            split=self.split,
+            dataset_name=self.dataset_name,
+            padding=self.padding,
+            truncation=self.truncation,
+        )

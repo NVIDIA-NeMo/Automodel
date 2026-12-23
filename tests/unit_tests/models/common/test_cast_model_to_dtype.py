@@ -14,6 +14,7 @@
 
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -90,6 +91,53 @@ class ModelWithStrictFp32Buffer(nn.Module):
             "e_score_correction_bias",
             torch.tensor([1.001, -2.003, 0.3333, 17.125], dtype=torch.float32),
         )
+
+
+class _CheckpointWrappedLeaf(nn.Module):
+    """Small wrapper that exposes the same child name as activation checkpointing."""
+
+    def __init__(self, wrapped_module):
+        super().__init__()
+        self._checkpoint_wrapped_module = wrapped_module
+
+
+class ModelWithCheckpointWrappedDirectFp32Buffer(nn.Module):
+    """Model with an fp32 buffer registered directly on a checkpoint-wrapped leaf."""
+
+    _keep_in_fp32_modules = ["attention_sink_bias"]
+
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+        attention = nn.Module()
+        attention.register_buffer(
+            "attention_sink_bias",
+            torch.tensor([1.001, -2.003, 0.3333, 17.125], dtype=torch.float32),
+        )
+        self.self_attn = _CheckpointWrappedLeaf(attention)
+
+
+class ModelWithCheckpointWrapperAliasFp32Buffer(nn.Module):
+    """Model whose named_buffers emits a forwarded checkpoint-wrapper alias."""
+
+    _keep_in_fp32_modules = ["e_score_correction_bias"]
+
+    def __init__(self):
+        super().__init__()
+        self.linear = nn.Linear(4, 4)
+        self.mlp = nn.Module()
+        self.mlp.gate = nn.Module()
+        self.mlp.gate.register_buffer(
+            "e_score_correction_bias",
+            torch.tensor([1.001, -2.003, 0.3333, 17.125], dtype=torch.float32),
+        )
+
+    def named_buffers(self, prefix="", recurse=True, remove_duplicate=True):
+        for name, buffer in super().named_buffers(prefix, recurse, remove_duplicate):
+            if name == "mlp.gate.e_score_correction_bias":
+                yield "mlp._checkpoint_wrapped_module.gate.e_score_correction_bias", buffer
+            else:
+                yield name, buffer
 
 
 class ModelWithBothFp32Attrs(nn.Module):
@@ -286,6 +334,30 @@ class TestCastModelToDtype:
         assert model.router.e_score_correction_bias.dtype == torch.float32
         assert torch.equal(model.router.e_score_correction_bias, original_bias)
         assert not torch.equal(model.router.e_score_correction_bias, original_bias.to(torch.bfloat16).float())
+        assert model.linear.weight.dtype == torch.bfloat16
+
+    def test_checkpoint_wrapper_alias_fp32_buffer_preserves_values(self):
+        model = ModelWithCheckpointWrapperAliasFp32Buffer()
+        original_bias = model.mlp.gate.e_score_correction_bias.clone()
+
+        cast_model_to_dtype(model, torch.bfloat16)
+
+        assert model.mlp.gate.e_score_correction_bias.dtype == torch.float32
+        assert torch.equal(model.mlp.gate.e_score_correction_bias, original_bias)
+        assert not torch.equal(model.mlp.gate.e_score_correction_bias, original_bias.to(torch.bfloat16).float())
+        assert model.linear.weight.dtype == torch.bfloat16
+
+    def test_checkpoint_wrapped_direct_fp32_buffer_preserves_values(self):
+        model = ModelWithCheckpointWrappedDirectFp32Buffer()
+        wrapped_attention = model.self_attn._checkpoint_wrapped_module
+        original_bias = wrapped_attention.attention_sink_bias.clone()
+
+        cast_model_to_dtype(model, torch.bfloat16)
+
+        assert "attention_sink_bias" not in model.self_attn._buffers
+        assert wrapped_attention.attention_sink_bias.dtype == torch.float32
+        assert torch.equal(wrapped_attention.attention_sink_bias, original_bias)
+        assert not torch.equal(wrapped_attention.attention_sink_bias, original_bias.to(torch.bfloat16).float())
         assert model.linear.weight.dtype == torch.bfloat16
 
     def test_both_fp32_attrs_preserved(self):
@@ -497,6 +569,18 @@ class TestCastFrozenModulesToComputeDtype:
         for p in model.parameters():
             assert p.dtype == torch.float32
 
+    def test_frozen_weight_cast_with_trainable_adapter_subtree(self):
+        model = nn.Linear(4, 4)
+        model.weight.requires_grad_(False)
+        model.bias.requires_grad_(False)
+        model.adapter = nn.Linear(4, 2, bias=False)
+
+        cast_frozen_modules_to_compute_dtype(model, torch.bfloat16)
+
+        assert model.weight.dtype == torch.bfloat16
+        assert model.bias.dtype == torch.bfloat16
+        assert model.adapter.weight.dtype == torch.bfloat16
+
     def test_sharded_frozen_param_skipped_but_buffer_cast(self, monkeypatch):
         """A sharded (DTensor) frozen param is left to FSDP, but its fp32 buffers are still cast.
 
@@ -616,3 +700,125 @@ class TestRestoreFp32Buffers:
         _restore_fp32_buffers(model, ["norm"])
 
         assert model.linear.scale.dtype == torch.bfloat16
+
+
+class TestFrozenStoragePreparation:
+    @pytest.mark.parametrize("compute_dtype", [None, torch.float32, torch.bfloat16])
+    def test_keeps_trainable_storage_when_frozen_reduction_does_not_change_storage(self, compute_dtype):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        model = SimpleModel()
+        model.linear1.requires_grad_(False)
+        model.linear1.to(torch.bfloat16)
+
+        prepare_frozen_parameters_for_sharding(model, compute_dtype)
+        cast_model_to_dtype(model, torch.bfloat16)
+
+        assert model.linear1.weight.dtype == torch.bfloat16
+        assert model.linear2.weight.dtype == torch.float32
+        assert model.linear2.bias.dtype == torch.float32
+
+    def test_keeps_trainable_storage_when_all_frozen_parameters_are_protected(self):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        model = SimpleModel()
+        model.linear1.requires_grad_(False)
+        model._keep_in_fp32_modules = ["linear1"]
+
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        cast_model_to_dtype(model, torch.bfloat16)
+
+        assert model.linear1.weight.dtype == torch.float32
+        assert model.linear2.weight.dtype == torch.float32
+        assert model.linear2.bias.dtype == torch.float32
+
+    @pytest.mark.parametrize("base_dtype", [torch.float32, torch.bfloat16])
+    def test_preserves_identity_values_and_trainable_storage_through_initialization(self, base_dtype):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        model = SimpleModel()
+        model.linear1.requires_grad_(False)
+        model.linear1.to(base_dtype)
+        before = dict(model.named_parameters())
+        values = {name: parameter.detach().clone() for name, parameter in before.items()}
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        # Both directions occur in model initializers, including yield_fp32_model.
+        cast_model_to_dtype(model, torch.float32)
+        cast_model_to_dtype(model, torch.bfloat16)
+        for name, parameter in model.named_parameters():
+            expected_dtype = torch.float32 if parameter.requires_grad else torch.bfloat16
+            assert parameter is before[name]
+            assert parameter.dtype == expected_dtype
+            torch.testing.assert_close(parameter, values[name].to(expected_dtype), rtol=0, atol=0)
+
+    def test_respects_fp32_precision_requirements_and_shared_parameters(self):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        model = SimpleModel().requires_grad_(False)
+        model._keep_in_fp32_modules = ["norm"]
+        model.linear2.weight._hf_compute_dtype = torch.float32
+        model.register_parameter("tied_weight", model.linear1.weight)
+        model.register_parameter("norm_alias", model.norm.weight)
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        cast_model_to_dtype(model, torch.float32)
+        assert model.tied_weight is model.linear1.weight
+        assert model.linear1.weight.dtype == torch.bfloat16
+        assert model.norm.weight.dtype == torch.float32
+        assert model.linear2.weight.dtype == torch.float32
+
+    def test_meta_initialization_keeps_mixed_storage(self):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        with torch.device("meta"):
+            model = SimpleModel()
+            model.linear1.requires_grad_(False)
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        model.to_empty(device="cpu")
+        cast_model_to_dtype(model, torch.float32)
+        assert model.linear1.weight.dtype == torch.bfloat16
+        assert model.linear2.weight.dtype == torch.float32
+
+    def test_full_finetuning_and_fp32_compute_are_unchanged(self):
+        from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+
+        model = SimpleModel()
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+        assert not hasattr(model, "_preserve_parameter_dtypes")
+        model.requires_grad_(False)
+        for dtype in (None, torch.float32):
+            prepare_frozen_parameters_for_sharding(model, dtype)
+            assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+
+    def test_fp32_initialization_context_restores_mixed_storage(self):
+        from nemo_automodel.components.models.common.utils import (
+            prepare_frozen_parameters_for_sharding,
+            yield_fp32_model,
+        )
+
+        model = SimpleModel()
+        model.linear1.requires_grad_(False)
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        with yield_fp32_model(model, torch.bfloat16):
+            assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+        assert model.linear1.weight.dtype == torch.bfloat16
+        assert model.linear2.weight.dtype == torch.float32
+
+    def test_fp32_initialization_context_with_activation_checkpoint_wrapper(self):
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+
+        from nemo_automodel.components.models.common.utils import (
+            prepare_frozen_parameters_for_sharding,
+            yield_fp32_model,
+        )
+
+        model = SimpleModel()
+        model.linear1.requires_grad_(False)
+        prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+        model.linear1 = checkpoint_wrapper(model.linear1)
+
+        with yield_fp32_model(model, torch.bfloat16):
+            assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+
+        assert model.linear1.weight.dtype == torch.bfloat16
+        assert model.linear2.weight.dtype == torch.float32

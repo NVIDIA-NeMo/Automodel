@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import json
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -20,6 +21,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nemo_automodel.components.checkpoint.addons import _maybe_strip_quantization_config
 from nemo_automodel.components.models.kimi_k25_vl.model import (
     DeepSeekV3RotaryEmbeddingAdapter,
     KimiK25VLConfig,
@@ -27,12 +29,12 @@ from nemo_automodel.components.models.kimi_k25_vl.model import (
     KimiK25VLModel,
     KimiK25VLMultiModalProjector,
     Learnable2DInterpPosEmbDividedFixed,
+    MoonVision3dPatchEmbed,
     MoonViT3dConfig,
     MoonViT3dEncoder,
     MoonViT3dEncoderLayer,
     MoonViT3dMLP,
     MoonViT3dPretrainedModel,
-    MoonVision3dPatchEmbed,
     Rope2DPosEmbRepeated,
     _apply_rope_vision,
     get_1d_sincos_pos_embed,
@@ -97,6 +99,37 @@ class TestKimiK25VLConfig:
         assert "text_config" in config_dict
         assert isinstance(config_dict["vision_config"], dict)
         assert isinstance(config_dict["text_config"], dict)
+
+    def test_config_promotes_nested_quantization_config(self):
+        """Quantization metadata is normalized to the top-level config."""
+        quantization_config = {"quant_method": "compressed-tensors", "format": "pack-quantized"}
+
+        config = KimiK25VLConfig(text_config={"quantization_config": quantization_config})
+
+        assert config.quantization_config == quantization_config
+        assert getattr(config.text_config, "quantization_config", None) is None
+        config_dict = config.to_dict()
+        assert config_dict["quantization_config"] == quantization_config
+        assert "quantization_config" not in config_dict["text_config"]
+
+    def test_bf16_export_config_reload_has_no_quantization_metadata(self, tmp_path):
+        """A BF16-exported config reloads without stale INT4 metadata."""
+        config = KimiK25VLConfig(
+            text_config={"quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized"}}
+        )
+        model = torch.nn.Linear(4, 4, dtype=torch.bfloat16)
+
+        _maybe_strip_quantization_config(model, config=config)
+        config.save_pretrained(tmp_path)
+
+        with open(tmp_path / "config.json") as f:
+            saved_config = json.load(f)
+        assert "quantization_config" not in saved_config
+        assert "quantization_config" not in saved_config["text_config"]
+
+        reloaded = KimiK25VLConfig.from_pretrained(tmp_path)
+        assert getattr(reloaded, "quantization_config", None) is None
+        assert getattr(reloaded.text_config, "quantization_config", None) is None
 
 
 class TestMoonViT3dConfig:
@@ -235,43 +268,6 @@ class TestKimiK25VLModelInputsEmbeds:
         with pytest.raises(ValueError, match="exactly one of input_ids or inputs_embeds"):
             if (input_ids is None) == (inputs_embeds is None):
                 raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
-
-class TestKimiK25VLForConditionalGenerationForward:
-    """Tests for KimiK25VLForConditionalGeneration.forward signature."""
-
-    def test_forward_signature_vlm_params(self):
-        """Test forward signature includes VLM-specific parameters."""
-        sig = inspect.signature(KimiK25VLForConditionalGeneration.forward)
-        params = list(sig.parameters.keys())
-
-        # Standard LM params
-        assert "input_ids" in params
-        assert "attention_mask" in params
-        assert "position_ids" in params
-        assert "inputs_embeds" in params
-        assert "labels" in params
-
-        # VLM-specific params
-        assert "pixel_values" in params
-        assert "grid_thws" in params
-        assert "target_seq_length" in params
-
-    def test_forward_signature_optional_params(self):
-        """Test forward signature has expected optional parameters."""
-        sig = inspect.signature(KimiK25VLForConditionalGeneration.forward)
-
-        optional_params = [
-            "past_key_values",
-            "use_cache",
-            "output_attentions",
-            "output_hidden_states",
-            "return_dict",
-            "padding_mask",
-        ]
-
-        for param in optional_params:
-            assert param in sig.parameters, f"forward should accept {param} parameter"
 
 
 class TestKimiK25VLRegistration:
@@ -1380,11 +1376,7 @@ class TestKimiK25VLForConditionalGenerationInit:
         sig = inspect.signature(KimiK25VLForConditionalGeneration.__init__)
         params = list(sig.parameters.keys())
 
-        assert "self" in params
-        assert "config" in params
-        assert "moe_config" in params
-        assert "backend" in params
-        assert "kwargs" in params
+        assert {"config", "moe_config", "backend", "logits_dtype"} <= set(params)
 
     def test_init_creates_state_dict_adapter_when_enabled(self):
         """Test __init__ creates state_dict_adapter when backend.enable_hf_state_dict_adapter is True."""
@@ -1430,31 +1422,40 @@ class TestKimiK25VLForConditionalGenerationForward:
         for param in expected_params:
             assert param in params, f"Missing parameter: {param}"
 
-    def test_forward_vlm_chunk_retrieval_logic(self):
-        """Test VLM chunk retrieval from model attributes."""
-        # Simulate the chunk retrieval logic
-        pixel_values = None
-        _vlm_pixel_values_chunks = [torch.randn(64, 3, 14, 14), torch.randn(32, 3, 14, 14)]
-        _vlm_image_grid_hws_chunks = [torch.tensor([[28, 28]]), torch.tensor([[14, 14]])]
-        media_placeholder_token_id = 163605
-        input_ids = torch.tensor([[1, 2, media_placeholder_token_id, 3, 4]])
-        _vlm_chunk_idx = 0
+    def test_forward_consumes_empty_then_image_media_and_converts_grid(self):
+        from types import SimpleNamespace
 
-        has_media_tokens = (
-            input_ids is not None
-            and media_placeholder_token_id is not None
-            and (input_ids == media_placeholder_token_id).any().item()
-        )
+        class RecordingBackbone(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = torch.nn.Module()
+                self.language_model.lm_head = torch.nn.Linear(3, 5, bias=False)
+                self.calls = []
 
-        assert has_media_tokens == True
+            def forward(self, **kwargs):
+                self.calls.append(kwargs)
+                return torch.zeros((*kwargs["input_ids"].shape, 3))
 
-        if has_media_tokens:
-            if _vlm_chunk_idx < len(_vlm_pixel_values_chunks):
-                pixel_values = _vlm_pixel_values_chunks[_vlm_chunk_idx]
-                image_grid_hws = _vlm_image_grid_hws_chunks[_vlm_chunk_idx]
+        model = KimiK25VLForConditionalGeneration.__new__(KimiK25VLForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(text_config=SimpleNamespace(output_hidden_states=False))
+        model.model = RecordingBackbone()
+        pixels = torch.randn(4, 3, 2, 2)
+        grid = torch.tensor([[2, 2]])
+        model._vlm_pixel_values_chunks = [pixels[:0], pixels]
+        model._vlm_image_grid_hws_chunks = [grid[:0], grid]
+        model._vlm_chunk_idx = 0
+        ids = torch.tensor([[1, 2, 3]])
 
-                assert pixel_values.shape == (64, 3, 14, 14)
-                assert image_grid_hws.shape == (1, 2)
+        model(ids)
+        assert model.model.calls[-1]["pixel_values"] is None
+        assert model._vlm_chunk_idx == 1
+        model(ids)
+        assert model.model.calls[-1]["pixel_values"] is pixels
+        torch.testing.assert_close(model.model.calls[-1]["grid_thws"], torch.tensor([[1, 2, 2]]))
+        assert model._vlm_chunk_idx == 2
+        model(ids, pixel_values=pixels, grid_thws=torch.tensor([[1, 2, 2]]))
+        assert model._vlm_chunk_idx == 2
 
     def test_forward_grid_thws_conversion(self):
         """Test conversion from image_grid_hws [N, 2] to grid_thws [N, 3]."""
@@ -1469,6 +1470,119 @@ class TestKimiK25VLForConditionalGenerationForward:
         assert grid_thws.shape == (2, 3)
         assert (grid_thws[:, 0] == 1).all()  # T dimension is 1
         assert (grid_thws[:, 1:] == image_grid_hws).all()
+
+    @pytest.mark.parametrize("image_counts", [[1, 1], [0, 2]])
+    def test_collated_patch_media_reaches_the_correct_pipeline_microbatch(self, image_counts, monkeypatch):
+        from types import SimpleNamespace
+
+        from nemo_automodel.components.datasets.vlm import collate_fns
+        from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+        from nemo_automodel.components.models.common import BackendConfig
+
+        class Processor:
+            media_placeholder_token_id = 60
+            tokenizer = SimpleNamespace(pad_token_id=0)
+
+            def apply_chat_template(self, conversation, **kwargs):
+                return "test conversation"
+
+            def __call__(self, *, medias=(), **kwargs):
+                ids = torch.tensor([[1, *([60] * len(medias)), 2, 3]])
+                result = {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+                if medias:
+                    result["pixel_values"] = torch.cat([media["image"][0] for media in medias])
+                    result["grid_thws"] = torch.tensor([media["image"][1] for media in medias])
+                return result
+
+        # Label construction is independent of media ownership; no tokenizer download.
+        monkeypatch.setattr(collate_fns, "build_labels_from_template", lambda ids, *args: ids.clone())
+        torch.manual_seed(12)
+        images = [(torch.randn(8, 3, 14, 14), [1, 2, 4]), (torch.randn(4, 3, 14, 14), [1, 2, 2])]
+        examples = []
+        offset = 0
+        for count in image_counts:
+            content = [{"type": "image", "image": image} for image in images[offset : offset + count]]
+            examples.append({"conversation": [{"role": "user", "content": content}]})
+            offset += count
+        batch = collate_fns.kimi_k25_vl_collate_fn(examples, Processor(), max_length=8)
+        torch.testing.assert_close(batch["n_images_per_sample"], torch.tensor(image_counts))
+
+        config = KimiK25VLConfig(
+            media_placeholder_token_id=60,
+            vision_config=dict(
+                hidden_size=16,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                intermediate_size=32,
+                init_pos_emb_height=4,
+                init_pos_emb_width=4,
+                init_pos_emb_time=1,
+            ),
+            text_config=dict(
+                vocab_size=64,
+                hidden_size=16,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                intermediate_size=32,
+                moe_intermediate_size=16,
+                q_lora_rank=None,
+                kv_lora_rank=8,
+                qk_nope_head_dim=4,
+                qk_rope_head_dim=4,
+                v_head_dim=8,
+                n_routed_experts=2,
+                num_experts_per_tok=1,
+                first_k_dense_replace=1,
+                max_position_embeddings=32,
+            ),
+        )
+        backend = BackendConfig(
+            linear="torch",
+            attn="sdpa",
+            rms_norm="torch",
+            rope_fusion=False,
+            dispatcher="torch",
+            enable_hf_state_dict_adapter=False,
+        )
+        model = KimiK25VLForConditionalGeneration(config, backend=backend).eval()
+        model.initialize_weights(buffer_device=torch.device("cpu"))
+        model.float()
+        pixels, grids = batch["pixel_values"], batch["grid_thws"]
+        direct = []
+        image_offset = patch_offset = 0
+        for index, count in enumerate(image_counts):
+            patch_count = int(grids[image_offset : image_offset + count].prod(1).sum())
+            output = model(
+                batch["input_ids"][index : index + 1],
+                attention_mask=batch["attention_mask"][index : index + 1],
+                pixel_values=pixels[patch_offset : patch_offset + patch_count] if count else None,
+                grid_thws=grids[image_offset : image_offset + count] if count else None,
+            )
+            direct.append(output)
+            image_offset += count
+            patch_offset += patch_count
+        sum(output.square().mean() for output in direct).backward()
+        expected_gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        model.zero_grad(set_to_none=True)
+
+        prepare_vlm_media_for_pp(batch, batch_size=2, n_microbatches=2)
+        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
+        staged = []
+        with stage_vlm_media_for_pp(pp, [model], batch):
+            for index in range(2):
+                output = model(
+                    batch["input_ids"][index : index + 1],
+                    attention_mask=batch["attention_mask"][index : index + 1],
+                )
+                staged.append(output)
+                assert model._vlm_chunk_idx == index + 1
+                torch.testing.assert_close(output, direct[index])
+            sum(output.square().mean() for output in staged).backward()
+        for name, parameter in model.named_parameters():
+            if name in expected_gradients:
+                torch.testing.assert_close(parameter.grad, expected_gradients[name])
+        assert model._vlm_pixel_values_chunks is None
 
     def test_forward_loss_computation_with_attention_mask(self):
         """Test loss computation with attention mask masking."""

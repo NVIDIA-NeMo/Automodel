@@ -12,19 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import hashlib
-from typing import TYPE_CHECKING, Any, Dict, List, Union
+import json
+import warnings
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Union, cast
 
 import torch
 from transformers import DataCollatorWithPadding, PreTrainedTokenizerBase, ProcessorMixin
 from transformers.file_utils import PaddingStrategy
 
-
-def _doc_id_str_to_int64(doc_id: str) -> int:
-    """Stable 63-bit int for corpus doc id strings (for in-batch duplicate masking)."""
-    h = hashlib.md5(doc_id.encode("utf-8")).digest()[:8]
-    return int.from_bytes(h, "little", signed=False) & ((1 << 63) - 1)
-
+from nemo_automodel.shared.retrieval_ids import document_id_to_int64
 
 if TYPE_CHECKING:
     from transformers import BatchEncoding
@@ -145,13 +141,19 @@ class BiEncoderCollator:
             if self.passage_prefix:
                 doc_examples_flat = [self.passage_prefix + " " + passage for passage in doc_examples_flat]
 
+        # Some tokenizer backends, including MistralCommonBackend, do not support
+        # the return_token_type_ids kwarg and do not advertise token type IDs.
+        token_type_kwargs = {}
+        if "token_type_ids" in getattr(self.tokenizer, "model_input_names", []):
+            token_type_kwargs["return_token_type_ids"] = False
+
         # Tokenize queries (no padding yet)
         query_encodings = self.tokenizer(
             query_examples,
             max_length=self.q_max_len,
             padding=PaddingStrategy.DO_NOT_PAD,
             truncation=True,
-            return_token_type_ids=False,
+            **token_type_kwargs,
         )
 
         # Tokenize documents (no padding yet)
@@ -160,7 +162,7 @@ class BiEncoderCollator:
             max_length=self.p_max_len,
             padding=PaddingStrategy.DO_NOT_PAD,
             truncation=True,
-            return_token_type_ids=False,
+            **token_type_kwargs,
         )
 
         # Merge into features format for unpacking
@@ -204,12 +206,12 @@ class BiEncoderCollator:
         # Per-passage corpus doc ids (positive + negatives, flattened in d_input_ids
         # order) for distributed in-batch same-doc negative masking. Top-level key
         # so it bypasses the q_/d_ unpacking in the trainer.
-        if batch and batch[0].get("doc_id") is not None:
-            doc_id_flat: List[str] = []
-            for x in batch:
-                doc_id_flat.extend(x["doc_id"])
+        doc_id_groups = [x.get("doc_id") for x in batch]
+        # Inline records may not provide IDs; incomplete IDs are unsafe for same-doc masking.
+        if doc_id_groups and all(doc_ids and all(doc_ids) for doc_ids in doc_id_groups):
+            doc_id_flat = [doc_id for doc_ids in doc_id_groups for doc_id in doc_ids]
             merged_batch_dict["passage_doc_ids"] = torch.tensor(
-                [_doc_id_str_to_int64(s) for s in doc_id_flat],
+                [document_id_to_int64(s) for s in doc_id_flat],
                 dtype=torch.long,
             )
 
@@ -272,6 +274,60 @@ class CrossEncoderCollator(DataCollatorWithPadding):
             self.args = kwargs.pop("args")
         super().__init__(*args, **kwargs)
 
+    def configure_tokenizer_for_export(self) -> None:
+        """Save the training format as a standard named tokenizer chat template.
+
+        The ``reranking`` template accepts flat query/document messages. It includes
+        the tokenizer's single-sequence special-token prefix and suffix because
+        tokenizer chat templates bypass automatic special-token insertion.
+        Sentence Transformers restores the special-token suffix after truncation.
+
+        Raises:
+            ValueError: If truncation is not right-sided, the prompt ends in fixed text, or the tokenizer does not
+                use a portable special-token prefix/suffix with zero token type IDs.
+        """
+        if not self.prompt_template.endswith(("{query}", "{passage}")):
+            raise ValueError(
+                "Text reranker export requires prompt_template to end with {query} or {passage}; "
+                "fixed trailing text cannot preserve training-time truncation through a chat template."
+            )
+        if self.tokenizer.truncation_side != "right":
+            raise ValueError("Text reranker export requires right truncation to preserve special-token boundaries.")
+        sample = "query passage"
+        plain_ids = self.tokenizer(sample, add_special_tokens=False, truncation=False, padding=False)["input_ids"]
+        wrapped = self.tokenizer(
+            sample, add_special_tokens=True, return_special_tokens_mask=True, truncation=False, padding=False
+        )
+        ids, mask = wrapped["input_ids"], wrapped["special_tokens_mask"]
+        content_positions = [index for index, special in enumerate(mask) if not special]
+        if not content_positions or len(ids) != len(mask):
+            raise ValueError("Text reranker export requires a tokenizer with a faithful special_tokens_mask.")
+        start, end = content_positions[0], content_positions[-1] + 1
+        if ids[start:end] != plain_ids or any(wrapped.get("token_type_ids", [])):
+            raise ValueError(
+                "Text reranker export requires single-sequence prefix/suffix special tokens and zero type IDs."
+            )
+        prefix = "".join(self.tokenizer.convert_ids_to_tokens(ids[:start]))
+        suffix = "".join(self.tokenizer.convert_ids_to_tokens(ids[end:]))
+        if self.tokenizer(prefix + sample + suffix, add_special_tokens=False)["input_ids"] != ids:
+            raise ValueError("Text reranker export cannot reproduce the tokenizer's special tokens in a chat template.")
+        template = (
+            "{%- if messages | length != 2 or messages[0]['role'] != 'query' "
+            "or messages[1]['role'] != 'document' -%}"
+            "{{- raise_exception('Reranking requires a query followed by a document') -}}{%- endif -%}"
+            "{{- "
+            + json.dumps(prefix, ensure_ascii=False)
+            + " + "
+            + json.dumps(self.prompt_template, ensure_ascii=False)
+            + ".format(query=messages[0]['content'], passage=messages[1]['content']) + "
+            + json.dumps(suffix, ensure_ascii=False)
+            + " -}}"
+        )
+        existing = self.tokenizer.chat_template
+        templates = dict(existing) if isinstance(existing, dict) else ({"default": existing} if existing else {})
+        templates["reranking"] = template
+        self.tokenizer.chat_template = templates
+
     def __call__(self, features: List[Dict[str, Any]]) -> "BatchEncoding":
         query_examples = [x["question"] for x in features]
         doc_examples = [x["doc_text"] for x in features]
@@ -304,15 +360,61 @@ class CrossEncoderCollator(DataCollatorWithPadding):
         return batch_dict
 
 
-def make_vision_collator_from_processor_method(tokenizer: ProcessorMixin, collator_fn_name: str):
+class ProcessorMethodCollator:
+    """Expose one method of a multimodal processor as a dataloader collator."""
+
+    def __init__(self, tokenizer: ProcessorMixin, collator_fn_name: str) -> None:
+        """Resolve the processor method once during dataloader construction.
+
+        Args:
+            tokenizer: Runtime multimodal processor.
+            collator_fn_name: Processor method used to collate each batch.
+        """
+        self.processor = tokenizer
+        self.collate_fn = cast(
+            Callable[[list[dict[str, object]]], dict[str, object]],
+            getattr(tokenizer, collator_fn_name),
+        )
+
+    @property
+    def query_prefix(self) -> str:
+        """Return the query prefix owned by the underlying processor."""
+        return cast(str, getattr(self.processor, "query_prefix"))
+
+    @property
+    def passage_prefix(self) -> str:
+        """Return the passage prefix owned by the underlying processor."""
+        return cast(str, getattr(self.processor, "passage_prefix"))
+
+    def __call__(self, batch: list[dict[str, object]]) -> dict[str, object]:
+        """Collate retrieval examples with the resolved processor method.
+
+        Args:
+            batch: Retrieval examples for one local batch.
+
+        Returns:
+            Processor-produced tensor batch.
+        """
+        return self.collate_fn(batch)
+
+
+def make_vision_collator_from_processor_method(
+    tokenizer: ProcessorMixin,
+    collator_fn_name: str,
+) -> Callable[[list[dict[str, object]]], dict[str, object]]:
     """
     Turns a method of a processor into a collator function.
 
     Args:
         tokenizer: The processor instance.
-        collator_fn_name: The name of the proceessor method to turn into a collator function.
+        collator_fn_name: The name of the processor method to turn into a collator function.
 
     Returns:
         A collator for vision/multimodal retrieval datasets.
     """
-    return getattr(tokenizer, collator_fn_name)
+    warnings.warn(
+        "make_vision_collator_from_processor_method is deprecated; use ProcessorMethodCollator instead",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return cast(Callable[[list[dict[str, object]]], dict[str, object]], getattr(tokenizer, collator_fn_name))

@@ -61,11 +61,15 @@
 # -------------------------------------------------------------------------------
 
 
-from typing import Optional
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as metadata_version
+from typing import Literal
 
 import torch
-import torch.nn as nn
+import torch.distributed as dist
+from packaging.version import Version
 
+from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.shared.import_utils import MISSING_CUT_CROSS_ENTROPY_MSG
 
 try:
@@ -77,35 +81,43 @@ except ImportError:  # pragma: no cover
     HAVE_CUT_CROSS_ENTROPY = False  # pragma: no cover
 
 
+def _get_triton_version():
+    for package_name in ("pytorch-triton", "triton"):
+        try:
+            return metadata_version(package_name), package_name
+        except PackageNotFoundError:
+            continue
+
+    return None, None
+
+
 def new_is_triton_greater_or_equal(version_str):
     """
-    Check if pytorch-triton version is greater than or equal to the specified version.
+    Check if pytorch-triton/triton version is greater than or equal to the specified version.
 
     Args:
         version_str: Version string to check
 
     Returns:
-        bool: True if pytorch-triton version >= specified version
+        bool: True if pytorch-triton/triton version >= specified version
     """
-    import pkg_resources
-
-    try:
-        pytorch_triton_version = pkg_resources.get_distribution("pytorch-triton").version
-        current = pkg_resources.parse_version(pytorch_triton_version)
-        required = pkg_resources.parse_version(version_str)
-        print(f"Current pytorch-triton version: {pytorch_triton_version}, Required triton version: {version_str}")
-        return current >= required
-    except pkg_resources.DistributionNotFound:
-        print("pytorch-triton not found")
+    triton_version, package_name = _get_triton_version()
+    if triton_version is None:
+        print("pytorch-triton/triton not found")
         return False
+
+    current = Version(triton_version)
+    required = Version(version_str)
+    print(f"Current {package_name} version: {triton_version}, Required triton version: {version_str}")
+    return current >= required
 
 
 def new_is_triton_greater_or_equal_3_2_0():
     """
-    Check if pytorch-triton version is greater than or equal to 3.1.0.
+    Check if pytorch-triton/triton version is greater than or equal to 3.1.0.
 
     Returns:
-        bool: True if pytorch-triton version >= 3.1.0
+        bool: True if pytorch-triton/triton version >= 3.1.0
     """
     return new_is_triton_greater_or_equal("3.1.0")
 
@@ -116,10 +128,16 @@ if HAVE_CUT_CROSS_ENTROPY:
     tl_utils.is_triton_greater_or_equal_3_2_0 = new_is_triton_greater_or_equal_3_2_0
 
 
-class FusedLinearCrossEntropy(nn.Module):
+class FusedLinearCrossEntropy(LinearCrossEntropy):
     """Fused linear-projection and cross-entropy loss module."""
 
-    def __init__(self, ignore_index: int = -100, logit_softcapping: float = 0, reduction: str = "sum"):
+    def __init__(
+        self,
+        ignore_index: int = -100,
+        logit_softcapping: float = 0,
+        reduction: str = "sum",
+        impl: Literal["cce", "torch_compile"] = "cce",
+    ):
         """
         Fused linear cross entropy loss.
 
@@ -127,48 +145,120 @@ class FusedLinearCrossEntropy(nn.Module):
             ignore_index (int): Target value that is ignored when computing the loss. Defaults to -100.
             logit_softcapping (float): Value for softcapping logits (0 means no capping). Defaults to 0.
             reduction (str): Type of reduction. Defaults to "sum".
+            impl: cut_cross_entropy implementation. ``"cce"`` never materializes logits,
+                so memory stays flat in sequence length, but it is the slowest. ``"torch_compile"``
+                compiles the projection and CE over the supervised tokens. Like
+                ``MaskedCrossEntropy``, it rounds their logits to BF16 before the fp32 CE, and memory
+                grows as tokens x vocab. It is several times faster than ``"cce"`` and deterministic.
         """
         super().__init__()
+        if impl not in ("cce", "torch_compile"):
+            raise ValueError(f"impl must be 'cce' or 'torch_compile', got {impl!r}")
         self.ignore_index = ignore_index
         self.logit_softcapping = logit_softcapping
         self.reduction = reduction
+        self.impl = impl
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         labels: torch.Tensor,
         lm_weight: torch.Tensor,
-        num_label_tokens: Optional[int] = None,
+        num_label_tokens: int | None = None,
+        grad_reduce_group: dist.ProcessGroup | None = None,
+        loss_weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """
-        Compute fused linear cross entropy loss that matches PyTorch's cross_entropy behavior.
+        """Compute fused linear cross entropy matching PyTorch behavior.
 
         Args:
-            hidden_states: Input hidden states
-            labels: Target labels
-            lm_weight: Weight matrix for linear transformation
-            num_label_tokens: Number of non-padding tokens.
+            hidden_states: Rank-local hidden states with shape
+                ``[batch, sequence, hidden]`` or packed THD ``[tokens, hidden]`` /
+                ``[1, tokens, hidden]``. Token order must match flattened labels.
+            labels: Rank-local target token IDs with shape ``[batch, sequence]``.
+            lm_weight: LM-head weight with global shape ``[vocab, hidden]``.
+                It may be a regular tensor or an FSDP-sharded DTensor.
+            num_label_tokens: Global number of non-padding target tokens used
+                to normalize a sum-reduced loss.
+            grad_reduce_group: Group that contributes independent loss shards
+                when ``lm_weight`` is a sharded DTensor.
+            loss_weights: Optional per-token multipliers matching
+                ``labels.shape``. Only supported with ``reduction="sum"``.
+
+        Returns:
+            Scalar loss tensor on the same device as ``hidden_states``. The
+            inputs are not mutated and the result does not alias an input.
         """
         if not HAVE_CUT_CROSS_ENTROPY:
             raise ImportError(MISSING_CUT_CROSS_ENTROPY_MSG)
 
+        if loss_weights is not None:
+            if self.reduction != "sum":
+                raise ValueError("loss_weights is only supported when reduction is 'sum'")
+            if loss_weights.shape != labels.shape:
+                raise ValueError(
+                    f"loss_weights.shape must match labels.shape, got {tuple(loss_weights.shape)} "
+                    f"and {tuple(labels.shape)}"
+                )
+            loss_weights = loss_weights.to(device=hidden_states.device, dtype=torch.float32)
+
+        lm_weight = self.materialize_lm_weight(
+            lm_weight,
+            grad_reduce_group=grad_reduce_group,
+        )
+        if self.impl == "cce" and hidden_states.is_cuda:
+            # The cce backward kernel only accepts bf16/fp16 operands, so an fp32
+            # lm_head weight (FP32 heads such as DeepSeek V4, ``distributed.moe.lm_head_precision``)
+            # cannot train through it; fail here with the alternatives instead of
+            # inside the Triton kernel.
+            for name, tensor in (("hidden_states", hidden_states), ("lm_weight", lm_weight)):
+                if tensor.dtype not in (torch.bfloat16, torch.float16):
+                    raise ValueError(
+                        f"FusedLinearCrossEntropy(impl='cce') requires bf16/fp16 {name}, got {tensor.dtype}. "
+                        "An fp32 lm_head is not supported by the cce kernel; use MaskedCrossEntropy or "
+                        "ChunkedCrossEntropy instead."
+                    )
+        if hidden_states.dtype != lm_weight.dtype:
+            # Project in the dtype of the weight the loss actually consumes, as the model's own lm_head
+            # (``LMHead.linear``) and ChunkedCrossEntropy do: the backbone hands its activations
+            # out unchanged, so a bf16 backbone with an fp32 head (DeepSeek V4.1, ``lm_head_precision:
+            # float32``) is promoted once here, and an FSDP head whose master weight is gathered after
+            # resharding meets hidden states of the same dtype. The projection ``e @ c.T`` inside
+            # cut-cross-entropy does not align dtypes itself.
+            hidden_states = hidden_states.to(lm_weight.dtype)
+
+        # Native THD models flatten packed rows while labels retain [B, S].
+        # Restore the target layout without changing token order; CCE requires
+        # every leading activation dimension to match targets before flattening.
+        hidden_states = hidden_states.reshape(*labels.shape, hidden_states.shape[-1])
+
         # First compute loss with sum reduction to handle normalization ourselves
-        if self.logit_softcapping == 0:
-            self.logit_softcapping = None
+        softcap = None if self.logit_softcapping == 0 else self.logit_softcapping
+
+        # Set filter_eps=None to avoid any token filtering
+        # accum_e_fp32 accumulates the hidden-state gradient in fp32. The default
+        # atomically adds every vocab block into a bf16 buffer, which leaves the
+        # hidden-state gradient ~6x above bf16 rounding error at 150K vocab.
+        # Both options only apply to the cce kernel.
+        cce_opts = {"filter_eps": None, "accum_e_fp32": True} if self.impl == "cce" else {}
 
         # Compute loss with shift=False to match PyTorch behavior
-        # Set filter_eps=None to avoid any token filtering
         loss = linear_cross_entropy(
             hidden_states,
             lm_weight,
             targets=labels,
             ignore_index=self.ignore_index,
-            softcap=self.logit_softcapping,
-            reduction=self.reduction,  # Use sum reduction to handle normalization ourselves
+            softcap=softcap,
+            reduction="none" if loss_weights is not None else self.reduction,
             shift=False,  # Match PyTorch behavior
-            filter_eps=None,  # No token filtering
+            impl=self.impl,
+            **cce_opts,
         )
+        if loss_weights is not None:
+            loss = (loss * loss_weights).sum()
         if num_label_tokens is not None:
-            assert self.reduction == "sum", "num_label_tokens is only supported when reduction is 'sum'"
+            if self.reduction != "sum":
+                raise ValueError("num_label_tokens is only supported when reduction is 'sum'")
+            if num_label_tokens == 0:
+                return loss * 0.0
             loss = loss / num_label_tokens
         return loss

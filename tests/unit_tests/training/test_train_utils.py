@@ -12,19 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
+import math
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
 
+import nemo_automodel.components.training.utils as training_utils
 from nemo_automodel.components.training.utils import (
     ScopedModuleOffloading,
+    _all_reduce_scalar,
     clip_grad_norm,
     count_tail_padding,
+    get_expert_tp_replication_factor,
     move_to_device,
     scale_grads_and_clip_grad_norm,
 )
+
+# Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
+# Shrink the work or the process count before raising this further.
+pytestmark = pytest.mark.timeout(70)
 
 
 def test_docstring_example():
@@ -98,7 +108,9 @@ def test_clip_grad_norm_with_pp_and_tp():
 
     device_mesh = Mock()
     device_mesh.mesh_dim_names = ["pp", "tp"]
-    device_mesh.__getitem__ = Mock(side_effect=lambda key: Mock(size=Mock(return_value=2)))
+    # device_type must be a real string: a DeviceMesh always exposes one, and the norm
+    # reduction compares it against the accumulator's device to pick the comm device.
+    device_mesh.__getitem__ = Mock(side_effect=lambda key: Mock(size=Mock(return_value=2), device_type="cpu"))
 
     grad_norm = clip_grad_norm(
         max_grad_norm=1.0,
@@ -122,7 +134,30 @@ def test_clip_grad_norm_works_without_pp():
         pp_enabled=False,
     )
 
+    assert isinstance(grad_norm, torch.Tensor)
     assert grad_norm > 0
+
+
+@pytest.mark.parametrize(
+    ("gradient", "expected"),
+    [
+        (0.0, 0.0),
+        (float("inf"), float("inf")),
+        (float("nan"), float("nan")),
+    ],
+)
+def test_clip_grad_norm_preserves_zero_and_nonfinite_results(gradient: float, expected: float):
+    """Branch-free scaling preserves the prior zero and non-finite norm behavior."""
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.weight.grad = torch.full_like(model.weight, gradient)
+
+    grad_norm = clip_grad_norm(max_grad_norm=1.0, model_parts=[model])
+
+    assert isinstance(grad_norm, torch.Tensor)
+    if math.isnan(expected):
+        assert torch.isnan(grad_norm)
+    else:
+        torch.testing.assert_close(grad_norm, torch.tensor(expected, dtype=grad_norm.dtype))
 
 
 def test_clip_grad_norm_uses_torch_fast_path_when_requested(monkeypatch):
@@ -148,6 +183,35 @@ def test_clip_grad_norm_uses_torch_fast_path_when_requested(monkeypatch):
     assert clip_grad_norm_mock.call_args.kwargs["error_if_nonfinite"] is False
     assert clip_grad_norm_mock.call_args.kwargs["foreach"] is True
     clip_grads_with_norm_mock.assert_not_called()
+
+
+@pytest.mark.parametrize("backend", [None, "triton", "te"])
+def test_clip_grad_norm_selects_requested_backend(monkeypatch, backend):
+    model = torch.nn.Linear(2, 1, bias=False)
+    gradient = torch.tensor([[3.0, 4.0]])
+    model.weight.grad = gradient.clone()
+
+    triton_norm = Mock(return_value=torch.tensor(25.0, dtype=torch.float64))
+    te_norm = Mock(return_value=torch.tensor(5.0, dtype=torch.float64))
+    monkeypatch.setattr(training_utils, "_use_fused_grad_norm", lambda *_: True)
+    monkeypatch.setattr(training_utils, "multi_tensor_sumsq", triton_norm)
+    monkeypatch.setattr(training_utils, "_local_te_l2_norm", te_norm)
+
+    options = {} if backend is None else {"grad_norm_backend": backend}
+    observed = clip_grad_norm(max_grad_norm=1.0, model_parts=[model], **options)
+
+    torch.testing.assert_close(observed, torch.tensor(5.0, dtype=torch.float64))
+    torch.testing.assert_close(model.weight.grad, gradient / (5.0 + 1e-6))
+    assert triton_norm.call_count == (backend != "te")
+    assert te_norm.call_count == (backend == "te")
+
+
+def test_clip_grad_norm_rejects_invalid_backend():
+    model = torch.nn.Linear(1, 1, bias=False)
+    model.weight.grad = torch.ones_like(model.weight)
+
+    with pytest.raises(ValueError, match="grad_norm_backend must be 'triton' or 'te'"):
+        clip_grad_norm(max_grad_norm=1.0, model_parts=[model], grad_norm_backend="invalid")
 
 
 def test_clip_grad_norm_returns_zero_when_max_grad_norm_is_none():
@@ -212,6 +276,171 @@ def test_clip_grad_norm_actually_clips():
     # Verify the actual gradients are clipped
     clipped_norm = torch.sqrt(model.weight.grad.pow(2).sum() + model.bias.grad.pow(2).sum()).item()
     assert abs(clipped_norm - max_norm) < 1e-3
+
+
+@pytest.mark.parametrize("foreach", [None, True, False])
+def test_clip_grad_norm_scales_each_gradient_in_its_own_dtype(foreach):
+    """Clipping keeps the CPU rounding: the FP32 product of gradient and coefficient, cast to the gradient dtype."""
+    torch.manual_seed(0)
+    model = torch.nn.Module()
+    model.bf16 = torch.nn.Parameter(torch.zeros(8, 4, dtype=torch.bfloat16))
+    model.fp32 = torch.nn.Parameter(torch.zeros(5))
+    grads = {name: torch.randn_like(param) for name, param in model.named_parameters()}
+    for name, param in model.named_parameters():
+        param.grad = grads[name].clone()
+    max_norm = 0.5
+
+    grad_norm = clip_grad_norm(max_grad_norm=max_norm, model_parts=[model], pp_enabled=False, foreach=foreach)
+
+    coefficient = torch.clamp(max_norm / (torch.as_tensor(grad_norm, dtype=torch.float64) + 1e-6), max=1.0)
+    assert coefficient < 1.0
+    for name, param in model.named_parameters():
+        assert param.grad.dtype == grads[name].dtype
+        assert torch.equal(param.grad, (grads[name].float() * coefficient.float()).to(grads[name].dtype))
+
+
+def test_clip_grad_norm_large_finite_gradients_do_not_overflow():
+    """Finite rare-token embedding gradients can exceed fp32 squared-norm range."""
+    model = torch.nn.Linear(2, 1, bias=False)
+    model.weight.grad = torch.tensor([[6.0e31, 4.0]], dtype=model.weight.dtype)
+
+    max_norm = 0.3
+    grad_norm = clip_grad_norm(
+        max_grad_norm=max_norm,
+        model_parts=[model],
+        pp_enabled=False,
+    )
+
+    assert math.isfinite(grad_norm)
+    assert grad_norm > 1.0e31
+    assert torch.isfinite(model.weight.grad).all()
+    assert torch.linalg.vector_norm(model.weight.grad.double(), ord=2).item() <= max_norm + 1.0e-6
+
+
+def _run_empty_local_shard_clip_worker(rank: int, world_size: int, init_file: str) -> None:
+    """Exercise clipping when one rank owns an empty DTensor gradient shard."""
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        local_param = torch.ones(1, 2) if rank == 0 else torch.empty(0, 2)
+        local_grad = torch.tensor([[3.0, 4.0]]) if rank == 0 else torch.empty(0, 2)
+        model = torch.nn.Module()
+        model.weight = torch.nn.Parameter(
+            DTensor.from_local(
+                local_param,
+                mesh,
+                [Shard(0)],
+                run_check=False,
+                shape=(1, 2),
+                stride=(2, 1),
+            )
+        )
+        model.weight.grad = DTensor.from_local(
+            local_grad,
+            mesh,
+            [Shard(0)],
+            run_check=False,
+            shape=(1, 2),
+            stride=(2, 1),
+        )
+
+        grad_norm = clip_grad_norm(
+            max_grad_norm=1.0,
+            model_parts=[model],
+            pp_enabled=False,
+            foreach=False,
+        )
+
+        assert grad_norm == pytest.approx(5.0)
+        if rank == 0:
+            torch.testing.assert_close(model.weight.grad.to_local(), torch.tensor([[0.6, 0.8]]))
+        else:
+            assert model.weight.grad.to_local().numel() == 0
+        torch.distributed.barrier()
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_clip_grad_norm_handles_empty_local_dtensor_shards(tmp_path):
+    """Empty rank-local DTensor shards contribute zero without breaking collectives."""
+    torch.multiprocessing.spawn(
+        _run_empty_local_shard_clip_worker,
+        args=(2, str(tmp_path / "empty_local_shard_pg")),
+        nprocs=2,
+        join=True,
+    )
+
+
+class _FakeMesh:
+    """Minimal DeviceMesh stand-in; ``_all_reduce_scalar`` needs only these two members."""
+
+    def __init__(self, device_type: str):
+        self.device_type = device_type
+
+    def get_group(self, mesh_dim=None):
+        return f"pg:{mesh_dim}"
+
+
+def test_all_reduce_scalar_reduces_in_place_when_devices_match(monkeypatch):
+    """Without CPU offload the scalar already sits on the mesh device: reduce in place.
+
+    This is the guard that the fix is inert for every non-offload recipe -- the same
+    tensor object goes into the same in-place all_reduce and comes back out.
+    """
+    seen = {}
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        seen["tensor"] = tensor
+        seen["group"] = group
+        tensor.add_(1.0)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    mesh = _FakeMesh("cpu")
+    scalar = torch.zeros((), dtype=torch.float64)
+    out = _all_reduce_scalar(scalar, torch.distributed.ReduceOp.MAX, mesh, 0)
+
+    assert out is scalar
+    assert seen["tensor"] is scalar
+    assert seen["group"] == "pg:0"
+    assert out.item() == 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_all_reduce_scalar_moves_offloaded_scalar_to_mesh_device(monkeypatch):
+    """CPU-offloaded gradients must not be all-reduced on the NCCL group as CPU tensors.
+
+    Regression test for the CPUOffloadPolicy crash: FSDP2 leaves the local gradient
+    shard -- and therefore the norm accumulator derived from it -- on CPU, while the
+    mesh's process group is NCCL and has no CPU backend.
+    """
+    seen = {}
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        seen["device"] = tensor.device
+        tensor.add_(1.0)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    mesh = _FakeMesh("cuda")
+    scalar = torch.zeros((), dtype=torch.float64)  # on CPU, as under CPUOffloadPolicy
+    out = _all_reduce_scalar(scalar, torch.distributed.ReduceOp.SUM, mesh, 1)
+
+    # Pre-fix this was "cpu", which NCCL rejects with
+    # "No backend type associated with device type cpu".
+    assert seen["device"].type == "cuda"
+    # The result returns to the gradients' device so the clip math stays consistent.
+    assert out.device.type == "cpu"
+    assert out.item() == 1.0
 
 
 def test_clip_grad_norm_with_inf_norm():
@@ -357,11 +586,13 @@ class _TEGroupedLinearMock(nn.Module):
 
 
 class _ExpertsModule(nn.Module):
-    """Mock experts module with parameters matching GroupedExpertsTE pattern."""
+    """Mock experts module carrying the GroupedExpertsTE structural marker."""
 
     def __init__(self):
         super().__init__()
-        # Submodule names match GroupedExpertsTE: gate_up_linear, down_linear
+        # EP grad scaling and the grad-clip EP reduction identify TE expert
+        # params through this marker, mirroring GroupedExpertsTE.__init__.
+        self._nemo_ep_local_expert_params = True
         self.gate_up_linear = _TEGroupedLinearMock()
 
 
@@ -371,15 +602,14 @@ class _MoEModule(nn.Module):
     def __init__(self):
         super().__init__()
         self.gate = nn.Linear(4, 2, bias=False)
-        # FQN will be mlp.experts.gate_up_linear.weight0, matching _EXPERT_PARAM_PATTERN
         self.mlp = nn.ModuleDict({"experts": _ExpertsModule()})
 
 
 class TestScaleGradsAndClipGradNorm:
     """Tests for scale_grads_and_clip_grad_norm with EP scaling."""
 
-    def test_ep_scaling_for_expert_params_by_name(self):
-        """Test that expert params are scaled by EP ratio based on param name."""
+    def test_ep_scaling_for_marked_expert_params(self):
+        """Expert params found via the structural marker are scaled by the EP ratio."""
         model = _MoEModule()
         expert_param = model.mlp["experts"].gate_up_linear.weight0
         model.gate.weight.grad = torch.ones_like(model.gate.weight) * 2.0
@@ -403,6 +633,65 @@ class TestScaleGradsAndClipGradNorm:
         # Non-expert params (gate) should NOT be scaled
         assert torch.allclose(model.gate.weight.grad, torch.ones_like(model.gate.weight) * 2.0)
         assert torch.allclose(expert_param.grad, torch.ones_like(expert_param) * 1.0)
+
+    def test_ep_scaling_removes_replicated_tp_token_factor_from_experts_only(self):
+        """TP-replicated MoE inputs add a TP factor only to expert gradients."""
+        model = _MoEModule()
+        expert_param = model.mlp["experts"].gate_up_linear.weight0
+        model.gate.weight.grad = torch.ones_like(model.gate.weight) * 8.0
+        expert_param.grad = torch.ones_like(expert_param) * 8.0
+
+        moe_mesh = Mock()
+        moe_mesh.mesh_dim_names = ["ep_shard"]
+        moe_mesh.__getitem__ = Mock(return_value=Mock(size=Mock(return_value=2)))
+
+        scale_grads_and_clip_grad_norm(
+            max_grad_norm=None,
+            model_parts=[model],
+            moe_mesh=moe_mesh,
+            dp_group_size=4,
+            expert_tp_replication_factor=2,
+        )
+
+        # Base EP divisor = 4/2 = 2; replicated TP tokens add another 2.
+        assert torch.allclose(expert_param.grad, torch.ones_like(expert_param) * 2.0)
+        # Router/dense replicas must never receive the expert-only divisor;
+        # their TP synchronization is owned separately at the optimizer boundary.
+        assert torch.allclose(model.gate.weight.grad, torch.ones_like(model.gate.weight) * 8.0)
+
+    @pytest.mark.parametrize(
+        "factor,exc",
+        [(0, ValueError), (-1, ValueError), (True, TypeError), (1.5, TypeError)],
+    )
+    def test_ep_tp_replication_factor_is_strictly_validated(self, factor, exc):
+        with pytest.raises(exc, match="expert_tp_replication_factor"):
+            scale_grads_and_clip_grad_norm(
+                max_grad_norm=None,
+                model_parts=[_MoEModule()],
+                expert_tp_replication_factor=factor,
+            )
+
+    def test_get_expert_tp_replication_factor_requires_moe_tp_marker_and_tp_axis(self):
+        """The factor is tp_size only when the custom-MoE TP path marked the model."""
+        marked = _MoEModule()
+        marked._nemo_moe_tp_requires_replica_sync = True
+        unmarked = _MoEModule()
+
+        tp_mesh = Mock()
+        tp_mesh.mesh_dim_names = ("dp", "tp")
+        tp_mesh.__getitem__ = Mock(return_value=Mock(size=Mock(return_value=2)))
+        no_tp_mesh = Mock()
+        no_tp_mesh.mesh_dim_names = ("dp",)
+
+        assert get_expert_tp_replication_factor([marked], tp_mesh) == 2
+        assert get_expert_tp_replication_factor([unmarked], tp_mesh) == 1
+        assert get_expert_tp_replication_factor([marked], no_tp_mesh) == 1
+        assert get_expert_tp_replication_factor([marked], None) == 1
+
+        tp1_mesh = Mock()
+        tp1_mesh.mesh_dim_names = ("dp", "tp")
+        tp1_mesh.__getitem__ = Mock(return_value=Mock(size=Mock(return_value=1)))
+        assert get_expert_tp_replication_factor([marked], tp1_mesh) == 1
 
     def test_no_ep_scaling_without_moe_mesh(self):
         """Test that no EP scaling occurs when moe_mesh is None."""
@@ -456,3 +745,53 @@ class TestScaleGradsAndClipGradNorm:
         # Non-expert params: only PP scaling -> 4
         assert torch.allclose(model.gate.weight.grad, torch.ones_like(model.gate.weight) * 4.0)
         assert torch.allclose(expert_param.grad, torch.ones_like(expert_param) * 2.0)
+
+
+@pytest.mark.parametrize("norm_type", [1.0, 2.0, 3.0, float("inf")])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_clip_large_gradient_matches_dense_float64_reference(norm_type, transposed):
+    """Check large contiguous/strided gradients and clipping against a dense FP64 reference."""
+    torch.manual_seed(4128)
+    gradient = torch.randn(1025, 2049)
+    if transposed:
+        gradient = gradient.t()
+    parameter = torch.nn.Parameter(torch.empty_like(gradient))
+    parameter.grad = gradient.clone(memory_format=torch.preserve_format)
+    reference_norm = torch.linalg.vector_norm(gradient.double(), ord=norm_type)
+    reference = gradient * (0.3 / (reference_norm + 1e-6)).clamp(max=1.0)
+    from nemo_automodel.components.training.utils import _clip_grad_norm_impl
+
+    actual_norm = _clip_grad_norm_impl([parameter], 0.3, norm_type=norm_type)
+    torch.testing.assert_close(actual_norm, reference_norm, atol=0, rtol=2e-7)
+    torch.testing.assert_close(parameter.grad, reference, atol=0, rtol=3e-7)
+
+
+@pytest.mark.parametrize("backend", ["triton", "te"])
+def test_optional_te_is_not_loaded_for_import_or_cpu_clipping(monkeypatch: pytest.MonkeyPatch, backend: str) -> None:
+    """A broken optional TE binary must not prevent import or CPU gradient clipping."""
+    from nemo_automodel.components.training import utils
+    from nemo_automodel.shared import import_utils
+
+    original_import = import_utils.safe_import
+    te_imports = []
+
+    def import_with_broken_te(module, **kwargs):
+        if module.startswith("transformer_engine"):
+            te_imports.append(module)
+            raise OSError("undefined symbol: cublasLtGroupedMatrixLayoutInit_internal")
+        return original_import(module, **kwargs)
+
+    monkeypatch.setattr(import_utils, "safe_import", import_with_broken_te)
+    spec = importlib.util.spec_from_file_location("_training_utils_import_test", utils.__file__)
+    isolated_utils = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(isolated_utils)
+
+    parameter = nn.Parameter(torch.tensor([1.0, 2.0]))
+    parameter.grad = torch.tensor([3.0, 4.0])
+    norm = isolated_utils._clip_grad_norm_impl([parameter], 1.0, grad_norm_backend=backend)
+    torch.testing.assert_close(norm, torch.tensor(5.0, dtype=torch.float64))
+    expected_gradient = torch.tensor([3.0, 4.0]) / (5.0 + 1e-6)
+    torch.testing.assert_close(parameter.grad, expected_gradient)
+    torch.optim.SGD([parameter], lr=0.1).step()
+    torch.testing.assert_close(parameter, torch.tensor([1.0, 2.0]) - 0.1 * expected_gradient)
+    assert not te_imports

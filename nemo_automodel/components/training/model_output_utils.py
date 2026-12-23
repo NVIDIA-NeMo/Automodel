@@ -25,13 +25,13 @@ Downstream training code should be robust to both representations.
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
 try:
     # DTensor is not a torch.Tensor subclass; treat it as tensor-like for extraction.
-    from torch.distributed.tensor import DTensor  # type: ignore
+    from torch.distributed.tensor import DTensor
 
     _TENSOR_LIKE = (torch.Tensor, DTensor)
 except Exception:  # pragma: no cover
@@ -39,7 +39,7 @@ except Exception:  # pragma: no cover
     _TENSOR_LIKE = (torch.Tensor,)
 
 
-def get_final_hidden_states(model_output: Any) -> Optional[Any]:
+def get_final_hidden_states(model_output: Any) -> Any | None:
     """Return the final hidden-states tensor from a HF-like model output.
 
     Supports both common layouts:

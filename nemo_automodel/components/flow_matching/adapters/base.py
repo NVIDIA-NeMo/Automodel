@@ -21,10 +21,12 @@ dataclass used to pass data between the pipeline and adapters.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Generic, TypeVar
 
 import torch
 import torch.nn as nn
+
+_InputT = TypeVar("_InputT")
 
 
 @dataclass
@@ -76,12 +78,13 @@ class FlowMatchingContext:
         return self.latents
 
 
-class ModelAdapter(ABC):
+class ModelAdapter(ABC, Generic[_InputT]):
     """
     Abstract base class for model-specific forward pass logic.
 
     Implement this class to add support for new model architectures
-    without modifying the FlowMatchingPipeline.
+    without modifying the FlowMatchingPipeline. The input type links the payload
+    produced by prepare_inputs to forward and auxiliary_losses.
 
     The adapter pattern decouples the flow matching logic from model-specific
     details like input preparation and forward pass conventions.
@@ -102,7 +105,7 @@ class ModelAdapter(ABC):
     """
 
     @abstractmethod
-    def prepare_inputs(self, context: FlowMatchingContext) -> Dict[str, Any]:
+    def prepare_inputs(self, context: FlowMatchingContext) -> _InputT:
         """
         Prepare model-specific inputs from the context.
 
@@ -115,7 +118,7 @@ class ModelAdapter(ABC):
         pass
 
     @abstractmethod
-    def forward(self, model: nn.Module, inputs: Dict[str, Any]) -> torch.Tensor:
+    def forward(self, model: nn.Module, inputs: _InputT) -> torch.Tensor:
         """
         Execute the model forward pass.
 
@@ -143,3 +146,38 @@ class ModelAdapter(ABC):
         if isinstance(model_pred, tuple):
             return model_pred[0]
         return model_pred
+
+    def compute_loss(self, model_pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute the unreduced flow-matching loss.
+
+        Args:
+            model_pred: Tensor of shape [batch, ...], with arbitrary trailing latent dimensions.
+            target: Tensor of shape [batch, ...] matching ``model_pred``, containing the flow velocity target.
+
+        Returns:
+            Float32 tensor of shape [batch, ...] matching ``model_pred``, containing the per-element loss.
+        """
+        return nn.functional.mse_loss(model_pred.float(), target.float(), reduction="none")
+
+    def auxiliary_losses(self, inputs: _InputT) -> Dict[str, torch.Tensor] | None:
+        """
+        Return additional named scalar losses computed from adapter-stashed state.
+
+        Called by ``FlowMatchingPipeline.step()`` after the primary loss is
+        computed. Override for models that train extra prediction streams
+        (e.g. a second modality) alongside the primary latents: stash the
+        needed tensors in the ``inputs`` dict during ``prepare_inputs()`` /
+        ``forward()`` and compute the losses here.
+
+        Args:
+            inputs: The dict returned by ``prepare_inputs()``, after
+                ``forward()`` has run (adapters may stash prediction tensors
+                in it during ``forward()``).
+
+        Returns:
+            Mapping of metric name to scalar loss tensor (each connected to
+            the current autograd graph), or None when the adapter has no
+            extra losses (default). ``step()`` adds the sum to the primary
+            average loss and logs each entry by name.
+        """
+        return None

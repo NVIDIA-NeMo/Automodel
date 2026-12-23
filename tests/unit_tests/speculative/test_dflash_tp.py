@@ -29,11 +29,12 @@ import torch
 import torch.nn as nn
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-import nemo_automodel.recipes.llm.train_dflash as train_dflash
+import nemo_automodel.recipes.speculative_decoding.train_dflash as train_dflash
 from nemo_automodel.components.speculative.dflash.core import DFlashStepMetrics, DFlashTrainerModule, _to_full_tensor
 from nemo_automodel.components.speculative.dflash.domino_core import DominoStepMetrics, DominoTrainerModule
 from nemo_automodel.components.speculative.dflash.draft_qwen3 import Qwen3DFlashDraftModel
-from nemo_automodel.recipes.llm.train_dflash import TrainDFlashRecipe
+from nemo_automodel.components.speculative.dflash.registry import resolve_dflash_draft_spec
+from nemo_automodel.recipes.speculative_decoding.train_dflash import TrainDFlashRecipe
 
 VOCAB = 64
 HIDDEN = 32
@@ -215,22 +216,6 @@ def test_domino_trainer_runs_with_tensor_parallel_target(single_rank_pg, shift_l
 
 
 # --------------------------------------------------------------------------- #
-# _submesh_or_none
-# --------------------------------------------------------------------------- #
-def test_submesh_or_none_handles_none_present_and_missing(monkeypatch):
-    assert train_dflash._submesh_or_none(None, "dp") is None
-
-    monkeypatch.setattr(train_dflash, "get_flat_mesh", lambda mesh, name: ("submesh", name))
-    assert train_dflash._submesh_or_none(object(), "dp") == ("submesh", "dp")
-
-    def _raise(mesh, name):
-        raise KeyError(name)
-
-    monkeypatch.setattr(train_dflash, "get_flat_mesh", _raise)
-    assert train_dflash._submesh_or_none(object(), "dp") is None
-
-
-# --------------------------------------------------------------------------- #
 # TrainDFlashRecipe seams: target build / DDP group / checkpoint dp_rank
 # --------------------------------------------------------------------------- #
 def _bare_recipe(**attrs):
@@ -278,7 +263,9 @@ def test_build_target_model_single_gpu_path(monkeypatch):
         device=torch.device("cpu"),
         compute_dtype=torch.float32,
     )
-    out = recipe._build_target_model({"target_attn_implementation": "sdpa"}, "target/path")
+    out = recipe._build_target_model(
+        {"target_attn_implementation": "sdpa"}, "target/path", resolve_dflash_draft_spec(["Qwen3ForCausalLM"])
+    )
 
     assert out is stub
     assert recipe.dist_setup is None and recipe.device_mesh is None and recipe.dp_mesh is None
@@ -301,12 +288,16 @@ def test_build_target_model_tensor_parallel_path(monkeypatch):
 
     sentinel_mesh = object()
     sentinel_dp = object()
+    # cp is unset here (tp_size=2), so the "cp" submesh is a size-1 mesh.
+    sentinel_cp = SimpleNamespace(size=lambda: 1)
     dist_setup = SimpleNamespace(mesh_context=SimpleNamespace(device_mesh=sentinel_mesh))
     monkeypatch.setattr(
         train_dflash, "NeMoAutoModelForCausalLM", SimpleNamespace(from_pretrained=_fake_from_pretrained)
     )
     monkeypatch.setattr(train_dflash, "create_distributed_setup_from_config", lambda cfg, world_size: dist_setup)
-    monkeypatch.setattr(train_dflash, "_submesh_or_none", lambda mesh, name: sentinel_dp)
+    monkeypatch.setattr(
+        train_dflash, "submesh_or_none", lambda mesh, name: sentinel_cp if name == "cp" else sentinel_dp
+    )
 
     recipe = _bare_recipe(
         cfg={"distributed": {"tp_size": 2}},
@@ -314,12 +305,13 @@ def test_build_target_model_tensor_parallel_path(monkeypatch):
         device=torch.device("cpu"),
         compute_dtype=torch.bfloat16,
     )
-    out = recipe._build_target_model({}, "target/path")
+    out = recipe._build_target_model({}, "target/path", resolve_dflash_draft_spec(["Qwen3ForCausalLM"]))
 
     assert out is stub
     assert recipe.dist_setup is dist_setup
     assert recipe.device_mesh is sentinel_mesh
     assert recipe.dp_mesh is sentinel_dp
+    assert recipe.cp_mesh is sentinel_cp
     assert captured["kwargs"]["distributed_setup"] is dist_setup
     assert stub.to_calls == []  # sharded in place by from_pretrained, never moved
     assert stub.requires_grad_calls == [False]
@@ -349,8 +341,10 @@ def test_build_checkpointer_keys_dp_rank_on_dp_mesh(monkeypatch, tmp_path):
     """The checkpoint shard is keyed on the dp coordinate (identical across tp
     ranks of a replica), and tp_rank stays 0 (the draft is never tp-sharded)."""
     captured = {}
-    monkeypatch.setattr(train_dflash, "CheckpointingConfig", lambda **kw: SimpleNamespace(**kw))
-    monkeypatch.setattr(train_dflash, "Checkpointer", lambda **kw: captured.update(kw) or SimpleNamespace(**kw))
+    monkeypatch.setattr(
+        "nemo_automodel.components.checkpoint.checkpointing.Checkpointer",
+        lambda **kw: captured.update(kw) or SimpleNamespace(**kw),
+    )
 
     recipe = _bare_recipe(
         cfg={},  # no "checkpoint" section
@@ -367,8 +361,10 @@ def test_build_checkpointer_keys_dp_rank_on_dp_mesh(monkeypatch, tmp_path):
 def test_build_checkpointer_falls_back_to_global_rank(monkeypatch, tmp_path):
     # tp_size=1 -> dp_mesh None -> key on the global rank (0 here, no dist init).
     captured = {}
-    monkeypatch.setattr(train_dflash, "CheckpointingConfig", lambda **kw: SimpleNamespace(**kw))
-    monkeypatch.setattr(train_dflash, "Checkpointer", lambda **kw: captured.update(kw) or SimpleNamespace(**kw))
+    monkeypatch.setattr(
+        "nemo_automodel.components.checkpoint.checkpointing.Checkpointer",
+        lambda **kw: captured.update(kw) or SimpleNamespace(**kw),
+    )
     monkeypatch.setattr(train_dflash.dist, "is_initialized", lambda: False)
 
     recipe = _bare_recipe(

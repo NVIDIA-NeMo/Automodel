@@ -27,6 +27,7 @@ from torch.utils.data.distributed import DistributedSampler
 from tqdm.auto import tqdm
 
 from nemo_automodel.components.datasets.llm.chat_dataset import ChatDataset
+from nemo_automodel.components.datasets.llm.offline_cache import sync_cache_phase
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +154,8 @@ def build_eagle3_dataloader(
     mask_reasoning_content: bool = False,
     packed_sequence_size: int = 0,
     dp_mesh=None,
+    mask_generation_prompt: bool = False,
+    chat_template_kwargs: dict[str, Any] | None = None,
 ) -> DataLoader:
     """Build a dataloader backed by the repo's chat formatting utilities.
 
@@ -164,6 +167,9 @@ def build_eagle3_dataloader(
     sampler then distributes by data-parallel rank so the ``cp_size`` ranks within
     a dp group receive the identical sample (CP shards its sequence across them).
     When ``None`` the sampler falls back to the full-world default (pure DP).
+
+    ``chat_template_kwargs`` are extra chat template variables passed to every render
+    (see :class:`ChatDataset`).
     """
     collate_fn = _stack_batch
     if packed_sequence_size > 0:
@@ -178,6 +184,8 @@ def build_eagle3_dataloader(
             shuffle_seed=shuffle_seed,
             unshifted=True,
             mask_reasoning_content=mask_reasoning_content,
+            mask_generation_prompt=mask_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
         )
         dataset = build_packed_eagle3_dataset(
             source,
@@ -196,6 +204,8 @@ def build_eagle3_dataloader(
             shuffle_seed=shuffle_seed,
             unshifted=True,
             mask_reasoning_content=mask_reasoning_content,
+            mask_generation_prompt=mask_generation_prompt,
+            chat_template_kwargs=chat_template_kwargs,
         )
     sampler = None
     if distributed:
@@ -287,48 +297,44 @@ def build_eagle3_token_mapping(
 
     distributed = dist.is_available() and dist.is_initialized()
     is_rank0 = (not distributed) or dist.get_rank() == 0
-    try:
-        total_batches = len(dataloader)
-    except TypeError:
-        total_batches = None
+    with sync_cache_phase("EAGLE-3 vocabulary counting"):
+        try:
+            total_batches = len(dataloader)
+        except TypeError:
+            total_batches = None
 
-    counts = torch.zeros(target_vocab_size, dtype=torch.long)
-    total_supervised_tokens = 0
-    # Drive the progress bar manually and iterate ``dataloader`` directly: wrapping
-    # the loader in ``tqdm(dataloader)`` triggers a second ``__iter__`` on loaders
-    # without ``__len__``, which would double-scan a single-pass / streaming loader.
-    progress = tqdm(
-        total=total_batches,
-        desc=f"Counting supervised tokens for draft vocab ({draft_vocab_size})",
-        unit="batch",
-        disable=not is_rank0,
-        leave=True,
-    )
-    for step, batch in enumerate(dataloader):
-        input_ids = batch["input_ids"]
-        loss_mask = batch["loss_mask"].bool()
-        supervised_ids = input_ids[loss_mask].to(torch.long).flatten()
-        progress.update(1)
-        if supervised_ids.numel() == 0:
-            continue
-        in_range = (supervised_ids >= 0) & (supervised_ids < target_vocab_size)
-        supervised_ids = supervised_ids[in_range]
-        total_supervised_tokens += supervised_ids.numel()
-        if is_rank0 and step % 100 == 0:
-            progress.set_postfix(tokens=total_supervised_tokens)
-        counts.scatter_add_(0, supervised_ids, torch.ones_like(supervised_ids))
-    progress.close()
+        counts = torch.zeros(target_vocab_size, dtype=torch.long)
+        total_supervised_tokens = 0
+        # Drive the progress bar manually and iterate ``dataloader`` directly: wrapping
+        # it in ``tqdm(dataloader)`` can double-scan a single-pass / streaming loader.
+        with tqdm(
+            total=total_batches,
+            desc=f"Counting supervised tokens for draft vocab ({draft_vocab_size})",
+            unit="batch",
+            disable=not is_rank0,
+            leave=True,
+        ) as progress:
+            for step, batch in enumerate(dataloader):
+                input_ids = batch["input_ids"]
+                loss_mask = batch["loss_mask"].bool()
+                supervised_ids = input_ids[loss_mask].to(torch.long).flatten()
+                progress.update(1)
+                if supervised_ids.numel() == 0:
+                    continue
+                in_range = (supervised_ids >= 0) & (supervised_ids < target_vocab_size)
+                supervised_ids = supervised_ids[in_range]
+                total_supervised_tokens += supervised_ids.numel()
+                if is_rank0 and step % 100 == 0:
+                    progress.set_postfix(tokens=total_supervised_tokens)
+                counts.scatter_add_(0, supervised_ids, torch.ones_like(supervised_ids))
+        # NCCL reduces on the rank's CUDA device. Check all ranks finished
+        # counting and staging their tensors before entering the reduction.
+        if distributed and dist.get_backend() == "nccl":
+            counts = counts.to(torch.device("cuda", torch.cuda.current_device()))
 
     if distributed:
-        # NCCL collectives require CUDA tensors; move counts onto the current
-        # device for the reduction and bring it back to CPU for the Python-side
-        # selection logic below.
-        if dist.get_backend() == "nccl" and torch.cuda.is_available():
-            counts_for_reduce = counts.to(torch.device("cuda", torch.cuda.current_device()))
-            dist.all_reduce(counts_for_reduce, op=dist.ReduceOp.SUM)
-            counts = counts_for_reduce.cpu()
-        else:
-            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        counts = counts.cpu()
 
     total_frequency = int(counts.sum().item())
     unique_tokens = int((counts > 0).sum().item())

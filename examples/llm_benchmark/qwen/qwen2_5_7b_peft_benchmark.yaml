@@ -25,7 +25,6 @@ seed: 1111
 # Benchmark section
 benchmark:
   warmup_steps: 5
-  peak_tflops: 989  # H100: 989, A100: 312
   nsys_start: -1    # Set to step number to profile (e.g., 10)
   nsys_end: -1      # Set to end step (e.g., 15)
   nsys_ranks: []    # e.g., [0] to profile rank 0
@@ -59,6 +58,9 @@ peft:
   dim: 16
   alpha: 32
   dropout: 0.0
+  # This throughput benchmark is not activation-memory bound. Avoid the memory-efficient
+  # LoRA paths, which trade extra recomputation in backward for lower activation memory.
+  use_memory_efficient_lora: false
   use_triton: true
 
 distributed:
@@ -100,4 +102,6 @@ optimizer:
 #   save_dir: <your_wandb_save_dir>
 
 ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
   recipe_owner: ZhiyuLi-Nvidia

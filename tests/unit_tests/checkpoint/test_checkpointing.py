@@ -16,18 +16,31 @@ import io
 import json
 import logging
 import os
+import pickle
+import random
 from contextlib import ExitStack
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
+import numpy as np
 import pytest
 import torch
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import yaml
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+from torch.nn.parallel import DistributedDataParallel
 
 from nemo_automodel.components.checkpoint._backports.hf_storage import (
     _DIFFUSERS_INDEX_FN,
     _extract_file_index_with_status,
+    _get_safetensors_file_metadata,
+    _HuggingFaceStorageReader,
+    _is_integrated_cuda_device,
     get_fqn_to_dtype_mapping,
     get_fqn_to_file_index_mapping,
 )
@@ -40,11 +53,16 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
     SaveConsolidatedMode,
+    _collect_global_tensor_sizes,
     _divide_keys_by_size,
     _ensure_dirs,
+    _ensure_shared_dirs,
     _equally_divide_layers,
     _is_custom_model,
+    _load_hf_bin_checkpoint,
+    _load_hf_safetensors_checkpoint,
     _model_has_dtensors,
+    _new_gloo_process_group,
     _normalize_dtype_mapping_to_state_dict_keys,
     _reinit_non_persistent_buffers,
     _should_write_consolidated_safetensors,
@@ -53,15 +71,301 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     is_cloud_path,
     save_config,
 )
-from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState, _get_lm_head_weight_and_name
+from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
+from nemo_automodel.components.checkpoint.stateful_wrappers import (
+    ModelState,
+    OptimizerState,
+    _get_lm_head_weight_and_name,
+)
 from nemo_automodel.components.checkpoint.utils import (
     has_local_tied_lm_head,
     materialize_missing_tied_lm_head,
 )
+from nemo_automodel.components.models.gemma4_moe.state_dict_adapter import Gemma4MoEStateDictAdapter
+from nemo_automodel.components.models.gpt_oss.state_dict_adapter import GPTOSSStateDictAdapter
+from nemo_automodel.components.models.mistral3.state_dict_adapter import Mistral3FP8StateDictAdapter
+from nemo_automodel.components.training.rng import RNGState, StatefulRNG, init_all_rng
+
+# Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
+# Shrink the work or the process count before raising this further.
+pytestmark = pytest.mark.timeout(70)
 
 CLOUD_PATH_MODEL = "msc://bucket/step-100/model"
 CLOUD_PATH_OPTIM = "msc://bucket/step-100/optim"
 LOCAL_PATH_MODEL = "/ckpts/step-100/model"
+
+
+@pytest.mark.parametrize(
+    ("device_type", "is_integrated", "expected"),
+    [
+        pytest.param("cpu", True, False, id="cpu-never-stages"),
+        pytest.param("cuda", False, False, id="discrete-cuda-keeps-mmap"),
+        pytest.param("cuda", True, True, id="integrated-cuda-stages"),
+    ],
+)
+def test_integrated_cuda_device_detection(device_type, is_integrated, expected):
+    device = torch.device(device_type)
+    with patch(
+        "nemo_automodel.components.checkpoint._backports.hf_storage.torch.cuda.get_device_properties",
+        return_value=SimpleNamespace(is_integrated=is_integrated),
+    ) as get_properties:
+        assert _is_integrated_cuda_device(device) is expected
+
+    assert get_properties.call_count == (1 if device_type == "cuda" else 0)
+
+
+def test_load_on_global_ranks_falls_back_to_legacy_rng_state(tmp_path, caplog):
+    """Global-rank restore warns and requires the trusted-pickle opt-in for legacy RNG state."""
+    init_all_rng(123)
+    legacy_state = RNGState(
+        random_rng_state=random.getstate(),
+        np_rng_state=np.random.get_state(),
+        torch_rng_state=torch.get_rng_state(),
+        cuda_rng_state=torch.cuda.get_rng_state_all(),
+    )
+    expected = (random.random(), np.random.rand(), torch.rand(1).item())
+    state_dir = tmp_path / "rng"
+    state_dir.mkdir()
+    torch.save(legacy_state, state_dir / "rng_dp_rank_0.pt")
+
+    rng = StatefulRNG(999)
+    restricted = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    with (
+        caplog.at_level(logging.WARNING),
+        pytest.raises(RuntimeError, match="Refusing to load torch artifact"),
+    ):
+        restricted.load_on_global_ranks(rng, "rng", str(tmp_path))
+
+    assert "Loading legacy per-DP rng state" in caplog.text
+
+    legacy = CheckpointingConfig(
+        checkpoint_dir=tmp_path,
+        save_consolidated=False,
+        allow_legacy_pickle_restore=True,
+    ).build(0, 0, 0)
+    legacy.load_on_global_ranks(rng, "rng", str(tmp_path))
+
+    assert (random.random(), np.random.rand(), torch.rand(1).item()) == expected
+
+
+def test_load_optimizer_skips_gracefully_when_optim_dir_missing(tmp_path, caplog):
+    """A checkpoint written with save_optimizer=False has no optim/ dir; loading it must
+    warn and leave the optimizer untouched instead of crashing on a missing DCP path."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    optimizer_state_before = optimizer.state_dict()
+    CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    ).save_optimizer(optimizer, model, str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+    assert "checkpoint.save_optimizer was False" in caplog.text
+    assert optimizer.state_dict() == optimizer_state_before
+
+
+def test_load_optimizer_fails_when_optim_missing_without_recorded_omission(tmp_path):
+    """A damaged default checkpoint must not resume with a silently reset optimizer."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with pytest.raises(torch.distributed.checkpoint.CheckpointException):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+
+def test_load_optimizer_reaches_dcp_for_msc_path(tmp_path):
+    """An msc:// path must not be probed on the local filesystem and skipped."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with (
+        patch("nemo_automodel.components.checkpoint.checkpointing._optimizer_was_omitted", return_value=False),
+        patch.object(checkpointer, "_do_load", side_effect=RuntimeError("reached")) as do_load,
+        pytest.raises(RuntimeError, match="reached"),
+    ):
+        checkpointer.load_optimizer(optimizer, model, "msc://bucket/ckpt")
+
+    assert do_load.call_args.args[1] == "msc://bucket/ckpt/optim"
+
+
+def test_full_optimizer_save_clears_stale_omission_marker_on_msc_path(tmp_path):
+    """msc:// directories can be reused, so a full save must drop an earlier save's marker."""
+
+    def local(path):
+        return str(tmp_path / path.removeprefix("msc://bucket/"))
+
+    fake_msc = MagicMock()
+    fake_msc.open.side_effect = lambda path, mode: open(local(path), mode)
+    fake_msc.delete.side_effect = lambda path: os.remove(local(path))
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    def build(save_optimizer):
+        return CheckpointingConfig(
+            checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=save_optimizer
+        ).build(0, 0, 0)
+
+    module = "nemo_automodel.components.checkpoint.checkpointing"
+    with patch(f"{module}.msc", fake_msc), patch(f"{module}._ensure_msc_available"):
+        build(False).save_optimizer(optimizer, model, "msc://bucket/")
+        assert (tmp_path / "optimizer_omitted").exists()
+
+        full = build(True)
+        with patch.object(full, "_do_save", return_value=None):
+            full.save_optimizer(optimizer, model, "msc://bucket/")
+        assert not (tmp_path / "optimizer_omitted").exists()
+
+
+def test_save_optimizer_writes_nothing_when_disabled(tmp_path):
+    """The flag is enforced in the shared saver, so recipes overriding save_checkpoint honor it."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    )
+    model = torch.nn.Linear(2, 2, bias=False)
+
+    checkpointer.save_optimizer(torch.optim.SGD(model.parameters(), lr=0.1), model, str(tmp_path))
+
+    assert not (tmp_path / "optim").exists()
+
+
+class TestConsolidationProcessGroup:
+    """Tests for the process group that isolates inline consolidation from NCCL."""
+
+    @staticmethod
+    def _config(tmp_path, save_consolidated="final", consolidation_timeout_minutes=30):
+        return CheckpointingConfig(
+            checkpoint_dir=str(tmp_path),
+            model_cache_dir=str(tmp_path / "cache"),
+            model_repo_id="test/model",
+            save_consolidated=save_consolidated,
+            consolidation_timeout_minutes=consolidation_timeout_minutes,
+        )
+
+    def test_creates_gloo_group_with_configured_timeout(self, tmp_path):
+        model_process_group = MagicMock()
+        consolidation_process_group = MagicMock()
+        config = self._config(tmp_path, consolidation_timeout_minutes=45)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=2) as get_world_size,
+            patch("torch.distributed.get_process_group_ranks", return_value=[2, 3]) as get_ranks,
+            patch("torch.distributed.new_group", return_value=consolidation_process_group) as new_group,
+        ):
+            checkpointer = Checkpointer(
+                config,
+                dp_rank=0,
+                tp_rank=0,
+                pp_rank=0,
+                process_group=model_process_group,
+            )
+
+        get_world_size.assert_called_once_with(group=model_process_group)
+        get_ranks.assert_called_once_with(model_process_group)
+        new_group.assert_called_once_with(
+            ranks=[2, 3],
+            backend="gloo",
+            timeout=timedelta(minutes=45),
+            use_local_synchronization=True,
+        )
+        assert checkpointer._consolidation_process_group is consolidation_process_group
+
+    def test_sharded_only_save_does_not_create_group(self, tmp_path):
+        config = self._config(tmp_path, save_consolidated=False)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.new_group") as new_group,
+        ):
+            checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+        new_group.assert_not_called()
+        assert checkpointer._consolidation_process_group is None
+
+    def test_uninitialized_distributed_does_not_create_group(self, tmp_path):
+        config = self._config(tmp_path)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch("torch.distributed.new_group") as new_group,
+        ):
+            checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+        new_group.assert_not_called()
+        assert checkpointer._consolidation_process_group is None
+
+    def test_close_destroys_consolidation_group(self, tmp_path):
+        process_group = MagicMock()
+        config = self._config(tmp_path)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.new_group", return_value=process_group),
+        ):
+            checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.destroy_process_group") as destroy_process_group,
+        ):
+            checkpointer.close()
+
+        destroy_process_group.assert_called_once_with(process_group)
+        assert checkpointer._consolidation_process_group is None
+
+    def test_save_model_passes_group_to_consolidation(self, tmp_path):
+        process_group = MagicMock()
+        config = self._config(tmp_path)
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.new_group", return_value=process_group),
+        ):
+            checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+        checkpointer._maybe_build_consolidated_index = MagicMock(return_value={"weight": 1})
+        checkpointer._maybe_build_original_dtype_mapping = MagicMock(return_value=None)
+        checkpointer._get_storage_writer = MagicMock(return_value=MagicMock())
+        checkpointer._do_save = MagicMock(return_value=None)
+        checkpointer._addons = []
+        model = MagicMock()
+        model.state_dict.return_value = {"weight": torch.ones(1)}
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._maybe_adapt_state_dict_to_hf",
+                side_effect=lambda *args, **kwargs: args[1],
+            ),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing.consolidate_safetensors_files_on_every_rank"
+            ) as consolidate,
+        ):
+            checkpointer.save_model(model, str(tmp_path / "step_1"), is_final_checkpoint=True)
+
+        assert consolidate.call_args.kwargs["process_group"] is process_group
+
+
+def test_new_gloo_process_group_preserves_subset_membership():
+    """Async checkpoint groups use only the supplied model-process ranks."""
+    model_group = object()
+    gloo_group = object()
+    with (
+        patch("torch.distributed.get_process_group_ranks", return_value=[2, 3]) as get_ranks,
+        patch("torch.distributed.new_group", return_value=gloo_group) as new_group,
+    ):
+        result = _new_gloo_process_group(model_group)
+
+    assert result is gloo_group
+    get_ranks.assert_called_once_with(model_group)
+    new_group.assert_called_once_with(ranks=[2, 3], backend="gloo", use_local_synchronization=True)
 
 
 def _make_keys(count: int) -> list[str]:
@@ -107,6 +411,93 @@ def test_get_fqn_to_file_index_mapping_uses_index_json_for_qwen35_names(tmp_path
         "model.layers.1.weight": 2,
         "lm_head.weight": 3,
     }
+
+
+def test_load_indexed_safetensors_opens_each_shard_once(tmp_path):
+    """Indexed loading opens each shard once even when it contains multiple tensors."""
+    shard_1 = tmp_path / "model-00001-of-00002.safetensors"
+    shard_2 = tmp_path / "model-00002-of-00002.safetensors"
+    expected = {
+        "layer.0.weight": torch.arange(4, dtype=torch.float32).reshape(2, 2),
+        "layer.0.bias": torch.arange(2, dtype=torch.float32),
+        "layer.1.weight": torch.arange(4, 8, dtype=torch.float32).reshape(2, 2),
+        "layer.1.bias": torch.arange(2, 4, dtype=torch.float32),
+    }
+    save_file({"layer.0.weight": expected["layer.0.weight"], "layer.0.bias": expected["layer.0.bias"]}, shard_1)
+    save_file({"layer.1.weight": expected["layer.1.weight"], "layer.1.bias": expected["layer.1.bias"]}, shard_2)
+    with open(tmp_path / "model.safetensors.index.json", "w") as f:
+        json.dump(
+            {
+                "weight_map": {
+                    "layer.0.weight": shard_1.name,
+                    "layer.1.weight": shard_2.name,
+                    "layer.0.bias": shard_1.name,
+                    "layer.1.bias": shard_2.name,
+                }
+            },
+            f,
+        )
+
+    from safetensors import safe_open
+
+    with patch("safetensors.safe_open", wraps=safe_open) as mock_safe_open:
+        loaded = _load_hf_safetensors_checkpoint(str(tmp_path))
+
+    assert loaded is not None
+    assert mock_safe_open.call_count == 2
+    assert set(loaded) == set(expected)
+    for key, tensor in expected.items():
+        torch.testing.assert_close(loaded[key], tensor)
+
+
+def test_safetensors_key_filter_reads_a_single_file(tmp_path):
+    save_file({"draft.weight": torch.ones(2), "target.weight": torch.zeros(2)}, tmp_path / "model.safetensors")
+
+    loaded = _load_hf_safetensors_checkpoint(
+        str(tmp_path / "model.safetensors"), key_filter=lambda key: key.startswith("draft.")
+    )
+
+    assert set(loaded) == {"draft.weight"}
+
+
+def test_safetensors_key_filter_reads_a_flat_directory(tmp_path):
+    save_file({"draft.weight": torch.ones(2), "target.weight": torch.zeros(2)}, tmp_path / "a.safetensors")
+    save_file({"target.bias": torch.zeros(2)}, tmp_path / "b.safetensors")
+
+    loaded = _load_hf_safetensors_checkpoint(str(tmp_path), key_filter=lambda key: key.startswith("draft."))
+
+    assert set(loaded) == {"draft.weight"}
+
+
+def test_safetensors_key_filter_opens_only_the_shards_it_needs(tmp_path):
+    save_file({"draft.weight": torch.ones(2), "target.bias": torch.zeros(2)}, tmp_path / "a.safetensors")
+    save_file({"target.weight": torch.zeros(2)}, tmp_path / "b.safetensors")
+    weight_map = {"draft.weight": "a.safetensors", "target.bias": "a.safetensors", "target.weight": "b.safetensors"}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+
+    from safetensors import safe_open
+
+    with patch("safetensors.safe_open", wraps=safe_open) as mock_safe_open:
+        loaded = _load_hf_safetensors_checkpoint(str(tmp_path), key_filter=lambda key: key.startswith("draft."))
+
+    assert set(loaded) == {"draft.weight"}
+    assert mock_safe_open.call_count == 1
+
+
+def test_prefault_safetensors_reads_tensor_without_replacing_returned_view(tmp_path):
+    checkpoint_path = tmp_path / "model.safetensors"
+    checkpoint_path.touch()
+    tensor = MagicMock(spec=torch.Tensor)
+    safe_handle = MagicMock()
+    safe_handle.__enter__.return_value = safe_handle
+    safe_handle.keys.return_value = ["weight"]
+    safe_handle.get_tensor.return_value = tensor
+
+    with patch("safetensors.safe_open", return_value=safe_handle):
+        loaded = _load_hf_safetensors_checkpoint(str(checkpoint_path), prefault_mmap=True)
+
+    assert loaded == {"weight": tensor}
+    tensor.clone.assert_called_once_with()
 
 
 def test_get_fqn_to_dtype_mapping_reads_safetensors_headers_and_applies_key_mapping(tmp_path):
@@ -320,6 +711,39 @@ def test_divide_keys_by_size_places_oversized_tensor_alone():
     }
 
 
+def test_consolidated_index_excludes_osft_factors(tmp_path: Path) -> None:
+    """HF exports carry each OSFT layer's merged ``weight``; its factors stay in the resumable checkpoint."""
+
+    class FakeTensor:
+        def numel(self) -> int:
+            return 1
+
+        def element_size(self) -> int:
+            return 1
+
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="config-only/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    keys = ["q_proj.weight", "q_proj.bias", "q_proj.osft_U_high", "q_proj.osft_S_low", "norm.weight"]
+    state_dict = {key: FakeTensor() for key in keys}
+    model_state = SimpleNamespace(model=[SimpleNamespace(_pre_shard_hf_state_dict_keys=None)])
+
+    with patch(
+        "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path", return_value=None
+    ):
+        mapping = checkpointer._maybe_build_consolidated_index(model_state, state_dict)
+
+    assert set(mapping) == {"q_proj.weight", "q_proj.bias", "norm.weight"}
+
+
 def test_missing_original_hf_index_uses_size_based_consolidated_mapping(tmp_path, caplog):
     class FakeTensor:
         def __init__(self, bytes_: int):
@@ -365,6 +789,205 @@ def test_missing_original_hf_index_uses_size_based_consolidated_mapping(tmp_path
     assert dtype_mapping is None
     assert "No original HF safetensors reference path found for config-only/model" in caplog.text
     assert "2 output shard(s)" in caplog.text
+
+
+def _run_consolidated_index_pp_worker(rank: int, init_file: str, checkpoint_dir: str) -> None:
+    """Every stage must derive the expected global mapping using only its local tensors."""
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.distributed.init_process_group(
+        "gloo", init_method=f"file://{init_file}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        checkpointer = CheckpointingConfig(checkpoint_dir=checkpoint_dir, save_consolidated=False).build(
+            dp_rank=0, tp_rank=0, pp_rank=rank, pp_group=torch.distributed.group.WORLD
+        )
+        keys = [f"layers.{index}.weight" for index in range(4)]
+        # For size fallback, each 4-GiB logical tensor needs its own shard; meta avoids allocating the payload.
+        state_dict = {
+            key: torch.empty(4 * 1024**3, dtype=torch.uint8, device="meta") for key in keys[rank * 2 : rank * 2 + 2]
+        }
+        cases = [
+            ("fully_pruned_index", {"language_model.weight": 1}, True, [1, 2, 3, 4]),
+            ("missing_reference", None, True, [1, 2, 3, 4]),
+            ("partial_index_no_global_keys", {"layers.0.weight": 2, "unused.weight": 1}, False, [2, 2, 2, 2]),
+            ("missing_reference_no_global_keys", None, False, [1, 2, 3, 4]),
+        ]
+        for case, source_mapping, has_global_keys, expected_indices in cases:
+            model = SimpleNamespace(_pre_shard_hf_state_dict_keys=keys if has_global_keys else None)
+            model_state = SimpleNamespace(model=[model])
+            with (
+                patch(
+                    "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+                    return_value=checkpoint_dir if source_mapping is not None else None,
+                ),
+                patch(
+                    "nemo_automodel.components.checkpoint.checkpointing.get_fqn_to_file_index_mapping",
+                    return_value=source_mapping,
+                ),
+            ):
+                mapping = checkpointer._maybe_build_consolidated_index(model_state, state_dict)
+            # Spawn propagates assertion failures from either rank, including the failing case name.
+            assert mapping == dict(zip(keys, expected_indices)), case
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.run_only_on("CPU")
+def test_consolidated_index_agrees_across_pp_ranks(tmp_path):
+    """Exercise all source-index fallbacks in one process group, including absent global key metadata."""
+    torch.multiprocessing.spawn(
+        _run_consolidated_index_pp_worker,
+        args=(str(tmp_path / "dist_init"), str(tmp_path)),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_fully_pruned_original_index_does_not_readd_excluded_tied_lm_head(tmp_path):
+    """Rebuilding a parent index must not restore an explicitly excluded tied-weight alias."""
+    state_dict = {"embed_tokens.weight": torch.empty(1), "lm_head.weight": torch.empty(1)}
+    model_state = SimpleNamespace(
+        model=[SimpleNamespace(_pre_shard_hf_state_dict_keys=list(state_dict))],
+        has_local_tied_lm_head=True,
+        lm_head_param_name="lm_head.weight",
+    )
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(
+        dp_rank=0, tp_rank=0, pp_rank=0
+    )
+    with (
+        patch(
+            "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+            return_value=str(tmp_path),
+        ),
+        patch(
+            "nemo_automodel.components.checkpoint.checkpointing.get_fqn_to_file_index_mapping",
+            return_value={"language_model.embed_tokens.weight": 1},
+        ),
+    ):
+        assert checkpointer._maybe_build_consolidated_index(model_state, state_dict) == {"embed_tokens.weight": 1}
+
+
+@pytest.mark.parametrize("has_global_keys", [True, False])
+def test_extracted_model_export_reloads_all_tensors_from_size_bounded_shards(tmp_path, monkeypatch, has_global_keys):
+    """A real parent index with different prefixes produces complete, reloadable output shards."""
+    model = torch.nn.Sequential(*(torch.nn.Linear(4, 4, dtype=torch.float32) for _ in range(3)))
+    expected = {key: tensor.clone() for key, tensor in model.state_dict().items()}
+    model._pre_shard_hf_state_dict_keys = list(expected) if has_global_keys else None
+    source = tmp_path / "source"
+    source.mkdir()
+    parent_state = {f"language_model.{key}": tensor for key, tensor in expected.items()}
+    source_filename = "model-00001-of-00001.safetensors"
+    save_file(parent_state, str(source / source_filename))
+    (source / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(parent_state, source_filename)})
+    )
+    checkpointer = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_repo_id=str(source),
+        save_consolidated=True,
+        is_peft=False,
+    ).build(dp_rank=0, tp_rank=0, pp_rank=0)
+    # One FP32 [4, 4] weight and [4] bias exactly fill an 80-byte payload shard.
+    monkeypatch.setattr(
+        "nemo_automodel.components.checkpoint.checkpointing._DEFAULT_HF_CONSOLIDATED_SHARD_SIZE_BYTES", 80
+    )
+
+    checkpointer.save_model(model, str(tmp_path / "checkpoint"))
+
+    output = tmp_path / "checkpoint" / "model" / "consolidated"
+    index = json.loads((output / "model.safetensors.index.json").read_text())
+    weight_map = index["weight_map"]
+    assert set(weight_map) == set(expected)
+    assert len(set(weight_map.values())) == 3
+    assert {path.name for path in output.glob("*.safetensors")} == set(weight_map.values())
+    restored = {}
+    for filename in set(weight_map.values()):
+        tensors = load_file(str(output / filename))
+        assert set(tensors) == {key for key, mapped_file in weight_map.items() if mapped_file == filename}
+        assert not set(restored).intersection(tensors)
+        assert sum(tensor.numel() * tensor.element_size() for tensor in tensors.values()) == 80
+        restored.update(tensors)
+
+    reloaded = torch.nn.Sequential(*(torch.nn.Linear(4, 4, dtype=torch.float32) for _ in range(3)))
+    reloaded.load_state_dict(restored, strict=True)
+    for key, tensor in reloaded.state_dict().items():
+        assert restored[key].dtype == expected[key].dtype
+        torch.testing.assert_close(tensor, expected[key], rtol=0, atol=0, check_dtype=True)
+
+
+def test_collect_global_tensor_sizes_rejects_missing_rank_metadata():
+    """An incomplete collective result must fail explicitly instead of dropping a stage."""
+    group = object()
+
+    def omit_remote_mapping(gathered, local_sizes, group):
+        gathered[0] = local_sizes
+
+    with (
+        patch("torch.distributed.is_available", return_value=True),
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_world_size", return_value=2),
+        patch("torch.distributed.all_gather_object", side_effect=omit_remote_mapping),
+        pytest.raises(RuntimeError, match="Pipeline rank 1 did not provide tensor sizes for consolidated export"),
+    ):
+        _collect_global_tensor_sizes({"weight": torch.empty(2)}, group)
+
+
+def _run_logical_tensor_sizes_worker(rank: int, world_size: int, init_file: str) -> None:
+    """Exercise logical sizes, duplicate keys, empty stages, and conflicts over real Gloo collectives."""
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        group = torch.distributed.group.WORLD
+        mesh = DeviceMesh("cpu", list(range(world_size)))
+        state_dict = {
+            "row_shard": distribute_tensor(torch.arange(15, dtype=torch.float32).reshape(5, 3), mesh, [Shard(0)]),
+            "column_shard": distribute_tensor(torch.arange(15, dtype=torch.float64).reshape(3, 5), mesh, [Shard(1)]),
+            "replicated": distribute_tensor(torch.arange(15, dtype=torch.float16).reshape(5, 3), mesh, [Replicate()]),
+        }
+        assert {key: tensor.to_local().numel() * tensor.element_size() for key, tensor in state_dict.items()} == {
+            "row_shard": 36 if rank == 0 else 24,
+            "column_shard": 72 if rank == 0 else 48,
+            "replicated": 30,
+        }
+        expected_sizes = {"row_shard": 60, "column_shard": 120, "replicated": 30}
+        assert _collect_global_tensor_sizes(state_dict, None) == expected_sizes
+        global_sizes = _collect_global_tensor_sizes(state_dict, group)
+        assert global_sizes == expected_sizes
+        assert _divide_keys_by_size(list(state_dict), state_dict, 70, key_size_mapping=global_sizes) == {
+            "row_shard": 1,
+            "column_shard": 2,
+            "replicated": 3,
+        }
+        # An empty stage must still participate and receive the other stage's metadata.
+        assert _collect_global_tensor_sizes({} if rank else state_dict, group) == expected_sizes
+        # Matching element counts are insufficient: the saved dtype also determines the byte size.
+        for conflicting_tensor in (
+            torch.empty(3 if rank else 2, dtype=torch.float32),
+            torch.empty(2, dtype=torch.float64 if rank else torch.float32),
+        ):
+            with pytest.raises(ValueError, match="Conflicting logical sizes for 'weight' across pipeline ranks"):
+                _collect_global_tensor_sizes({"weight": conflicting_tensor}, group)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.run_only_on("CPU")
+def test_collect_global_tensor_sizes_with_real_dtensors_and_conflicting_pp_metadata(tmp_path):
+    """Uneven local storage cannot change shard assignments; incompatible metadata fails on both ranks."""
+    torch.multiprocessing.spawn(
+        _run_logical_tensor_sizes_worker,
+        args=(2, str(tmp_path / "dist_init")),
+        nprocs=2,
+        join=True,
+    )
 
 
 def test_normalize_dtype_mapping_to_state_dict_keys_uses_hf_base_model_prefix():
@@ -479,6 +1102,45 @@ def test_original_dtype_mapping_applies_adapter_forced_dtypes(tmp_path):
         "backbone.layers.0.mixer.A_log": "F32",
         "backbone.layers.0.mixer.in_proj.weight": "BF16",
     }
+
+
+def test_original_dtype_mapping_applies_adapter_forced_dtypes_without_hf_reference(tmp_path):
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="",
+        save_consolidated=False,
+        is_peft=False,
+    )
+
+    class Adapter:
+        def forced_hf_dtype_mapping(self, state_dict):
+            assert set(state_dict) == {
+                "backbone.layers.0.mixer.A_log",
+                "backbone.layers.0.mixer.in_proj.weight",
+            }
+            return {
+                "backbone.layers.0.mixer.A_log": "F32",
+                "absent.weight": "F32",
+            }
+
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    model_state = SimpleNamespace(model=[SimpleNamespace(state_dict_adapter=Adapter())])
+    state_dict = {
+        "backbone.layers.0.mixer.A_log": torch.ones(1, dtype=torch.float32),
+        "backbone.layers.0.mixer.in_proj.weight": torch.ones(1, dtype=torch.float32),
+    }
+
+    with patch(
+        "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+        return_value=None,
+    ):
+        dtype_mapping = checkpointer._maybe_build_original_dtype_mapping(model_state, state_dict)
+
+    assert dtype_mapping == {"backbone.layers.0.mixer.A_log": "F32"}
 
 
 def test_summarize_state_dict_key_diff_reports_missing_and_unexpected():
@@ -642,6 +1304,93 @@ def test_model_state_refreshes_tied_lm_head_before_dropping_key():
     assert model_state.has_local_tied_lm_head is True
     assert "lm_head.weight" not in saved_state_dict
     assert "model.embed_tokens.weight" in saved_state_dict
+
+
+@pytest.mark.parametrize("cpu_offload", [False, True])
+def test_model_state_passes_cpu_offload_to_dcp(cpu_offload):
+    model = torch.nn.Linear(2, 2)
+
+    with patch(
+        "nemo_automodel.components.checkpoint.stateful_wrappers.get_model_state_dict",
+        return_value={"weight": model.weight},
+    ) as get_state_dict:
+        ModelState(model, cpu_offload=cpu_offload).state_dict()
+
+    options = get_state_dict.call_args.kwargs["options"]
+    if cpu_offload:
+        assert options.cpu_offload is True
+    else:
+        assert options is None
+
+
+def test_peft_ep_model_load_checks_every_local_pipeline_part():
+    dense_part = torch.nn.Linear(2, 2)
+    expert_part = torch.nn.Module()
+    expert_part.ep_size = 8
+    model_state = ModelState([dense_part, expert_part], is_peft=True)
+
+    with (
+        patch("nemo_automodel.components.checkpoint.stateful_wrappers._set_peft_state_dict") as set_peft_state,
+        patch("nemo_automodel.components.checkpoint.stateful_wrappers.set_model_state_dict") as set_model_state,
+    ):
+        model_state.load_state_dict({})
+
+    assert set_peft_state.call_args_list == [call(dense_part, {}), call(expert_part, {})]
+    set_model_state.assert_not_called()
+
+
+def test_peft_ep_model_load_uses_global_topology_when_local_stage_has_no_experts():
+    model_part = torch.nn.Linear(2, 2)
+    model_state = ModelState(model_part, is_peft=True, has_expert_parallelism=True)
+
+    with (
+        patch("nemo_automodel.components.checkpoint.stateful_wrappers._set_peft_state_dict") as set_peft_state,
+        patch("nemo_automodel.components.checkpoint.stateful_wrappers.set_model_state_dict") as set_model_state,
+    ):
+        model_state.load_state_dict({})
+
+    set_peft_state.assert_called_once_with(model_part, {})
+    set_model_state.assert_not_called()
+
+
+def test_checkpointer_passes_ep_topology_to_model_state(tmp_path):
+    config = CheckpointingConfig(
+        checkpoint_dir=tmp_path,
+        model_save_format="safetensors",
+        save_consolidated=False,
+        is_peft=True,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=object())
+
+    model = torch.nn.Linear(2, 2)
+    with (
+        patch("os.path.exists", return_value=True),
+        patch(
+            "nemo_automodel.components.checkpoint.checkpointing.ModelState",
+            side_effect=RuntimeError("stop after constructor"),
+        ) as model_state,
+        pytest.raises(RuntimeError, match="stop after constructor"),
+    ):
+        checkpointer.load_model(model, model_path="/fake/path")
+
+    assert model_state.call_args.kwargs["has_expert_parallelism"] is True
+
+
+@pytest.mark.parametrize("cpu_offload", [False, True])
+def test_optimizer_state_passes_cpu_offload_to_dcp(cpu_offload):
+    model = torch.nn.Linear(2, 2)
+    optimizer = torch.optim.Adam(model.parameters())
+
+    with patch(
+        "nemo_automodel.components.checkpoint.stateful_wrappers.get_optimizer_state_dict",
+        return_value={},
+    ) as get_state_dict:
+        OptimizerState(model, optimizer, cpu_offload=cpu_offload).state_dict()
+
+    options = get_state_dict.call_args.kwargs["options"]
+    assert options.cpu_offload is cpu_offload
+    assert options.flatten_optimizer_state_dict is True
 
 
 def test_materialize_missing_tied_lm_head_uses_embedding_tensor_from_checkpoint():
@@ -947,19 +1696,343 @@ class TestModelHasDtensors:
         assert _model_has_dtensors(model) is False
 
 
+def test_load_hf_bin_checkpoint_loads_tensor_state_dict(tmp_path):
+    """Hugging Face bin checkpoints load when they contain tensor state."""
+    checkpoint_path = tmp_path / "pytorch_model.bin"
+    expected = {"weight": torch.arange(4)}
+    torch.save(expected, checkpoint_path)
+
+    actual = _load_hf_bin_checkpoint(str(checkpoint_path))
+
+    assert actual is not None
+    torch.testing.assert_close(actual["weight"], expected["weight"])
+
+
+def test_load_hf_bin_checkpoint_rejects_pickled_module(tmp_path):
+    """Hugging Face bin loading rejects arbitrary pickled Python objects."""
+    checkpoint_path = tmp_path / "pytorch_model.bin"
+    torch.save(torch.nn.Linear(2, 2), checkpoint_path)
+
+    with pytest.raises(RuntimeError, match="Refusing to load torch artifact"):
+        _load_hf_bin_checkpoint(str(checkpoint_path))
+
+
+# =============================================================================
+# Tests for load_model: DDP-wrapped state dict adapters
+# =============================================================================
+
+
+def test_load_model_uses_state_dict_adapter_from_ddp_module(tmp_path):
+    """A DDP-wrapped encoder restores HF-format checkpoint keys through its adapter."""
+    from nemo_automodel.components.models.common.bidirectional import EncoderStateDictAdapter
+
+    class Encoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(2, 2, bias=False)
+            self.state_dict_adapter = EncoderStateDictAdapter()
+
+    encoder = Encoder()
+    # DDP's checkpoint traversal only depends on the registered ``module`` child;
+    # bypass process-group setup so this key-conversion regression stays a CPU unit test.
+    ddp_model = object.__new__(DistributedDataParallel)
+    torch.nn.Module.__init__(ddp_model)
+    ddp_model.module = encoder
+
+    model_path = tmp_path / "model"
+    checkpoint_weight = torch.full_like(encoder.model.weight, 7.0)
+    dcp.save({"weight": checkpoint_weight}, checkpoint_id=str(model_path))
+
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+
+    checkpointer.load_model(ddp_model, model_path=str(model_path))
+
+    torch.testing.assert_close(encoder.model.weight, checkpoint_weight)
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_weight_key", "key_mapping"),
+    [
+        pytest.param("weight", None, id="matching-keys"),
+        pytest.param("checkpoint.weight", {r"^checkpoint\.weight$": "weight"}, id="mapped-key"),
+    ],
+)
+def test_single_device_standard_hf_safetensors_loads_with_dcp(tmp_path, checkpoint_weight_key, key_mapping):
+    """A real HF reader loads matching or mapped keys without materializing the full CPU checkpoint."""
+    model = torch.nn.Linear(3, 2)
+    checkpoint_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    checkpoint_bias = torch.tensor([7.0, 8.0])
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    save_file(
+        {
+            checkpoint_weight_key: checkpoint_weight,
+            "bias": checkpoint_bias,
+        },
+        model_path / "model.safetensors",
+    )
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/standard-hf",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+
+    with patch(
+        "nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype"
+    ) as full_cpu_load:
+        checkpointer.load_model(model, model_path=str(model_path), is_init_step=True, key_mapping=key_mapping)
+
+    full_cpu_load.assert_not_called()
+    torch.testing.assert_close(model.weight, checkpoint_weight)
+    torch.testing.assert_close(model.bias, checkpoint_bias)
+
+
+def test_single_device_native_model_without_adapter_loads_with_dcp(tmp_path):
+    """Native models without conversion adapters load directly into model storage."""
+
+    class NativeModel(torch.nn.Linear):
+        __module__ = "nemo_automodel.components.models.test.model"
+
+    model = NativeModel(3, 2)
+    checkpoint_weight = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    checkpoint_bias = torch.tensor([7.0, 8.0])
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    save_file({"weight": checkpoint_weight, "bias": checkpoint_bias}, model_path / "model.safetensors")
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/native",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+
+    with patch(
+        "nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype"
+    ) as full_cpu_load:
+        checkpointer.load_model(model, model_path=str(model_path), is_init_step=True)
+
+    full_cpu_load.assert_not_called()
+    torch.testing.assert_close(model.weight, checkpoint_weight)
+    torch.testing.assert_close(model.bias, checkpoint_bias)
+
+
+def test_single_device_gemma4_loads_into_model_weights_without_full_copy(tmp_path):
+    """A real HF storage reader loads and scales Gemma4 experts without a materialized fallback."""
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_and_up_projs = torch.nn.Parameter(torch.zeros(2, 3, 8))
+            self.down_projs = torch.nn.Parameter(torch.zeros(2, 4, 3))
+
+    class Moe(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = Experts()
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.moe = Moe()
+
+    class LanguageModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleDict({"0": Layer()})
+
+    class InnerModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = LanguageModel()
+
+    class Gemma4Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = InnerModel()
+            self.state_dict_adapter = Gemma4MoEStateDictAdapter(
+                config=SimpleNamespace(),
+                moe_config=SimpleNamespace(n_routed_experts=2),
+                backend=SimpleNamespace(),
+                dtype=torch.float32,
+            )
+
+    Gemma4Model.__module__ = "nemo_automodel.components.models.gemma4_moe.model"
+    model = Gemma4Model()
+    checkpoint_gate = torch.arange(48, dtype=torch.float32).reshape(2, 8, 3)
+    checkpoint_down = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    checkpoint_scale = torch.tensor([2.0, 3.0])
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    save_file(
+        {
+            "model.language_model.layers.0.experts.gate_up_proj": checkpoint_gate,
+            "model.language_model.layers.0.experts.down_proj": checkpoint_down,
+            "model.language_model.layers.0.router.per_expert_scale": checkpoint_scale,
+        },
+        model_path / "model.safetensors",
+    )
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/gemma4",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+
+    checkpointer.load_model(model, model_path=str(model_path), is_init_step=True)
+
+    torch.testing.assert_close(
+        model.model.language_model.layers["0"].moe.experts.gate_and_up_projs,
+        checkpoint_gate.transpose(-2, -1),
+    )
+    torch.testing.assert_close(
+        model.model.language_model.layers["0"].moe.experts.down_projs,
+        checkpoint_down.transpose(-2, -1) * checkpoint_scale[:, None, None],
+    )
+
+
+@pytest.mark.parametrize(
+    ("is_init_step", "quantization_config", "expected_quantization"),
+    [
+        (True, {"quant_method": "fp8"}, True),
+        (True, None, False),
+        (False, {"quant_method": "fp8"}, False),
+    ],
+)
+def test_load_model_only_requests_quantized_adapter_keys_for_base_checkpoint(
+    tmp_path, is_init_step, quantization_config, expected_quantization
+):
+    """FP8 source metadata is requested for base initialization, not training resume."""
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.config = SimpleNamespace(quantization_config=quantization_config)
+    adapter = MagicMock()
+    model_state_dict = model.state_dict()
+    adapter.to_hf.return_value = model_state_dict
+    adapter.from_hf.return_value = model_state_dict
+    model.state_dict_adapter = adapter
+
+    config = CheckpointingConfig(
+        checkpoint_dir=str(tmp_path),
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        dequantize_base_checkpoint=True,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+    with (
+        patch("os.path.exists", return_value=True),
+        patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=False),
+        patch("nemo_automodel.components.checkpoint.checkpointing._is_bin_checkpoint", return_value=False),
+        patch.object(checkpointer, "_get_storage_reader", return_value=None),
+        patch.object(checkpointer, "_do_load", return_value=model_state_dict),
+    ):
+        checkpointer.load_model(model, model_path=str(tmp_path / "model"), is_init_step=is_init_step)
+
+    assert adapter.to_hf.call_args.kwargs["quantization"] is expected_quantization
+    assert adapter.to_hf.call_args.kwargs["for_checkpoint_load"] is True
+
+
+def test_training_checkpoint_resume_ignores_base_fp8_metadata(tmp_path):
+    """A dequantized training checkpoint resumes without source-only FP8 scale keys."""
+
+    class QuantizedSourceAdapter:
+        def to_hf(self, state_dict: dict[str, torch.Tensor], **kwargs: object) -> dict[str, torch.Tensor]:
+            """Convert model state while optionally requesting source FP8 metadata.
+
+            Args:
+                state_dict: Mapping whose tensor values have arbitrary model-defined shapes.
+                **kwargs: Adapter options, including whether source quantization metadata is required.
+
+            Returns:
+                Mapping whose tensor values preserve the input tensors' model-defined shapes,
+                plus a scalar source-only activation scale when quantization is requested.
+            """
+            converted = dict(state_dict)
+            if kwargs.get("quantization", False):
+                converted["weight_activation_scale"] = torch.ones(())
+            return converted
+
+        def from_hf(
+            self,
+            state_dict: dict[str, torch.Tensor],
+            device_mesh: object | None = None,
+        ) -> dict[str, torch.Tensor]:
+            """Convert loaded state back to the native model mapping.
+
+            Args:
+                state_dict: Mapping whose tensor values have arbitrary model-defined shapes.
+                device_mesh: Optional mesh describing the tensors' distributed placements.
+
+            Returns:
+                Mapping whose tensor values preserve the input tensors' model-defined shapes.
+            """
+            return {key: value for key, value in state_dict.items() if key != "weight_activation_scale"}
+
+    model = torch.nn.Linear(2, 2, bias=False)
+    model.state_dict_adapter = QuantizedSourceAdapter()
+    expected_weight = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    with torch.no_grad():
+        model.weight.copy_(expected_weight)
+
+    config = CheckpointingConfig(
+        checkpoint_dir=str(tmp_path),
+        model_save_format="torch_save",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        dequantize_base_checkpoint=True,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0)
+
+    checkpoint_path = tmp_path / "step_1"
+    checkpointer.save_model(model, str(checkpoint_path))
+    with torch.no_grad():
+        model.weight.zero_()
+
+    checkpointer.load_model(model, str(checkpoint_path / "model"))
+
+    torch.testing.assert_close(model.weight, expected_weight)
+
+
 # =============================================================================
 # Tests for load_model: custom model uses DCP path, not the fast safetensors path
 # =============================================================================
 
 
 class TestLoadModelCustomModelGuard:
-    """Verify custom-model load routing: sharded uses DCP, single-device uses the fast path.
+    """Verify base-checkpoint routing across standard and custom models.
 
-    Under multi-rank (sharded) loading, custom models use the standard DCP path so each
-    rank slices its local DTensor shard. On a single device (world_size == 1) there is no
-    sharding, so a custom safetensors model takes the frugal full-state fast path instead
-    (which still applies the state_dict_adapter from_hf conversion on CPU). See
-    NOTE [nemotron-singlegpu-lora] in checkpointing.py.
+    Standard HF safetensors use DCP without adapter conversion. Under multi-rank loading,
+    custom models also use DCP so each rank slices its local DTensor shard. On one device,
+    custom adapters use DCP only when they need zero or small temporary tensors.
     """
 
     def _make_checkpointer(self):
@@ -981,22 +2054,55 @@ class TestLoadModelCustomModelGuard:
     @patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=True)
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
-    def test_non_custom_model_uses_fast_path(self, mock_load_full, mock_load_hf, mock_is_st):
-        """Non-custom (HF) models use the fast safetensors loading path."""
+    @pytest.mark.parametrize("world_size", [1, 2])
+    @pytest.mark.parametrize("dequantize_base_checkpoint", [None, True])
+    def test_standard_hf_safetensors_use_dcp(
+        self, mock_load_full, mock_load_hf, mock_is_st, world_size, dequantize_base_checkpoint
+    ):
+        """Unquantized standard HF weights load with DCP even when dequantization is permitted."""
         checkpointer = self._make_checkpointer()
+        checkpointer.config.dequantize_base_checkpoint = dequantize_base_checkpoint
         model = torch.nn.Linear(4, 4)
+        model.config = SimpleNamespace(quantization_config=None)
 
+        loaded_state = {"weight": torch.randn(4, 4), "bias": torch.randn(4)}
+
+        with (
+            patch("os.path.exists", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch.dict("os.environ", {"WORLD_SIZE": str(world_size)}),
+            patch.object(checkpointer, "_get_storage_reader", return_value=MagicMock()),
+            patch.object(checkpointer, "_do_load", return_value=loaded_state) as mock_dcp_load,
+        ):
+            checkpointer.load_model(model, model_path="/fake/path", is_init_step=True)
+
+        mock_load_full.assert_not_called()
+        mock_load_hf.assert_not_called()
+        mock_dcp_load.assert_called_once()
+        torch.testing.assert_close(model.weight, loaded_state["weight"])
+        torch.testing.assert_close(model.bias, loaded_state["bias"])
+
+    @patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=True)
+    @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
+    @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
+    def test_quantized_standard_hf_model_keeps_full_state_path(self, mock_load_full, mock_load_hf, mock_is_st):
+        """A standard HF model keeps the CPU path when checkpoint dequantization is required."""
+        checkpointer = self._make_checkpointer()
+        checkpointer.config.dequantize_base_checkpoint = True
+        model = torch.nn.Linear(4, 4)
+        model.config = SimpleNamespace(quantization_config={"quant_method": "fp8"})
         mock_load_hf.return_value = {"weight": torch.randn(4, 4), "bias": torch.randn(4)}
 
         with (
             patch("os.path.exists", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch.dict("os.environ", {"WORLD_SIZE": "1"}),
             patch.object(checkpointer, "_do_load") as mock_dcp_load,
         ):
             checkpointer.load_model(model, model_path="/fake/path", is_init_step=True)
 
-        # Fast path should be used: _load_full_state_dict_into_model called
         mock_load_full.assert_called_once()
-        # DCP path should NOT be used
+        mock_load_hf.assert_called_once()
         mock_dcp_load.assert_not_called()
 
     @patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=False)
@@ -1023,11 +2129,7 @@ class TestLoadModelCustomModelGuard:
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
     def test_custom_model_skips_fast_path_uses_dcp(self, mock_load_full, mock_load_hf, mock_is_st):
-        """Under sharded (multi-rank) loading, a custom model uses the standard DCP path.
-
-        DCP lets each rank slice its local DTensor shard. The single-device exception is
-        covered by test_single_device_custom_model_uses_fast_path.
-        """
+        """Under sharded loading, a custom model uses DCP to load its local shard."""
         checkpointer = self._make_checkpointer()
 
         # Create a model class in the custom namespace
@@ -1072,14 +2174,13 @@ class TestLoadModelCustomModelGuard:
     @patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=True)
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
-    def test_single_device_custom_model_uses_fast_path(self, mock_load_full, mock_load_hf, mock_is_st):
-        """On a single device (world_size == 1) a custom safetensors model uses the fast path.
+    def test_single_device_custom_model_uses_fast_path(self, mock_load_full, mock_load_hf, mock_is_st, caplog):
+        """A custom model without low-memory DCP support uses the full-state path.
 
         The fast path applies the state_dict_adapter from_hf conversion on CPU (via
         _maybe_adapt_state_dict_from_hf) and copies into the model, keeping device memory at
-        ~model size. DCP would transiently materialize a second on-device copy of the merged
-        expert weights and OOM a 30B-class MoE on one 80GB GPU.
-        See NOTE [nemotron-singlegpu-lora] in checkpointing.py.
+        ~model size. Using DCP with allocating destinations could silently load into temporary
+        tensors instead of the model or transiently materialize a second on-device copy.
         """
         checkpointer = self._make_checkpointer()
 
@@ -1087,9 +2188,13 @@ class TestLoadModelCustomModelGuard:
         CustomModel.__module__ = "nemo_automodel.components.models.nemotron_v3.model"
         model = CustomModel()
         model.layer = torch.nn.Linear(4, 4)
+        model.state_dict_adapter = SimpleNamespace(
+            from_hf=lambda state_dict, **kwargs: state_dict,
+        )
         assert _is_custom_model(model) is True
 
         mock_load_hf.return_value = {"layer.weight": torch.randn(4, 4), "layer.bias": torch.randn(4)}
+        caplog.set_level(logging.INFO)
 
         with (
             patch("os.path.exists", return_value=True),
@@ -1103,6 +2208,221 @@ class TestLoadModelCustomModelGuard:
         # Single-device custom model takes the frugal fast path, not DCP.
         mock_load_full.assert_called_once()
         mock_dcp_load.assert_not_called()
+        assert "disk read" in caplog.text
+        assert "adapt" in caplog.text
+        assert "install" in caplog.text
+
+    @patch("nemo_automodel.components.checkpoint.checkpointing._is_safetensors_checkpoint", return_value=True)
+    @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
+    @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
+    @pytest.mark.parametrize(
+        ("dequantize_base_checkpoint", "quantization_config", "loads_in_place", "expect_full_cpu"),
+        [
+            (False, {"quant_method": "fp8"}, False, False),
+            (True, None, False, False),
+            (True, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "modelopt"}, True, False),
+        ],
+    )
+    def test_single_device_low_memory_dcp_routes_by_required_dequantization(
+        self,
+        mock_load_full,
+        mock_load_hf,
+        mock_is_st,
+        caplog,
+        dequantize_base_checkpoint,
+        quantization_config,
+        loads_in_place,
+        expect_full_cpu,
+    ):
+        """Only quantized source weights that the model does not store as they are keep the full CPU fallback."""
+        CustomModel = type("CustomModel", (torch.nn.Module,), {})
+        CustomModel.__module__ = "nemo_automodel.components.models.nemotron_v3.model"
+        model = CustomModel()
+        model.layer = torch.nn.Linear(4, 4)
+        model.config = SimpleNamespace(quantization_config=quantization_config)
+        model.state_dict_adapter = MagicMock(spec=StateDictAdapter)
+        model.state_dict_adapter.supports_low_memory_dcp_load = True
+        model.state_dict_adapter.loads_quantized_checkpoint_in_place = loads_in_place
+        model.state_dict_adapter.iter_checkpoint_load_parts.return_value = None
+        mock_state_dict = {"layer.weight": torch.randn(4, 4), "layer.bias": torch.randn(4)}
+        mock_load_hf.return_value = mock_state_dict
+
+        checkpointer = self._make_checkpointer()
+        checkpointer.config.dequantize_base_checkpoint = dequantize_base_checkpoint
+        caplog.set_level(logging.INFO)
+        with (
+            patch("os.path.exists", return_value=True),
+            patch("torch.distributed.is_initialized", return_value=False),
+            patch.dict("os.environ", {"WORLD_SIZE": "1"}),
+            patch("nemo_automodel.components.checkpoint.checkpointing.ModelState") as mock_model_state_cls,
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._maybe_adapt_state_dict_to_hf",
+                side_effect=lambda model_part, state_dict, **kwargs: state_dict,
+            ),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._maybe_adapt_state_dict_from_hf",
+                side_effect=lambda model_part, state_dict, **kwargs: state_dict,
+            ),
+            patch.object(checkpointer, "_get_storage_reader", return_value=MagicMock()),
+            patch.object(checkpointer, "_do_load", return_value=mock_state_dict) as mock_dcp_load,
+        ):
+            mock_model_state = mock_model_state_cls.return_value
+            mock_model_state.model = [model]
+            mock_model_state.state_dict.return_value = mock_state_dict
+
+            checkpointer.load_model(model, model_path="/fake/path", is_init_step=True)
+
+        if expect_full_cpu:
+            mock_load_full.assert_called_once()
+            mock_load_hf.assert_called_once()
+            mock_dcp_load.assert_not_called()
+        else:
+            mock_load_full.assert_not_called()
+            mock_load_hf.assert_not_called()
+            mock_dcp_load.assert_called_once()
+            assert "load_model:" in caplog.text
+
+    def test_mistral3_fp8_checkpoint_loads_and_finishes_bounded_layer_groups(self, tmp_path):
+        """The allocating FP8 adapter must not retain every layer's temporary destinations."""
+
+        class WeightOnly(torch.nn.Module):
+            def __init__(self, size):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(size, dtype=torch.bfloat16))
+
+        CustomModel = type("CustomModel", (torch.nn.Module,), {})
+        CustomModel.__module__ = "nemo_automodel.components.models.mistral3.model"
+        model = CustomModel()
+        model.model = torch.nn.Module()
+        model.model.embed_tokens = torch.nn.Embedding(4, 4, dtype=torch.bfloat16)
+        model.model.layers = torch.nn.ModuleList()
+        for _ in range(2):
+            layer = torch.nn.Module()
+            layer.self_attn = torch.nn.Module()
+            layer.self_attn.q_proj = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+            model.model.layers.append(layer)
+        model.model.norm = WeightOnly(4)
+        model.lm_head = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        model.config = SimpleNamespace(
+            tie_word_embeddings=False,
+            num_hidden_layers=2,
+            quantization_config={"quant_method": "fp8", "weight_block_size": None},
+        )
+        model.state_dict_adapter = Mistral3FP8StateDictAdapter.for_causal_lm(model.config)
+
+        checkpoint_state = {}
+        expected_state = {}
+        for key, tensor in model.state_dict().items():
+            if ".layers." in key and key.endswith(".weight"):
+                checkpoint_state[key] = torch.full(tensor.shape, 2.0, dtype=torch.float8_e4m3fn)
+                checkpoint_state[key + "_scale_inv"] = torch.tensor(0.5, dtype=torch.bfloat16)
+                expected_state[key] = torch.ones_like(tensor)
+            else:
+                checkpoint_state[key] = torch.full_like(tensor, 3.0)
+                expected_state[key] = torch.full_like(tensor, 3.0)
+
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        save_file(checkpoint_state, model_path / "model.safetensors")
+        checkpointer = self._make_checkpointer()
+
+        with (
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype"
+            ) as full_cpu_load,
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing.dcp.load",
+                wraps=dcp.load,
+            ) as dcp_load,
+        ):
+            # Mistral3 VLMs also expose a generic Transformers conversion mapping. Load parts already use exact HF
+            # checkpoint names, so that redundant mapping must not disable the adapter-owned grouped path.
+            checkpointer.load_model(
+                model,
+                model_path=str(model_path),
+                is_init_step=True,
+                key_mapping={"^model": "unused.generic.mapping"},
+            )
+
+        full_cpu_load.assert_not_called()
+        assert dcp_load.call_count == 2  # shared tensors and one bounded decoder-layer group
+        for key, expected in expected_state.items():
+            torch.testing.assert_close(model.state_dict()[key], expected)
+
+    def test_gpt_oss_mxfp4_checkpoint_loads_without_full_cpu_state(self, tmp_path):
+        """The one-GPU GPT-OSS path must decode packed experts into persistent model tensors."""
+
+        class LinearWithExtraState(torch.nn.Linear):
+            def get_extra_state(self) -> torch.Tensor:
+                """Return backend bookkeeping that is not present in the HF checkpoint."""
+                return torch.empty(0, dtype=torch.uint8)
+
+        CustomModel = type("CustomModel", (torch.nn.Module,), {})
+        CustomModel.__module__ = "nemo_automodel.components.models.gpt_oss.model"
+        model = CustomModel()
+        model.model = torch.nn.Module()
+        model.model.embed_tokens = torch.nn.Embedding(4, 4, dtype=torch.bfloat16)
+        model.model.layers = torch.nn.ModuleList()
+        layer = torch.nn.Module()
+        layer.self_attn = torch.nn.Module()
+        layer.self_attn.q_proj = LinearWithExtraState(4, 4, bias=False, dtype=torch.bfloat16)
+        layer.mlp = torch.nn.Module()
+        layer.mlp.gate = torch.nn.Linear(4, 2, bias=False, dtype=torch.bfloat16)
+        layer.mlp.experts = torch.nn.Module()
+        layer.mlp.experts.gate_and_up_projs = torch.nn.Parameter(torch.zeros(1, 32, 64, dtype=torch.bfloat16))
+        layer.mlp.experts.down_projs = torch.nn.Parameter(torch.zeros(1, 32, 64, dtype=torch.bfloat16))
+        model.model.layers.append(layer)
+        model.config = SimpleNamespace(
+            tie_word_embeddings=False,
+            num_hidden_layers=1,
+            quantization_config={"quant_method": "mxfp4"},
+        )
+        model.state_dict_adapter = GPTOSSStateDictAdapter(
+            config=model.config,
+            moe_config=SimpleNamespace(),
+            backend=SimpleNamespace(attn="flex"),
+        )
+
+        checkpoint_state = {}
+        for model_key, target in model.state_dict().items():
+            if model_key.endswith("_extra_state"):
+                continue
+            hf_key = model.state_dict_adapter._model_to_hf_key(model_key)
+            if model_key.endswith(("gate_and_up_projs", "down_projs")):
+                n_experts, input_features, output_features = target.shape
+                checkpoint_state[f"{hf_key}_blocks"] = torch.full(
+                    (n_experts, output_features, input_features // 32, 16), 0x12, dtype=torch.uint8
+                )
+                checkpoint_state[f"{hf_key}_scales"] = torch.full(
+                    (n_experts, output_features, input_features // 32), 127, dtype=torch.uint8
+                )
+            else:
+                checkpoint_state[hf_key] = torch.full_like(target, 3)
+
+        model_path = tmp_path / "model"
+        model_path.mkdir()
+        save_file(checkpoint_state, model_path / "model.safetensors")
+        checkpointer = self._make_checkpointer()
+
+        with (
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype"
+            ) as full_cpu_load,
+            patch("nemo_automodel.components.checkpoint.checkpointing.dcp.load", wraps=dcp.load) as dcp_load,
+        ):
+            checkpointer.load_model(model, model_path=str(model_path), is_init_step=True)
+
+        full_cpu_load.assert_not_called()
+        assert dcp_load.call_count == 2  # direct tensors and one MXFP4 decoder-layer group
+        expected_expert = torch.tensor([1.0, 0.5] * 16, dtype=torch.bfloat16).view(1, 32, 1).expand(1, 32, 64)
+        loaded_state = model.state_dict()
+        torch.testing.assert_close(loaded_state["model.layers.0.mlp.experts.gate_and_up_projs"], expected_expert)
+        torch.testing.assert_close(loaded_state["model.layers.0.mlp.experts.down_projs"], expected_expert)
+        torch.testing.assert_close(
+            loaded_state["model.layers.0.mlp.gate.weight"], torch.full((2, 4), 3, dtype=torch.bfloat16)
+        )
 
 
 class TestLoadModelCheckpointKeySubset:
@@ -1148,8 +2468,8 @@ class TestLoadModelCheckpointKeySubset:
                 side_effect=lambda module, state_dict, **kwargs: state_dict,
             ),
             patch(
-                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata_keys",
-                return_value={"layer.weight"},
+                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata",
+                return_value=MagicMock(state_dict_metadata=dict.fromkeys({"layer.weight"})),
             ),
             patch.object(checkpointer, "_do_load", side_effect=fake_do_load),
         ):
@@ -1187,8 +2507,8 @@ class TestLoadModelCheckpointKeySubset:
                 side_effect=lambda module, state_dict, **kwargs: state_dict,
             ),
             patch(
-                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata_keys",
-                return_value={"unrelated.weight"},
+                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata",
+                return_value=MagicMock(state_dict_metadata=dict.fromkeys({"unrelated.weight"})),
             ),
         ):
             mock_model_state = mock_model_state_cls.return_value
@@ -1218,8 +2538,10 @@ class TestLoadModelCheckpointKeySubset:
                 side_effect=lambda module, state_dict, **kwargs: state_dict,
             ),
             patch(
-                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata_keys",
-                return_value={"language_model.layer.weight", "vision_tower.block.weight"},
+                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata",
+                return_value=MagicMock(
+                    state_dict_metadata=dict.fromkeys({"language_model.layer.weight", "vision_tower.block.weight"})
+                ),
             ),
         ):
             mock_model_state = mock_model_state_cls.return_value
@@ -1255,8 +2577,8 @@ class TestLoadModelCheckpointKeySubset:
                 side_effect=lambda module, state_dict, **kwargs: {**state_dict, "stray.weight": torch.ones(1)},
             ),
             patch(
-                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata_keys",
-                return_value={"layer.weight"},
+                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata",
+                return_value=MagicMock(state_dict_metadata=dict.fromkeys({"layer.weight"})),
             ),
             patch.object(checkpointer, "_do_load", side_effect=lambda state_dict, *args, **kwargs: state_dict),
         ):
@@ -1277,6 +2599,53 @@ class TestLoadModelCheckpointKeySubset:
 
 class TestLoadModelExtraState:
     """Test checkpoint load compatibility for module extra-state keys."""
+
+    @pytest.mark.parametrize("model_save_format", ["safetensors", "torch_save"])
+    @pytest.mark.parametrize("tensor_metadata, initial_metadata_size", [(False, 0), (True, 0), (True, 1), (True, 2)])
+    def test_module_metadata_save_and_resume(self, tmp_path, model_save_format, tensor_metadata, initial_metadata_size):
+        """HF exports omit module metadata; native DCP preserves it, and both resume strictly."""
+
+        class ExtraStateLinear(torch.nn.Linear):
+            def __init__(self, version):
+                super().__init__(2, 2)
+                self.metadata = torch.tensor([version], dtype=torch.uint8) if tensor_metadata else {"version": version}
+
+            def get_extra_state(self):
+                return self.metadata
+
+            def set_extra_state(self, state):
+                self.metadata = state
+
+        model = ExtraStateLinear(9)
+        checkpointer = Checkpointer(
+            CheckpointingConfig(
+                enabled=True,
+                checkpoint_dir=str(tmp_path),
+                model_cache_dir=str(tmp_path / "cache"),
+                model_repo_id="test/model",
+                model_save_format=model_save_format,
+                save_consolidated=False,
+            ),
+            dp_rank=0,
+            tp_rank=0,
+            pp_rank=0,
+            moe_mesh=None,
+        )
+        checkpointer.save_model(model, str(tmp_path / "saved"))
+        resumed = ExtraStateLinear(3)
+        if tensor_metadata:
+            resumed.metadata = torch.full((initial_metadata_size,), 3, dtype=torch.uint8)
+        checkpointer.load_model(resumed, str(tmp_path / "saved/model"))
+        torch.testing.assert_close(resumed.weight, model.weight, rtol=0, atol=0)
+        torch.testing.assert_close(resumed.bias, model.bias, rtol=0, atol=0)
+        expected_version = 3 if model_save_format == "safetensors" else 9
+        if tensor_metadata:
+            expected_size = initial_metadata_size if model_save_format == "safetensors" else 1
+            torch.testing.assert_close(
+                resumed.metadata, torch.full((expected_size,), expected_version, dtype=torch.uint8), rtol=0, atol=0
+            )
+        else:
+            assert resumed.metadata == {"version": expected_version}
 
     def _make_checkpointer(self):
         config = CheckpointingConfig(
@@ -1318,8 +2687,8 @@ class TestLoadModelExtraState:
                 side_effect=lambda module, state_dict, **kwargs: state_dict,
             ),
             patch(
-                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata_keys",
-                return_value={"layer.weight"},
+                "nemo_automodel.components.checkpoint.checkpointing._get_checkpoint_metadata",
+                return_value=MagicMock(state_dict_metadata=dict.fromkeys({"layer.weight"})),
             ),
             patch.object(checkpointer, "_do_load", side_effect=fake_do_load),
         ):
@@ -1433,10 +2802,14 @@ class TestInitializeModelWeights:
             Checkpointer.initialize_model_weights(model, torch.device("cpu"))
             mock_logging.warning.assert_called_once()
 
-    def test_skips_for_nemotron_v2(self):
-        """NemotronHForCausalLM v2 (no n_routed_experts) should skip init."""
+    def test_skips_for_nemotron_v2_hf_remote_code(self):
+        """HF remote-code dense NemotronH (has .backbone, no n_routed_experts) skips init.
+
+        Its _init_weights uses DTensor-unsafe ops, so the loaded weights are left as-is.
+        """
         model = self._make_meta_model()
         model.config = SimpleNamespace(architectures=["NemotronHForCausalLM"])
+        model.backbone = torch.nn.Module()  # marks the HF remote-code path
         model._is_hf_initialized = True
         model.initialize_weights = MagicMock()
 
@@ -1444,6 +2817,20 @@ class TestInitializeModelWeights:
 
         model.initialize_weights.assert_not_called()
         assert model._is_hf_initialized is True
+
+    def test_does_not_skip_for_custom_dense_nemotron(self):
+        """Custom dense NemotronH (no .backbone, no n_routed_experts) runs its own init.
+
+        Regression guard for #2004: the custom dense path uses model.model with its own
+        initialize_weights, so unlike the HF remote-code path it must NOT be skipped.
+        """
+        model = self._make_meta_model()
+        model.config = SimpleNamespace(architectures=["NemotronHForCausalLM"])
+        model.initialize_weights = MagicMock()
+
+        Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+
+        model.initialize_weights.assert_called_once()
 
     def test_does_not_skip_for_nemotron_v3_moe(self):
         """NemotronHForCausalLM v3 (with n_routed_experts) should NOT be skipped."""
@@ -1693,6 +3080,7 @@ class TestOfflineConsolidationScriptAndWarnings:
         assert os.access(script_path, os.X_OK)
         assert 'NPROC_PER_NODE="${NPROC_PER_NODE:-1}"' in script
         assert 'NUM_THREADS="${NUM_THREADS:-5}"' in script
+        assert 'TIMEOUT_MINUTES="${TIMEOUT_MINUTES:-30}"' in script
         assert 'CAST_DTYPE="${CAST_DTYPE:-}"' in script
         assert 'PYTHON="${PYTHON:-python3}"' in script
         assert 'CONSOLIDATION_TOOL="${CONSOLIDATION_TOOL:-tools/offline_hf_consolidation.py}"' in script
@@ -1706,6 +3094,7 @@ class TestOfflineConsolidationScriptAndWarnings:
         assert '"${PYTHON}" "${CONSOLIDATION_TOOL}" \\' in script
         assert "Run from the AutoModel repo root or set CONSOLIDATION_TOOL=" in script
         assert "--backend gloo \\" in script
+        assert '--timeout-minutes "${TIMEOUT_MINUTES}" \\' in script
         assert '--model-name "test/model" \\' in script
         assert f'--input-dir "{model_dir}" \\' in script
         assert f'--output-dir "{model_dir / "consolidated"}"' in script
@@ -1788,6 +3177,32 @@ class TestOfflineConsolidationScriptAndWarnings:
         assert (consolidated_dir / "tokenizer" / "tokenizer.json").exists()
         assert not (consolidated_dir / FQN_TO_FILE_INDEX_MAPPING_FILENAME).exists()
         assert not (consolidated_dir / FQN_TO_DTYPE_MAPPING_FILENAME).exists()
+
+    def test_consolidated_metadata_hooks_use_process_group(self):
+        process_group = MagicMock()
+        model_state = SimpleNamespace(model=[MagicMock()])
+        addon = ConsolidatedHFAddon()
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_rank", return_value=1) as get_rank,
+            patch("torch.distributed.barrier") as barrier,
+        ):
+            addon.pre_save(
+                model_state=model_state,
+                hf_metadata_dir="unused",
+                fqn_to_file_index_mapping={},
+                original_model_path="unused",
+                process_group=process_group,
+            )
+            addon.post_save(
+                consolidated_path="unused",
+                hf_metadata_path="unused",
+                process_group=process_group,
+            )
+
+        assert get_rank.call_args_list == [call(group=process_group), call(group=process_group)]
+        assert barrier.call_args_list == [call(group=process_group), call(group=process_group)]
 
     def test_save_consolidated_normalizes_legacy_bools(self, tmp_path):
         assert self._make_checkpointer(tmp_path, save_consolidated=True).config.save_consolidated is (
@@ -1897,6 +3312,56 @@ class TestOfflineConsolidationScriptAndWarnings:
         assert "size from HF index" in caplog.text
         assert "1 output file, world_size=64" in caplog.text
         assert "~64.0 GiB" in caplog.text
+
+    def test_non_rank_0_skips_size_estimation_entirely(self, tmp_path, monkeypatch):
+        """Only rank 0 logs, so no other rank should pay for the estimate.
+
+        Both helpers are local (a file read and a state-dict walk), so every
+        rank was opening the same HF index on shared storage and walking its
+        state dict on every save, only for all but one to discard the result.
+        """
+        import nemo_automodel.components.checkpoint.checkpointing as ckpt_mod
+
+        monkeypatch.setenv("WORLD_SIZE", "256")
+        checkpointer = self._make_checkpointer(tmp_path, save_consolidated=True)
+
+        calls = {"index": 0, "walk": 0}
+
+        def _count_index(_config):
+            calls["index"] += 1
+            return None
+
+        def _count_walk(_state_dict):
+            calls["walk"] += 1
+            return 0
+
+        monkeypatch.setattr(ckpt_mod, "is_rank_0", lambda: False)
+        monkeypatch.setattr(ckpt_mod, "_get_original_hf_index_total_size", _count_index)
+        monkeypatch.setattr(ckpt_mod, "estimate_state_dict_bytes", _count_walk)
+
+        _warn_if_large_inline_consolidation(checkpointer.config, {"w": object()}, {"w": 1})
+
+        assert calls == {"index": 0, "walk": 0}
+
+    def test_rank_0_still_estimates(self, tmp_path, monkeypatch):
+        """The guard must not silence the warning on the rank that emits it."""
+        import nemo_automodel.components.checkpoint.checkpointing as ckpt_mod
+
+        monkeypatch.setenv("WORLD_SIZE", "256")
+        checkpointer = self._make_checkpointer(tmp_path, save_consolidated=True)
+
+        calls = {"index": 0}
+
+        def _count_index(_config):
+            calls["index"] += 1
+            return 64 * 1024**3
+
+        monkeypatch.setattr(ckpt_mod, "is_rank_0", lambda: True)
+        monkeypatch.setattr(ckpt_mod, "_get_original_hf_index_total_size", _count_index)
+
+        _warn_if_large_inline_consolidation(checkpointer.config, {"w": object()}, {"w": 1})
+
+        assert calls["index"] == 1
 
 
 class TestOfflineHFConsolidationTool:
@@ -2051,16 +3516,11 @@ class TestOfflineHFConsolidationTool:
 
 
 class TestGetStorageReaderInitStep:
-    """``_get_storage_reader`` must prefer the in-tree backport when ``is_init_step=True``.
+    """``_get_storage_reader`` selects between the upstream and the in-tree safetensors readers.
 
-    The upstream ``HuggingFaceStorageReader`` (in ``torch.distributed.checkpoint.hf_storage``)
-    delegates dtype decoding to ``safetensors.torch._TYPES``, which does not
-    yet recognise the FP8 scale dtypes (``F8_E5M2``/``F8_E8M0``) emitted by
-    quantised HF checkpoints such as DSV4.  For base-model HF loads
-    (``is_init_step=True``) we must therefore use the in-tree backport whose
-    ``DTYPE_MAP`` was extended for those dtypes.  Mid-training DCP loads
-    (``is_init_step=False`` and no key remap) may still use the faster upstream
-    reader.
+    A key mapping always needs the in-tree backport. Base-model loads (``is_init_step=True``) use the upstream reader
+    only for a local checkpoint whose dtypes the safetensors package decodes (``test_init_load_reader_selection.py``);
+    mid-training loads use it whenever no key mapping is needed.
     """
 
     def _make_checkpointer(self):
@@ -2106,19 +3566,31 @@ class TestGetStorageReaderInitStep:
         backport_marker.assert_called_once_with(path="/fake/path", key_mapping=None)
         assert reader is backport_marker.return_value
 
+    def test_backport_reader_parses_safetensors_metadata_once(self, tmp_path):
+        """Part-by-part loads reuse one parsed copy of the checkpoint metadata."""
+        save_file({"weight": torch.ones(2, 2)}, tmp_path / "model.safetensors")
+        reader = _HuggingFaceStorageReader(str(tmp_path))
+
+        with patch(
+            "nemo_automodel.components.checkpoint._backports.hf_storage._get_safetensors_file_metadata",
+            wraps=_get_safetensors_file_metadata,
+        ) as parse_metadata:
+            first = reader.read_metadata()
+            second = reader.read_metadata()
+
+        assert first is second
+        parse_metadata.assert_called_once()
+
     def test_non_init_step_no_keymap_uses_upstream(self):
         """For mid-training safetensors loads (is_init_step=False, no key_mapping),
         the faster upstream reader is preferred."""
+        from nemo_automodel.components.checkpoint.checkpointing import _CachedMetadataHFReader
+
         checkpointer = self._make_checkpointer()
 
-        upstream_marker = MagicMock(name="UpstreamHFReader")
         backport_marker = MagicMock(name="BackportHFReader")
 
         with (
-            patch(
-                "torch.distributed.checkpoint.hf_storage.HuggingFaceStorageReader",
-                upstream_marker,
-            ),
             patch(
                 "nemo_automodel.components.checkpoint.checkpointing._HuggingFaceStorageReader",
                 backport_marker,
@@ -2130,9 +3602,9 @@ class TestGetStorageReaderInitStep:
         ):
             reader = checkpointer._get_storage_reader(model_path="/fake/path", key_mapping=None, is_init_step=False)
 
-        upstream_marker.assert_called_once_with(path="/fake/path")
+        assert isinstance(reader, _CachedMetadataHFReader)
+        assert str(reader.path) == "/fake/path"
         backport_marker.assert_not_called()
-        assert reader is upstream_marker.return_value
 
     def test_non_init_step_non_safetensors_dir_returns_none(self):
         """A safetensors-configured checkpointer pointed at a torch_save DCP directory
@@ -2253,8 +3725,8 @@ class TestSkipInitWeightsOnLoadGate:
         model.initialize_weights.assert_called_once()
 
 
-class TestConsolidatedIndexUnderPPWithoutSourceIndex:
-    """_maybe_build_consolidated_index else-branch (NVIDIA-NeMo/Automodel#1512)."""
+class TestConsolidatedIndexUnderPP:
+    """Global consolidated-index construction under pipeline parallelism."""
 
     def _make_checkpointer(self, tmp_path):
         # empty_cache is created but contains no HF snapshot directory, so
@@ -2355,6 +3827,97 @@ class TestConsolidatedIndexUnderPPWithoutSourceIndex:
                     consolidated_keys.add(fqn)
         assert consolidated_keys == set(global_pre_shard_keys)
 
+    @pytest.mark.run_only_on("CPU")
+    def test_source_index_adds_adapter_created_keys_from_global_pre_shard_state(self, tmp_path):
+        """Every PP rank maps adapter-created keys that are absent from the source index."""
+        checkpointer = self._make_checkpointer(tmp_path)
+        source_mapping = {
+            "language_model.model.embed_tokens.weight": 1,
+            "language_model.model.layers.15.mlp.gate.weight": 2,
+        }
+        injected_bias = "language_model.model.layers.15.mlp.gate.e_score_correction_bias"
+        global_pre_shard_keys = [*source_mapping, injected_bias]
+        per_rank_state_dicts = [
+            {"language_model.model.embed_tokens.weight": torch.empty(0)},
+            {
+                "language_model.model.layers.15.mlp.gate.weight": torch.empty(0),
+                injected_bias: torch.empty(0),
+            },
+        ]
+        model_state = self._fake_model_state(global_pre_shard_keys)
+
+        with (
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+                return_value="/fake/reference",
+            ),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing.get_fqn_to_file_index_mapping",
+                side_effect=lambda *_args, **_kwargs: dict(source_mapping),
+            ),
+        ):
+            per_rank_mappings = [
+                checkpointer._maybe_build_consolidated_index(model_state, state_dict)
+                for state_dict in per_rank_state_dicts
+            ]
+
+        expected_mapping = {**source_mapping, injected_bias: 2}
+        assert per_rank_mappings == [expected_mapping, expected_mapping]
+
+    @pytest.mark.run_only_on("CPU")
+    def test_source_index_preserves_key_registered_after_parallelization(self, tmp_path):
+        """The live state dict supplements global keys for parameters registered after setup."""
+        checkpointer = self._make_checkpointer(tmp_path)
+        source_mapping = {"model.embed_tokens.weight": 1}
+        model_state = self._fake_model_state(list(source_mapping))
+        state_dict = {
+            "model.embed_tokens.weight": torch.empty(0),
+            "model.scalar_weight": torch.tensor(3.14159),
+        }
+
+        with (
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+                return_value="/fake/reference",
+            ),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing.get_fqn_to_file_index_mapping",
+                return_value=dict(source_mapping),
+            ),
+        ):
+            mapping = checkpointer._maybe_build_consolidated_index(model_state, state_dict)
+
+        assert mapping == {**source_mapping, "model.scalar_weight": 1}
+
+    @pytest.mark.run_only_on("CPU")
+    def test_global_pre_shard_state_does_not_readd_excluded_tied_lm_head(self, tmp_path):
+        """A global key list must not undo the local tied-weight alias exclusion."""
+        checkpointer = self._make_checkpointer(tmp_path)
+        source_mapping = {
+            "model.embed_tokens.weight": 1,
+            "lm_head.weight": 1,
+        }
+        model_state = self._fake_model_state(list(source_mapping))
+        model_state.has_local_tied_lm_head = True
+        model_state.lm_head_param_name = "lm_head.weight"
+
+        with (
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path",
+                return_value="/fake/reference",
+            ),
+            patch(
+                "nemo_automodel.components.checkpoint.checkpointing.get_fqn_to_file_index_mapping",
+                return_value=dict(source_mapping),
+            ),
+        ):
+            mapping = checkpointer._maybe_build_consolidated_index(
+                model_state,
+                {"model.embed_tokens.weight": torch.empty(0)},
+            )
+
+        assert mapping == {"model.embed_tokens.weight": 1}
+
 
 # Tests for cloud storage path support (MSC integration)
 # =============================================================================
@@ -2384,8 +3947,12 @@ def _make_ckptr(is_peft=False, is_async=False):
     config.is_async = is_async
     ckptr = MagicMock(spec=Checkpointer)
     ckptr.config = config
+    ckptr._load_process_group = None
+    ckptr._get_load_process_group = Checkpointer._get_load_process_group.__get__(ckptr)
+    ckptr.process_group = None
     ckptr._model_ctx = MagicMock(staging_active=False)
     ckptr._optim_ctx = MagicMock(staging_active=False)
+    ckptr._planner_cache_namespace = "test"
     return ckptr
 
 
@@ -2431,6 +3998,128 @@ class TestEnsureDirs:
         with patch("os.makedirs") as mock_makedirs:
             _ensure_dirs(target)
         mock_makedirs.assert_called_once_with(target, exist_ok=True)
+
+    def test_distributed_barrier_uses_process_group(self, tmp_path):
+        group = object()
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.barrier") as barrier,
+        ):
+            _ensure_dirs(str(tmp_path), process_group=group)
+        barrier.assert_called_once_with(group=group)
+
+    def test_each_rank_creates_node_local_directories(self, tmp_path):
+        """Every rank creates directories that may live on node-local filesystems."""
+        group = object()
+        target = str(tmp_path / "new")
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_rank", return_value=1),
+            patch("os.makedirs") as makedirs,
+            patch("torch.distributed.barrier") as barrier,
+        ):
+            _ensure_dirs(target, process_group=group)
+        makedirs.assert_called_once_with(target, exist_ok=True)
+        barrier.assert_called_once_with(group=group)
+
+    def test_only_group_rank_zero_creates_shared_directories(self, tmp_path):
+        """Nonzero group ranks avoid redundant metadata operations on shared filesystems."""
+        group = object()
+        target = str(tmp_path / "new")
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_rank", return_value=1),
+            patch("os.makedirs") as makedirs,
+            patch("torch.distributed.barrier") as barrier,
+        ):
+            _ensure_shared_dirs(target, process_group=group)
+        makedirs.assert_not_called()
+        barrier.assert_called_once_with(group=group)
+
+
+def test_save_on_dp_ranks_creates_node_local_directory_on_each_writer_rank():
+    """A nonzero DP writer rank must create its local directory before writing dataloader state."""
+    checkpointer = Checkpointer.__new__(Checkpointer)
+    checkpointer.process_group = object()
+    checkpointer.tp_rank = 0
+    checkpointer.pp_rank = 0
+    checkpointer.dp_rank = 1
+    state = SimpleNamespace(state_dict=lambda: {"state": torch.ones(1)})
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("os.makedirs") as makedirs,
+        patch("torch.distributed.barrier") as barrier,
+        patch("torch.save") as save,
+    ):
+        checkpointer.save_on_dp_ranks(state, "dataloader", "/tmp/checkpoint")
+
+    makedirs.assert_called_once_with("/tmp/checkpoint/dataloader", exist_ok=True)
+    barrier.assert_called_once_with(group=checkpointer.process_group)
+    save.assert_called_once_with({"state": torch.ones(1)}, "/tmp/checkpoint/dataloader/dataloader_dp_rank_1.pt")
+
+
+def test_save_on_global_ranks_writes_one_file_per_process_rank():
+    """Rank-local state uses the global process rank even when DP rank is shared."""
+    checkpointer = Checkpointer.__new__(Checkpointer)
+    checkpointer.process_group = object()
+    checkpointer.dp_rank = 0
+    state = SimpleNamespace(state_dict=lambda: {"state": torch.ones(1)})
+
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_rank", return_value=3),
+        patch("os.makedirs") as makedirs,
+        patch("torch.distributed.barrier") as barrier,
+        patch("torch.save") as save,
+    ):
+        checkpointer.save_on_global_ranks(state, "rng", "/tmp/checkpoint")
+
+    makedirs.assert_called_once_with("/tmp/checkpoint/rng", exist_ok=True)
+    barrier.assert_called_once_with(group=checkpointer.process_group)
+    save.assert_called_once_with({"state": torch.ones(1)}, "/tmp/checkpoint/rng/rng_global_rank_3.pt")
+
+
+def test_model_and_optimizer_saves_use_separate_plan_caches():
+    """Alternating model and optimizer saves must not evict each other's cached DCP plans."""
+    ckptr = _make_ckptr(is_peft=False, is_async=False)
+    with patch("nemo_automodel.components.checkpoint.checkpointing.dcp.save") as save:
+        Checkpointer._do_save(ckptr, {"weight": torch.ones(1)}, "/opt/models/qwen/step_100/model")
+        Checkpointer._do_save(ckptr, {"state": torch.ones(1)}, "/opt/models/qwen/step_100/optim")
+        Checkpointer._do_save(ckptr, {"weight": torch.ones(1)}, "/opt/models/qwen/step_200/model")
+
+    model_planner = save.call_args_list[0].kwargs["planner"]
+    optimizer_planner = save.call_args_list[1].kwargs["planner"]
+    next_model_planner = save.call_args_list[2].kwargs["planner"]
+    assert type(model_planner) is not type(optimizer_planner)
+    assert model_planner._cached_plans_key != optimizer_planner._cached_plans_key
+    assert model_planner._cached_plans_key == next_model_planner._cached_plans_key
+    assert model_planner._cached_plans_key.encode() in pickle.dumps(model_planner)
+
+
+def test_cross_checkpointer_torch_plan_is_not_reused_for_safetensors(tmp_path):
+    """A torch-save plan from one checkpointer must not leak into a safetensors save from another."""
+    torch_ckpt = CheckpointingConfig(
+        checkpoint_dir=tmp_path / "run_a",
+        model_save_format="torch_save",
+        save_consolidated=False,
+    ).build(0, 0, 0)
+    safe_ckpt = CheckpointingConfig(
+        checkpoint_dir=tmp_path / "run_b",
+        model_save_format="safetensors",
+        save_consolidated=False,
+    ).build(0, 0, 0)
+    model_state = {"weight": torch.ones(4)}
+    torch_model_path = tmp_path / "run_a" / "step_100" / "model"
+    torch_optim_path = tmp_path / "run_a" / "step_100" / "optim"
+    safe_model_path = tmp_path / "run_b" / "step_100" / "model"
+
+    torch_ckpt._do_save(model_state, str(torch_model_path))
+    torch_ckpt._do_save({"state": torch.ones(2)}, str(torch_optim_path))
+    writer = safe_ckpt._get_storage_writer(None, None, None, str(safe_model_path))
+    safe_ckpt._do_save(model_state, str(safe_model_path), writer)
+
+    assert list(safe_model_path.glob("*.safetensors"))
 
 
 class TestSaveConfig:
@@ -2492,6 +4181,9 @@ class TestDoLoad:
         config.is_peft = is_peft
         ckptr = MagicMock(spec=Checkpointer)
         ckptr.config = config
+        ckptr._load_process_group = None
+        ckptr._get_load_process_group = Checkpointer._get_load_process_group.__get__(ckptr)
+        ckptr.process_group = None
         return ckptr
 
     def test_cloud_path_uses_msc_reader(self):
@@ -2548,6 +4240,10 @@ class TestDoLoad:
         config.is_async = False
         ckptr = MagicMock(spec=Checkpointer)
         ckptr.config = config
+        ckptr._load_process_group = None
+        ckptr._get_load_process_group = Checkpointer._get_load_process_group.__get__(ckptr)
+        ckptr.process_group = None
+        ckptr._planner_cache_namespace = "test"
         state_dict = {"weight": torch.ones(4)}
         path = "msc://bucket/step-300"
 
@@ -3119,8 +4815,12 @@ class TestSyncAsyncSave:
         config.is_async = is_async
         ckptr = MagicMock(spec=Checkpointer)
         ckptr.config = config
+        ckptr._load_process_group = None
+        ckptr._get_load_process_group = Checkpointer._get_load_process_group.__get__(ckptr)
+        ckptr.process_group = None
         ckptr._model_ctx = MagicMock(staging_active=False)
         ckptr._optim_ctx = MagicMock(staging_active=False)
+        ckptr._planner_cache_namespace = "test"
         return ckptr
 
     def test_dcp_cloud_sync_calls_dcp_save(self):
@@ -3274,6 +4974,31 @@ class TestSyncAsyncSave:
         mock_dcp.save.assert_called_once()
         mock_dcp.async_save.assert_not_called()
 
+    def test_local_sync_passes_model_process_group(self):
+        ckptr = self._make_ckptr(is_async=False)
+        ckptr.process_group = object()
+        sd = {"w": torch.ones(4)}
+
+        with patch("nemo_automodel.components.checkpoint.checkpointing.dcp") as mock_dcp:
+            Checkpointer._do_save(ckptr, sd, "/tmp/step-100/optim")
+
+        assert mock_dcp.save.call_args.kwargs["process_group"] is ckptr.process_group
+
+    def test_peft_sync_barrier_uses_model_process_group(self):
+        ckptr = self._make_ckptr(is_async=False, is_peft=True)
+        ckptr.process_group = object()
+        sd = {"w": torch.ones(4)}
+
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.barrier") as barrier,
+            patch("nemo_automodel.components.checkpoint.checkpointing._save_safetensors"),
+        ):
+            Checkpointer._do_save(ckptr, sd, "/tmp/step-100/model")
+
+        barrier.assert_called_once_with(group=ckptr.process_group)
+
     def test_local_async_calls_dcp_async_save(self):
         """Local + async: dcp.async_save called, dcp.save NOT called."""
         ckptr = self._make_ckptr(is_async=True)
@@ -3285,3 +5010,73 @@ class TestSyncAsyncSave:
 
         mock_dcp.async_save.assert_called_once()
         mock_dcp.save.assert_not_called()
+
+
+class TestInitializeModelWeightsPaddingIdxDTensor:
+    """Embeddings with padding_idx that are already DTensors must still be initialized.
+
+    #1675 put ``has_padding_idx`` into the skip list to avoid HF's DTensor-unsafe
+    ``weight[padding_idx] = 0``; that skipped the whole random init, so from_config
+    models built with ``nn.Embedding(..., padding_idx)`` (Kimi-K3, Kimi Linear, ...)
+    kept the uninitialized memory ``to_empty()`` handed out. The fix clears
+    padding_idx around ``initialize_weights()`` and zeroes the row on the local shard.
+    """
+
+    @pytest.fixture
+    def single_rank_pg(self):
+        if dist.is_initialized():
+            pytest.skip("a process group is already initialized")
+        dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+        yield
+        dist.destroy_process_group()
+
+    @staticmethod
+    def _model(dtensor: bool = True):
+        class _Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed = torch.nn.Embedding(8, 4, padding_idx=2)
+                self.config = SimpleNamespace(architectures=["FakeForCausalLM"])
+                self.padding_idx_seen_by_init = "unset"
+
+            def initialize_weights(self):
+                # HF's _init_weights would run ``weight[padding_idx] = 0`` here when padding_idx is set.
+                self.padding_idx_seen_by_init = self.embed.padding_idx
+                with torch.no_grad():
+                    self.embed.weight.fill_(1.0)
+
+        model = _Model()
+        if dtensor:
+            mesh = init_device_mesh("cpu", (1,))
+            model.embed.weight = torch.nn.Parameter(distribute_tensor(model.embed.weight.detach(), mesh, [Shard(0)]))
+        return model
+
+    def test_dtensor_embedding_is_initialized_and_padding_row_zeroed(self, single_rank_pg):
+        model = self._model()
+
+        Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+
+        assert model.padding_idx_seen_by_init is None  # HF's indexing op was skipped
+        assert model.embed.padding_idx == 2  # and the attribute restored
+        full = model.embed.weight.full_tensor()
+        assert torch.all(full[2] == 0)
+        assert torch.all(full[[0, 1, 3, 4, 5, 6, 7]] == 1)
+
+    def test_padding_idx_restored_when_initialize_weights_raises(self, single_rank_pg):
+        model = self._model()
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("init failed")
+
+        model.initialize_weights = boom
+        with pytest.raises(RuntimeError, match="init failed"):
+            Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+        assert model.embed.padding_idx == 2
+
+    def test_plain_embedding_keeps_padding_idx_during_init(self):
+        model = self._model(dtensor=False)
+
+        Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+
+        assert model.padding_idx_seen_by_init == 2  # regular tensors: HF's own zeroing path is fine
+        assert torch.all(model.embed.weight == 1)

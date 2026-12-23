@@ -37,11 +37,15 @@ model head as ``model.lm_head`` while Automodel registers it on the outer model
 as ``lm_head``.
 """
 
+import json
 import re
-from typing import Any, Optional
+from pathlib import Path
+from typing import Any, Iterable, Optional
 
 import torch
+from safetensors import SafetensorError, safe_open
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Shard
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -57,6 +61,207 @@ from nemo_automodel.components.models.qwen3_5.state_dict_adapter import (
 )
 from nemo_automodel.components.moe import state_dict_utils
 from nemo_automodel.components.moe.layers import MoEConfig
+
+_FP8_BLOCK_SIZE = 128
+
+_BASE_SPLIT_FP8_EXPERT_KEY = re.compile(
+    r"(?:model\.)?(?:language_model\.)?layers\.\d+\.mlp\.experts\.\d+"
+    r"\.(?:gate_proj|up_proj|down_proj)\.weight$"
+)
+_BASE_GROUPED_EXPERT_KEY = re.compile(
+    r"(?:model\.)?(?:language_model\.)?layers\.\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)$"
+)
+_BASE_SPLIT_FP8_EXPERT_PARAM = re.compile(
+    r"(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
+    r"(gate_proj|up_proj|down_proj)\.weight(?P<scale>_scale_inv)?$"
+)
+_MTP_SPLIT_EXPERT_KEY = re.compile(r"mtp\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight")
+_MTP_GROUPED_EXPERT_KEY = re.compile(r"mtp\.layers\.\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)")
+
+
+def _block_scale_placeholder(weight: Any) -> torch.Tensor:
+    """Create a regular 128x128 block-scale load target for a 2-D weight.
+
+    Args:
+        weight: FP8 weight Tensor or DTensor of shape [out, in].
+
+    Returns:
+        Tensor of shape [ceil(out / 128), ceil(in / 128)] with one scale for each 128x128 block.
+    """
+    shape = weight.shape
+    local = weight.to_local() if state_dict_utils.is_dtensor(weight) else weight
+    return torch.ones(
+        (
+            (shape[0] + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE,
+            (shape[1] + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE,
+        ),
+        dtype=torch.bfloat16,
+        device=local.device,
+    )
+
+
+def _mtp_block_scale_placeholder(weight: torch.Tensor) -> torch.Tensor:
+    """Create FP32 MTP scale destinations with the weight's residual DCP placements.
+
+    Args:
+        weight: FP8 weight of shape [out, in], optionally sharded on block-aligned boundaries.
+
+    Returns:
+        Scale tensor of shape [ceil(out / 128), ceil(in / 128)]. A DTensor retains the weight's mesh and
+        placements, with local storage covering only its local 128x128 blocks.
+
+    Raises:
+        ValueError: A weight shard boundary cuts through an FP8 block.
+    """
+    local = weight.to_local() if isinstance(weight, DTensor) else weight
+    local_shape = tuple((size + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE for size in local.shape)
+    scale = torch.empty(local_shape, dtype=torch.float32, device=local.device)
+    if not isinstance(weight, DTensor):
+        return scale
+
+    shard_shape = list(weight.shape)
+    for mesh_dim, placement in enumerate(weight.placements):
+        if isinstance(placement, Shard):
+            mesh_size = weight.device_mesh.size(mesh_dim)
+            chunk = (shard_shape[placement.dim] + mesh_size - 1) // mesh_size
+            if mesh_size > 1 and chunk % _FP8_BLOCK_SIZE:
+                raise ValueError("MTP FP8 weight shards must align to 128-element block boundaries")
+            shard_shape[placement.dim] = chunk
+    shape = tuple((size + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE for size in weight.shape)
+    return DTensor.from_local(
+        scale,
+        device_mesh=weight.device_mesh,
+        placements=weight.placements,
+        shape=torch.Size(shape),
+        stride=(shape[1], 1),
+    )
+
+
+def _dequantize_block_fp8(weight: Any, scale_inv: Any, dtype: torch.dtype) -> torch.Tensor:
+    """Dequantize one local 2-D 128x128 block-scaled FP8 expert weight.
+
+    Args:
+        weight: FP8 weight Tensor or DTensor of shape [out, in].
+        scale_inv: Block-scale Tensor or DTensor of shape [ceil(out / 128), ceil(in / 128)], with one scale for
+            each 128x128 block.
+        dtype: Output dtype.
+
+    Returns:
+        Dequantized Tensor of shape [out, in] in ``dtype``.
+    """
+    local_weight = weight.to_local() if state_dict_utils.is_dtensor(weight) else weight
+    local_scale = scale_inv.to_local() if state_dict_utils.is_dtensor(scale_inv) else scale_inv
+    rows, cols = local_weight.shape
+    expected_shape = (
+        (rows + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE,
+        (cols + _FP8_BLOCK_SIZE - 1) // _FP8_BLOCK_SIZE,
+    )
+    if tuple(local_scale.shape) != expected_shape:
+        raise ValueError(
+            f"FP8 scale shape {tuple(local_scale.shape)} does not match weight shape "
+            f"{tuple(local_weight.shape)} (expected {expected_shape})"
+        )
+    expanded_scale = (
+        local_scale.float().repeat_interleave(_FP8_BLOCK_SIZE, dim=0).repeat_interleave(_FP8_BLOCK_SIZE, dim=1)
+    )
+    return (local_weight.float() * expanded_scale[:rows, :cols]).to(dtype)
+
+
+def _slice_ep_shard_dim1(
+    local_tensor: torch.Tensor,
+    ep_shard_rank: int,
+    ep_shard_size: int,
+    tensor_name: str,
+) -> torch.Tensor:
+    """Slice dim 1 of a local expert tensor for the ``ep_shard`` mesh dimension."""
+    if ep_shard_size == 1:
+        return local_tensor
+    if local_tensor.shape[1] % ep_shard_size != 0:
+        raise ValueError(
+            f"{tensor_name} dim 1 ({local_tensor.shape[1]}) is not divisible by ep_shard_size={ep_shard_size}"
+        )
+    chunk = local_tensor.shape[1] // ep_shard_size
+    return local_tensor[:, ep_shard_rank * chunk : (ep_shard_rank + 1) * chunk, :]
+
+
+def _filter_excluded(result: list[tuple[str, Any]], exclude_key_regex: str | None) -> list[tuple[str, Any]]:
+    """Remove exported HF entries matched by ``exclude_key_regex``."""
+    if not exclude_key_regex:
+        return result
+    return [(key, value) for key, value in result if not re.match(exclude_key_regex, key)]
+
+
+def _infer_base_expert_hf_layout(checkpoint_keys: Iterable[str]) -> str | None:
+    """Infer the decoder expert layout from checkpoint key names."""
+    split_key = None
+    grouped_key = None
+    checkpoint_keys = set(checkpoint_keys)
+    for key in checkpoint_keys:
+        if split_key is None and _BASE_SPLIT_FP8_EXPERT_KEY.fullmatch(key) and f"{key}_scale_inv" in checkpoint_keys:
+            split_key = key
+        elif grouped_key is None and _BASE_GROUPED_EXPERT_KEY.fullmatch(key):
+            grouped_key = key
+        if split_key is not None and grouped_key is not None:
+            raise ValueError(
+                "Checkpoint contains both split-FP8 and grouped decoder expert keys; "
+                f"cannot infer one layout (examples: {split_key!r}, {grouped_key!r})"
+            )
+    if split_key is not None:
+        return "split-fp8"
+    if grouped_key is not None:
+        return "grouped"
+    return None
+
+
+def _infer_mtp_expert_hf_layout(checkpoint_keys: Iterable[str]) -> str | None:
+    """Infer the MTP expert layout from checkpoint key names."""
+    split_key = None
+    grouped_key = None
+    for key in checkpoint_keys:
+        if split_key is None and _MTP_SPLIT_EXPERT_KEY.fullmatch(key):
+            split_key = key
+        elif grouped_key is None and _MTP_GROUPED_EXPERT_KEY.fullmatch(key):
+            grouped_key = key
+        if split_key is not None and grouped_key is not None:
+            raise ValueError(
+                "Checkpoint contains both split and grouped MTP expert keys; "
+                f"cannot infer one layout (examples: {split_key!r}, {grouped_key!r})"
+            )
+    if split_key is not None:
+        return "split"
+    if grouped_key is not None:
+        return "grouped"
+    return None
+
+
+def _get_local_safetensors_keys(model_path: str | None) -> set[str]:
+    """Read key metadata from a local HF safetensors checkpoint without loading tensors."""
+    if not model_path:
+        return set()
+    checkpoint_dir = Path(model_path)
+    if not checkpoint_dir.is_dir():
+        return set()
+
+    checkpoint_keys: set[str] = set()
+    for index_path in sorted(checkpoint_dir.glob("*.safetensors.index.json")):
+        try:
+            with index_path.open() as index_file:
+                index = json.load(index_file)
+        except (OSError, json.JSONDecodeError):
+            continue
+        weight_map = index.get("weight_map")
+        if isinstance(weight_map, dict):
+            checkpoint_keys.update(key for key in weight_map if isinstance(key, str))
+    if checkpoint_keys:
+        return checkpoint_keys
+
+    for shard_path in sorted(checkpoint_dir.glob("*.safetensors")):
+        try:
+            with safe_open(str(shard_path), framework="pt", device="cpu") as shard:
+                checkpoint_keys.update(shard.keys())
+        except (OSError, SafetensorError):
+            continue
+    return checkpoint_keys
 
 
 def _strip_fp32_params(key: str) -> str:
@@ -86,7 +291,8 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
     Loading paths:
       DCP path:  to_hf renames+transposes native→HF, DCP loads into DTensors,
-                 from_hf renames+transposes HF→native. DTensors pass through.
+                 and from_hf renames+transposes HF→native. Split MTP experts
+                 are locally reassembled before restoring the complete EP mesh.
       Init path: from_hf receives plain tensors from safetensors, slices to local EP
                  shard, transposes, and wraps in DTensor via create_dtensor_from_local.
 
@@ -104,6 +310,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         dtype: torch.dtype = torch.float32,
         pretrained_model_name_or_path: str | None = None,
         mtp_expert_hf_layout: str | None = None,
+        text_only: bool = False,
     ):
         self.config = config
         self.moe_config = moe_config
@@ -111,6 +318,11 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         self.dtype = dtype
         self.pretrained_model_name_or_path = pretrained_model_name_or_path
         self.mtp_expert_hf_layout = mtp_expert_hf_layout
+        self.text_only = text_only
+        self._expert_hf_layout: str | None = None
+        self._mtp_fp8_weight_keys: set[str] | None = None
+        self._inferred_mtp_expert_hf_layout: str | None = None
+        self._local_checkpoint_layout_checked = False
         self._uses_model_prefix = True
 
         self.hf_to_internal_map = {
@@ -118,20 +330,69 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         }
         self.internal_to_hf_map = {v: k for k, v in self.hf_to_internal_map.items()}
 
-    def _get_mtp_expert_hf_layout(self) -> str:
-        """Return whether MTP experts are stored as split or grouped HF tensors."""
+    def _get_expert_hf_layout(self, checkpoint_keys: Iterable[str] | None = None) -> str:
+        """Resolve and remember whether decoder experts use grouped BF16 or split block-FP8 HF keys."""
+        if checkpoint_keys is not None:
+            inferred_layout = _infer_base_expert_hf_layout(checkpoint_keys)
+            if inferred_layout is not None:
+                self._expert_hf_layout = inferred_layout
+                return inferred_layout
+
+        if self._expert_hf_layout is not None:
+            return self._expert_hf_layout
+
+        model_paths = [self.pretrained_model_name_or_path]
+        for attr in ("_name_or_path", "name_or_path"):
+            value = getattr(self.config, attr, None)
+            if isinstance(value, str) and value:
+                model_paths.append(value)
+        for model_path in model_paths:
+            inferred_layout = _infer_base_expert_hf_layout(_get_local_safetensors_keys(model_path))
+            if inferred_layout is not None:
+                self._expert_hf_layout = inferred_layout
+                return inferred_layout
+
+        # Preserve the established Qwen3.5/Qwen3.6 grouped BF16 contract when
+        # checkpoint metadata is unavailable or inconclusive.
+        self._expert_hf_layout = "grouped"
+        return self._expert_hf_layout
+
+    def _get_mtp_expert_hf_layout(self, checkpoint_keys: Iterable[str] | None = None) -> str:
+        """Resolve and remember whether MTP experts use split or grouped HF keys."""
         layout = self.mtp_expert_hf_layout
         if layout is None:
             config_layout = getattr(self.config, "mtp_expert_hf_layout", None)
             layout = config_layout if isinstance(config_layout, str) else None
 
+        configured_layout = None
         if layout is not None:
             normalized = layout.lower().replace("_", "-")
             if normalized in {"split", "per-expert", "per-expert-safetensors"}:
-                return "split"
-            if normalized in {"grouped", "group"}:
-                return "grouped"
-            raise ValueError(f"Unsupported MTP expert HF layout: {layout!r}")
+                configured_layout = "split"
+            elif normalized in {"grouped", "group"}:
+                configured_layout = "grouped"
+            else:
+                raise ValueError(f"Unsupported MTP expert HF layout: {layout!r}")
+        if configured_layout is not None:
+            return configured_layout
+
+        inferred_layout = _infer_mtp_expert_hf_layout(checkpoint_keys) if checkpoint_keys is not None else None
+        if checkpoint_keys is None and not self._local_checkpoint_layout_checked:
+            self._local_checkpoint_layout_checked = True
+            model_paths = [self.pretrained_model_name_or_path]
+            for attr in ("_name_or_path", "name_or_path"):
+                value = getattr(self.config, attr, None)
+                if isinstance(value, str) and value:
+                    model_paths.append(value)
+            for model_path in model_paths:
+                inferred_layout = _infer_mtp_expert_hf_layout(_get_local_safetensors_keys(model_path))
+                if inferred_layout is not None:
+                    break
+        if inferred_layout is not None:
+            self._inferred_mtp_expert_hf_layout = inferred_layout
+
+        if self._inferred_mtp_expert_hf_layout is not None:
+            return self._inferred_mtp_expert_hf_layout
 
         model_names = [self.pretrained_model_name_or_path]
         for attr in ("_name_or_path", "name_or_path"):
@@ -150,6 +411,36 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
         return "grouped"
 
+    def _get_mtp_fp8_weight_keys(self) -> set[str]:
+        """Identify quantized MTP weights from safetensors headers, independently of decoder layout."""
+        if self._mtp_fp8_weight_keys is None:
+            self._mtp_fp8_weight_keys = set()
+            model_path = self.pretrained_model_name_or_path or self.config._name_or_path
+            if model_path:
+                checkpoint_dir = Path(model_path)
+                index_paths = sorted(checkpoint_dir.glob("*.safetensors.index.json"))
+                if index_paths:
+                    # A large decoder can span thousands of shards; inspect only
+                    # files containing MTP weights, and never materialize tensors.
+                    shard_names = set()
+                    for index_path in index_paths:
+                        with index_path.open() as index_file:
+                            weight_map = json.load(index_file)["weight_map"]
+                        shard_names.update(
+                            filename for key, filename in weight_map.items() if _MTP_SPLIT_EXPERT_KEY.fullmatch(key)
+                        )
+                    shard_paths = sorted(checkpoint_dir / name for name in shard_names)
+                else:
+                    shard_paths = sorted(checkpoint_dir.glob("*.safetensors"))
+                for shard_path in shard_paths:
+                    with safe_open(str(shard_path), framework="pt", device="cpu") as shard:
+                        for key in shard.keys():
+                            if _MTP_SPLIT_EXPERT_KEY.fullmatch(key) and shard.get_slice(key).get_dtype().startswith(
+                                "F8"
+                            ):
+                                self._mtp_fp8_weight_keys.add(key)
+        return self._mtp_fp8_weight_keys
+
     def _apply_key_mapping(self, state_dict: dict[str, Any], mapping: dict[str, str]) -> dict[str, Any]:
         """Apply key substring mappings to state dict keys."""
         new_state_dict = {}
@@ -163,12 +454,23 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
         return new_state_dict
 
     def to_hf(
-        self, state_dict: dict[str, Any], exclude_key_regex: Optional[str] = None, quantization: bool = False, **kwargs
+        self,
+        state_dict: dict[str, Any],
+        exclude_key_regex: str | None = None,
+        quantization: bool = False,
+        **kwargs,
     ) -> dict[str, Any]:
-        """Rename native keys to HF keys and transpose expert tensors. No comms needed."""
+        """Rename native keys to HF keys and transpose expert tensors."""
+        mtp_expert_hf_layout = self._get_mtp_expert_hf_layout()
         hf_state_dict: dict[str, Any] = {}
         for fqn, tensor in state_dict.items():
-            for key, value in self.convert_single_tensor_to_hf(fqn, tensor, exclude_key_regex=exclude_key_regex):
+            for key, value in self.convert_single_tensor_to_hf(
+                fqn,
+                tensor,
+                exclude_key_regex=exclude_key_regex,
+                mtp_expert_hf_layout=mtp_expert_hf_layout,
+                quantization=quantization,
+            ):
                 hf_state_dict[key] = value
         return hf_state_dict
 
@@ -180,9 +482,18 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
     ) -> dict[str, Any]:
         """Rename HF keys to native keys and transpose expert tensors.
 
-        DTensors (DCP path): rename + transpose, no slicing — DCP handles sharding.
+        DTensors (DCP path): rename + transpose; split MTP experts are locally
+        reassembled without applying EP-shard slicing again.
         Plain tensors (init path): slice to local EP shard, transpose, create DTensor.
         """
+        self._mtp_fp8_weight_keys = {
+            key
+            for key, value in hf_state_dict.items()
+            if _MTP_SPLIT_EXPERT_KEY.fullmatch(key) and str(value.dtype).startswith("torch.float8_")
+        }
+        checkpoint_keys = set(hf_state_dict)
+        self._get_expert_hf_layout(checkpoint_keys)
+        self._get_mtp_expert_hf_layout(checkpoint_keys)
         self._uses_model_prefix = any(key.startswith("model.") for key in hf_state_dict if not key.startswith("mtp."))
         model_prefix = "model." if self._uses_model_prefix else ""
 
@@ -205,6 +516,7 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                     ep_shard_size = ep_shard_sub.size()
 
         state_dict: dict[str, Any] = {}
+        base_expert_parts: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
         mtp_expert_parts: dict[str, dict[str, dict[int, torch.Tensor]]] = {}
 
         def store_native_key(native_key: str, tensor: Any) -> None:
@@ -212,13 +524,28 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
             state_dict[native_key] = upcast_gated_delta_net_fp32_state_tensor(native_key, tensor)
 
         for key, value in hf_state_dict.items():
+            base_split_match = _BASE_SPLIT_FP8_EXPERT_PARAM.match(key)
+            if base_split_match:
+                layer_num = base_split_match.group(1)
+                expert_num = int(base_split_match.group(2))
+                projection = base_split_match.group(3)
+                if not state_dict_utils.should_load_expert_for_rank(expert_num, device_mesh, n_experts):
+                    continue
+                projection_parts = base_expert_parts.setdefault(
+                    layer_num,
+                    {"gate_proj": {}, "up_proj": {}, "down_proj": {}},
+                )
+                expert_parts = projection_parts[projection].setdefault(expert_num, {})
+                expert_parts["scale" if base_split_match.group("scale") else "weight"] = value
+                continue
+
             mapped_mtp_key = map_qwen3_5_mtp_from_hf_key(key)
             if mapped_mtp_key != key:
                 store_native_key(mapped_mtp_key, value)
                 continue
 
             match = re.match(
-                r"(?:model\.)?language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$",
+                r"(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$",
                 key,
             )
             mtp_match = re.match(r"mtp\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$", key)
@@ -229,7 +556,8 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                 if mtp_match:
                     native_key = f"mtp.layers.{layer_num}.mlp.experts."
                 else:
-                    native_key = f"{model_prefix}language_model.layers.{layer_num}.mlp.experts."
+                    language_model_prefix = "" if self.text_only else "language_model."
+                    native_key = f"{model_prefix}{language_model_prefix}layers.{layer_num}.mlp.experts."
                 native_key += "gate_and_up_projs" if which == "gate_up_proj" else "down_projs"
 
                 if state_dict_utils.is_dtensor(value):
@@ -255,6 +583,22 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                 which = mtp_split_match.group(3)
                 if not state_dict_utils.should_load_expert_for_rank(expert_num, device_mesh, n_experts):
                     continue
+                scale_key = f"{key}_scale_inv"
+                if scale_key in hf_state_dict:
+                    dequantized = _dequantize_block_fp8(value, hf_state_dict[scale_key], self.dtype)
+                    if state_dict_utils.is_dtensor(value):
+                        # Keep residual DCP placements so the MTP packing path
+                        # does not slice an already-local ep_shard a second time.
+                        dequantized = DTensor.from_local(
+                            dequantized,
+                            device_mesh=value.device_mesh,
+                            placements=value.placements,
+                            shape=value.shape,
+                            stride=value.stride(),
+                        )
+                    value = dequantized
+                elif str(value.dtype).startswith("torch.float8_"):
+                    raise RuntimeError(f"Missing FP8 scale for MTP expert weight {key}")
                 parts = mtp_expert_parts.setdefault(layer_num, {"gate_proj": {}, "up_proj": {}, "down_proj": {}})
                 parts[which][expert_num] = value
                 continue
@@ -283,6 +627,58 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                     f"{model_prefix}{mapped_key}" if not mapped_key.startswith("model.") else mapped_key, value
                 )
 
+        language_model_prefix = "" if self.text_only else "language_model."
+        for layer_num, parts in base_expert_parts.items():
+            expert_ids = sorted(set(parts["gate_proj"]) | set(parts["up_proj"]) | set(parts["down_proj"]))
+            gate_up_tensors = []
+            down_tensors = []
+            for expert_id in expert_ids:
+                projections = {}
+                for projection in ("gate_proj", "up_proj", "down_proj"):
+                    projection_parts = parts[projection].get(expert_id, {})
+                    if "weight" not in projection_parts or "scale" not in projection_parts:
+                        raise RuntimeError(
+                            f"Missing FP8 {projection} weight/scale for layer {layer_num}, expert {expert_id}"
+                        )
+                    projections[projection] = _dequantize_block_fp8(
+                        projection_parts["weight"],
+                        projection_parts["scale"],
+                        self.dtype,
+                    )
+                gate_t = projections["gate_proj"].transpose(0, 1)
+                up_t = projections["up_proj"].transpose(0, 1)
+                down_t = projections["down_proj"].transpose(0, 1)
+                gate_up_tensors.append(torch.cat((gate_t, up_t), dim=1))
+                down_tensors.append(down_t)
+
+            gate_up_tensor = torch.stack(gate_up_tensors, dim=0)
+            down_tensor = torch.stack(down_tensors, dim=0)
+            if ep_shard_size > 1:
+                gate_up_tensor = _slice_ep_shard_dim1(
+                    gate_up_tensor,
+                    ep_shard_rank,
+                    ep_shard_size,
+                    "Base gate_and_up_projs",
+                )
+                down_tensor = _slice_ep_shard_dim1(
+                    down_tensor,
+                    ep_shard_rank,
+                    ep_shard_size,
+                    "Base down_projs",
+                )
+
+            native_prefix = f"{model_prefix}{language_model_prefix}layers.{layer_num}.mlp.experts."
+            state_dict[f"{native_prefix}gate_and_up_projs"] = state_dict_utils.create_dtensor_from_local(
+                gate_up_tensor,
+                device_mesh,
+                rank,
+            )
+            state_dict[f"{native_prefix}down_projs"] = state_dict_utils.create_dtensor_from_local(
+                down_tensor,
+                device_mesh,
+                rank,
+            )
+
         for layer_num, parts in mtp_expert_parts.items():
             expert_ids = sorted(set(parts["gate_proj"]) | set(parts["up_proj"]) | set(parts["down_proj"]))
             gate_up_tensors = []
@@ -300,17 +696,30 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
 
             gate_up_tensor = torch.stack(gate_up_tensors, dim=0).to(self.dtype)
             down_tensor = torch.stack(down_tensors, dim=0).to(self.dtype)
-            if ep_shard_size > 1:
-                for tensor_name, local_tensor in (("gate_and_up_projs", gate_up_tensor), ("down_projs", down_tensor)):
-                    if local_tensor.shape[1] % ep_shard_size != 0:
-                        raise ValueError(
-                            f"MTP {tensor_name} dim 1 ({local_tensor.shape[1]}) is not divisible by "
-                            f"ep_shard_size={ep_shard_size}"
-                        )
-                gate_chunk = gate_up_tensor.shape[1] // ep_shard_size
-                down_chunk = down_tensor.shape[1] // ep_shard_size
-                gate_up_tensor = gate_up_tensor[:, ep_shard_rank * gate_chunk : (ep_shard_rank + 1) * gate_chunk, :]
-                down_tensor = down_tensor[:, ep_shard_rank * down_chunk : (ep_shard_rank + 1) * down_chunk, :]
+            split_tensors_are_dtensors = state_dict_utils.is_dtensor(gate_up_tensor)
+            if split_tensors_are_dtensors != state_dict_utils.is_dtensor(down_tensor):
+                raise TypeError("MTP split gate/up and down expert weights must use the same tensor type")
+
+            if split_tensors_are_dtensors:
+                # DCP split-expert values retain the non-EP placements after
+                # ``split_experts_weights_dtensor_aware`` removes the expert mesh
+                # dimension. Recover their already-sharded local storage before
+                # rebuilding the native tensor on the complete expert mesh.
+                gate_up_tensor = gate_up_tensor.to_local()
+                down_tensor = down_tensor.to_local()
+            elif ep_shard_size > 1:
+                gate_up_tensor = _slice_ep_shard_dim1(
+                    gate_up_tensor,
+                    ep_shard_rank,
+                    ep_shard_size,
+                    "MTP gate_and_up_projs",
+                )
+                down_tensor = _slice_ep_shard_dim1(
+                    down_tensor,
+                    ep_shard_rank,
+                    ep_shard_size,
+                    "MTP down_projs",
+                )
 
             state_dict[f"mtp.layers.{layer_num}.mlp.experts.gate_and_up_projs"] = (
                 state_dict_utils.create_dtensor_from_local(gate_up_tensor, device_mesh, rank)
@@ -324,12 +733,64 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
         """Rename a single native key to HF format and transpose expert tensors."""
         exclude_key_regex = kwargs.get("exclude_key_regex")
+        quantization = kwargs.get("quantization", False)
+
+        base_gate_up_match = re.match(
+            r"((?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts)\.gate_and_up_projs$", fqn
+        )
+        base_down_match = re.match(r"((?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts)\.down_projs$", fqn)
+        if quantization and self._get_expert_hf_layout() == "split-fp8":
+            if base_gate_up_match:
+                expert_prefix = base_gate_up_match.group(1)
+                splits, expert_ids = state_dict_utils.split_experts_weights_dtensor_aware(
+                    tensor,
+                    self.moe_config.n_routed_experts,
+                )
+                result = []
+                inter_dim = self.moe_config.moe_inter_dim
+                for expert_tensor, expert_id in zip(splits, expert_ids):
+                    gate = expert_tensor[:, :inter_dim].transpose(0, 1).to(dtype=torch.float8_e4m3fn)
+                    up = expert_tensor[:, inter_dim:].transpose(0, 1).to(dtype=torch.float8_e4m3fn)
+                    gate_key = f"{expert_prefix}.{expert_id}.gate_proj.weight"
+                    up_key = f"{expert_prefix}.{expert_id}.up_proj.weight"
+                    result.extend(
+                        (
+                            (gate_key, gate),
+                            (f"{gate_key}_scale_inv", _block_scale_placeholder(gate)),
+                            (up_key, up),
+                            (f"{up_key}_scale_inv", _block_scale_placeholder(up)),
+                        )
+                    )
+                return _filter_excluded(result, exclude_key_regex)
+            if base_down_match:
+                expert_prefix = base_down_match.group(1)
+                splits, expert_ids = state_dict_utils.split_experts_weights_dtensor_aware(
+                    tensor,
+                    self.moe_config.n_routed_experts,
+                )
+                result = []
+                for expert_tensor, expert_id in zip(splits, expert_ids):
+                    down = expert_tensor.transpose(0, 1).to(dtype=torch.float8_e4m3fn)
+                    down_key = f"{expert_prefix}.{expert_id}.down_proj.weight"
+                    result.extend(
+                        (
+                            (down_key, down),
+                            (f"{down_key}_scale_inv", _block_scale_placeholder(down)),
+                        )
+                    )
+                return _filter_excluded(result, exclude_key_regex)
 
         new_fqn = fqn
         value = tensor
         mtp_gate_up_match = re.match(r"mtp\.layers\.(\d+)\.mlp\.experts\.gate_and_up_projs$", fqn)
         mtp_down_match = re.match(r"mtp\.layers\.(\d+)\.mlp\.experts\.down_projs$", fqn)
-        if self._get_mtp_expert_hf_layout() == "split":
+        mtp_expert_hf_layout = kwargs.get("mtp_expert_hf_layout")
+        if mtp_expert_hf_layout is None:
+            mtp_expert_hf_layout = self._get_mtp_expert_hf_layout()
+        if mtp_expert_hf_layout == "split":
+            fp8_keys = (
+                self._get_mtp_fp8_weight_keys() if quantization and (mtp_gate_up_match or mtp_down_match) else set()
+            )
             if mtp_gate_up_match:
                 layer_num = mtp_gate_up_match.group(1)
                 splits, expert_ids = state_dict_utils.split_experts_weights_dtensor_aware(
@@ -344,11 +805,13 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                         gate = gate.contiguous()
                     if not state_dict_utils.is_dtensor(up):
                         up = up.contiguous()
-                    result.append((f"mtp.layers.{layer_num}.mlp.experts.{expert_id}.gate_proj.weight", gate))
-                    result.append((f"mtp.layers.{layer_num}.mlp.experts.{expert_id}.up_proj.weight", up))
-                if exclude_key_regex:
-                    result = [(key, val) for key, val in result if not re.match(exclude_key_regex, key)]
-                return result
+                    for projection, weight in (("gate_proj", gate), ("up_proj", up)):
+                        key = f"mtp.layers.{layer_num}.mlp.experts.{expert_id}.{projection}.weight"
+                        if key in fp8_keys:
+                            weight = weight.to(dtype=torch.float8_e4m3fn)
+                            result.append((f"{key}_scale_inv", _mtp_block_scale_placeholder(weight)))
+                        result.append((key, weight))
+                return _filter_excluded(result, exclude_key_regex)
             if mtp_down_match:
                 layer_num = mtp_down_match.group(1)
                 splits, expert_ids = state_dict_utils.split_experts_weights_dtensor_aware(
@@ -359,10 +822,12 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
                     down = expert_tensor.transpose(0, 1)
                     if not state_dict_utils.is_dtensor(down):
                         down = down.contiguous()
-                    result.append((f"mtp.layers.{layer_num}.mlp.experts.{expert_id}.down_proj.weight", down))
-                if exclude_key_regex:
-                    result = [(key, val) for key, val in result if not re.match(exclude_key_regex, key)]
-                return result
+                    key = f"mtp.layers.{layer_num}.mlp.experts.{expert_id}.down_proj.weight"
+                    if key in fp8_keys:
+                        down = down.to(dtype=torch.float8_e4m3fn)
+                        result.append((f"{key}_scale_inv", _mtp_block_scale_placeholder(down)))
+                    result.append((key, down))
+                return _filter_excluded(result, exclude_key_regex)
 
         # Qwen3.6 stores MTP experts in the same grouped layout as decoder experts,
         # while Qwen3.5 stores MTP experts as per-expert tensors handled above.

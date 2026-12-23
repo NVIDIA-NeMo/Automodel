@@ -23,10 +23,14 @@ Or as a standalone script:
         tests/unit_tests/models/deepseek_v4/test_dsv4_model_smoke.py
 """
 
+from pathlib import Path
+
 import pytest
 import torch
+import yaml
 from torch.distributed.fsdp import MixedPrecisionPolicy
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.mtp import MTPConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
@@ -34,6 +38,11 @@ from nemo_automodel.components.models.deepseek_v4 import fsdp as dsv4_fsdp
 from nemo_automodel.components.models.deepseek_v4 import model as dsv4_model_module
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
 from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4ForCausalLM
+from nemo_automodel.recipes._typed_config import RecipeConfig
+
+# Over the default 5s budget on purpose: CUDA model forward and backward initialize compiled kernels.
+# Reduce cold compiler startup before lowering this further.
+pytestmark = pytest.mark.timeout(70)
 
 # ``MoE.forward`` (in ``nemo_automodel/components/moe/layers.py``)
 # unconditionally creates a ``torch.cuda.Stream()`` when the model has a
@@ -101,13 +110,6 @@ def _make_model(config: DeepseekV4Config) -> DeepseekV4ForCausalLM:
         experts="torch_mm",
     )
     model = DeepseekV4ForCausalLM(config, backend=backend)
-    # The model mixes per-module dtype defaults (``embed_tokens`` is built bf16
-    # via the now-deprecated ``config.torch_dtype`` path; bare ``nn.Linear``
-    # sub-modules pick up the global fp32 default).  Force everything to a
-    # single fp32 dtype for the smoke test so matmuls don't hit dtype mismatch.
-    # ``DeepseekV4HyperConnection`` keeps its parameters in fp32 explicitly —
-    # ``model.float()`` is a no-op for those.
-    model = model.float()
     # Zero all float params: Gate/GroupedExperts use torch.empty (uninitialized memory
     # that may contain NaN bit patterns). initialize_weights() is not called in smoke tests.
     with torch.no_grad():
@@ -116,6 +118,36 @@ def _make_model(config: DeepseekV4Config) -> DeepseekV4ForCausalLM:
                 p.zero_()
     model.eval()
     return model
+
+
+def test_fp32_config_constructs_all_floating_parameters_in_fp32():
+    """An fp32 config must not leave RMSNorm weights in the bf16 helper default."""
+    config = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[4])
+    model = _make_model(config)
+
+    mismatches = {
+        name: param.dtype
+        for name, param in model.named_parameters()
+        if param.is_floating_point() and param.dtype != torch.float32
+    }
+
+    assert not mismatches
+
+
+def test_config_honors_canonical_dtype_argument():
+    config = DeepseekV4Config(dtype="float32")
+
+    assert config.dtype == torch.float32
+    assert config.torch_dtype == torch.float32
+
+
+def test_config_preserves_fp32_dtype_through_serialization_round_trip():
+    config = DeepseekV4Config(dtype="float32")
+
+    restored = DeepseekV4Config.from_dict(config.to_dict())
+
+    assert restored.dtype == torch.float32
+    assert restored.torch_dtype == torch.float32
 
 
 class TestDeepseekV4ModelSmoke:
@@ -166,7 +198,7 @@ class TestDeepseekV4ModelSmoke:
         assert dsv4_fsdp._hca_param_sync_group_from_1d_mesh(TwoDimMesh()) is None
         assert dsv4_fsdp._hca_param_sync_group_from_1d_mesh(NamedOneDimMesh()) is named_hca_group
 
-    def test_dsv4_fsdp_attaches_hca_group_before_all_fp32_fast_path(self, monkeypatch):
+    def test_dsv4_fsdp_uses_bf16_compute_for_uniform_fp32_master_weights(self, monkeypatch):
         cfg = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[128])
         model = _make_model(cfg)
         block = model.model.layers["0"]
@@ -204,6 +236,35 @@ class TestDeepseekV4ModelSmoke:
         )
 
         assert block.self_attn.compressor._hca_param_sync_group is hca_group
+        assert calls[-1][0] is block
+        assert calls[-1][1]["mp_policy"].param_dtype == torch.bfloat16
+        assert calls[-1][1]["mp_policy"].reduce_dtype == torch.float32
+        assert any(module is not block and kwargs["mp_policy"].param_dtype == torch.float32 for module, kwargs in calls)
+
+    def test_dsv4_fsdp_preserves_explicit_all_fp32_compute_fast_path(self, monkeypatch):
+        cfg = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[128])
+        block = _make_model(cfg).model.layers["0"]
+        calls = []
+
+        def fake_fully_shard(module, **kwargs):
+            calls.append((module, kwargs))
+            return module
+
+        monkeypatch.setattr(dsv4_fsdp, "fully_shard", fake_fully_shard)
+
+        input_policy = MixedPrecisionPolicy(
+            param_dtype=torch.float32,
+            reduce_dtype=torch.float32,
+            output_dtype=torch.float32,
+        )
+
+        dsv4_fsdp.fully_shard_deepseek_v4(
+            block,
+            mesh=object(),
+            mp_policy=input_policy,
+            offload_policy=object(),
+        )
+
         assert len(calls) == 1
         assert calls[0][0] is block
         assert calls[0][1]["mp_policy"].param_dtype == torch.float32
@@ -290,6 +351,12 @@ class TestDeepseekV4ModelSmoke:
         parent_ignored = calls_by_name["<block>"]["ignored_params"]
         assert ignored_expert_params.issubset(parent_ignored)
         assert len(parent_ignored) == len(ignored_expert_params)
+
+    def test_dsv4_fp32_holder_preserves_explicit_no_reshard(self):
+        holder_type = type("DeepseekV4FP32Parameter", (torch.nn.Module,), {})
+        kwargs = {"reshard_after_forward": False, "mesh": object()}
+
+        assert dsv4_fsdp._fp32_module_fsdp_kwargs(holder_type(), kwargs) is kwargs
 
     def test_reference_fp32_parameters_constructed_before_cast(self):
         cfg = _tiny_config(
@@ -414,6 +481,53 @@ class TestDeepseekV4ModelSmoke:
 
         model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
 
+    def test_initialize_weights_initializes_all_hyper_connection_parameters(self):
+        cfg = _tiny_config(
+            num_hidden_layers=1,
+            num_hash_layers=0,
+            compress_ratios=[0],
+            num_nextn_predict_layers=1,
+        )
+        model = DeepseekV4ForCausalLM(
+            cfg,
+            backend=BackendConfig(
+                attn="sdpa",
+                linear="torch",
+                rms_norm="torch",
+                rope_fusion=False,
+                enable_hf_state_dict_adapter=False,
+                dispatcher="torch",
+                experts="torch_mm",
+            ),
+        )
+        block = model.model.layers["0"]
+        assert model.mtp is not None
+        mtp_block = model.mtp.layers[0]
+        hyper_modules = (block.attn_hc, block.ffn_hc, mtp_block.attn_hc, mtp_block.ffn_hc)
+        hyper_heads = (model.model.hc_head, mtp_block.hc_head)
+        with torch.no_grad():
+            for module in hyper_modules:
+                module.fn.fill_(float("nan"))
+                module.base.fill_(float("nan"))
+                module.scale.fill_(float("nan"))
+            for head in hyper_heads:
+                head.hc_fn.fill_(float("nan"))
+                head.hc_base.fill_(float("nan"))
+                head.hc_scale.fill_(float("nan"))
+
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+
+        for module in hyper_modules:
+            assert torch.isfinite(module.fn).all()
+            assert torch.count_nonzero(module.fn) > 0
+            torch.testing.assert_close(module.base, torch.zeros_like(module.base))
+            torch.testing.assert_close(module.scale, torch.ones_like(module.scale))
+        for head in hyper_heads:
+            assert torch.isfinite(head.hc_fn).all()
+            assert torch.count_nonzero(head.hc_fn) > 0
+            torch.testing.assert_close(head.hc_base, torch.zeros_like(head.hc_base))
+            torch.testing.assert_close(head.hc_scale, torch.ones_like(head.hc_scale))
+
     def test_hash_gate_tid2eid_uses_deepep_runtime_int64_dtype(self):
         cfg = _tiny_config(num_hidden_layers=1, num_hash_layers=1, compress_ratios=[0])
         model = DeepseekV4ForCausalLM(
@@ -438,14 +552,47 @@ class TestDeepseekV4ModelSmoke:
         _, indices, _ = gate(torch.zeros(3, cfg.hidden_size), torch.ones(3, dtype=torch.bool))
         assert indices.dtype == torch.long
 
+    def test_initialize_weights_builds_valid_hash_routes(self):
+        cfg = _tiny_config(num_hidden_layers=1, num_hash_layers=1, compress_ratios=[0])
+        model = DeepseekV4ForCausalLM(
+            cfg,
+            backend=BackendConfig(
+                attn="sdpa",
+                linear="torch",
+                rms_norm="torch",
+                rope_fusion=False,
+                enable_hf_state_dict_adapter=False,
+                dispatcher="torch",
+                experts="torch_mm",
+            ),
+        )
+        gate = model.model.layers["0"].mlp.gate
+        with torch.no_grad():
+            gate.weight.fill_(float("nan"))
+            gate.tid2eid.zero_()
+
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+
+        assert torch.isfinite(gate.weight).all()
+        assert torch.count_nonzero(gate.weight) > 0
+        sorted_routes = gate.tid2eid.sort(dim=-1).values
+        assert torch.all(sorted_routes[:, 1:] != sorted_routes[:, :-1])
+        expert_load = torch.bincount(gate.tid2eid.flatten(), minlength=gate.n_experts)
+        assert expert_load.max() - expert_load.min() <= 1
+
     def test_hc_comb_transpose_used_at_attn_and_mlp_sites(self):
         """Both HC expand sites mix residual streams as ``comb.T @ x``.
 
-        The fake HC modules intentionally expose only ``forward`` so this also
-        guards against bypassing module hooks via direct ``compute_weights`` calls.
+        The fake HC modules retain the production collapse/expand contract while
+        overriding only coefficient prediction, including its module hooks.
         """
 
+        from nemo_automodel.components.models.deepseek_v4.layers import DeepseekV4HyperConnection
+
         class _FixedHC(torch.nn.Module):
+            collapse = staticmethod(DeepseekV4HyperConnection.collapse)
+            expand = staticmethod(DeepseekV4HyperConnection.expand)
+
             def __init__(self, comb):
                 super().__init__()
                 self.register_buffer("comb", comb)
@@ -502,6 +649,51 @@ class TestDeepseekV4ModelSmoke:
         torch.testing.assert_close(actual, expected)
         assert not torch.allclose(expected, wrong_orientation)
 
+    @pytest.mark.parametrize("logits_dtype", [torch.bfloat16, torch.float32])
+    def test_dsv4_fsdp_head_returns_its_logits_dtype(self, monkeypatch, logits_dtype):
+        """The FP32 head island keeps FP32 weights and returns the head's logits dtype, as its stage declares."""
+        cfg = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[4], torch_dtype="bfloat16")
+        backend = BackendConfig(
+            attn="sdpa",
+            linear="torch",
+            rms_norm="torch",
+            rope_fusion=False,
+            enable_hf_state_dict_adapter=False,
+            dispatcher="torch",
+            experts="torch_mm",
+        )
+        model = DeepseekV4ForCausalLM(cfg, backend=backend, logits_dtype=logits_dtype)
+        calls = []
+
+        def fake_fully_shard(module, **kwargs):
+            calls.append((module, kwargs))
+            return module
+
+        monkeypatch.setattr(dsv4_fsdp, "fully_shard", fake_fully_shard)
+
+        class FakeMesh:
+            mesh_dim_names = ("dp",)
+
+            def size(self):
+                return 2
+
+            def get_group(self):
+                return object()
+
+        bulk = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32, output_dtype=torch.bfloat16)
+        dsv4_fsdp.fully_shard_deepseek_v4(model, mesh=FakeMesh(), mp_policy=bulk, offload_policy=object())
+
+        head_policy = next(kwargs["mp_policy"] for module, kwargs in calls if module is model.lm_head)
+        assert (head_policy.param_dtype, head_policy.output_dtype, head_policy.cast_forward_inputs) == (
+            torch.float32,
+            None,
+            False,
+        )
+        _, outputs = model.get_pipeline_stage_metas(
+            is_first=False, microbatch_size=1, seq_len=4, dtype=torch.bfloat16
+        )
+        assert outputs[0].dtype == logits_dtype
+
     def test_thd_pp_intermediate_hidden_state_keeps_shape(self):
         """Packed-sequence PP stages must not add a fake batch dim to hidden states."""
 
@@ -540,6 +732,64 @@ class TestDeepseekV4ModelSmoke:
             )
 
         assert out.logits.shape == (1, 8, cfg.vocab_size)
+
+    def test_thd_cp1_accepts_standard_cu_seqlens(self, monkeypatch):
+        """A non-CP packed caller should not need to translate metadata for DSV4."""
+        cfg = _tiny_config(num_hidden_layers=0, compress_ratios=[])
+        model = _make_model(cfg)
+        captured = {}
+
+        def fake_packed_mask(seq_lens, seq_len, dtype, device, sliding_window=None):
+            captured["seq_lens"] = seq_lens
+            return torch.zeros(1, 1, seq_len, seq_len, dtype=dtype, device=device)
+
+        monkeypatch.setattr(dsv4_model_module, "build_packed_causal_padding_mask", fake_packed_mask)
+
+        cu_seqlens = torch.tensor([0, 3, 8], dtype=torch.int32)
+        with torch.no_grad():
+            out = model(
+                torch.ones(1, 8, dtype=torch.long),
+                position_ids=torch.tensor([[0, 1, 2, 0, 1, 2, 3, 4]]),
+                qkv_format="thd",
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_padded=cu_seqlens,
+            )
+
+        assert out.logits.shape == (1, 8, cfg.vocab_size)
+        torch.testing.assert_close(captured["seq_lens"], torch.tensor([[3, 5]], dtype=torch.int32))
+
+    def test_thd_cp_normalizes_packed_ids_and_derives_padding_mask(self, monkeypatch):
+        cfg = _tiny_config(num_hidden_layers=0, compress_ratios=[])
+        model = _make_model(cfg)
+        cp_group = object()
+        captured = {}
+
+        monkeypatch.setattr(dsv4_model_module, "dsv4_cp_enabled", lambda group: group is cp_group)
+
+        def fake_packed_cp_mask(**kwargs):
+            captured.update(kwargs)
+            seq_len = kwargs["position_ids"].shape[-1]
+            return torch.zeros(1, 1, seq_len, seq_len, dtype=kwargs["dtype"], device=kwargs["device"])
+
+        monkeypatch.setattr(dsv4_model_module, "build_dsv4_cp_packed_causal_padding_mask", fake_packed_cp_mask)
+
+        input_ids = torch.ones(1, 4, dtype=torch.long)
+        attention_mask = torch.tensor([[1, 1, 1, 0]])
+        with torch.no_grad():
+            out = model(
+                input_ids,
+                attention_mask=attention_mask,
+                qkv_format="thd",
+                seq_lens_padded=torch.tensor([[4]]),
+                packed_seq_ids=torch.ones(4, dtype=torch.int32),
+                _dsv4_cp_group=cp_group,
+            )
+
+        assert out.logits.shape == (1, 4, cfg.vocab_size)
+        assert captured["packed_seq_ids"].dtype == torch.long
+        assert captured["packed_seq_ids"].shape == (1, 4)
+        torch.testing.assert_close(captured["padding_mask"], torch.tensor([[False, False, False, True]]))
+        assert captured["cp_group"] is cp_group
 
     @_REQUIRES_CUDA
     def test_forward_shape(self):
@@ -691,3 +941,158 @@ if __name__ == "__main__":
         sys.exit(1)
     else:
         print(f"All {len(cases)} tests passed.")
+
+
+def test_pipeline_hidden_output_preserves_logits_and_gradients() -> None:
+    """Linear CE can own the FP32 projection without retaining PP logits."""
+    torch.manual_seed(7)
+    config = _tiny_config(num_hidden_layers=0, num_hash_layers=0, compress_ratios=[])
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    model.model.embed_tokens = None
+    model.train()
+    inputs = torch.randn(1, 8, config.hc_mult, config.hidden_size, requires_grad=True)
+    upstream = torch.randn(1, 8, config.vocab_size)
+    reference_logits = model(inputs)
+    reference_logits.backward(upstream)
+    expected_input_grad = inputs.grad.clone()
+    expected_param_grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+    inputs.grad = None
+
+    model._pp_return_hidden_states = True
+    hidden = model(inputs)
+    assert hidden.shape == (1, 8, config.hidden_size)
+    _, outputs_meta = model.get_pipeline_stage_metas(is_first=False, microbatch_size=1, seq_len=8, dtype=torch.float32)
+    assert outputs_meta[0].shape == hidden.shape
+    actual_logits = torch.nn.functional.linear(hidden.float(), model.lm_head.weight).to(hidden.dtype)
+    torch.testing.assert_close(actual_logits, reference_logits, rtol=0, atol=0)
+    actual_logits.backward(upstream)
+    torch.testing.assert_close(inputs.grad, expected_input_grad, rtol=0, atol=0)
+    for name, parameter in model.named_parameters():
+        if name in expected_param_grads:
+            torch.testing.assert_close(parameter.grad, expected_param_grads[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", ["canonical", "implicit", "shifted", "reset", "padding", "packed"])
+def test_unpadded_sparse_mask_fastpath_requires_canonical_unmasked_inputs(case):
+    """Only implicit positions bypass empty-query filtering; explicit ones are never host-checked."""
+    config = _tiny_config(num_hidden_layers=0, num_hash_layers=0, compress_ratios=[])
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    model.model.backend.attn = "cudnn"
+    model.model.hc_head = None
+    model.model.norm = None
+    observed = []
+
+    class RecordLayer(torch.nn.Module):
+        def forward(self, x, attention_mask, **kwargs):
+            """Record the mask decision and pass the HC streams through.
+
+            Args:
+                x: Tensor of shape [batch, sequence, streams, hidden].
+                attention_mask: Additive mask of shape [batch, 1, sequence, sequence], or None.
+                **kwargs: Remaining block inputs, including the nonempty-query flag.
+
+            Returns:
+                x unchanged.
+            """
+            observed.append((attention_mask, kwargs["_dsv4_all_queries_nonempty"]))
+            return x
+
+    model.model.layers["0"] = RecordLayer()
+    positions = torch.arange(16).unsqueeze(0)
+    kwargs = {}
+    if case == "implicit":
+        positions = None
+    elif case == "shifted":
+        positions = positions + 3
+    elif case == "reset":
+        positions = torch.arange(8).repeat(2).unsqueeze(0)
+    elif case == "padding":
+        kwargs["attention_mask"] = torch.tensor([[1] * 14 + [0] * 2])
+    elif case == "packed":
+        kwargs["packed_seq_ids"] = torch.tensor([[1] * 8 + [2] * 8])
+    model.model(input_ids=torch.ones(1, 16, dtype=torch.long), position_ids=positions, **kwargs)
+    mask, nonempty = observed[0]
+    expected = case == "implicit"
+    assert nonempty is expected
+    assert (mask is None) is expected
+
+
+@pytest.mark.parametrize("case", ["canonical", "explicit", "short", "shifted", "padding", "packed"])
+def test_grouped_compressor_guard_rejects_inputs_with_optional_parameter_participation(case):
+    """Fail before grouped compressor execution when grad=None could become a zero gradient."""
+    config = _tiny_config(num_hidden_layers=0, num_hash_layers=0, compress_ratios=[])
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    model.model.backend.attn = "cudnn"
+    model.model.hc_head = None
+    model.model.norm = None
+    config.group_compressor_fsdp_units = True
+    config.compress_ratios = [128]
+    called = []
+
+    class RecordLayer(torch.nn.Module):
+        def forward(self, x, **kwargs):
+            """Record the complete-window flag and pass the HC streams through.
+
+            Args:
+                x: Tensor of shape [batch, sequence, streams, hidden].
+                **kwargs: Remaining block inputs, including the complete-window flag.
+
+            Returns:
+                x unchanged.
+            """
+            called.append(kwargs["_dsv4_complete_compressor_windows"])
+            return x
+
+    model.model.layers["0"] = RecordLayer()
+    length = 127 if case == "short" else 128
+    positions = torch.arange(length).unsqueeze(0) + (1 if case == "shifted" else 0)
+    kwargs = {}
+    if case == "padding":
+        kwargs["attention_mask"] = torch.ones(1, length, dtype=torch.long)
+    elif case == "packed":
+        kwargs["packed_seq_ids"] = torch.zeros(1, length, dtype=torch.long)
+    if case == "canonical":
+        model.model(input_ids=torch.ones(1, length, dtype=torch.long), position_ids=None, **kwargs)
+        assert called == [True]
+    else:
+        with pytest.raises(ValueError, match="complete local window"):
+            model.model(input_ids=torch.ones(1, length, dtype=torch.long), position_ids=positions, **kwargs)
+        assert not called
+
+
+def test_optimized_pretrain_collation_preserves_grouped_compressor_input_contract() -> None:
+    """The production recipe must emit implicit unpadded inputs, retaining real padding exclusions."""
+    path = Path(__file__).resolve().parents[4] / "examples/llm_pretrain/deepseek/deepseek_v4_flash_h100_optimized.yaml"
+    raw = yaml.safe_load(path.read_text())
+    # Resolve the production input sections without requiring its GPU-only optimizer.
+    recipe = RecipeConfig(ConfigNode({key: raw[key] for key in ("dataset", "dataloader", "step_scheduler")}))
+    loader = recipe.dataloader
+    dataset = loader.dataset_config.build()
+    samples = iter(dataset)
+    batch = loader.collate_fn([next(samples) for _ in range(loader.batch_size)])
+    assert batch["input_ids"].shape == (16, 4096)
+    assert set(batch) == {"input_ids", "labels"}
+    assert torch.equal(batch["labels"][:, :-1], batch["input_ids"][:, 1:])
+    assert (batch["labels"][:, -1] == -100).all()
+
+    config = _tiny_config(vocab_size=dataset.vocab_size, num_hidden_layers=0, num_hash_layers=0, compress_ratios=[])
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    model.model.backend.attn = "cudnn"
+    model.model.hc_head = None
+    model.model.norm = None
+    config.group_compressor_fsdp_units = True
+    config.compress_ratios = [128]
+    # Exercise the guarded model entry with one PP microbatch from the actual recipe collator.
+    model.model(input_ids=batch["input_ids"][:1])
+
+    padded = next(samples)
+    padded["input_ids"][0, -1] = 0
+    padded_batch = loader.collate_fn([padded])
+    assert padded_batch["padding_mask"][0, -1]
+    with pytest.raises(ValueError, match="complete local window"):
+        model.model(input_ids=padded_batch["input_ids"], padding_mask=padded_batch["padding_mask"])

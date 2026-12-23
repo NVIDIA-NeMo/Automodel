@@ -1,7 +1,6 @@
 ---
 name: nemo-automodel-model-onboarding
-description: Guide for onboarding new model architectures into NeMo AutoModel, including architecture discovery, implementation patterns, registration, and validation.
-when_to_use: Adding or modifying model architecture support in NeMo AutoModel, such as LLM/VLM/MoE model files, custom layers, state-dict adapters, registry entries, Hugging Face config mapping, or capability flags.
+description: Guide for onboarding new model architectures into NeMo AutoModel, including architecture discovery, implementation patterns, registration, and validation. Use when adding or modifying model architecture support in NeMo AutoModel, such as LLM/VLM/MoE model files, custom layers, state-dict adapters, registry entries, Hugging Face config mapping, or capability flags.
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -15,7 +14,7 @@ metadata:
 ## Purpose
 
 This skill guides implementation of new model architectures in NeMo AutoModel. Follow the five phases in order.
-<!-- NVSkills signature refresh requested for AM-519. -->
+<!-- NVSkills signature refresh requested after PR #2998 (2026-07-31). -->
 
 ## Instructions
 
@@ -42,8 +41,8 @@ Use these compact answer patterns for common questions:
 - Dense causal LM: classify as dense only when `architectures` contains a
   `ForCausalLM` class and expert fields such as `num_local_experts`,
   `n_routed_experts`, or `num_experts_per_tok` are absent. Create
-  `components/models/<name>/model.py`, `state_dict_adapter.py`, `__init__.py`,
-  and optional `config.py`, register `MODEL_ARCH_MAPPING` in
+  `components/models/<name>/model.py` and `__init__.py`; add `state_dict_adapter.py`
+  only for checkpoint weight conversion and `config.py` only if needed. Register `MODEL_ARCH_MAPPING` in
   `_transformers/registry.py`, add example YAML, and add tiny-config unit tests
   plus layer-equivalence tests for rewritten layers.
 - MoE state dict: identify expert fields in `config.json`, reference
@@ -55,24 +54,12 @@ Use these compact answer patterns for common questions:
   a `ForConditionalGeneration` architecture are present. Reference
   `vlm-patterns.md` and existing VLM implementations such as `mistral4`,
   `kimivl`, or `kimi_k25_vl`; check text backbone, vision tower, projector,
-  processor assumptions, text and vision `state_dict_adapter.py` mappings,
+  processor assumptions, text and vision checkpoint compatibility (adapter mappings when needed),
   registry registration, and tiny image-text tests before full checkpoints.
   Do not treat VLM onboarding as a pure causal-LM path or skip processor/image
   tests.
 
-For MoE state-dict questions, always include the safety checklist:
-
-- Map router tensors separately from expert tensors.
-- Preserve routed-expert index order; never sort, drop, merge, or silently
-  reshape expert weights to make loading pass.
-- Map gate, up, and down projections explicitly, including combined projection
-  layouts and shared experts when present.
-- Add adapter key-map tests and tiny-config numerical equivalence tests before
-  relying on full checkpoint loading.
-
-For VLM questions, explicitly check `vision_config`, `text_config`, the
-conditional-generation architecture, text backbone, vision tower, projector,
-processor assumptions, registry entry, and tiny image-text tests.
+For MoE state-dict and VLM questions, apply the checklists in Sections 2.4 and 2.5.
 
 ## Routing Boundary
 
@@ -104,7 +91,7 @@ Download the model's `config.json` from the HuggingFace Hub (or use `AutoConfig.
 - `model_type` -- used for custom config registration in `_CUSTOM_CONFIG_REGISTRATIONS` if HF does not have a built-in config class
 - `hidden_size`, `intermediate_size`, `num_hidden_layers`, `num_attention_heads`, `num_key_value_heads` -- sizing
 - `vocab_size` -- needed for tiny test configs
-- `tie_word_embeddings` -- whether lm_head shares weights with embed_tokens
+- `tie_word_embeddings` -- the saved setting in each supported checkpoint; do not infer it from a bare config constructor
 - `hidden_act` -- activation function (e.g., `"silu"` for SwiGLU)
 
 ### 1.2 Determine model type
@@ -121,7 +108,7 @@ Look in `components/models/` for architectures with similar attention or MLP pat
 
 ```
 components/models/
-  llama/           # Standard GQA + SwiGLU (CombinedQKV + CombinedGateUpMLP)
+  llama/           # Standard GQA + SwiGLU with separate HF-compatible projections
   qwen2/           # Same as Llama but with attention bias + QKV bias
   baichuan/        # ALiBi attention variant
   deepseek_v3/     # MLA attention + MoE (DeepSeek-style grouped experts)
@@ -140,7 +127,7 @@ Check whether the model needs:
 - **Custom RoPE**: Standard (Llama), YaRN scaling, NTK-aware, complex-number (DeepSeek)
 - **Custom normalization**: RMSNorm (standard), LayerNorm, different eps values
 - **Custom MLP**: SwiGLU (standard), GeGLU, ReLU-squared, MoE routing
-- **Custom config class**: Needed only if HF `AutoConfig` cannot parse the model's `config.json` (check `auto_map` field)
+- **Custom config class**: Needed when the pinned Transformers does not ship the checkpoint's `model_type`, so `AutoConfig` cannot parse its `config.json` without remote code (check the `auto_map` field), or when the model reads fields the upstream config lacks
 
 ### 1.5 Note dimensions for test config
 
@@ -169,7 +156,7 @@ tiny_config = LlamaConfig(
 components/models/<name>/
   __init__.py
   model.py
-  state_dict_adapter.py
+  state_dict_adapter.py # Only if HF weight names or tensor layouts need conversion
   config.py            # Only if HF config is insufficient
   layers.py            # Only for MoE / MLA / other non-standard layers
   rope_utils.py        # Only for custom RoPE
@@ -183,7 +170,9 @@ Implement files in dependency order:
 2. **rope_utils.py** (if needed) -- RoPE implementation
 3. **layers.py** (if needed) -- Attention, MLP, decoder block classes
 4. **model.py** -- The main `ForCausalLM` (or `ForConditionalGeneration`) class
-5. **state_dict_adapter.py** -- HF weight conversion
+5. **state_dict_adapter.py** (if needed) -- HF weight conversion. Treat checkpoint I/O
+   performance as part of the implementation, and evaluate the low-memory DCP
+   capability as described in Section 2.6.
 6. **__init__.py** -- Re-export the main model class
 
 See the pattern files for detailed implementation guidance:
@@ -193,17 +182,59 @@ See the pattern files for detailed implementation guidance:
 - VLM: [vlm-patterns.md](./vlm-patterns.md)
 - Capabilities and fp32 precision: [capabilities-and-precision.md](./capabilities-and-precision.md)
 
+Most custom models need `state_dict_adapter.py` for HF weight conversion.
+Omit the file and attribute only when HF names and tensor layouts already match
+across supported backend/config variants, as in Llama, Qwen2, and Qwen3.
+Weight tying remains the model's responsibility (Section 2.3).
+
 ### 2.3 Causal LM weight tying
 
-For any CausalLM-style class whose config can enable `tie_word_embeddings`,
-make tying explicit: declare `_tied_weights_keys`, implement `tie_weights()`
-with the actual `lm_head` and input-embedding FQNs, and add tiny tests for
-tied and untied configs. Do not tie architectures with intentionally separate
-heads, asymmetric vocab sizes, or stages that do not own both tensors.
+Every registered model class with a causal `lm_head` must:
+
+- Declare `tie_word_embeddings_support: TieSupport` as `BOTH`, `TIED_ONLY`, or
+  `UNTIED_ONLY`.
+- Call `reject_unsupported_tie_word_embeddings(type(self), config)` at the top
+  of `__init__`, using the original config before unwrapping `text_config` or
+  `thinker_config`.
+
+Only classes with no causal LM head may be explicitly exempted from the registry
+test.
+
+Choose the policy from the implementation and the actual supported checkpoint
+configs, not from a bare config constructor:
+
+- `BOTH`: tied and untied configurations are both supported.
+- `TIED_ONLY`: only a tied configuration is supported.
+- `UNTIED_ONLY`: only an untied configuration is supported.
+
+Runtime helpers must treat `TIED_ONLY` and `UNTIED_ONLY` as authoritative and
+only resolve a per-checkpoint config flag for `BOTH`. All current `BOTH` VLMs
+honor the outer `tie_word_embeddings` flag, so do not add a model-specific
+resolver until a supported `BOTH` model actually requires another config path.
+
+For `BOTH` and `TIED_ONLY`, always declare `_tied_weights_keys` and implement
+`tie_weights()` with the actual `lm_head` and input-embedding FQNs. Do not rely
+on inherited Hugging Face tying, and re-tie after any language-model swap.
+
+Add policy-specific tests:
+
+- `BOTH`: tied aliases; untied does not alias.
+- `TIED_ONLY`: tied aliases; untied is rejected.
+- `UNTIED_ONLY`: weights stay separate; tied is rejected.
+
+Do not tie architectures with intentionally separate heads, asymmetric vocab
+sizes, or stages that do not own both tensors.
+
+For `from_pretrained`, the checkpoint's saved `tie_word_embeddings` value is
+authoritative, even for `BOTH`. The `NeMoAuto*` bridge rejects flips in either
+direction. A model-owned `from_pretrained` that bypasses that bridge must call
+`reject_tie_word_embeddings_flip(checkpoint_config, requested_config,
+model_class_name)`.
 
 ### 2.4 MoE state-dict adapter checklist
 
-For MoE models, do not stop at generic loading. The adapter must explicitly map:
+For MoE models, verify all weights below. When their HF and native layouts differ,
+the adapter must explicitly map:
 
 - Router weights, including gate bias or correction-bias tensors when the Hugging Face model has them.
 - Expert weights, preserving expert index order across local and routed experts.
@@ -211,6 +242,9 @@ For MoE models, do not stop at generic loading. The adapter must explicitly map:
 - Shared experts separately from routed experts when the architecture has both.
 
 Add tests that assert expected key mappings and run numerical equivalence with tiny configs before trying full checkpoints.
+
+For MoE PEFT, preserve pretrained router correction biases and verify adapter
+save/reload/resume using the [router-bias checks](./moe-patterns.md#preserve-router-state-during-lora).
 
 Do not use these shortcuts:
 
@@ -231,11 +265,42 @@ compare existing implementations such as `mistral4`, `kimivl`, or
 The implementation should explicitly cover:
 
 - Text backbone, vision tower, projector, and processor or image preprocessing assumptions.
-- Weight mapping for both text and vision modules in `state_dict_adapter.py`.
+- Checkpoint compatibility for both text and vision modules, with adapter mappings where needed.
 - Registration of the `ForConditionalGeneration` class in `_transformers/registry.py`.
-- Tiny tests that exercise image-text inputs and verify the adapter round-trip.
+- Tiny tests that exercise image-text inputs and verify checkpoint load/export, plus adapter round-trip when present.
 
-### 2.6 Register in registry
+### 2.6 Checkpoint I/O performance
+
+Treat checkpoint performance as an implementation requirement, not a later
+optimization. For every new or materially changed state-dict adapter, evaluate
+both latency and peak host/device memory for loading and for any save or export
+path the change affects. In particular:
+
+- Avoid full-checkpoint or model-sized temporary copies when tensors can load
+  directly into final model storage or be transformed in bounded parts.
+- Keep distributed reads and conversions rank-local when a rank needs only its
+  shard; do not materialize a global tensor on every rank unnecessarily.
+- Avoid repeated tensor merges, copies, full-heap garbage collections, shard
+  scans, or file opens inside model-sized loops.
+- Record representative before/after latency and peak-memory evidence for an
+  optimized path, including the model, dtype, backend, and topology.
+
+Every adapter must evaluate `supports_low_memory_dcp_load`. Set
+`_supports_low_memory_dcp_load = True` only when most checkpoint tensors write
+directly into final model storage and every remaining allocating conversion has
+a small, bounded temporary footprint for every runtime variant that reports
+support. Keep it false when a backend, topology, dtype, quantization mode, or
+model option requires model-sized rebuilding. A false value selects the safe
+fallback; it does not mean checkpoint loading is unsupported.
+
+An opt-in needs focused tests that write sentinel values through direct
+destinations and prove the final model storage changes, bound any allocating
+conversions, and verify unsafe runtime variants report the capability as false.
+This storage test is also a correctness requirement: a false positive can cause
+the adapter to treat a temporary tensor as loaded in place and skip rebuilding
+the real parameter.
+
+### 2.7 Register in registry
 
 Add the model to `MODEL_ARCH_MAPPING` in `_transformers/registry.py`:
 
@@ -250,7 +315,11 @@ MODEL_ARCH_MAPPING = OrderedDict([
 ])
 ```
 
-If the model has a custom config class with `auto_map` in its `config.json`, also register in `_CUSTOM_CONFIG_REGISTRATIONS`:
+Model support must run on the Transformers release that `pyproject.toml` pins. Do not raise the pin to onboard a
+model, and do not import a `transformers` module or name that the pinned release lacks, not even under
+`TYPE_CHECKING`: `python tools/lint_transformers_pin.py` rejects it.
+
+If the pinned Transformers does not ship the checkpoint's `model_type`, or the model has a custom config class with `auto_map` in its `config.json`, add a local config class and register it in `_CUSTOM_CONFIG_REGISTRATIONS`:
 
 ```python
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
@@ -259,7 +328,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
 }
 ```
 
-### 2.7 Declare capabilities and precision-sensitive params
+### 2.8 Declare capabilities and precision-sensitive params
 
 Every class registered in `MODEL_ARCH_MAPPING` must declare parallelism
 capabilities, either with a static nested `ModelCapabilities` dataclass or a
@@ -284,10 +353,15 @@ recipe authoring or existing recipe modifications.
 
 Create an example config under `examples/llm_finetune/<name>/` (or `examples/vlm_finetune/<name>/`):
 
+For new full-parameter Adam/AdamW examples, set `model.dtype: float32`.
+See [training precision](../nemo-automodel-recipe-development/SKILL.md#full-parameter-training-precision)
+for compute precision and other training modes.
+
 ```yaml
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: <org>/<model-name>
+  dtype: float32
 
 trainer:
   max_steps: 100
@@ -317,8 +391,10 @@ Create `tests/unit_tests/models/<name>/` and cover the checks below before
 loading full checkpoints:
 
 - Forward-shape smoke test with a tiny config.
-- State-dict adapter round-trip: `from_hf -> to_hf` preserves mapped names,
-  shapes, dtypes, and values.
+- State-dict adapter round-trip, when present: `from_hf -> to_hf` preserves
+  mapped names, shapes, dtypes, and values.
+- HF load/export and native save/reload preserve weights and ties, with or
+  without an adapter; see `tests/unit_tests/checkpoint/test_native_hf_state_dict.py`.
 - Layer equivalence tests for every rewritten attention, MLP, normalization,
   RoPE, or MoE layer. Use the model dtype from config, identical seeded weights,
   identical inputs, and dtype-appropriate `torch.allclose` tolerances.
@@ -360,6 +436,12 @@ Do not skip this phase. A model that passes unit tests can still diverge from HF
 due to subtle weight-conversion bugs, backend differences, or RoPE mismatches
 that only surface in a full parity comparison.
 
+If the pinned Transformers does not ship the reference implementation, do not
+guard the parity tests with `pytest.importorskip`: they would never run in CI.
+Generate the reference outputs once with a release that ships it, check them in
+next to the generator script as `tests/unit_tests/models/lfm3/fixtures/` does,
+and list the generator in `UNCHECKED_FILES` of `tools/lint_transformers_pin.py`.
+
 ---
 
 ## Key Files Reference
@@ -367,10 +449,9 @@ that only surface in a full parity comparison.
 | File | Purpose |
 |------|---------|
 | `_transformers/registry.py` | `MODEL_ARCH_MAPPING` and `_CUSTOM_CONFIG_REGISTRATIONS` |
-| `components/models/common/__init__.py` | Exports `CombinedQKVAttentionMixin`, `CombinedGateUpMLP`, `BackendConfig`, `HFCheckpointingMixin`, etc. |
-| `components/models/common/combined_projection/combined_qkv.py` | `CombinedQKVAttentionMixin` with `setup_qkv_projection()` and `compute_qkv()` |
-| `components/models/common/combined_projection/combined_mlp.py` | `CombinedGateUpMLP` with interleaved gate/up layout |
-| `components/models/common/combined_projection/state_dict_adapter.py` | `CombinedProjectionStateDictAdapter` base class |
+| `components/models/common/__init__.py` | Exports `BackendConfig`, `HFCheckpointingMixin`, and backend construction utilities |
+| `components/models/llama/model.py` | Separate attention and MLP projections with HF-compatible weights |
+| `components/checkpoint/state_dict_adapter.py` | Optional `StateDictAdapter` conversion contract |
 | `components/models/common/hf_checkpointing_mixin.py` | `HFCheckpointingMixin` for save/load |
 | `components/models/common/utils.py` | `BackendConfig`, `initialize_rms_norm_module`, `initialize_linear_module`, `get_rope_config` |
 | `components/moe/config.py` | `MoEConfig` dataclass |
@@ -390,15 +471,22 @@ that only surface in a full parity comparison.
 - [ ] Implemented layers.py (if custom layers needed)
 - [ ] Implemented rope_utils.py (if custom RoPE needed)
 - [ ] Implemented model.py with `HFCheckpointingMixin`
-- [ ] Implemented state_dict_adapter.py
+- [ ] Implemented state_dict_adapter.py if needed; evaluated checkpoint latency and peak memory per Section 2.6
+- [ ] For adapters, evaluated `supports_low_memory_dcp_load`; any opt-in proves direct destinations reach model storage, bounds
+  allocating conversions, and reports `False` for unsafe variants
 - [ ] Implemented __init__.py with re-export
 - [ ] Registered in `MODEL_ARCH_MAPPING` in `_transformers/registry.py`
 - [ ] Registered custom config in `_CUSTOM_CONFIG_REGISTRATIONS` (if applicable)
+- [ ] Left the Transformers pin unchanged, and `python tools/lint_transformers_pin.py` passes
 - [ ] Declared `ModelCapabilities` nested dataclass (static) OR `get_capabilities(cls, config)` classmethod (variant dispatch, e.g. ERNIE-4.5 MoE vs dense) — never both, never neither
+- [ ] Declared `TieSupport` and called the constructor guard for every class with a causal `lm_head` (or added an explicit no-head exemption) -- see §2.3
+- [ ] Added explicit `_tied_weights_keys` and `tie_weights()` for `BOTH` / `TIED_ONLY`, plus policy-specific alias and rejection tests -- see §2.3
+- [ ] Guarded any model-owned `from_pretrained` that bypasses the `NeMoAuto*` bridge against checkpoint flips -- see §2.3
 - [ ] Created example YAML config
 - [ ] Verified model loads via `NeMoAutoModelForCausalLM.from_pretrained()`
 - [ ] Created unit tests (forward shape, state_dict round-trip)
-- [ ] Declared `_keep_in_fp32_modules_strict` for every intrinsically-fp32 param (SSM `A_log`/`dt_bias`, Mamba `D` when reference-fp32, MoE gate bias, attention-sink bias, `scale`, …) — see §2.7
+- [ ] Verified MoE PEFT router freezing and adapter save/reload/resume per [LoRA for MoE](./moe-patterns.md#preserve-router-state-during-lora)
+- [ ] Declared `_keep_in_fp32_modules_strict` for every intrinsically-fp32 param (SSM `A_log`/`dt_bias`, Mamba `D` when reference-fp32, MoE gate bias, attention-sink bias, `scale`, …) — see §2.8
 - [ ] Created layer equivalence tests for every rewritten layer (matching model dtype)
 - [ ] Created functional tests (training loss decreases)
 - [ ] Updated docs/model-coverage page

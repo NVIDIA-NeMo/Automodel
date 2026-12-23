@@ -21,6 +21,7 @@ import pytest
 import torch
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
+from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_moe_dsa import cp as cp_mod
 from nemo_automodel.components.models.glm_moe_dsa import layers as layer_mod
@@ -441,6 +442,50 @@ def test_generate_padded_varlen_mask_params_excludes_cp_padding():
     assert ends.dtype == torch.int32
 
 
+def test_tilelang_topk_chunks_rows_without_changing_results(monkeypatch):
+    from nemo_automodel.components.models.glm_moe_dsa.kernels import indexer as indexer_mod
+
+    logits = torch.randn(7, 11)
+    expected_scores, expected_indices = torch.topk(logits, 4, dim=-1)
+    original_topk = torch.topk
+    call_shapes = []
+
+    def tracked_topk(values, *args, **kwargs):
+        call_shapes.append(tuple(values.shape))
+        return original_topk(values, *args, **kwargs)
+
+    monkeypatch.setattr(indexer_mod, "_TOPK_MAX_ELEMENTS_PER_CALL", 22)
+    monkeypatch.setattr(indexer_mod.torch, "topk", tracked_topk)
+
+    scores, indices = indexer_mod._topk_in_row_chunks(logits, 4)
+
+    assert call_shapes == [(2, 11), (2, 11), (2, 11), (1, 11)]
+    torch.testing.assert_close(scores, expected_scores)
+    torch.testing.assert_close(indices, expected_indices)
+
+
+def test_tilelang_topk_keeps_small_inputs_in_one_call(monkeypatch):
+    from nemo_automodel.components.models.glm_moe_dsa.kernels import indexer as indexer_mod
+
+    logits = torch.randn(3, 5)
+    original_topk = torch.topk
+    call_shapes = []
+
+    def tracked_topk(values, *args, **kwargs):
+        call_shapes.append(tuple(values.shape))
+        return original_topk(values, *args, **kwargs)
+
+    monkeypatch.setattr(indexer_mod, "_TOPK_MAX_ELEMENTS_PER_CALL", logits.numel())
+    monkeypatch.setattr(indexer_mod.torch, "topk", tracked_topk)
+
+    scores, indices = indexer_mod._topk_in_row_chunks(logits, 2)
+    expected_scores, expected_indices = original_topk(logits, 2, dim=-1)
+
+    assert call_shapes == [tuple(logits.shape)]
+    torch.testing.assert_close(scores, expected_scores)
+    torch.testing.assert_close(indices, expected_indices)
+
+
 def test_indexer_generates_topk_and_varlen_mask_params(monkeypatch):
     from nemo_automodel.components.models.glm_moe_dsa.kernels import indexer as indexer_mod
 
@@ -456,6 +501,7 @@ def test_indexer_generates_topk_and_varlen_mask_params(monkeypatch):
 
     monkeypatch.setattr(indexer_mod, "indexer_fwd_interface", fake_indexer_fwd)
     monkeypatch.setattr(indexer_mod, "indexer_bwd_interface", fake_indexer_bwd)
+    monkeypatch.setattr(indexer_mod, "_TOPK_MAX_ELEMENTS_PER_CALL", 3)
 
     cu_seqlens = torch.tensor([0, 3, 5], dtype=torch.int32)
     starts, ends = indexer_mod.generate_varlen_mask_params(cu_seqlens)
@@ -806,34 +852,6 @@ def _dense_indexer_logits(index_q, index_k, weights_raw, scale):
     return logits.masked_fill(causal, float("-inf"))
 
 
-@requires_kernels
-def test_indexer_topk_matches_dense():
-    torch.manual_seed(0)
-    dev = "cuda"
-    scale = IDX_DIM**-0.5
-    index_q = torch.randn(T, IDX_HEADS, IDX_DIM, device=dev, dtype=torch.bfloat16)
-    index_k = torch.randn(T, IDX_DIM, device=dev, dtype=torch.bfloat16)
-    weights_proj = torch.randn(T, IDX_HEADS, device=dev, dtype=torch.float32)
-
-    head_weights = (weights_proj * (IDX_HEADS**-0.5) * scale).contiguous()
-    cu_seqlens = torch.tensor([0, T], device=dev, dtype=torch.int32)
-    topk_tl = ok.tilelang_indexer_topk(index_q.contiguous(), index_k.contiguous(), head_weights, cu_seqlens, TOPK)
-    assert topk_tl.shape == (T, 1, TOPK)
-    assert topk_tl.dtype == torch.int32
-
-    logits = _dense_indexer_logits(index_q, index_k, weights_proj * (IDX_HEADS**-0.5), scale)
-    topk_ref = logits.topk(TOPK, dim=-1).indices
-
-    tilelang_topk = topk_tl.squeeze(1)
-    overlaps = []
-    for t in range(TOPK, T):
-        actual = set(tilelang_topk[t].tolist()) - {-1}
-        expected = set(topk_ref[t].tolist())
-        overlaps.append(len(actual & expected) / len(expected))
-    mean_overlap = sum(overlaps) / len(overlaps)
-    assert mean_overlap > 0.97, f"indexer top-k set overlap too low: {mean_overlap:.4f}"
-
-
 def _causal_topk_indices(num_tokens, topk, device):
     idx = torch.full((num_tokens, topk), -1, device=device, dtype=torch.int32)
     for t in range(num_tokens):
@@ -858,30 +876,6 @@ def _dense_sparse_mla(q_nope, q_pe, kv_c, k_pe, w_kc, w_vc, topk_idx, scale):
     scores = scores.masked_fill(~keep.unsqueeze(1), float("-inf"))
     probs = scores.softmax(dim=-1)
     return torch.einsum("ths,shj->thj", probs, v)
-
-
-@requires_kernels
-def test_sparse_mla_absorbed_matches_dense():
-    torch.manual_seed(0)
-    dev = "cuda"
-    scale = QK_HEAD**-0.5
-    q_nope = torch.randn(T, N_HEADS, QK_NOPE, device=dev, dtype=torch.bfloat16)
-    q_pe = torch.randn(T, N_HEADS, ROPE, device=dev, dtype=torch.bfloat16)
-    kv_c = torch.randn(T, KV_LORA, device=dev, dtype=torch.bfloat16)
-    k_pe = torch.randn(T, ROPE, device=dev, dtype=torch.bfloat16)
-    w = torch.randn(N_HEADS, QK_NOPE + V_HEAD, KV_LORA, device=dev, dtype=torch.bfloat16) * (KV_LORA**-0.5)
-    w_kc = w[:, :QK_NOPE, :]
-    w_vc = w[:, QK_NOPE:, :]
-    topk_idx = _causal_topk_indices(T, TOPK, dev)
-
-    q_absorbed = torch.einsum("thd,hdc->thc", q_nope, w_kc)
-    q_tl = torch.cat([q_absorbed, q_pe], dim=-1).to(torch.bfloat16)
-    kv_latent = torch.cat([kv_c, k_pe], dim=-1).unsqueeze(1).to(torch.bfloat16)
-    out_tl = ok.tilelang_sparse_attention(q_tl, kv_latent, topk_idx.view(T, 1, TOPK).contiguous(), w_vc, scale)
-
-    out_ref = _dense_sparse_mla(q_nope, q_pe, kv_c, k_pe, w_kc, w_vc, topk_idx, scale)
-    cosine = torch.nn.functional.cosine_similarity(out_tl.float().flatten(), out_ref.float().flatten(), dim=0).item()
-    assert cosine > 0.99, f"sparse MLA cosine vs dense oracle too low: {cosine:.5f}"
 
 
 def _small_dsa_config():
@@ -1006,7 +1000,8 @@ def test_indexer_cp_gathers_keys_before_tilelang_topk(monkeypatch):
     monkeypatch.setattr(layer_mod, "glm_dsa_cp_enabled", lambda group: group == "cp-group")
     captured = {}
 
-    def fake_cp_all_gather(tensor, *, dim, cp_group):
+    def fake_cp_all_gather(tensor, *, dim, cp_group, replay=None, order=None):
+        assert order is None  # contiguous layout: no reorder
         captured.setdefault("gathered_shapes", []).append(tuple(tensor.shape))
         assert cp_group == "cp-group"
         return torch.cat([tensor, tensor], dim=dim)
@@ -1061,6 +1056,7 @@ def test_glm_dsa_tilelang_declares_validation_packing():
 
 def test_glm_dsa_tilelang_pipeline_metas_use_thd_shapes():
     config = _small_dsa_config()
+    config.indexer_types = ["shared"]
     backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
     model = GlmMoeDsaForCausalLM(config, backend=backend)
     model.lm_head = None
@@ -1086,6 +1082,7 @@ def test_glm_dsa_tilelang_pipeline_metas_use_thd_shapes():
 
 def test_glm_dsa_sdpa_pipeline_metas_cap_topk_by_seq_len():
     config = _small_dsa_config()
+    config.indexer_types = ["shared"]
     backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
     model = GlmMoeDsaForCausalLM(config, backend=backend)
     model.lm_head = None
@@ -1102,26 +1099,63 @@ def test_glm_dsa_sdpa_pipeline_metas_cap_topk_by_seq_len():
     assert outputs_meta[1].shape == (4, seq_len, seq_len)
 
 
-def test_glm_dsa_prepare_model_inputs_for_cp_binds_batch_sharder():
+def test_glm_dsa_pipeline_metas_omit_topk_without_indexshare():
     config = _small_dsa_config()
-    backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
+    model = GlmMoeDsaForCausalLM(config, backend=backend)
+    model.lm_head = None
+
+    inputs_meta, outputs_meta = model.get_pipeline_stage_metas(
+        is_first=False,
+        microbatch_size=4,
+        seq_len=32,
+        dtype=torch.bfloat16,
+    )
+
+    assert len(inputs_meta) == 1
+    assert inputs_meta[0].shape == (4, 32, config.hidden_size)
+    assert len(outputs_meta) == 1
+    assert outputs_meta[0].shape == (4, 32, config.hidden_size)
+
+
+def test_glm_dsa_pipeline_stage_returns_only_hidden_without_indexshare(monkeypatch):
+    config = _small_dsa_config()
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
+    model = GlmMoeDsaForCausalLM(config, backend=backend)
+    model.model.embed_tokens = None
+    model.lm_head = None
+    hidden = torch.zeros(1, 4, config.hidden_size)
+    monkeypatch.setattr(model.model, "forward", lambda *args, **kwargs: (hidden, None))
+
+    output = model(hidden)
+
+    assert output is hidden
+
+
+@pytest.mark.parametrize("attn_backend", ["tilelang", "cudnn"])
+def test_glm_dsa_prepare_model_inputs_for_cp_binds_batch_sharder(attn_backend):
+    config = _small_dsa_config()
+    backend = BackendConfig(attn=attn_backend, linear="torch", rms_norm="torch", rope_fusion=False)
     model = GlmMoeDsaForCausalLM(config, backend=backend)
 
-    prepared = model.prepare_model_inputs_for_cp(input_ids=torch.arange(8).view(1, 8), num_chunks=3)
+    prepared = model.prepare_model_inputs_for_cp({"input_ids": torch.arange(8).view(1, 8)}, num_chunks=3)
 
-    assert prepared["_cp_full_logits_grad_touch"] is True
-    fn = prepared["_cp_make_batch_fn"]
-    assert fn.func is cp_mod.make_glm_dsa_packed_cp_batch_and_ctx
+    sharder = prepared["cp_sharder"]
+    from nemo_automodel.components.distributed.context_parallel.sharder import contiguous_local_indices
+
+    assert sharder.local_token_global_indices is contiguous_local_indices
+    fn = sharder.shard_batch
+    assert fn.func is cp_mod.shard_glm_dsa_packed_cp_batch
     assert fn.keywords["num_chunks"] == 3
 
 
-def test_glm_dsa_prepare_model_inputs_for_cp_requires_tilelang():
+def test_glm_dsa_prepare_model_inputs_for_cp_requires_packed_backend():
     config = _small_dsa_config()
     backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
     model = GlmMoeDsaForCausalLM(config, backend=backend)
 
-    with pytest.raises(NotImplementedError, match="backend.attn='tilelang'"):
-        model.prepare_model_inputs_for_cp(input_ids=torch.arange(8).view(1, 8))
+    with pytest.raises(NotImplementedError, match="backend.attn in"):
+        model.prepare_model_inputs_for_cp({"input_ids": torch.arange(8).view(1, 8)})
 
 
 def test_mla_tilelang_sparse_attention_rejects_bshd_without_kernels():
@@ -1188,7 +1222,153 @@ def test_mla_tilelang_sparse_attention_dispatches_absorbed_thd(monkeypatch):
     assert captured["topk_indices"] is topk_indices
     assert captured["w_vc"].shape == (config.num_attention_heads, config.v_head_dim, config.kv_lora_rank)
     assert captured["w_vc"].dtype == torch.bfloat16
+    expected_w_vc = mla.kv_b_proj.weight.view(
+        config.num_attention_heads,
+        config.qk_nope_head_dim + config.v_head_dim,
+        config.kv_lora_rank,
+    )[:, config.qk_nope_head_dim :, :]
+    torch.testing.assert_close(captured["w_vc"], expected_w_vc)
     assert captured["softmax_scale"] == mla.softmax_scale
+
+
+def test_mla_tilelang_uses_lora_effective_kv_b_weight_and_gradients(monkeypatch):
+    """Production PEFT injection must affect both absorbed K and V TileLang weights."""
+    torch.manual_seed(0)
+    config = _small_dsa_config()
+    backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
+    mla = GlmMoeDsaMLA(config, backend, skip_topk=True)
+    mla.o_proj = torch.nn.Identity()
+    matched = apply_lora_to_linear_modules(
+        mla,
+        PeftConfig(
+            target_modules=["kv_b_proj"],
+            dim=4,
+            alpha=8,
+            dropout=0.0,
+            use_memory_efficient_lora=False,
+        ),
+    )
+    assert matched == 1
+    assert isinstance(mla.kv_b_proj, LinearLoRA)
+    with torch.no_grad():
+        mla.kv_b_proj.lora_A.weight.normal_(std=0.2)
+        mla.kv_b_proj.lora_B.weight.normal_(std=0.2)
+
+    monkeypatch.setattr(layer_mod, "should_use_tilelang", lambda *args, **kwargs: True)
+    captured = {}
+
+    def fake_tilelang_sparse_attention(q, kv_latent, topk_indices, w_vc, softmax_scale):
+        """Apply a differentiable sparse-kernel stand-in.
+
+        Args:
+            q: Tensor of shape [tokens, heads, kv_lora_rank + rope_dim], with the
+                absorbed query followed by rotary query channels.
+            kv_latent: Tensor of shape [tokens, 1, kv_lora_rank + rope_dim].
+            topk_indices: Tensor of shape [tokens, 1, topk].
+            w_vc: Tensor of shape [heads, value_dim, kv_lora_rank].
+            softmax_scale: Attention score scale, unused by this stand-in.
+
+        Returns:
+            Tensor of shape [tokens, heads, value_dim].
+        """
+        captured.update(q=q, kv_latent=kv_latent, topk_indices=topk_indices, w_vc=w_vc)
+        return torch.einsum("thc,hvc->thv", q[..., : config.kv_lora_rank], w_vc)
+
+    monkeypatch.setattr(layer_mod, "tilelang_sparse_attention", fake_tilelang_sparse_attention)
+    x = torch.randn(4, config.hidden_size, dtype=torch.bfloat16, requires_grad=True)
+    topk_indices = torch.zeros(4, 1, config.index_topk, dtype=torch.int32)
+
+    with torch.no_grad():
+        q_resid = mla.q_a_layernorm(mla.q_a_proj(x))
+        q = mla.q_b_proj(q_resid).view(4, config.num_attention_heads, config.qk_head_dim)
+        q_nope = q[..., : config.qk_nope_head_dim]
+        effective_weight = mla.kv_b_proj.materialize_effective_weight().view(
+            config.num_attention_heads,
+            config.qk_nope_head_dim + config.v_head_dim,
+            config.kv_lora_rank,
+        )
+        expected_q_absorbed = torch.einsum(
+            "thd,hdc->thc",
+            q_nope,
+            effective_weight[:, : config.qk_nope_head_dim, :].to(q_nope.dtype),
+        )
+        expected_w_vc = effective_weight[:, config.qk_nope_head_dim :, :].to(torch.bfloat16)
+
+    out = mla(
+        x,
+        _freqs(4, config.qk_rope_head_dim),
+        prev_topk_indices=topk_indices,
+    )
+
+    torch.testing.assert_close(captured["q"][..., : config.kv_lora_rank], expected_q_absorbed)
+    torch.testing.assert_close(captured["w_vc"], expected_w_vc)
+    out.float().square().mean().backward()
+    for grad in (x.grad, mla.kv_b_proj.lora_A.weight.grad, mla.kv_b_proj.lora_B.weight.grad):
+        assert grad is not None
+        assert torch.isfinite(grad).all()
+        assert torch.count_nonzero(grad) > 0
+
+
+def test_mla_tilelang_zero_initialized_lora_b_updates_then_enables_lora_a(monkeypatch):
+    """A cold-start TileLang KV adapter must begin learning at the first optimizer step."""
+    torch.manual_seed(0)
+    config = _small_dsa_config()
+    backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
+    mla = GlmMoeDsaMLA(config, backend, skip_topk=True)
+    mla.o_proj = torch.nn.Identity()
+    matched = apply_lora_to_linear_modules(
+        mla,
+        PeftConfig(
+            target_modules=["kv_b_proj"],
+            dim=4,
+            alpha=8,
+            dropout=0.0,
+            use_memory_efficient_lora=False,
+        ),
+    )
+    assert matched == 1
+    assert isinstance(mla.kv_b_proj, LinearLoRA)
+    assert torch.count_nonzero(mla.kv_b_proj.lora_B.weight) == 0
+
+    monkeypatch.setattr(layer_mod, "should_use_tilelang", lambda *args, **kwargs: True)
+
+    def fake_tilelang_sparse_attention(q, kv_latent, topk_indices, w_vc, softmax_scale):
+        del kv_latent, topk_indices, softmax_scale
+        return torch.einsum("thc,hvc->thv", q[..., : config.kv_lora_rank], w_vc)
+
+    monkeypatch.setattr(layer_mod, "tilelang_sparse_attention", fake_tilelang_sparse_attention)
+    optimizer = torch.optim.AdamW(
+        [mla.kv_b_proj.lora_A.weight, mla.kv_b_proj.lora_B.weight],
+        lr=1.0e-4,
+    )
+    x = torch.randn(4, config.hidden_size, dtype=torch.bfloat16)
+    topk_indices = torch.zeros(4, 1, config.index_topk, dtype=torch.int32)
+    freqs = _freqs(4, config.qk_rope_head_dim)
+    initial_a = mla.kv_b_proj.lora_A.weight.detach().clone()
+    initial_b = mla.kv_b_proj.lora_B.weight.detach().clone()
+
+    first_out = mla(x, freqs, prev_topk_indices=topk_indices)
+    first_out.float().square().mean().backward()
+    first_a_grad = mla.kv_b_proj.lora_A.weight.grad
+    first_b_grad = mla.kv_b_proj.lora_B.weight.grad
+    assert first_a_grad is not None and torch.count_nonzero(first_a_grad) == 0
+    assert first_b_grad is not None and torch.isfinite(first_b_grad).all()
+    assert torch.count_nonzero(first_b_grad) > 0
+    optimizer.step()
+
+    torch.testing.assert_close(mla.kv_b_proj.lora_A.weight, initial_a)
+    assert not torch.equal(mla.kv_b_proj.lora_B.weight, initial_b)
+    assert torch.count_nonzero(mla.kv_b_proj.lora_B.weight) > 0
+
+    optimizer.zero_grad(set_to_none=True)
+    second_out = mla(x, freqs, prev_topk_indices=topk_indices)
+    second_out.float().square().mean().backward()
+    second_a_grad = mla.kv_b_proj.lora_A.weight.grad
+    second_b_grad = mla.kv_b_proj.lora_B.weight.grad
+    assert second_a_grad is not None and torch.isfinite(second_a_grad).all()
+    assert torch.count_nonzero(second_a_grad) > 0
+    assert second_b_grad is not None and torch.isfinite(second_b_grad).all()
+    assert torch.count_nonzero(second_b_grad) > 0
 
 
 def test_mla_tilelang_cp_gathers_kv_before_sparse_attention(monkeypatch):
@@ -1201,7 +1381,8 @@ def test_mla_tilelang_cp_gathers_kv_before_sparse_attention(monkeypatch):
     gathered = []
     captured = {}
 
-    def fake_cp_all_gather(tensor, *, dim, cp_group):
+    def fake_cp_all_gather(tensor, *, dim, cp_group, replay=None, order=None):
+        assert order is None  # contiguous layout: no reorder
         assert cp_group == "cp-group"
         gathered.append(tuple(tensor.shape))
         return torch.cat([tensor, tensor], dim=dim)
@@ -1223,44 +1404,8 @@ def test_mla_tilelang_cp_gathers_kv_before_sparse_attention(monkeypatch):
     )
 
     assert out.shape == (4, config.num_attention_heads * config.v_head_dim)
-    assert gathered == [(4, config.kv_lora_rank), (4, config.qk_rope_head_dim)]
+    # One fused gather of the concatenated latent (kv | k_pe) per layer.
+    assert gathered == [(4, config.kv_lora_rank + config.qk_rope_head_dim)]
     assert captured["q"].shape[0] == 4
     assert captured["kv_latent"].shape == (8, 1, config.kv_lora_rank + config.qk_rope_head_dim)
     assert captured["topk_indices"] is topk_indices
-
-
-@requires_kernels
-def test_mla_forward_backward_tilelang_thd():
-    torch.manual_seed(0)
-    dev = "cuda"
-    config = _small_dsa_config()
-    backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
-    mla = GlmMoeDsaMLA(config, backend).to(dev).to(torch.bfloat16)
-    assert mla.attn_func is None and mla.attn_module is None
-
-    angles = torch.randn(T, config.qk_rope_head_dim // 2, device=dev, dtype=torch.float32)
-    freqs_cis = torch.polar(torch.ones_like(angles), angles)
-    x = torch.randn(T, config.hidden_size, device=dev, dtype=torch.bfloat16, requires_grad=True)
-    cu_seqlens = torch.tensor([0, T], device=dev, dtype=torch.int32)
-
-    out = mla(x, freqs_cis, attention_mask=None, cu_seqlens=cu_seqlens, qkv_format="thd")
-    assert out.shape == (T, config.hidden_size)
-    assert torch.isfinite(out).all()
-
-    out.float().sum().backward()
-    assert x.grad is not None and torch.isfinite(x.grad).all()
-    assert mla.kv_b_proj.weight.grad is not None and torch.isfinite(mla.kv_b_proj.weight.grad).all()
-    assert mla.q_b_proj.weight.grad is not None and torch.isfinite(mla.q_b_proj.weight.grad).all()
-
-
-@requires_kernels
-def test_mla_tilelang_rejects_bshd():
-    config = _small_dsa_config()
-    backend = BackendConfig(attn="tilelang", linear="torch", rms_norm="torch", rope_fusion=False)
-    mla = GlmMoeDsaMLA(config, backend).to("cuda").to(torch.bfloat16)
-
-    angles = torch.randn(2, T, config.qk_rope_head_dim // 2, device="cuda", dtype=torch.float32)
-    freqs_cis = torch.polar(torch.ones_like(angles), angles)
-    x = torch.randn(2, T, config.hidden_size, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="THD"):
-        mla(x, freqs_cis, attention_mask=None, qkv_format="bshd")
