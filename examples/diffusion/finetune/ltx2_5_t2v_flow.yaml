@@ -83,6 +83,7 @@ data:
     #   --processor ltx2.5 --output_format pt --num_frames 121 ...
     # An LTX-2.3 (--processor ltx2) cache has Gemma-3 text conditioning with the same
     # tensor shapes; `processor` makes the loader refuse it instead of training on it.
+    # If you add a data.validation_dataloader, set `processor` there too.
     cache_dir: PATH_TO_YOUR_DATA
     model_type: ltx2
     processor: ltx2.5
