@@ -1394,6 +1394,7 @@ class TestNemotronV3MambaCacheGPU:
 
     @skip_if_no_mamba
     @pytest.mark.parametrize("pad_len", [0, 4])
+    @pytest.mark.triton_autotune
     def test_hybrid_generate_left_padded_batch_matches_rows_alone(self, config, backend, pad_len):
         """The same check as the CPU test, with Mamba layers and the real kernels."""
         _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device="cuda", tolerance=1e-3)
