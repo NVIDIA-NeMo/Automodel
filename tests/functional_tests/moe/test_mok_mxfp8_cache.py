@@ -16,8 +16,7 @@
 
 from __future__ import annotations
 
-import os
-import socket
+from pathlib import Path
 
 import pytest
 import torch
@@ -31,14 +30,6 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe import mok_experts
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-
-
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
 
 
 def _config() -> MoEConfig:
@@ -61,12 +52,10 @@ def _config() -> MoEConfig:
     )
 
 
-def _cache_worker(rank: int, world_size: int, port: int) -> None:
+def _cache_worker(rank: int, world_size: int, rendezvous: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         torch.cuda.set_device(rank)
-        dist.init_process_group("nccl", rank=rank, world_size=world_size)
+        dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
         mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("ep",))
         experts = GroupedExpertsMoK(
             _config(),
@@ -120,5 +109,5 @@ def _cache_worker(rank: int, world_size: int, port: int) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
-def test_mok_mxfp8_cache_refreshes_after_dtensor_optimizer_step() -> None:
-    mp.spawn(_cache_worker, args=(1, _free_port()), nprocs=1, join=True)
+def test_mok_mxfp8_cache_refreshes_after_dtensor_optimizer_step(tmp_path: Path) -> None:
+    mp.spawn(_cache_worker, args=(1, str(tmp_path / "rendezvous")), nprocs=1, join=True)

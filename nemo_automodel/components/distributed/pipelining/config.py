@@ -87,11 +87,22 @@ class PipelineConfig:
             a ring sized to the 1F1B in-flight depth instead of pre-allocating one
             buffer set per microbatch and direction. Cuts pipeline-stage buffer
             memory roughly by num_microbatches / (num_stages - stage_index + slack)
-            on early/middle stages. Only applied for schedules with a bounded
-            in-flight depth (currently "1f1b"); ignored with a warning otherwise.
-            Defaults to False.
+            on early/middle stages. For native interleaved 1F1B, receives are pooled using the lowered
+            schedule's actual lifetimes. Inputs are copied into independent
+            leaves before forward, and gradients are copied before backward
+            to protect checkpoint recomputation and escaping aliases.
+            Other schedules are ignored with a warning. Defaults to False.
         pp_recv_buffer_pool_slack (int): Extra buffer sets beyond the 1F1B
             in-flight depth when pp_recv_buffer_pool is enabled. Defaults to 2.
+        pp_p2p_per_edge (bool): Give each directed pipeline rank edge its own
+            communicator by setting PyTorch's
+            ``torch.distributed.config.pipeline_per_edge_p2p`` before the stages
+            are built. Otherwise every stage send and receive shares the
+            pipeline process group's communicator, so the traffic to the
+            previous and the next stage is serialized. The option is set only
+            while the stages are constructed. On a PyTorch build without the
+            option (the 26.11 base image has it), the stages keep PyTorch's
+            default communicators. Defaults to True.
     """
 
     pp_schedule: str | None = "1f1b"
@@ -110,6 +121,7 @@ class PipelineConfig:
     pp_seq_len: int | None = None
     pp_recv_buffer_pool: bool = False
     pp_recv_buffer_pool_slack: int = 2
+    pp_p2p_per_edge: bool = True
 
     def __post_init__(self) -> None:
         """Validate the recv-buffer-pool knobs."""

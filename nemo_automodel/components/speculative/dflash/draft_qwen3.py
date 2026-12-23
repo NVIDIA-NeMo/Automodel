@@ -29,12 +29,33 @@ mask that enforces this is built by the trainer wrapper in
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Callable, Tuple
 
 import torch
 from torch import nn
 from transformers import DynamicCache
 from transformers.cache_utils import Cache
+
+
+def _rewind_cache(cache: DynamicCache, position: int) -> None:
+    """Rewind a cache to an absolute sequence position.
+
+    Transformers 5.22 ``crop()`` accepts only a negative token count, and for
+    linear-attention (hybrid) layers it trims to the layer's working state
+    rather than an absolute length. Crop plain attention layers by the token
+    count and re-trim hybrid layers so a later forward can proceed.
+    """
+    tokens_to_remove = position - cache.get_seq_length()
+    if tokens_to_remove > 0:
+        return
+    for layer in cache.layers:
+        if getattr(layer, "is_initialized", True):
+            layer.crop(tokens_to_remove)
+        else:
+            layer.crop(0)
+
+
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 from transformers.models.qwen3.modeling_qwen3 import (
     ALL_ATTENTION_FUNCTIONS,
@@ -49,15 +70,116 @@ from transformers.models.qwen3.modeling_qwen3 import (
 
 from nemo_automodel.components.speculative.dflash.target import resolve_text_config
 
+# Below this, ``sample`` decodes greedily instead of dividing by ``temperature``:
+# a division by a positive-but-tiny temperature blows the logits up enough that
+# the softmax it feeds can turn to NaN. Callers that branch between greedy and
+# distributional decoding on their own (e.g. DFlash 2's rejection-sampling path)
+# must gate on this same threshold, not on ``temperature > 0``.
+GREEDY_TEMPERATURE_EPS = 1e-5
 
-def sample(logits: torch.Tensor, temperature: float = 0.0) -> torch.Tensor:
-    """Greedy (temperature ~ 0) or temperature sampling over the last dim."""
-    if temperature < 1e-5:
+
+def resolve_output_head(target: nn.Module) -> nn.Module:
+    """Return the target's output projection.
+
+    Prefers ``lm_head`` and falls back to ``get_output_embeddings()``, which is
+    what a ``*ForConditionalGeneration`` target exposes instead.
+
+    Args:
+        target: The frozen verifier.
+
+    Returns:
+        The module projecting hidden states to vocabulary logits.
+    """
+    head = getattr(target, "lm_head", None)
+    return head if head is not None else target.get_output_embeddings()
+
+
+def validate_sampling(temperature: float, top_p: float = 1.0, top_k: int = 0) -> None:
+    """Reject sampling parameters the decode path cannot honor.
+
+    Args:
+        temperature: Sampling temperature; ``0`` means greedy.
+        top_p: Nucleus mass to keep, in ``(0, 1]``.
+        top_k: Candidates to keep, ``0`` for the whole vocabulary.
+
+    Raises:
+        ValueError: If any parameter is outside its supported range.
+    """
+    if temperature < 0 or not 0 < top_p <= 1 or top_k < 0:
+        raise ValueError(
+            f"Invalid sampling parameters: temperature={temperature} must be >= 0, "
+            f"top_p={top_p} must be in (0, 1], top_k={top_k} must be >= 0."
+        )
+
+
+def sampling_probs(
+    logits: torch.Tensor,
+    temperature: float,
+    top_p: float = 1.0,
+    top_k: int = 0,
+) -> torch.Tensor:
+    """Full-vocabulary sampling distribution after temperature, top-k, and top-p.
+
+    Speculative decoding needs the *distribution*, not just a draw: rejection
+    sampling compares the target's probability of a drafted token against the
+    draft's, so both sides must be built the same way. Filtered-out tokens keep a
+    probability of exactly 0 so the residual ``clamp(p - q, 0)`` stays correct.
+
+    Args:
+        logits: Tensor of shape [..., vocab]; raw scores, with arbitrary leading
+            dimensions.
+        temperature: Sampling temperature; must be > 0.
+        top_p: Nucleus mass to keep, in ``(0, 1]``.
+        top_k: Candidates to keep, ``0`` for the whole vocabulary.
+
+    Returns:
+        Tensor of shape [..., vocab] in float32; a probability distribution over
+        the last dimension that is zero outside the kept set.
+    """
+    scores = logits.float() / temperature
+    vocab_size = scores.shape[-1]
+    indices = None
+    if 0 < top_k < vocab_size:
+        scores, indices = torch.topk(scores, top_k, dim=-1)
+
+    probs = torch.softmax(scores, dim=-1)
+    if top_p < 1.0:
+        sorted_probs, order = probs.sort(dim=-1, descending=True)
+        # Exclusive cumulative mass: always keeps the top token, even when it
+        # already exceeds top_p on its own.
+        keep = sorted_probs.cumsum(dim=-1) - sorted_probs < top_p
+        probs = torch.zeros_like(probs).scatter(-1, order, sorted_probs * keep)
+        probs = probs / probs.sum(dim=-1, keepdim=True)
+
+    if indices is not None:
+        probs = torch.zeros_like(logits, dtype=probs.dtype).scatter(-1, indices, probs)
+    return probs
+
+
+def sample(
+    logits: torch.Tensor,
+    temperature: float = 0.0,
+    top_p: float = 1.0,
+    top_k: int = 0,
+) -> torch.Tensor:
+    """Greedy (``temperature == 0``) or truncated-distribution sampling over the last dim.
+
+    Args:
+        logits: Tensor of shape [..., vocab]; raw scores, with arbitrary leading
+            dimensions.
+        temperature: Sampling temperature; ``0`` selects greedily.
+        top_p: Nucleus mass to keep, in ``(0, 1]``.
+        top_k: Candidates to keep, ``0`` for the whole vocabulary.
+
+    Returns:
+        Long tensor of shape [...]; the sampled token id per position.
+    """
+    validate_sampling(temperature, top_p, top_k)
+    if temperature < GREEDY_TEMPERATURE_EPS:
         return torch.argmax(logits, dim=-1)
-    bsz, seq_len, vocab_size = logits.shape
-    logits = logits.view(-1, vocab_size) / temperature
-    probs = torch.softmax(logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1).view(bsz, seq_len)
+    probs = sampling_probs(logits, temperature, top_p, top_k)
+    shape = probs.shape[:-1]
+    return torch.multinomial(probs.reshape(-1, probs.shape[-1]), num_samples=1).view(shape)
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
@@ -279,52 +401,6 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         return residual + hidden_states
 
 
-def build_qwen3_dflash_draft_config(
-    target_config,
-    *,
-    num_draft_layers: int,
-    num_target_layers: int,
-    block_size: int,
-    dflash_config: dict,
-    attention_backend: str,
-) -> Qwen3Config:
-    """Build the DFlash draft config for a Qwen3-shaped target.
-
-    The draft is a small non-causal Qwen3 stack that reuses the target's
-    architecture defaults (head_dim, rope_theta, rms_norm_eps, ...) and only
-    shrinks the depth.
-
-    Args:
-        target_config: The target's config.
-        num_draft_layers: Number of draft decoder layers.
-        num_target_layers: Depth of the target; recorded so a reloaded draft
-            config still describes which target it was trained on.
-        block_size: DFlash block size.
-        dflash_config: The recipe's DFlash block (``mask_token_id``,
-            ``target_layer_ids``, and any subclass extras such as Domino's
-            projector fields).
-        attention_backend: The draft's attention implementation; must agree with
-            the mask format the trainer builds.
-
-    Returns:
-        The draft ``Qwen3Config``.
-    """
-    draft_config = target_config.to_dict()
-    draft_config["architectures"] = ["Qwen3DFlashDraftModel"]
-    draft_config["num_hidden_layers"] = num_draft_layers
-    # ``layer_types``/``max_window_layers`` are sized to the target's depth;
-    # rebuild them for the (shallower) draft. The DFlash attention never uses
-    # sliding windows, so every draft layer is full attention.
-    draft_config["layer_types"] = ["full_attention"] * num_draft_layers
-    draft_config["max_window_layers"] = num_draft_layers
-    draft_config["num_target_layers"] = num_target_layers
-    draft_config["block_size"] = block_size
-    draft_config["dflash_config"] = dflash_config
-    draft_config_obj = Qwen3Config.from_dict(draft_config)
-    draft_config_obj._attn_implementation = attention_backend
-    return draft_config_obj
-
-
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
     """Pick ``num_draft_layers`` target layers spread across the target's depth."""
     if num_draft_layers == 1:
@@ -379,6 +455,19 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
                 "DFlash draft config carries no block_size, neither in dflash_config nor at the top level."
             )
         self.mask_token_id = dflash_config.get("mask_token_id", None)
+        # Output/input transforms some targets apply around the shared embedding
+        # and head; identity for every Qwen3-family target (see compute_logits).
+        multiplier = float(dflash_config.get("output_multiplier", 1.0))
+        if multiplier <= 0:
+            # A non-positive multiplier would flip or flatten the argmax, changing
+            # every greedy pick without raising anywhere.
+            raise ValueError(f"output_multiplier must be > 0 when set, got {multiplier}.")
+        self.output_multiplier = multiplier
+        softcap = dflash_config.get("final_logit_softcapping", None)
+        if softcap is not None and float(softcap) <= 0:
+            raise ValueError(f"final_logit_softcapping must be > 0 when set, got {softcap}.")
+        self.final_logit_softcapping = None if softcap is None else float(softcap)
+        self.input_embedding_scale = float(dflash_config.get("input_embedding_scale", 1.0))
         # Optional Domino correction head (ported from SpecForge#571). DFlash drafts
         # a block in parallel and is non-causal; the Domino head adds a *causal*
         # low-rank logit correction conditioned on a GRU state built from the
@@ -462,6 +551,52 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
             )
         return self.norm(hidden_states)
 
+    def embed_noise_block(self, target: nn.Module, block_ids: torch.LongTensor) -> torch.Tensor:
+        """Embed a draft block with the target's (frozen, shared) input embedding.
+
+        Applies ``input_embedding_scale`` from ``dflash_config`` -- 1.0, hence a
+        no-op, for every Qwen3-family target. Unlike the reference, this calls the
+        embedding *module* rather than indexing its weight table directly: under
+        tensor parallelism the target's ``embed_tokens`` is vocab-parallel and only
+        the module call carries the DTensor plan.
+
+        Args:
+            target: The frozen verifier.
+            block_ids: Long tensor of shape [batch, draft]; the block's token ids,
+                position 0 holding the verified anchor and the rest ``MASK``.
+
+        Returns:
+            Tensor of shape [batch, draft, hidden].
+        """
+        embedded = target.get_input_embeddings()(block_ids)
+        return embedded if self.input_embedding_scale == 1.0 else embedded * self.input_embedding_scale
+
+    def compute_logits(self, hidden: torch.Tensor, output_head: nn.Module) -> torch.Tensor:
+        """Project draft hidden states to logits, applying the target's output transform.
+
+        Some targets do not read their ``lm_head`` output raw: Muse Glimmer scales
+        it by ``output_multiplier`` and squashes it through
+        ``final_logit_softcapping``. The draft is trained against, and verified
+        by, those transformed logits, so both training and decoding have to apply
+        them -- otherwise the draft learns one distribution and is served another.
+        Both fields live in ``dflash_config``; absent (every Qwen3-family target),
+        this is just the head.
+
+        Args:
+            hidden: Tensor of shape [..., hidden]; draft hidden states with
+                arbitrary leading dimensions.
+            output_head: The frozen target's output projection.
+
+        Returns:
+            Tensor of shape [..., vocab].
+        """
+        logits = output_head(hidden)
+        if self.output_multiplier != 1.0:
+            logits = logits * self.output_multiplier
+        if self.final_logit_softcapping is not None:
+            logits = torch.tanh(logits / self.final_logit_softcapping) * self.final_logit_softcapping
+        return logits
+
     @torch.inference_mode()
     def spec_generate(
         self,
@@ -470,10 +605,69 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         max_new_tokens: int,
         stop_token_ids: list[int] | None,
         temperature: float,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        pixel_values: torch.Tensor | None = None,
+        image_grid_thw: torch.LongTensor | None = None,
+        mm_token_type_ids: torch.LongTensor | None = None,
     ) -> torch.LongTensor:
-        """Block-parallel speculative decoding: draft a block, verify with the target, accept the matching prefix."""
+        """Block-parallel speculative decoding: draft a block, verify with the target, accept the matching prefix.
+
+        ``top_p`` / ``top_k`` truncate the *target's* distribution, which is what
+        defines the emitted tokens; the draft proposes from plain temperature.
+
+        For an image prompt on a cache-capable Hugging Face Qwen3.5 target,
+        each greedy verification replays generated text from the image-prefill
+        cache. This preserves multimodal positions and avoids rewinding hybrid
+        recurrent state. The replay path is for correctness checks. Place the
+        processor tensors on the verifier's device before calling this method.
+
+        Args:
+            target: The frozen verifier.
+            input_ids: Long tensor of shape [1, prompt].
+            max_new_tokens: Maximum number of tokens to generate.
+            stop_token_ids: Token ids that end generation, or ``None``.
+            temperature: Sampling temperature; ``0`` decodes greedily.
+            top_p: Nucleus mass to keep, in ``(0, 1]``.
+            top_k: Candidates to keep, ``0`` for the whole vocabulary.
+            attention_mask: Optional processor mask of shape [1, prompt]. The prompt must be unpadded.
+            pixel_values: Processor image patches of shape [patches, patch_features].
+            image_grid_thw: Processor image grid sizes of shape [images, 3].
+            mm_token_type_ids: Processor modality IDs of shape [1, prompt].
+
+        Returns:
+            Long tensor of shape [1, prompt + generated].
+        """
         self.eval()
-        assert_target_supports_rollback(target)
+        validate_sampling(temperature, top_p, top_k)
+        if attention_mask is not None and (
+            attention_mask.shape != input_ids.shape or not bool((attention_mask == 1).all())
+        ):
+            raise ValueError("DFlash spec_generate requires an unpadded prompt.")
+        image_prompt = pixel_values is not None
+        if image_prompt != (image_grid_thw is not None):
+            raise ValueError("DFlash image prompts require both pixel_values and image_grid_thw.")
+        prefill_kwargs = {}
+        if image_prompt:
+            if temperature >= GREEDY_TEMPERATURE_EPS:
+                raise ValueError("DFlash image prompts require greedy decoding (temperature=0).")
+            if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] == 0:
+                raise ValueError("DFlash image prompts require input_ids of shape [1, prompt].")
+            if image_grid_thw is None or image_grid_thw.shape != (1, 3):
+                raise ValueError("DFlash image prompts require exactly one image grid of shape [1, 3].")
+            if mm_token_type_ids is None or mm_token_type_ids.shape != input_ids.shape:
+                raise ValueError("DFlash image prompts require mm_token_type_ids with the same shape as input_ids.")
+            prefill_kwargs = dict(
+                attention_mask=attention_mask,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                mm_token_type_ids=mm_token_type_ids,
+            )
+        else:
+            assert_target_supports_rollback(target)
+        output_head = resolve_output_head(target)
         num_input_tokens = input_ids.shape[1]
         max_length = num_input_tokens + max_new_tokens
         block_size = self.block_size
@@ -491,51 +685,69 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         # Prefill the target on the prompt.
         output = target(
             input_ids,
-            position_ids=position_ids[:, :num_input_tokens],
+            position_ids=None if image_prompt else position_ids[:, :num_input_tokens],
             past_key_values=past_key_values_target,
             use_cache=True,
             logits_to_keep=1,
             output_hidden_states=True,
+            **prefill_kwargs,
         )
         output_ids[:, :num_input_tokens] = input_ids
-        output_ids[:, num_input_tokens : num_input_tokens + 1] = sample(output.logits, temperature)
+        output_ids[:, num_input_tokens : num_input_tokens + 1] = sample(output.logits, temperature, top_p, top_k)
         target_hidden = extract_context_feature(output.hidden_states, self.target_layer_ids)
 
+        stop_tokens = (
+            torch.tensor(stop_token_ids, dtype=output_ids.dtype, device=output_ids.device) if stop_token_ids else None
+        )
         start = num_input_tokens
         while start < max_length:
             block_output_ids = output_ids[:, start : start + block_size].clone()
-            block_position_ids = position_ids[:, start : start + block_size]
-            noise_embedding = target.model.embed_tokens(block_output_ids)
-            draft_logits = target.lm_head(
+            noise_embedding = self.embed_noise_block(target, block_output_ids)
+            draft_logits = self.compute_logits(
                 self(
                     target_hidden=target_hidden,
                     noise_embedding=noise_embedding,
                     position_ids=position_ids[:, past_key_values_draft.get_seq_length() : start + block_size],
                     past_key_values=past_key_values_draft,
                     use_cache=True,
-                )[:, -block_size + 1 :, :]
+                )[:, -block_size + 1 :, :],
+                output_head,
             )
-            past_key_values_draft.crop(start)
+            _rewind_cache(past_key_values_draft, start)
             block_output_ids[:, 1:] = sample(draft_logits)
 
+            verification_ids = block_output_ids
+            verification_positions: torch.Tensor | None = position_ids[:, start : start + block_size]
+            verification_cache = past_key_values_target
+            verification_kwargs = {}
+            if image_prompt:
+                # The original cache stays at the image-prefill boundary. Each
+                # candidate block sees only the committed text and its own draft.
+                verification_ids = torch.cat((output_ids[:, num_input_tokens:start], block_output_ids), dim=1)
+                verification_positions = None  # The target applies its prefill's M-RoPE offset.
+                verification_cache = deepcopy(past_key_values_target)
+                verification_kwargs["logits_to_keep"] = block_size
             output = target(
-                block_output_ids,
-                position_ids=block_position_ids,
-                past_key_values=past_key_values_target,
+                verification_ids,
+                position_ids=verification_positions,
+                past_key_values=verification_cache,
                 use_cache=True,
                 output_hidden_states=True,
+                **verification_kwargs,
             )
-            posterior = sample(output.logits, temperature)
+            posterior = sample(output.logits, temperature, top_p, top_k)
             acceptance_length = (block_output_ids[:, 1:] == posterior[:, :-1]).cumprod(dim=1).sum(dim=1)[0].item()
             output_ids[:, start : start + acceptance_length + 1] = block_output_ids[:, : acceptance_length + 1]
             output_ids[:, start + acceptance_length + 1] = posterior[:, acceptance_length]
             start += acceptance_length + 1
-            past_key_values_target.crop(start)
-            target_hidden = extract_context_feature(output.hidden_states, self.target_layer_ids)[
-                :, : acceptance_length + 1, :
-            ]
-            if stop_token_ids is not None and any(
-                stop_id in output_ids[:, num_input_tokens:] for stop_id in stop_token_ids
+            block_context = extract_context_feature(output.hidden_states, self.target_layer_ids)
+            if image_prompt:
+                block_context = block_context[:, -block_size:]
+            else:
+                _rewind_cache(past_key_values_target, start)
+            target_hidden = block_context[:, : acceptance_length + 1]
+            if stop_tokens is not None and bool(
+                torch.isin(output_ids[0, start - acceptance_length - 1 : start + 1], stop_tokens).any()
             ):
                 break
 
@@ -543,9 +755,8 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         # at the end of the previous block), so the generated sequence is exactly
         # ``[0, start]``; everything past it is still MASK padding.
         output_ids = output_ids[:, : min(start + 1, max_length)]
-        if stop_token_ids is not None:
-            stop_ids = torch.tensor(stop_token_ids, device=output_ids.device)
-            stop_indices = torch.isin(output_ids[0][num_input_tokens:], stop_ids).nonzero(as_tuple=True)[0]
+        if stop_tokens is not None:
+            stop_indices = torch.isin(output_ids[0, num_input_tokens:], stop_tokens).nonzero(as_tuple=True)[0]
             if stop_indices.numel() > 0:
                 output_ids = output_ids[:, : num_input_tokens + stop_indices[0] + 1]
         return output_ids

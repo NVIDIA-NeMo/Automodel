@@ -30,10 +30,13 @@ The primary entry points are:
 - `requires_tensor_merging(model_type)`: Check if model needs tensor operations
 """
 
+import re
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from torch import nn
+    from transformers.quantizers.base import HfQuantizer
 
 
 # Try to import from transformers - this is the preferred source
@@ -58,6 +61,7 @@ except ImportError:
 # For these models, simple key renaming is not sufficient - they need WeightConverter
 # operations to merge individual expert weights into grouped format
 MODELS_REQUIRING_TENSOR_MERGING = {
+    "beam",
     "mixtral",
     "minimax",
     "phimoe",
@@ -78,10 +82,17 @@ MODELS_REQUIRING_TENSOR_MERGING = {
     "qwen3_vl_moe",
     "hunyuan_v1_moe",
     "flex_olmo",
+    "nemotron_h",
+}
+
+# Model types that also cover models with nothing to merge (dense configs, remote-code classes with one
+# module per expert). For these, merging applies only to a model that holds one of these grouped parameters.
+_GROUPED_EXPERT_PARAMETER_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "nemotron_h": ("mixer.experts.up_proj", "mixer.experts.down_proj"),
 }
 
 
-def requires_tensor_merging(model_type: str) -> bool:
+def requires_tensor_merging(model_type: str, model: "nn.Module | None" = None) -> bool:
     """
     Check if a model type requires tensor merging during checkpoint loading.
 
@@ -91,11 +102,24 @@ def requires_tensor_merging(model_type: str) -> bool:
 
     Args:
         model_type: The model type string from config.model_type
+        model: Optional model instance. For a model type in ``_GROUPED_EXPERT_PARAMETER_SUFFIXES``,
+            merging is required only when the model holds one of the listed grouped parameters.
+            The answer comes from the whole model's key list (``_pre_shard_hf_state_dict_keys``,
+            which every rank and pipeline stage carries), or from the model's parameter names
+            before that list exists, so that every rank and stage of one model agrees.
 
     Returns:
         True if the model type requires tensor merging during loading.
     """
-    return model_type in MODELS_REQUIRING_TENSOR_MERGING
+    if model_type not in MODELS_REQUIRING_TENSOR_MERGING:
+        return False
+    grouped_suffixes = _GROUPED_EXPERT_PARAMETER_SUFFIXES.get(model_type)
+    if grouped_suffixes is None or model is None:
+        return True
+    keys = getattr(model, "_pre_shard_hf_state_dict_keys", None)
+    if keys is None:
+        keys = (name for name, _ in model.named_parameters())
+    return any(key.endswith(grouped_suffixes) for key in keys)
 
 
 def get_checkpoint_conversion_mapping(model_type: str) -> list | None:
@@ -126,7 +150,7 @@ def get_checkpoint_conversion_mapping(model_type: str) -> list | None:
 def get_model_conversion_mapping(
     model: "nn.Module",
     key_mapping: dict[str, str] | None = None,
-    hf_quantizer: object | None = None,
+    hf_quantizer: "HfQuantizer | None" = None,
     add_legacy: bool = True,
 ) -> list:
     """
@@ -186,9 +210,11 @@ _VLM_KEY_MAPPINGS: dict[str, dict[str, str]] = {
 def get_combined_key_mapping(
     model_type: str,
     model_key_mapping: dict[str, str] | None = None,
-) -> dict[str, str] | None:
+    *,
+    model: "nn.Module | None" = None,
+) -> dict[str, str] | Callable[[str], str] | None:
     """
-    Get combined key mapping for simple regex-based key renaming.
+    Get root key renames and optional scoped submodel renames.
 
     This is a simpler alternative to get_model_conversion_mapping that only
     handles key renaming (not tensor operations). Useful when you just need
@@ -201,10 +227,14 @@ def get_combined_key_mapping(
         model_type: The model type string from config.model_type
         model_key_mapping: Optional key mapping from the model's
                           `_checkpoint_conversion_mapping` attribute
+        model: Optional model instance used to resolve class-specific root renames
+            and scoped submodel renames. Omit for models whose state-dict adapter
+            or tensor converters own checkpoint conversion.
 
     Returns:
-        Combined key mapping dictionary (regex pattern -> replacement),
-        or None if no mappings are defined.
+        Regex mapping, a callable that also applies nested-model renames in order,
+        or None if no mappings are defined. The callable preserves submodel scopes
+        that cannot be represented by a single first-match regex mapping.
     """
     # VLM models with known restructured hierarchies get explicit mappings
     # that override the generic transformers conversion (e.g. transformers 5.5.0
@@ -222,6 +252,15 @@ def get_combined_key_mapping(
     # Try to get conversion mapping from transformers and extract simple renamings
     if _TRANSFORMERS_AVAILABLE:
         conversions = get_checkpoint_conversion_mapping(model_type)
+        if model is not None:
+            # HF registers some root rules by class rather than model_type.
+            # FSDP adds a subclass, so retain the first registered base class's
+            # rules instead of relying on the wrapper's generated class name.
+            for model_class in type(model).__mro__:
+                class_conversions = get_checkpoint_conversion_mapping(model_class.__name__)
+                if class_conversions is not None:
+                    conversions = class_conversions
+                    break
         if conversions:
             for conv in conversions:
                 # Only extract simple WeightRenaming, not WeightConverter
@@ -239,6 +278,27 @@ def get_combined_key_mapping(
                         for source, target in zip(sources, targets):
                             if source not in result:
                                 result[source] = target
+
+        if model is not None:
+            scoped_renamings = [
+                conversion
+                for conversion in get_model_conversion_mapping(model, add_legacy=False)
+                if isinstance(conversion, WeightRenaming) and conversion.scope_prefix is not None
+            ]
+            if scoped_renamings:
+
+                def rename_key(key: str) -> str:
+                    # Preserve first-match semantics for explicit/root rules, then
+                    # let HF apply nested rules relative to their owning submodels.
+                    for pattern, replacement in result.items():
+                        key, count = re.subn(pattern, replacement, key)
+                        if count:
+                            break
+                    for conversion in scoped_renamings:
+                        key, _ = conversion.rename_source_key(key)
+                    return key
+
+                return rename_key
 
     return result if result else None
 

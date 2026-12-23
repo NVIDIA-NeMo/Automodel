@@ -30,7 +30,7 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from nemo_automodel.components.datasets.diffusion.loader import DiffusionDataloaderBuild
 
 from .sampler import SequentialBucketSampler
-from .text_to_image_dataset import TextToImageDatasetConfig
+from .text_to_image_dataset import PROMPT_TOKEN_ID_KEYS, TextToImageDatasetConfig
 from .text_to_video_dataset import TextToVideoDatasetConfig, collate_optional_video_fields
 
 logger = logging.getLogger(__name__)
@@ -101,8 +101,18 @@ def collate_fn_production(batch: List[Dict]) -> Dict:
             if key in variable_length_text_keys:
                 sequence_length_multiple = 8 if key == "prompt_embeds" else 1
                 output[key] = _stack_or_pad_text_tensors(tensors, sequence_length_multiple=sequence_length_multiple)
+                if key == "prompt_embeds" and tensors[0].ndim >= 2:
+                    # Valid-token mask for the right-padded sequence axis.
+                    lengths = torch.tensor([tensor.shape[0] for tensor in tensors])
+                    positions = torch.arange(output[key].shape[1])
+                    output["prompt_embeds_mask"] = positions.unsqueeze(0) < lengths.unsqueeze(1)
             else:
                 output[key] = torch.stack(tensors)
+
+    # Variable-length token ids stay a per-sample list; the model adapter builds the padded sequence.
+    for key in PROMPT_TOKEN_ID_KEYS:
+        if key in batch[0]:
+            output[key] = [item[key] for item in batch]
 
     return output
 
@@ -143,11 +153,16 @@ def collate_fn_text_to_image(batch: List[Dict]) -> Dict:
     if "prompt_embeds" in production_batch:
         # Pre-encoded text embeddings
         image_batch["text_embeddings"] = production_batch["prompt_embeds"]
+        if "prompt_embeds_mask" in production_batch:
+            image_batch["text_attention_mask"] = production_batch["prompt_embeds_mask"]
         # Include optional model-specific fields if present
         if "pooled_prompt_embeds" in production_batch:
             image_batch["pooled_prompt_embeds"] = production_batch["pooled_prompt_embeds"]
         if "clip_hidden" in production_batch:
             image_batch["clip_hidden"] = production_batch["clip_hidden"]
+    elif PROMPT_TOKEN_ID_KEYS[0] in production_batch:
+        # The model embeds the prompt tokens itself.
+        image_batch.update({key: production_batch[key] for key in PROMPT_TOKEN_ID_KEYS})
     else:
         # Tokenized - need to encode during training (not supported yet)
         image_batch["t5_tokens"] = production_batch["t5_tokens"]
@@ -195,6 +210,8 @@ def _build_multiresolution_dataloader_core(
         pin_memory=pin_memory,
         prefetch_factor=prefetch_factor if num_workers > 0 else None,
         persistent_workers=num_workers > 0,
+        # Starting a new iterator must not consume the global CPU RNG (e.g., on resume or validation).
+        generator=torch.Generator().manual_seed(sampler.seed + dp_rank),
     )
 
     return dataloader, sampler
@@ -235,7 +252,7 @@ class TextToImageDataloaderConfig:
             prefetch_factor=self.prefetch_factor,
         )
         logger.info("Built text-to-image dataset with %d samples and %d batches", len(dataset), len(sampler))
-        return DiffusionDataloaderBuild(dataloader=dataloader, sampler=sampler)
+        return DiffusionDataloaderBuild(dataloader=dataloader, sampler=sampler, drop_last=self.drop_last)
 
 
 def build_text_to_image_multiresolution_dataloader(
@@ -314,6 +331,16 @@ def collate_fn_video(batch: List[Dict], model_type: str = "wan") -> Dict:
     resolutions = [tuple(item["bucket_resolution"].tolist()) for item in batch]
     assert len(set(resolutions)) == 1, f"Mixed resolutions in batch: {set(resolutions)}"
 
+    # Latents are [B, C, T, H, W]; clips with different latent frame counts cannot share a batch.
+    # TextToVideoDataset buckets samples by the num_frames recorded in the cache, so this only fires on caches or
+    # samplers that do not.
+    latent_frames = sorted({item["video_latents"].shape[2] for item in batch})
+    if len(latent_frames) > 1:
+        raise ValueError(
+            f"Mixed latent frame counts in batch: {latent_frames}. Batch video samples by num_frames "
+            "(TextToVideoDataset buckets them by the num_frames recorded in the cache metadata)."
+        )
+
     video_latents = torch.cat([item["video_latents"] for item in batch], dim=0)
     text_embeddings = torch.cat([item["text_embeddings"] for item in batch], dim=0)
 
@@ -350,6 +377,8 @@ class TextToVideoDataloaderConfig:
             cache_dir=self.cache_dir,
             model_type=self.model_type,
             device=self.device,
+            # A batch of one sample cannot mix clip lengths: one bucket per resolution is enough there.
+            bucket_by_num_frames=batch_size > 1 or self.dynamic_batch_size,
         ).build()
         collate = functools.partial(collate_fn_video, model_type=self.model_type)
         dataloader, sampler = _build_multiresolution_dataloader_core(
@@ -367,7 +396,7 @@ class TextToVideoDataloaderConfig:
             prefetch_factor=self.prefetch_factor,
         )
         logger.info("Built text-to-video dataset with %d samples and %d batches", len(dataset), len(sampler))
-        return DiffusionDataloaderBuild(dataloader=dataloader, sampler=sampler)
+        return DiffusionDataloaderBuild(dataloader=dataloader, sampler=sampler, drop_last=self.drop_last)
 
 
 def build_video_multiresolution_dataloader(

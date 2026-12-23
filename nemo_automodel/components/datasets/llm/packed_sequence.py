@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import itertools
 import logging
+import math
+import multiprocessing
+import os
+from collections.abc import Iterable
+from concurrent.futures import ProcessPoolExecutor
 
+import pyarrow as pa
 import torch
 from datasets import Dataset, DatasetDict
+from datasets.fingerprint import generate_random_fingerprint
 from torch.nn import functional as F
 
 logger = logging.getLogger(__name__)
@@ -23,71 +31,121 @@ logger = logging.getLogger(__name__)
 CROSS_ENTROPY_IGNORE_IDX = -100
 PACK_TYPE = dict[str, torch.Tensor | list[int]]
 
+# Rows converted to Arrow at a time; with num_proc > 1 also the unit of work sent to a worker.
+_TOKENIZE_CHUNK_ROWS = 1024
 
-def _materialize_row(index_row: dict[str, int], dataset: "torch.utils.data.Dataset") -> dict:
-    """Return ``dataset[i]`` for the row's ``__index__`` (a ``datasets.Dataset.map`` worker).
-
-    The row is produced by the dataset's own ``__getitem__``, so any per-index
-    behavior (e.g. a sample-skipping fallback) is preserved exactly rather than
-    re-implemented.
-
-    Args:
-        index_row: A single mapped row holding the integer ``"__index__"``.
-        dataset: The map-style dataset to index.
-
-    Returns:
-        The tokenized sample dict ``dataset[index_row["__index__"]]``.
-    """
-    return dataset[index_row["__index__"]]
+# The dataset a tokenize_dataset_parallel worker indexes. Only _init_tokenize_worker sets it, inside
+# a forked worker, so the parent's module state never changes. The pool forks, so each worker
+# inherits the dataset once instead of unpickling it (tokenizer included) with every task.
+_WORKER_DATASET: "torch.utils.data.Dataset | None" = None
 
 
-def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset", num_proc: int) -> Dataset:
-    """Pre-tokenize a map-style dataset in parallel before packing.
-
-    Iterating a lazily-tokenizing dataset (e.g. ``ChatDataset``) tokenizes each
-    sample serially in a single process, which dominates the cost of preparing a
-    packed dataset. This helper front-loads that work by calling the dataset's
-    own ``__getitem__`` over ``range(len(dataset))`` with ``num_proc`` worker
-    processes and returns a HuggingFace ``Dataset`` of the tokenized rows in
-    original order. The result can be handed to :func:`pack_dataset` (or
-    ``neat_pack_dataset``) unchanged.
-
-    Caveats (the caller in ``build_dataloader`` gates on the first three):
-
-    - ``dataset`` must be indexable (``__len__`` + ``__getitem__``) and its
-      ``__getitem__`` must be a deterministic pure function of the index. Rows
-      are produced in ``num_proc`` separate worker processes, so a
-      ``__getitem__`` that consults process-global state (RNG-driven
-      augmentation, counters) would diverge from serial iteration.
-    - Does not honor ``max_packs``: the whole dataset is tokenized up front,
-      whereas serial packing stops early once ``max_packs`` is reached.
-    - ``dataset`` is pickled into every worker via ``fn_kwargs``. This is cheap
-      for the Arrow-backed datasets used here (``self.dataset`` pickles as an
-      mmap reference), but an in-memory (list-backed) dataset is copied once per
-      worker, so size ``num_proc`` for the node's memory as well as its CPUs.
-    - Runs independently on each data-parallel rank, like the serial packing
-      pass it replaces; ``dp_local_ranks * num_proc`` should not oversubscribe
-      the node's CPUs. Caching is disabled so every run re-tokenizes fresh.
+def _init_tokenize_worker(dataset: "torch.utils.data.Dataset") -> None:
+    """Pool initializer: keep the dataset a forked worker inherited for its tasks.
 
     Args:
-        dataset: A map-style dataset exposing ``__len__`` and ``__getitem__``
-            whose items are tokenized dicts (``input_ids``, ``labels`` and,
-            optionally, ``loss_mask``), each a ``list[int]``.
-        num_proc: Number of worker processes used for tokenization. Must be > 1
-            for this helper to be worthwhile; the caller gates on that.
+        dataset: The map-style dataset the parent passed to ``tokenize_dataset_parallel``.
+    """
+    global _WORKER_DATASET
+    # A tokenizer may have used Rayon threads before the fork. Keep encoding serial in
+    # workers, as Dataset.map does, without changing the parent's environment.
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    _WORKER_DATASET = dataset
+
+
+def _rows_to_table(rows: list[dict]) -> pa.Table:
+    """Convert tokenized sample dicts to an Arrow table.
+
+    ``Dataset.from_dict`` picks the column types, so ``input_ids`` becomes int32 and
+    ``attention_mask`` int8 whenever the values fit, as ``datasets.Dataset.map`` stores them.
+
+    Args:
+        rows: Tokenized samples, each value a list of ints or a mapping. Missing keys
+            are represented as nulls rather than dropping fields absent from the first row.
 
     Returns:
-        A HuggingFace ``Dataset`` of the tokenized rows in original order.
+        A table with one row per sample and one column per key.
     """
-    index_dataset = Dataset.from_dict({"__index__": list(range(len(dataset)))})
-    return index_dataset.map(
-        _materialize_row,
-        fn_kwargs={"dataset": dataset},
-        num_proc=num_proc,
-        remove_columns=["__index__"],
-        load_from_cache_file=False,
-        desc="Pre-tokenizing dataset for packing",
-    )
+    keys = dict.fromkeys(key for row in rows for key in row)
+    return Dataset.from_dict({key: [row.get(key) for row in rows] for key in keys}).data.table
+
+
+def _tokenize_index_range(bounds: tuple[int, int]) -> pa.Table:
+    """Worker task: tokenize ``dataset[i]`` for ``i`` in ``range(*bounds)`` into one Arrow table.
+
+    Args:
+        bounds: ``(start, stop)`` indices into the worker's dataset.
+
+    Returns:
+        The tokenized rows of that range, in index order.
+    """
+    start, stop = bounds
+    return _rows_to_table([_WORKER_DATASET[i] for i in range(start, stop)])
+
+
+def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict]", num_proc: int) -> Dataset:
+    """Materialize a lazily tokenizing dataset into an Arrow-backed ``Dataset``.
+
+    Iterating a lazily tokenizing dataset (e.g. ``ChatDataset``) tokenizes each sample
+    serially in a single process, which dominates the cost of preparing a packed dataset.
+    With ``num_proc > 1``, worker processes call the dataset's own ``__getitem__`` on
+    contiguous index ranges and return each range as an Arrow table; with ``num_proc == 1``
+    the dataset is iterated in this process, as serial packing does. Either way the rows
+    come back in order, in one contiguous Arrow table that :func:`pack_dataset` and
+    ``neat_pack_dataset`` consume unchanged.
+
+    Caveats:
+
+    - With ``num_proc > 1``, ``dataset`` must be indexable (``__len__`` + ``__getitem__``)
+      and its ``__getitem__`` must be a deterministic pure function of the index. Rows
+      are produced in separate processes, so a ``__getitem__`` that consults
+      process-global state (RNG-driven augmentation, counters) would diverge from
+      serial iteration. The caller in ``PackingConfig`` gates on indexability.
+    - Workers are forked: they inherit ``dataset`` without pickling it and must not use
+      CUDA. Each tokenized range is pickled back to this process as an Arrow table.
+    - Tokenizes the whole dataset, so it does not stop early at ``max_packs``.
+    - Runs independently on each data-parallel rank; ``dp_local_ranks * num_proc``
+      should not oversubscribe the node's CPUs. Nothing is cached between runs.
+
+    Args:
+        dataset: A dataset whose items are tokenized dicts (``input_ids``, ``labels``
+            and, optionally, ``loss_mask``), each a ``list[int]``. Must be indexable
+            when ``num_proc > 1``.
+        num_proc: Number of worker processes used for tokenization; ``1`` tokenizes
+            in this process.
+
+    Returns:
+        A HuggingFace ``Dataset`` of the tokenized rows in original order, backed by a
+        single-chunk Arrow table.
+    """
+    tables: list[pa.Table] = []
+    if num_proc > 1:
+        n = len(dataset)
+        bounds = [(start, min(start + _TOKENIZE_CHUNK_ROWS, n)) for start in range(0, n, _TOKENIZE_CHUNK_ROWS)]
+        # No more workers than chunks; a dataset of a single chunk is tokenized in this process.
+        num_proc = min(num_proc, len(bounds))
+    if num_proc > 1:
+        context = multiprocessing.get_context("fork")
+        pool = ProcessPoolExecutor(num_proc, mp_context=context, initializer=_init_tokenize_worker, initargs=(dataset,))
+        try:
+            tables.extend(pool.map(_tokenize_index_range, bounds))
+        finally:
+            pool.shutdown(cancel_futures=True)
+    else:
+        rows = iter(dataset)
+        while chunk := list(itertools.islice(rows, _TOKENIZE_CHUNK_ROWS)):
+            tables.append(_rows_to_table(chunk))
+    if not tables:
+        return Dataset.from_list([])
+    # One contiguous chunk: Arrow take() on a chunked list column concatenates every chunk on
+    # each call, which makes per-pack gathers quadratic in the number of chunks.
+    # Chunks can infer null/list<null> from missing values or empty lists, and integer
+    # widths can differ. Reconcile these schemas instead of requiring identical inference.
+    table = pa.concat_tables(tables, promote_options="permissive").combine_chunks()
+    del tables
+    # An explicit fingerprint: without one, Dataset() pickles and hashes the whole in-memory table,
+    # a transient of about three times its size.
+    return Dataset(table, fingerprint=generate_random_fingerprint())
 
 
 # based on https://github.com/pytorch/torchtune/blob/v0.6.1/torchtune/datasets/_packed.py#L17
@@ -106,12 +164,23 @@ def _pad_pack(
     packed_sequence_size: int,
     cross_entropy_ignore_idx: int = CROSS_ENTROPY_IGNORE_IDX,
     cp_size: int = 1,
+    pad_to_multiple_of: int = 1,
 ) -> PACK_TYPE:
-    """
-    Pads a pack to ``packed_sequence_size``.
+    """Pad an aligned pack to its fixed token budget.
 
-    seq_lens contains original lengths.
-    seq_lens_padded applies CP padding (if cp_size > 1) and pack-level padding.
+    Args:
+        pack: Token tensors input_ids, labels and position_ids [tokens], plus
+            real document lengths seq_lens [documents].
+        padding_idx: Input padding token.
+        packed_sequence_size: Physical token budget, including alignment padding.
+        cross_entropy_ignore_idx: Label value excluded from loss.
+        cp_size: CP geometry used by generic THD packing.
+        pad_to_multiple_of: Additional per-document alignment independent of CP.
+
+    Returns:
+        Tensor mapping with token fields [packed_sequence_size], real seq_lens
+        and physical seq_lens_padded [documents]. Trailing padding belongs to the
+        final span; real document lengths are unchanged.
     """
     # Pad tokens
     num_padding_tokens = packed_sequence_size - len(pack["input_ids"])
@@ -132,8 +201,8 @@ def _pad_pack(
     original_seq_lens = pack["seq_lens"].clone()
 
     # seq_lens_padded: apply CP padding to each sequence, then add pack padding to last
-    if cp_size > 1:
-        cp_divisibility_factor = 2 * cp_size
+    cp_divisibility_factor = math.lcm(2 * cp_size if cp_size > 1 else 1, pad_to_multiple_of)
+    if cp_divisibility_factor > 1:
         # Apply CP padding to each sequence length
         cp_padded_lens = []
         for seq_len in pack["seq_lens"]:
@@ -195,9 +264,20 @@ def _tensorize_and_pad_pack(
     packed_sequence_size: int,
     cross_entropy_ignore_idx: int = CROSS_ENTROPY_IGNORE_IDX,
     cp_size: int = 1,
-) -> None:
-    """
-    converts to tensors, pads a pack and returns it.
+    pad_to_multiple_of: int = 1,
+) -> PACK_TYPE:
+    """Tensorize and pad one pack using the layout documented by _pad_pack.
+
+    Args:
+        pack: Lists of token fields [tokens] and document lengths [documents].
+        padding_idx: Input padding token.
+        packed_sequence_size: Fixed physical token budget.
+        cross_entropy_ignore_idx: Padding label.
+        cp_size: Generic THD context-parallel size.
+        pad_to_multiple_of: Additional document alignment.
+
+    Returns:
+        Tensor mapping with token fields [packed_sequence_size] and lengths [documents].
     """
     pack = _convert_to_tensors(pack)
     pack = _pad_pack(
@@ -206,6 +286,7 @@ def _tensorize_and_pad_pack(
         packed_sequence_size=packed_sequence_size,
         cross_entropy_ignore_idx=cross_entropy_ignore_idx,
         cp_size=cp_size,
+        pad_to_multiple_of=pad_to_multiple_of,
     )
     return pack
 
@@ -227,13 +308,22 @@ def _split_and_add_pack(
     padding_idx: int,
     cross_entropy_ignore_idx=CROSS_ENTROPY_IGNORE_IDX,
     cp_size: int = 1,
+    pad_to_multiple_of: int = 1,
 ) -> PACK_TYPE:
-    """
-    Splits the current pack at the boundary, processes it, adds it to ``packs``.
+    """Finalize complete documents and carry the last document into the next pack.
 
-    ...and returns the start of the next pack.
+    Args:
+        current_pack: Lists of tokens [tokens] and real lengths [documents].
+        packs: Output list receiving one tensorized, padded pack.
+        previous_sample_boundary: Physical token offset before the last document.
+        packed_sequence_size: Fixed physical token budget, including alignment.
+        padding_idx: Input padding token.
+        cross_entropy_ignore_idx: Padding label.
+        cp_size: Generic THD context-parallel size.
+        pad_to_multiple_of: Additional document alignment.
 
-    TODO(@akoumparouli): refactor.
+    Returns:
+        List-valued token fields and lengths for the remaining document, preserving order.
     """
     pack = {
         "input_ids": current_pack["input_ids"][:previous_sample_boundary],
@@ -250,6 +340,7 @@ def _split_and_add_pack(
             packed_sequence_size=packed_sequence_size,
             cross_entropy_ignore_idx=cross_entropy_ignore_idx,
             cp_size=cp_size,
+            pad_to_multiple_of=pad_to_multiple_of,
         )
     )
 
@@ -266,18 +357,20 @@ def _split_and_add_pack(
 
 
 def pack_dataset(
-    dataset,
-    split,
-    packed_sequence_size,
-    max_packs=None,
-    padding_idx=0,
-    drop_long_samples=True,
-    cp_size=1,
-):
+    dataset: torch.utils.data.Dataset | Dataset | DatasetDict | list[dict[str, list[int]]],
+    split: str | None,
+    packed_sequence_size: int,
+    max_packs: int | None = None,
+    padding_idx: int = 0,
+    drop_long_samples: bool = True,
+    cp_size: int = 1,
+    *,
+    pad_to_multiple_of: int = 1,
+) -> Dataset:
     """
     Pack the dataset to defined length.
 
-    In particulat, it will iterate through the dataset. Use a buffer to hold samples until
+    In particular, it will iterate through the dataset. Use a buffer to hold samples until
     packed_sequence_size, then append the buffer to packs as a single "packed" sample.
     Continue until max_packs or end of dataset.
 
@@ -289,6 +382,14 @@ def pack_dataset(
         drop_long_samples (bool): If True, drop samples that are longer than packed_sequence_size.
         cp_size (int): Context parallel size. When > 1, each sequence will be padded to be
             divisible by 2*cp_size for context parallel processing. Default: 1 (no CP).
+        pad_to_multiple_of (int): Align each document's physical span to this many tokens,
+            including this padding in the pack budget. Real lengths and shifted labels are preserved.
+            Default: 1. This alignment is independent of context-parallel size.
+
+    Returns:
+        Arrow dataset of fixed-length input_ids, already-shifted labels and position_ids
+        [packed_sequence_size], plus real seq_lens and physical seq_lens_padded [documents]
+        per row. Position IDs restart for each document; padded labels equal -100.
     """
     packs: list[PACK_TYPE] = []
     if isinstance(dataset, DatasetDict):
@@ -308,7 +409,9 @@ def pack_dataset(
     logged_drop_long_samples = False
 
     # Calculate CP divisibility factor
-    cp_divisibility_factor = 2 * cp_size if cp_size > 1 else 1
+    if pad_to_multiple_of < 1 or packed_sequence_size % pad_to_multiple_of:
+        raise ValueError("packed_sequence_size must be divisible by positive pad_to_multiple_of")
+    cp_divisibility_factor = math.lcm(2 * cp_size if cp_size > 1 else 1, pad_to_multiple_of)
 
     for sample in dataset:
         input_ids, labels = sample["input_ids"], sample["labels"]
@@ -331,7 +434,7 @@ def pack_dataset(
             )
 
         # Apply CP padding if needed
-        if cp_size > 1:
+        if cp_divisibility_factor > 1:
             # Pad sequence to be divisible by 2*cp_size
             cp_padded_len = ((seq_len + cp_divisibility_factor - 1) // cp_divisibility_factor) * cp_divisibility_factor
             cp_padding_amount = cp_padded_len - seq_len
@@ -361,6 +464,7 @@ def pack_dataset(
                 padding_idx=padding_idx,
                 cross_entropy_ignore_idx=CROSS_ENTROPY_IGNORE_IDX,
                 cp_size=cp_size,
+                pad_to_multiple_of=pad_to_multiple_of,
             )
 
         # Keep track of previous sample boundary
@@ -379,6 +483,7 @@ def pack_dataset(
                 packed_sequence_size=packed_sequence_size,
                 cross_entropy_ignore_idx=CROSS_ENTROPY_IGNORE_IDX,
                 cp_size=cp_size,
+                pad_to_multiple_of=pad_to_multiple_of,
             )
         )
 

@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.distributed.activation_checkpointing import apply_submodule_checkpointing
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.deepseek_v4 import fsdp as dsv4_fsdp
@@ -34,6 +35,7 @@ from nemo_automodel.components.models.deepseek_v4.layers import (
 )
 from nemo_automodel.components.models.deepseek_v4.model import (
     DeepseekV4ForCausalLM,
+    DeepseekV4HashGate,
     DeepseekV4VisionGate,
     apply_deepseek_v4_image_visibility,
 )
@@ -62,9 +64,14 @@ from nemo_automodel.components.models.deepseek_v4.state_dict_adapter import Deep
 from nemo_automodel.components.models.deepseek_v4.vision import (
     DeepseekV4VisionAligner,
     DeepseekV4VisionBlock,
+    DeepseekV4VisionRMSNorm,
     DeepseekV4VisionTransformer,
 )
 from nemo_automodel.components.moe.config import MoEConfig
+
+# Over the default 5s budget on purpose: TileLang compilation takes up to about 50s on a cold worker.
+# Reduce cold compiler startup before lowering this further.
+pytestmark = pytest.mark.timeout(120)
 
 
 def _can_run_tilelang_sparse_attention() -> bool:
@@ -83,6 +90,7 @@ def _sparse_attention_torch_module_oracle(
     sm_scale: float,
     *,
     backend: str,
+    all_rows_nonempty: bool = False,
 ) -> torch.Tensor:
     """Run the Torch sparse-attention oracle behind the module's TileLang dispatch.
 
@@ -93,11 +101,12 @@ def _sparse_attention_torch_module_oracle(
         topk_indices: Sparse key indices of shape [batch, sequence, selected_keys].
         sm_scale: Attention score scaling factor.
         backend: Module-selected backend, ignored by this CPU oracle.
+        all_rows_nonempty: cuDNN empty-row hint, ignored by this CPU oracle.
 
     Returns:
         Attention output tensor of shape [batch, sequence, heads, head_dim].
     """
-    del backend
+    del backend, all_rows_nonempty
     return dsv4_sparse_attention(q, kv, sinks, topk_indices, sm_scale, backend="sparse_torch")
 
 
@@ -247,23 +256,16 @@ def test_sparse_visual_window_indices_match_released_reference(types):
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.parametrize(
-    ("device", "dtype", "uses_tilelang"),
-    [
-        pytest.param("cpu", torch.float32, False, id="torch_sparse_oracle"),
-        pytest.param(
-            "cuda",
-            torch.bfloat16,
-            True,
-            id="tilelang",
-            marks=pytest.mark.skipif(
-                not _can_run_tilelang_sparse_attention(),
-                reason="TileLang sparse attention requires CUDA compute capability 8.9 or newer",
-            ),
-        ),
-    ],
-)
-def test_visual_sparse_attention_module_matches_dense_forward_backward(monkeypatch, device, dtype, uses_tilelang):
+def test_visual_sparse_attention_module_matches_dense_forward_backward(monkeypatch: pytest.MonkeyPatch) -> None:
+    check_visual_sparse_attention_module_matches_dense_forward_backward(
+        monkeypatch, device="cpu", dtype=torch.float32, uses_tilelang=False
+    )
+
+
+def check_visual_sparse_attention_module_matches_dense_forward_backward(
+    monkeypatch: pytest.MonkeyPatch, *, device: str, dtype: torch.dtype, uses_tilelang: bool
+) -> None:
+    """Check image visibility and all gradients against dense attention on CPU or CUDA."""
     torch.manual_seed(123)
     if uses_tilelang:
         hidden_size, num_heads, head_dim, seq_len, window_size = 128, 16, 512, 192, 128
@@ -456,6 +458,45 @@ def _moe_config() -> MoEConfig:
     )
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("gate_kind", ["hash", "vision"])
+@pytest.mark.parametrize("base_logit", [-100.0, -120.0])
+def test_dsv4_gates_extreme_negative_gradients(gate_kind: str, base_logit: float) -> None:
+    config = _vision_config()
+    moe_config = _moe_config()
+    moe_config.gate_bias_update_factor = 0.0
+    if gate_kind == "hash":
+        gate = DeepseekV4HashGate(config, moe_config)
+        gate.tid2eid[3] = torch.tensor([0, 1])
+        gate.set_input_ids(torch.tensor([[3]]))
+    else:
+        gate = DeepseekV4VisionGate(config, moe_config, gate_precision=torch.float32, hash_routing=False)
+    with torch.no_grad():
+        gate.weight.zero_()
+        gate.weight[:, 0] = base_logit - torch.arange(moe_config.n_routed_experts)
+    x = torch.zeros(1, config.hidden_size)
+    x[:, 0] = 1.0
+    x.requires_grad_()
+    weights, indices, _ = gate(x, torch.ones(1, dtype=torch.bool), None)
+    upstream = torch.tensor([[-1.0, 1.0]])
+    (weights * upstream).sum().backward()
+
+    reference_x = x.detach().double().requires_grad_()
+    reference_weight = gate.weight.detach().double().requires_grad_()
+    reference_scores = torch.nn.functional.softplus(torch.nn.functional.linear(reference_x, reference_weight)).sqrt()
+    reference_weights = reference_scores.gather(1, indices)
+    reference_weights = reference_weights / (reference_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    (reference_weights * upstream.double()).sum().backward()
+
+    assert indices.tolist() == [[0, 1]]
+    assert torch.isfinite(weights).all()
+    assert torch.isfinite(x.grad).all()
+    assert torch.isfinite(gate.weight.grad).all()
+    torch.testing.assert_close(weights.double(), reference_weights, rtol=2e-6, atol=1e-40)
+    torch.testing.assert_close(x.grad.double(), reference_x.grad, rtol=2e-6, atol=1e-40)
+    torch.testing.assert_close(gate.weight.grad.double(), reference_weight.grad, rtol=2e-6, atol=1e-40)
+
+
 def test_vision_gate_uses_hash_for_text_and_visual_bias_for_image_tokens():
     gate = DeepseekV4VisionGate(
         _vision_config(),
@@ -522,6 +563,37 @@ def test_processor_renders_released_vision_prompt_format():
         + EOS_TOKEN
     )
     assert len(images) == 1
+
+
+class _RecordingTokenizer:
+    """Tokenizes each text to fixed ids and records the keywords of each call."""
+
+    pad_token_id = 0
+    eos_token_id = 1
+    unk_token_id = 3
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def __call__(self, texts, *, add_special_tokens=True, **kwargs):
+        self.calls.append({"add_special_tokens": add_special_tokens, **kwargs})
+        return {"input_ids": [[5, 6] for _ in texts]}
+
+    def convert_tokens_to_ids(self, token):
+        return 2
+
+
+@pytest.mark.parametrize("passed, expected", [(None, False), (False, False), (True, True)])
+def test_processor_accepts_add_special_tokens_from_the_caller(passed, expected):
+    processor = object.__new__(DeepseekV4VisionProcessor)
+    processor.tokenizer = _RecordingTokenizer()
+    processor.config = _vision_config()
+    kwargs = {} if passed is None else {"add_special_tokens": passed}
+
+    batch = processor(text="hello", **kwargs)
+
+    assert batch["input_ids"].tolist() == [[5, 6]]
+    assert processor.tokenizer.calls == [{"add_special_tokens": expected, "padding": False}]
 
 
 def test_state_dict_adapter_maps_native_vision_keys_bidirectionally():
@@ -670,8 +742,29 @@ def test_vision_blocks_expose_fp32_norm_islands_to_dsv4_fsdp():
     assert fp32_modules == [block.norm1, block.norm2]
 
 
-def test_vision_norm_fsdp_policy_preserves_bf16_activation_dtype(monkeypatch):
+def test_checkpoint_wrapped_vision_norms_are_single_fsdp_units(monkeypatch: pytest.MonkeyPatch) -> None:
     block = DeepseekV4VisionBlock(_vision_config(torch_dtype="bfloat16"))
+    apply_submodule_checkpointing([block], has_kv_sharing=False, context_fn=None)
+    calls = []
+    monkeypatch.setattr(dsv4_fsdp, "fully_shard", lambda child, **kwargs: calls.append((child, kwargs)))
+    policy = torch.distributed.fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16)
+
+    dsv4_fsdp.fully_shard_deepseek_v4(block, mesh=object(), mp_policy=policy)
+
+    assert [child for child, _ in calls] == [block.norm1, block.norm2, block]
+    # The wrapped norms return the bf16 activation dtype expected by attn/mlp.
+    norm_policies = [kwargs["mp_policy"] for _, kwargs in calls[:2]]
+    assert all(norm_policy.param_dtype == torch.float32 for norm_policy in norm_policies)
+    assert all(norm_policy.output_dtype is None for norm_policy in norm_policies)
+    assert all(norm_policy.cast_forward_inputs is False for norm_policy in norm_policies)
+
+
+@pytest.mark.parametrize("whole_tower", [False, True])
+def test_vision_norm_fsdp_policy_preserves_bf16_activation_dtype(
+    monkeypatch: pytest.MonkeyPatch, whole_tower: bool
+) -> None:
+    config = _vision_config(torch_dtype="bfloat16")
+    block = DeepseekV4VisionTransformer(config) if whole_tower else DeepseekV4VisionBlock(config)
     calls = []
 
     def fake_fully_shard(module, **kwargs):
@@ -693,8 +786,11 @@ def test_vision_norm_fsdp_policy_preserves_bf16_activation_dtype(monkeypatch):
         offload_policy=object(),
     )
 
-    norm_policies = [kwargs["mp_policy"] for module, kwargs in calls if module in (block.norm1, block.norm2)]
-    assert len(norm_policies) == 2
+    norms = [module for module in block.modules() if isinstance(module, DeepseekV4VisionRMSNorm)]
+    norm_policies = [kwargs["mp_policy"] for module, kwargs in calls if module in norms]
+    assert len(norm_policies) == len(norms)
+    if whole_tower:
+        assert any(module is block.norm for module, _ in calls)
     assert all(policy.param_dtype == torch.float32 for policy in norm_policies)
     assert all(policy.reduce_dtype == torch.float32 for policy in norm_policies)
     assert all(policy.output_dtype is None for policy in norm_policies)

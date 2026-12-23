@@ -42,10 +42,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
+from nemo_automodel.components.distributed.cp_vision_frame_shard import all_gather_sequence as all_gather_sequence
 
 _PAD_DOC_ID = 0
 
@@ -218,45 +218,6 @@ def build_fla_cp_context(
     )
 
 
-class _AllGatherSequence(torch.autograd.Function):
-    """Autograd-aware all-gather of equal-sized shards along the sequence axis."""
-
-    @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
-        dim = dim if dim >= 0 else local_tensor.ndim + dim
-        world_size = dist.get_world_size(group)
-        local_tensor = local_tensor.contiguous()
-        gathered = [torch.empty_like(local_tensor) for _ in range(world_size)]
-        dist.all_gather(gathered, local_tensor, group=group)
-        ctx.group = group
-        ctx.dim = dim
-        ctx.rank = dist.get_rank(group)
-        ctx.local_size = local_tensor.size(dim)
-        return torch.cat(gathered, dim=dim)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        grad_full = grad_output.contiguous()
-        dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.group)
-        start = ctx.rank * ctx.local_size
-        return grad_full.narrow(ctx.dim, start, ctx.local_size).contiguous(), None, None
-
-
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
-    """All-gather a sequence-sharded tensor while keeping autograd connected.
-
-    Args:
-        tensor: Tensor of shape [..., local_sequence, ...] whose sequence axis is
-            selected by ``dim``. Every rank must contribute the same shape.
-        cp_group: Context-parallel process group.
-        dim: Sequence axis.
-
-    Returns:
-        Tensor with the sequence axis expanded to the full global sequence.
-    """
-    return _AllGatherSequence.apply(tensor, cp_group, dim)
-
-
 def build_document_causal_mask(
     q_doc_ids: torch.Tensor,
     kv_doc_ids: torch.Tensor,
@@ -427,7 +388,23 @@ def _pad_position_ids(position_ids: torch.Tensor, seq_dim: int, pad_len: int) ->
 
 
 def _global_doc_ids_from_batch(batch: dict, seq_len: int, device: torch.device) -> torch.Tensor:
-    """Resolve the global document-id map for a batch about to be CP-sharded."""
+    """Resolve the global document-id map for a batch about to be CP-sharded.
+
+    Args:
+        batch: Model inputs. ``_packed_seq_ids`` or a rank-two ``attention_mask``
+            carries document IDs of shape [batch, sequence]; ``seq_lens`` and
+            ``seq_lens_padded`` have shape [batch, documents]; ``padding_mask``
+            and ``input_ids`` have shape [batch, sequence].
+        seq_len: Global sequence length before context-parallel sharding.
+        device: Device of the global token tensors.
+
+    Returns:
+        Int32 document IDs of shape [batch, sequence], with zero marking padding.
+    """
+    packed_seq_ids = batch.get("_packed_seq_ids")
+    if packed_seq_ids is not None:
+        return doc_ids_from_attention_mask(packed_seq_ids)
+
     attention_mask = batch.get("attention_mask")
     if attention_mask is not None and attention_mask.ndim == 2:
         return doc_ids_from_attention_mask(attention_mask)
@@ -479,7 +456,16 @@ def shard_batch_for_kimi_cp(cp_mesh, tp_mesh, batch: dict, *, loss_mask=None, pa
     # The 4D/indexed mask no longer matches the sharded sequence; document
     # boundaries travel through the document-id map instead.
     batch.pop("attention_mask", None)
-    for key in ("seq_lens", "seq_lens_padded", "cu_seqlens", "cu_seqlens_padded", "max_seqlen", "qkv_format"):
+    for key in (
+        "_packed_seq_ids",
+        "packed_token_indices",
+        "seq_lens",
+        "seq_lens_padded",
+        "cu_seqlens",
+        "cu_seqlens_padded",
+        "max_seqlen",
+        "qkv_format",
+    ):
         batch.pop(key, None)
 
     if "position_ids" not in batch:

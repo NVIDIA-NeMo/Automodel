@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import List, Tuple, Union
@@ -39,11 +40,13 @@ from transformers.models.mbart.modeling_mbart import (
 )
 
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import compute_lm_head_logits
+
+logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
 # NemotronParse configuration
@@ -187,9 +190,9 @@ class NemotronParseConfig(PretrainedConfig):
         if encoder:
             radio_model_path = encoder.get("_name_or_path", "nvidia/C-RADIOv2-H")
             self.encoder = AutoConfig.from_pretrained(radio_model_path, trust_remote_code=True)
-            # Update with any overrides from encoder dict
+            # Parse checkpoints own the normalization flags; base RADIO configs lack them.
             for key, value in encoder.items():
-                if hasattr(self.encoder, key):
+                if key in ("processor_normalizes", "image_processor_normalizes") or hasattr(self.encoder, key):
                     setattr(self.encoder, key, value)
         else:
             self.encoder = PretrainedConfig()
@@ -376,7 +379,14 @@ class RadioWithNeck(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.config = config
-        self.image_processor_normalizes = bool(getattr(config, "image_processor_normalizes", False))
+        # v1.2/2.0 renamed the v1.1 flag; accept either native or HF remote configs.
+        processor_normalizes = getattr(config, "processor_normalizes", None)
+        image_processor_normalizes = getattr(config, "image_processor_normalizes", None)
+        if processor_normalizes is None:
+            processor_normalizes = image_processor_normalizes
+        elif image_processor_normalizes is not None and bool(processor_normalizes) != bool(image_processor_normalizes):
+            logger.warning("processor_normalizes and image_processor_normalizes disagree; using processor_normalizes.")
+        self.image_processor_normalizes = bool(processor_normalizes)
         self._radio_input_conditioner_externalized = False
 
         # Create RADIO encoder from config (which is now actual RADIOConfig)
@@ -482,7 +492,9 @@ class NemotronParseForConditionalGeneration(HFCheckpointingMixin, NemotronParseP
         supports_pp: bool = False
         supports_ep: bool = False
 
-    def __init__(self, config: NemotronParseConfig, loss_fn=None, **kwargs):
+    def __init__(
+        self, config: NemotronParseConfig, loss_fn: nn.Module | None = None, *, logits_dtype: torch.dtype | None = None
+    ):
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         self.loss_fn = loss_fn
@@ -494,7 +506,9 @@ class NemotronParseForConditionalGeneration(HFCheckpointingMixin, NemotronParseP
         self.decoder = NemotronParseDecoder(config.decoder)
         self.decoder = self.decoder.to(torch.bfloat16)
 
-        self.lm_head = nn.Linear(config.decoder.d_model, config.decoder.vocab_size, bias=False, dtype=torch.bfloat16)
+        self.lm_head = LMHead(
+            config.decoder.d_model, config.decoder.vocab_size, dtype=torch.bfloat16, logits_dtype=logits_dtype
+        )
 
         num_extra_heads = getattr(config, "num_extra_heads", 0)
         self.decoder.extra_heads = nn.ModuleList(
@@ -594,7 +608,11 @@ class NemotronParseForConditionalGeneration(HFCheckpointingMixin, NemotronParseP
         # Final decoder hidden states feeding the lm_head.
         final_hidden_states = decoder_outputs.last_hidden_state
 
-        logits = compute_lm_head_logits(self.lm_head, final_hidden_states, logits_to_keep).logits
+        logits = (
+            final_hidden_states
+            if self.lm_head is None
+            else self.lm_head(slice_logits_to_keep(final_hidden_states, logits_to_keep))
+        )
 
         if not return_dict:
             return decoder_outputs + encoder_outputs

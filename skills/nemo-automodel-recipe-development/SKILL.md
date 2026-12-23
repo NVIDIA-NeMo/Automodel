@@ -1,7 +1,6 @@
 ---
 name: nemo-automodel-recipe-development
-description: Create and modify NeMo AutoModel training and evaluation recipes, including YAML structure, builders, and execution flow.
-when_to_use: Creating or modifying training, SFT, or eval recipes, adding new YAML config fields, debugging recipe construction or trainer issues, or understanding the recipe execution flow.
+description: Create and modify NeMo AutoModel training and evaluation recipes, including YAML structure, builders, and execution flow. Use when creating or modifying training, SFT, or eval recipes, adding new YAML config fields, debugging recipe construction or trainer issues, or understanding the recipe execution flow.
 license: Apache-2.0
 metadata:
   author: NVIDIA
@@ -129,8 +128,9 @@ rng:
   seed: 42
 
 model:
-  _target_: nemo_automodel.models.llm.NemotronHForCausalLM
-  name_or_path: meta-llama/Llama-3.2-1B
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: meta-llama/Llama-3.2-1B
+  dtype: float32
   # additional model kwargs passed to the constructor
 
 compile:
@@ -176,6 +176,17 @@ lr_scheduler:
   warmup_steps: 50
   min_lr: 1.0e-6
 ```
+
+### Full-Parameter Training Precision
+
+For new full-parameter training with `torch.optim.Adam`/`AdamW`, explicitly set
+`model.dtype: float32` on `NeMoAutoModel` loaders for fp32 master weights and
+Adam moments. Configure compute precision separately (FSDP2: `distributed.mp_policy`).
+
+PEFT, TE FusedAdam, and diffusion need separate precision choices; see the
+[mixed-precision guide](../../docs/guides/mixed-precision-training.mdx).
+Validate memory, training behavior, and checkpoint/resume when migrating existing
+configs.
 
 ### The `_target_` Pattern
 
@@ -225,6 +236,13 @@ restore_from:
 - `nemo_automodel/recipes/llm/train_ft.py` handles both finetuning and pretraining. The distinction is in the config (dataset, learning rate, etc.).
 - `nemo_automodel/recipes/llm/kd.py` implements knowledge distillation with a teacher and student model.
 - `nemo_automodel/recipes/llm/benchmark.py` runs throughput and latency benchmarks.
+
+### Speculative Decoding
+
+- Draft-model training recipes live in `nemo_automodel/recipes/speculative_decoding/`, grouped by type rather than by target model: `train_eagle1.py`, `train_eagle2.py`, `train_eagle3.py` (which also covers EAGLE-3.1 and EAGLE-4; P-EAGLE is layered on it through `peagle_recipe.py`), `train_dflash.py`, `train_dflash2.py`, `train_domino.py`, `train_jetspec.py`, `train_dspark.py` and `train_vispec.py`.
+- All of them derive from `SpecDecodeRecipeBase` in `_spec_recipe_base.py`, which owns the draft-only checkpoint save/load, checkpoint cadence, LR schedule, metadata and W&B lifecycle; per-method behavior stays in the concrete recipe. Shared helpers are in `_spec_train_utils.py`.
+- DSpark has two extra entry points: `precompute_dspark_dist.py` (offline distributed target precompute) and `serve_dspark_target.py` (remote target server). Their shared target construction is in `_dspark_target_build.py`.
+- Example configs live under `examples/speculative/<method>/`; the model-side code is in `nemo_automodel/components/speculative/`.
 
 ### VLM
 

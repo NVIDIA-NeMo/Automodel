@@ -103,17 +103,19 @@ dataset:
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_medpix_dataset
   path_or_dataset: mmoukouba/MedPix-VQA
   split: train
+  chat_template: examples/llm_finetune/glm5_next/glm5_3_flash_training_chat_template.jinja
 
 packed_sequence:
   pretokenize: true
   max_length: 2048
   pack_size: 2048
   collate_max_length: 2048
+  # The published MedPix run budgeted 500 tokens per image when forming packs.
   packing_ratio: 0.9
+  raw_image_token_budget: 500
   drop_long_samples: true
   balance_media_tokens: true
   packing_format: neat
-  attn_implementation: sdpa
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -148,7 +150,14 @@ wandb:
   dir: logs/glm5_3_flash_medpix_packed2k_ep72_cp2_100steps/wandb
 
 ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100
   recipe_owner: HuiyingLi
   nodes: 9
   time: "01:00:00"
   max_steps: 5
+  env_vars:
+    # Share FLA convolution autotuning results across the eight GPUs on each node.
+    TRITON_CACHE_DIR: /tmp/automodel-triton-$SLURM_JOB_ID
+  perf_testing:
+    schedule: nightly

@@ -70,8 +70,20 @@ def test_router_fp32_contract_is_model_owned():
     assert gate.e_score_correction_bias.dtype == torch.float32
     assert moe_block.self_attn.q_proj.weight.dtype == torch.bfloat16
 
+    # BF16 activations must not round the selected weights before expert dispatch.
+    with torch.no_grad():
+        gate.weight[:, 0] = torch.arange(config.num_local_experts)
+    x = torch.zeros(1, config.hidden_size, dtype=torch.bfloat16)
+    x[0, 0] = 1
+    token_mask = torch.ones(1, dtype=torch.bool)
+    weights, indices, _ = gate(x, token_mask, cp_mesh=None)
+    ref_weights, ref_indices, _ = gate(x.float(), token_mask, cp_mesh=None)
+    assert weights.dtype == torch.float32
+    torch.testing.assert_close(indices, ref_indices)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
 
-def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping():
+
+def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping(monkeypatch):
     """The gate must be fp32 from allocation, before any init or checkpoint cast.
 
     FSDP shards the freshly constructed module: a bf16-allocated gate weight
@@ -82,6 +94,11 @@ def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping():
     import torch.distributed.fsdp as fsdp
 
     from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
+
+    monkeypatch.setattr(
+        "nemo_automodel.components.distributed.parallelizer_utils.fully_shard",
+        lambda *_args, **_kwargs: None,
+    )
 
     config = MiniMaxM3VLTextConfig(torch_dtype="bfloat16", **TINY_CFG)
     model = MiniMaxM3SparseForCausalLM(config, backend=_cpu_backend())
@@ -97,5 +114,4 @@ def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping():
         mp_policy=fsdp.MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32),
         offload_policy=None,
         fp32_compute_module_names=tuple(MiniMaxM3SparseForCausalLM._keep_in_fp32_modules_strict),
-        fully_shard_fn=lambda *args, **kwargs: None,
     )

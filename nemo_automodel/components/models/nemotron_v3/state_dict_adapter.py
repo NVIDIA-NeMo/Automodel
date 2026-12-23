@@ -22,7 +22,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
+from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ def _upcast_mamba_fp32_state_tensor(key: str, value: Any) -> Any:
     return value
 
 
-class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
+class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
     """State dict adapter for NemotronV3 models.
 
     Converts between HuggingFace checkpoint format and internal NeMo format.
@@ -128,33 +128,67 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         """Nemotron V3 exposes fused non-gated expert parameters in Transformers v5."""
         return ("mixer.experts.up_proj", "mixer.experts.down_proj")
 
-    def _native_key_to_hf(self, key: str) -> str:
+    def _native_key_to_hf(self, key: str, *, v4_compatible: bool = False) -> str:
         """Normalize a native Nemotron V3 key to its public HF namespace."""
         key = _strip_mamba_fp32_holder_key(key)
+        # Base checkpoints may still use the remote-code backbone namespace.
+        # Default PEFT exports target the built-in Transformers v5 model, whose
+        # modules live under model regardless of the base checkpoint's keys. That
+        # holds for every tensor of a PEFT export (keys under base_model.model.):
+        # the LoRA weights and the modules it stores in full (modules_to_save).
+        is_peft_key = ".lora_" in key or key.startswith("base_model.model.")
+        hf_prefix = "model." if is_peft_key and not v4_compatible else self._hf_prefix
         key = re.sub(
             r"^(?P<outer>base_model\.model\.)?model\.",
-            lambda match: f"{match.group('outer') or ''}{self._hf_prefix}",
+            lambda match: f"{match.group('outer') or ''}{hf_prefix}",
             key,
         )
-        hf_root = re.escape(self._hf_prefix.rstrip("."))
-        key = re.sub(rf"^{hf_root}\.norm\.weight$", f"{self._hf_prefix}norm_f.weight", key)
-        key = re.sub(rf"^{hf_root}\.embed_tokens\.weight$", f"{self._hf_prefix}embeddings.weight", key)
+        hf_root = re.escape(hf_prefix.rstrip("."))
+        key = re.sub(
+            rf"^(?P<outer>base_model\.model\.)?{hf_root}\.norm\.weight$",
+            lambda match: f"{match.group('outer') or ''}{hf_prefix}norm_f.weight",
+            key,
+        )
+        key = re.sub(
+            rf"^(?P<outer>base_model\.model\.)?{hf_root}\.embed_tokens\.weight$",
+            lambda match: f"{match.group('outer') or ''}{hf_prefix}embeddings.weight",
+            key,
+        )
         return key
 
-    def map_peft_target_module_to_hf(self, module_name: str) -> str:
-        """Map native PEFT target modules to the public Nemotron-H namespace."""
-        return self._native_key_to_hf(module_name)
+    def map_peft_target_module_to_hf(self, module_name: str, *, v4_compatible: bool = False) -> str:
+        """Map a PEFT module name to the module its exported weights belong to.
+
+        The module is named where its ``weight`` lands in a PEFT export, so
+        ``target_modules`` and ``modules_to_save`` agree with the adapter tensors,
+        including the ``norm`` -> ``norm_f`` and ``embed_tokens`` -> ``embeddings``
+        renames.
+
+        Args:
+            module_name: A module name in native layout.
+            v4_compatible: Preserve the source checkpoint's legacy namespace.
+
+        Returns:
+            Module name for the selected HF export format.
+        """
+        weight_key = self._native_key_to_hf(f"base_model.model.{module_name}.weight", v4_compatible=v4_compatible)
+        return weight_key.removeprefix("base_model.model.").removesuffix(".weight")
 
     def _hf_key_to_native(self, key: str) -> str:
         """Normalize a public HF Nemotron V3 key to its native namespace."""
-        hf_root = re.escape(self._hf_prefix.rstrip("."))
+        # A legacy adapter can use a different namespace from its base model.
+        # Normalize each input independently of the namespace retained for export.
+        hf_root = "(?:backbone|model)"
         key = re.sub(
             rf"^(?P<outer>base_model\.model\.)?{hf_root}\.norm_f\.weight$",
             lambda match: f"{match.group('outer') or ''}model.norm.weight",
             key,
         )
+        # Accept singular ``embedding`` (transformers save_pretrained / RL toy
+        # assets) and plural ``embeddings`` (released nvidia checkpoints). Export
+        # stays plural via ``_native_key_to_hf``. Matches nvidia remote-code load_hook.
         key = re.sub(
-            rf"^(?P<outer>base_model\.model\.)?{hf_root}\.embeddings\.weight$",
+            rf"^(?P<outer>base_model\.model\.)?{hf_root}\.embeddings?\.weight$",
             lambda match: f"{match.group('outer') or ''}model.embed_tokens.weight",
             key,
         )
@@ -227,6 +261,9 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         backbone_state_dict: dict[str, Any] = {}
         for key in list(hf_state_dict.keys()):
             value = hf_state_dict.pop(key)
+            # ModelOpt cache scales belong to the inference runtime. Training attention has no cache.
+            if key.endswith((".mixer.k_proj.k_scale", ".mixer.v_proj.v_scale")):
+                continue
             if key.startswith("mtp."):
                 mtp_state_dict[key] = value
             else:
@@ -234,13 +271,17 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
 
         # Detect whether the source checkpoint uses the remote-code ``backbone``
         # namespace or Transformers v5's native ``model`` namespace. MTP keys
-        # never carry either prefix.
+        # never carry either prefix. Adapter-only restores must not change the
+        # base checkpoint's export namespace: PEFT exports name their tensors,
+        # LoRA weights and the modules they store in full alike, in native
+        # ``model`` names even when the base checkpoint uses ``backbone``.
         for key in backbone_state_dict.keys():
-            bare_key = key.removeprefix("base_model.model.")
-            if bare_key.startswith("backbone."):
+            if key.startswith("base_model.model.") or any(part.startswith("lora_") for part in key.split(".")):
+                continue
+            if key.startswith("backbone."):
                 self._uses_model_prefix = False
                 break
-            if bare_key.startswith("model."):
+            if key.startswith("model."):
                 self._uses_model_prefix = True
                 break
 
@@ -257,10 +298,18 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         # experts (moe_config is None) and no '.mixer.experts.' keys, so the merge is a
         # pure pass-through — skip it; the mixin would otherwise dereference
         # moe_config.n_routed_experts.
+        packed, loaded = {}, set()
+        if self.expert_storage_format == "nvfp4":
+            packed, loaded = self._aggregate_nvfp4_experts(renamed_state_dict, device_mesh)
         if self.moe_config is None:
             merged = renamed_state_dict
         else:
             merged = self._from_hf_w_merged_experts(renamed_state_dict, device_mesh)
+
+        merged.update(packed)
+        if loaded:
+            self._inplace_loaded_native_keys.difference_update(loaded)
+            self._view_loaded_native_keys = self.view_loaded_native_keys | loaded
 
         # Re-route MTP keys through the standard merge with prefix stripped.
         if mtp_state_dict:
@@ -300,6 +349,13 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
             List of (fqn, tensor) tuples in HuggingFace format
         """
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
+        v4_compatible = kwargs.get("v4_compatible", False)
+
+        packed = self._convert_nvfp4_expert_to_hf(
+            fqn, tensor, for_checkpoint_load=kwargs.get("for_checkpoint_load", False)
+        )
+        if packed is not None:
+            return [(k, v) for k, v in packed if not exclude_key_regex or not re.match(exclude_key_regex, k)]
 
         # MTP keys live in their own ``mtp.*`` namespace; route them through
         # the standard expert-split path with the prefix overridden so
@@ -332,10 +388,10 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         if expert_result is not None:
             # The shared expert converter preserves the native input prefix for
             # LoRA keys. Route every result through Nemotron's adapter-specific
-            # model -> backbone normalization just like ordinary tensors.
-            result = [(self._native_key_to_hf(key), value) for key, value in expert_result]
+            # normalization for the selected PEFT export format.
+            result = [(self._native_key_to_hf(key, v4_compatible=v4_compatible), value) for key, value in expert_result]
         else:
-            new_fqn = self._native_key_to_hf(fqn)
+            new_fqn = self._native_key_to_hf(fqn, v4_compatible=v4_compatible)
             result = [(new_fqn, _upcast_mamba_fp32_state_tensor(new_fqn, tensor))]
 
         if exclude_key_regex:

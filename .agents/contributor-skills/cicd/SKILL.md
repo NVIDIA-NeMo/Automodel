@@ -1,7 +1,6 @@
 ---
 name: cicd
-description: CI/CD reference for NeMo AutoModel — pipeline structure, commit and PR workflow, CI failure investigation, and common failure patterns.
-when_to_use: Investigating a CI failure, understanding the pipeline structure, writing a commit or PR, triggering CI, 'CI is red', 'how do I trigger CI', 'PR workflow', 'where are the logs', 'CI did not run', '/ok to test'.
+description: "NeMo AutoModel CI: pipeline structure, commits and PRs, triggering CI with /ok to test, and investigating failures. Use when CI is red or didn't run, or when writing a commit or PR."
 ---
 
 # CI/CD
@@ -85,6 +84,22 @@ lint-check
 
 CI test scripts live in `tests/ci_tests/`. These are executed in the CI
 pipeline and should not be run locally unless reproducing a CI failure.
+
+### Changes that skip code CI
+
+Pre-flight (`.github/workflows/_pre-flight.yml`) skips everything from
+`lint-check` down, plus the installation and release dry-run workflows, when a
+PR changes no code:
+
+- only docs changed (`**.md`, `docs/**`), or the PR has the `docs-only` label;
+- the PR only edits `.yaml`/`.yml` files under `examples/` and targets `main`
+  or a release branch. No label is needed.
+
+The check for the changed files still runs: `Fern docs (check)` runs
+`tools/docs/check_docs.py` on every `pull-request/<N>` push, and
+`Validate recipe configs` runs `tools/recipes/check_recipes.py` on every PR
+that touches a recipe. Unit tests that read an edited recipe do not run until
+the change reaches `main`, so run them locally.
 
 ## CI Failure Investigation
 
