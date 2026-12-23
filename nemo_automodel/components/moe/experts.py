@@ -266,10 +266,14 @@ class _AllGatherConcatVarlenFn(Function):
         for source_rank, source_len in enumerate(ctx.gathered_lens):
             for start in range(0, source_len, _ALL_GATHER_CONCAT_VARLEN_BACKWARD_CHUNK_TOKENS):
                 length = min(_ALL_GATHER_CONCAT_VARLEN_BACKWARD_CHUNK_TOKENS, source_len - start)
-                chunk = grad_output.narrow(0, offset + start, length).clone(memory_format=torch.contiguous_format)
-                dist.all_reduce(chunk, op=dist.ReduceOp.SUM, group=ctx.group)
+                source = grad_output.narrow(0, offset + start, length)
                 if source_rank == ctx.rank:
-                    grad_local.narrow(0, start, length).copy_(chunk)
+                    chunk = grad_local.narrow(0, start, length)
+                    chunk.copy_(source)
+                else:
+                    chunk = source.clone(memory_format=torch.contiguous_format)
+                dist.all_reduce(chunk, op=dist.ReduceOp.SUM, group=ctx.group)
+                del chunk
             offset += source_len
         return grad_local, None, None, None
 
