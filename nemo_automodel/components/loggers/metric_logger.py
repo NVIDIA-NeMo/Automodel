@@ -22,6 +22,8 @@ from typing import Any, Dict, List
 import torch
 import torch.distributed as dist
 
+from nemo_automodel.shared.import_utils import safe_import
+
 # Records buffered in memory before a write. Referenced by every signature that exposes
 # the setting so the three defaults cannot drift apart.
 DEFAULT_BUFFER_SIZE = 100
@@ -227,9 +229,13 @@ class TensorBoardMetricLogger(MetricLogger):
     def __init__(
         self, filepath: str, *, flush: bool = False, append: bool = True, buffer_size: int = DEFAULT_BUFFER_SIZE
     ) -> None:
-        super().__init__(filepath, flush=flush, append=append, buffer_size=buffer_size)
-        from torch.utils.tensorboard import SummaryWriter
+        _, tensorboard = safe_import(
+            "torch.utils.tensorboard",
+            msg="TENSORBOARD_LOG_DIR requires the optional tensorboard package.",
+        )
+        summary_writer_cls = tensorboard.SummaryWriter
 
+        super().__init__(filepath, flush=flush, append=append, buffer_size=buffer_size)
         log_dir = os.environ.get("TENSORBOARD_LOG_DIR") or os.path.join(os.path.dirname(self.filepath), "tensorboard")
         # Preserve the stream identity of each JSONL file in the tag prefix:
         # the LLM recipe creates ``validation_<dataset>.jsonl`` loggers (one per
@@ -245,7 +251,7 @@ class TensorBoardMetricLogger(MetricLogger):
         else:
             stream = "train"
         self._tb_prefix = stream
-        self._writer = SummaryWriter(log_dir=log_dir)
+        self._writer = summary_writer_cls(log_dir=log_dir)
 
     def log(self, record: MetricsSample) -> None:
         values = stack_and_move_tensor_metrics_to_cpu([record])[0]

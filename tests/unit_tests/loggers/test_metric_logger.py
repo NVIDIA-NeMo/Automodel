@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import json
-import os
 import threading
 
 import pytest
@@ -255,11 +254,9 @@ class TestTensorBoardLoggerContracts:
         if not dist.is_available():
             pytest.skip("torch.distributed unavailable")
         monkeypatch.setenv("TENSORBOARD_LOG_DIR", str(tmp_path / "tb"))
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29741")
         try:
             if not dist.is_initialized():
-                dist.init_process_group("gloo", rank=0, world_size=1)
+                dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
             logger = metric_logger_mod.TensorBoardMetricLoggerDist(str(tmp_path / "metrics.jsonl"))
             try:
                 # rank 0 in this single-process group: the call must succeed;
@@ -280,11 +277,9 @@ class TestTensorBoardLoggerContracts:
         if not dist.is_available():
             pytest.skip("torch.distributed unavailable")
         monkeypatch.setenv("TENSORBOARD_LOG_DIR", str(tmp_path / "tb"))
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29741")
         try:
             if not dist.is_initialized():
-                dist.init_process_group("gloo", rank=0, world_size=1)
+                dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
             logger = metric_logger_mod.TensorBoardMetricLoggerDist.__new__(
                 metric_logger_mod.TensorBoardMetricLoggerDist
             )
