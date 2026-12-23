@@ -74,6 +74,7 @@ step_scheduler:
   ckpt_every_steps: 1000
   log_remote_every_steps: 10
   # max_steps: null  # Set to limit training to a specific number of steps
+  save_checkpoint_every_epoch: false
 
 data:
   dataloader:
