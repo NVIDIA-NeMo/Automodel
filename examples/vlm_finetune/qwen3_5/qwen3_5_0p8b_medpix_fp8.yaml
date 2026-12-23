@@ -38,11 +38,11 @@ model:
   pretrained_model_name_or_path: Qwen/Qwen3.5-0.8B
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
-    attn: sdpa
+    attn: te
     linear: torch
     rms_norm: torch
     rope_fusion: false
-  attn_implementation: sdpa
+  attn_implementation: flash_attention_2
 
 processor:
   _target_: transformers.AutoProcessor.from_pretrained
@@ -75,12 +75,21 @@ dataset:
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_medpix_dataset
   path_or_dataset: mmoukouba/MedPix-VQA
   split: train
+  seed: 1234  # Shuffle examples before packing.
+
+packed_sequence:
+  packing_format: neat
+  pretokenize: true
+  max_length: 4096
+  pack_size: 4096
+  packing_ratio: 0.5
+  drop_long_samples: true
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  num_workers: 0
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.vlm.collate_fns.default_collate_fn
+  num_workers: 4
+  drop_last: true
+  shuffle: true
 
 validation_dataset:
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_medpix_dataset
