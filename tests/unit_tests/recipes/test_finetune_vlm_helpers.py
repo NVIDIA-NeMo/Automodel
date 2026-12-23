@@ -189,6 +189,42 @@ def test_build_model_and_optimizer_basic():
     assert isinstance(optim[0], torch.optim.Optimizer)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("recipe_name", ["tensorwise", "rowwise"])
+def test_vlm_fp8_pads_weight_gradient_reduction(recipe_name: str) -> None:
+    """Text and merged image tokens can have different, unaligned row counts."""
+    from nemo_automodel.components.quantization.fp8 import apply_fp8_to_model
+
+    cfg_model = DummyModelConfig()
+    with patch.object(cfg_model, "instantiate", return_value=DummyModel()) as instantiate:
+        build_model(
+            cfg_model=cfg_model,
+            cfg_freeze=None,
+            cfg_peft=None,
+            seed=123,
+            cfg_fp8=ConfigNode({"enabled": True, "recipe_name": recipe_name}),
+        )
+
+    projection = nn.Sequential(nn.Linear(16, 32, bias=False))
+    with (
+        patch("nemo_automodel.components.quantization.fp8._has_cuda_capability", return_value=True),
+        torch._inductor.config.patch(emulate_precision_casts=False),
+    ):
+        apply_fp8_to_model(projection, config=instantiate.call_args.kwargs["fp8_config"])
+
+    for rows in (31, 72, 16):
+        projection.zero_grad()
+        x = torch.ones(rows, 16, requires_grad=True)
+        # CPU accepts unaligned K. Check the actual operands passed to the hardware API.
+        with patch("torch._scaled_mm", wraps=torch._scaled_mm) as mm:
+            y = projection(x)
+            y.sum().backward()
+        assert y.shape == (rows, 32)
+        assert mm.call_count == 3
+        assert all(call.args[0].shape[1] % 16 == 0 for call in mm.call_args_list)
+        torch.testing.assert_close(projection[0].weight.grad, torch.full((32, 16), float(rows)))
+
+
 def test_build_model_passes_freeze_config():
     """Test that freeze_config is passed to model instantiation."""
     from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
