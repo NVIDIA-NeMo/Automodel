@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import ClassVar, TypeAlias
 
 import torch
 import torch.utils.data
@@ -45,6 +45,10 @@ from nemo_automodel.components.datasets.vlm.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# One parsed line of a dataset's JSONL file.
+_JsonValue: TypeAlias = str | int | float | bool | None | list["_JsonValue"] | dict[str, "_JsonValue"]
+_JsonRecord: TypeAlias = dict[str, _JsonValue]
 
 
 def _replacement_rng(idx: int) -> random.Random:
@@ -888,7 +892,7 @@ def _load_json_or_jsonl(file_path):
             raise ValueError(f"Expected a JSON array in {file_path}, got {type(data).__name__}")
 
 
-def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[tuple[int, dict]]:
+def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[tuple[int, _JsonRecord]]:
     """Parse the JSONL records that start in this rank's contiguous share of the file's bytes.
 
     The file is cut into ``world_size`` equal byte ranges; a line belongs to the rank whose
@@ -945,22 +949,28 @@ def _line_copies(source: str, offset: int, sample_ratio: float) -> int:
     return whole + int(int.from_bytes(digest[:8], "little") < fraction * 2**64)
 
 
-def _apply_sample_ratio(records: list[dict], sample_ratio: float, rng: random.Random) -> list[dict]:
-    """Subsample (ratio below 1) or repeat (ratio above 1) records as ``make_meta_dataset`` does.
+def _apply_sample_ratio(indices: list[int], sample_ratio: float, rng: random.Random) -> list[int]:
+    """Subsample (ratio below 1) or repeat (ratio above 1) line indices as ``make_meta_dataset`` does.
 
     A ratio above 1 keeps ``floor(ratio)`` full copies plus a random ``ratio - floor(ratio)``
-    share; a ratio below 1 keeps a random ``ratio`` share, at least one record.
+    share; a ratio below 1 keeps a random ``ratio`` share, at least one line.
     """
-    if sample_ratio == 1.0 or not records:
-        return records
+    if sample_ratio == 1.0 or not indices:
+        return indices
     if sample_ratio < 1.0:
-        return rng.sample(records, max(1, math.floor(len(records) * sample_ratio)))
+        return rng.sample(indices, max(1, math.floor(len(indices) * sample_ratio)))
     n_full_copies = int(sample_ratio)
-    n_extra = math.floor(len(records) * (sample_ratio - n_full_copies))
-    return records * n_full_copies + (rng.sample(records, n_extra) if n_extra > 0 else [])
+    n_extra = math.floor(len(indices) * (sample_ratio - n_full_copies))
+    return indices * n_full_copies + (rng.sample(indices, n_extra) if n_extra > 0 else [])
 
 
-def _load_jsonl_for_rank(file_path, sample_ratio, rank, world_size, source=None):
+def _load_jsonl_for_rank(
+    file_path: str,
+    sample_ratio: float,
+    rank: int | None,
+    world_size: int | None,
+    source: str | None = None,
+) -> tuple[list[_JsonRecord], int]:
     """Load the JSONL records this rank needs, applying ``sample_ratio``.
 
     Without sharding (``world_size`` None or 1) every rank gets the same records:
@@ -975,11 +985,12 @@ def _load_jsonl_for_rank(file_path, sample_ratio, rank, world_size, source=None)
     source for that decision; it defaults to the file's name.
 
     Returns:
-        tuple[list[dict], int]: (examples for this rank, lines read: the file's
+        ``(examples, lines)``: this rank's examples, and the lines read (the file's
         non-blank lines without sharding, this rank's lines with it).
     """
-    do_shard = world_size is not None and world_size > 1
-    if do_shard:
+    if world_size is not None and world_size > 1:
+        if rank is None:
+            raise ValueError(f"Sharding '{file_path}' across {world_size} ranks needs this rank's index")
         lines = _read_jsonl_byte_range(file_path, rank, world_size)
         name = source or os.path.basename(file_path)
         kept = [record for offset, record in lines for _ in range(_line_copies(name, offset, sample_ratio))]

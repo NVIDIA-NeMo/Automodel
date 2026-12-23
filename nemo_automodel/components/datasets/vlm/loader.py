@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Sized
+from collections.abc import Callable, Iterator, Sized
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -211,7 +211,7 @@ class RankLocalSampler(Sampler[int]):
         self.seed = seed
         self.epoch = 0
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[int]:
         """Yield this epoch's sample indices."""
         if self.shuffle:
             generator = torch.Generator()
@@ -265,7 +265,7 @@ def _fewest_across_ranks(count: int, process_group: dist.ProcessGroup | None) ->
 
 def _data_parallel_sampler(
     dataset: Sized,
-    dataset_config: object,
+    dataset_config: DatasetConfig | RankedVlmDatasetConfig,
     *,
     dp_rank: int,
     dp_world_size: int,
