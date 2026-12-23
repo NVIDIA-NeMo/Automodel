@@ -62,11 +62,11 @@ def _resolve_lmdb_image(path):
 # Energon's ``ByteRangeStore`` key format: ``<path>#bytes=<offset>:<size>``.
 _BYTE_RANGE_RE = re.compile(r"^(?P<path>.+)#bytes=(?P<offset>\d+):(?P<size>\d+)$")
 _BYTE_RANGE_MAX_OPEN_FILES = 64
-_byte_range_fd_cache: "OrderedDict[str, int]" = OrderedDict()
+_byte_range_fd_cache: OrderedDict[str, int] = OrderedDict()
 _byte_range_fd_lock = threading.Lock()
 
 
-def _resolve_byte_range_image(path):
+def _resolve_byte_range_image(path: str) -> Image.Image:
     """Read an image stored as a byte range of a larger file.
 
     Paths use Energon's ``ByteRangeStore`` key format ``<file>#bytes=<offset>:<size>``,
@@ -76,8 +76,11 @@ def _resolve_byte_range_image(path):
     ``_BYTE_RANGE_MAX_OPEN_FILES`` files open, closing the least recently used first, so
     images from the same shard share one open.
 
+    Args:
+        path: Image path in the format above.
+
     Returns:
-        PIL.Image.Image: The decoded image.
+        The decoded RGB image.
     """
     match = _BYTE_RANGE_RE.match(path)
     if match is None:
