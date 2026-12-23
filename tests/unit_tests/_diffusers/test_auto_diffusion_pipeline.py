@@ -1543,23 +1543,14 @@ def test_from_pretrained_transformer_subfolder_loads_that_folder(tmp_path):
 
 def test_from_pretrained_transformer_subfolder_applies_loading_options(tmp_path):
     # The loading options must reach the subfolder transformer as they reach every other component.
-    # The standard transformer_full/ weights hold 2.0, the fp16 variant 3.0. diffusers refuses a variant
-    # that no folder model_index.json names has, so transformer/ gets one (4.0).
     from diffusers import LTX2VideoTransformer3DModel
 
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
 
     _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
-    for subfolder, marker in (("transformer_full", 3.0), ("transformer", 4.0)):
-        variant = _tiny_ltx2_transformer()
-        with torch.no_grad():
-            for param in variant.parameters():
-                param.fill_(marker)
-        variant.save_pretrained(tmp_path / subfolder, variant="fp16")
     unused = dict.fromkeys(("vae", "audio_vae", "text_encoder", "tokenizer", "connectors", "vocoder"))
 
     options = {
-        "variant": "fp16",
         "use_safetensors": True,
         "low_cpu_mem_usage": True,
         "disable_mmap": True,
@@ -1581,17 +1572,49 @@ def test_from_pretrained_transformer_subfolder_applies_loading_options(tmp_path)
     load.assert_called_once()
     assert load.call_args.kwargs["subfolder"] == "transformer_full"
     assert {name: load.call_args.kwargs.get(name) for name in options} == options
-    assert all(torch.all(param == 3.0) for param in pipe.transformer.parameters())
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
 
 
-def test_from_pretrained_transformer_subfolder_rejects_per_component_options(tmp_path):
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("device_map", "cpu"),
+        ("dtype", torch.float32),
+        ("max_memory", {0: "10GB"}),
+        ("offload_folder", "offload"),
+        ("offload_state_dict", True),
+        ("quantization_config", object()),
+        ("torch_dtype", {"transformer": torch.bfloat16, "default": torch.float32}),
+        ("transformer", torch.nn.Identity()),
+        ("variant", "fp16"),
+    ],
+)
+def test_from_pretrained_transformer_subfolder_rejects_per_component_options(tmp_path, option, value):
     from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
 
     (tmp_path / "model_index.json").write_text('{"_class_name": "LTX2Pipeline"}')
 
-    with pytest.raises(ValueError, match=r"does not support the loading options \['device_map'\]"):
+    with pytest.raises(ValueError, match=rf"does not support the loading options \['{option}'\]"):
         NeMoAutoDiffusionPipeline.from_pretrained(
-            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full", device_map="cpu"
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full", **{option: value}
+        )
+
+
+@pytest.mark.parametrize("option", ["ignore_mismatched_sizes", "use_safetensor"])
+def test_from_pretrained_transformer_subfolder_for_training_rejects_options_it_drops(tmp_path, option):
+    # No pipeline is assembled, so nothing would use the option or warn that it is unknown.
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "LTX2Pipeline"}')
+
+    with pytest.raises(ValueError, match=rf"does not support the loading options \['{option}'\]"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            move_to_device=False,
+            components_to_load=["transformer"],
+            load_for_training=True,
+            transformer_subfolder="transformer_full",
+            **{option: True},
         )
 
 
@@ -1644,6 +1667,10 @@ def test_from_pretrained_transformer_subfolder_for_training_loads_only_it(
         components_to_load=["transformer"],
         load_for_training=True,
         transformer_subfolder="transformer_full",
+        # Accepted: a loading option the recipe passes, a Hub option, and a component turned off.
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        vae=None,
     )
 
     assert isinstance(pipe, adp.NeMoAutoDiffusionPipeline)
