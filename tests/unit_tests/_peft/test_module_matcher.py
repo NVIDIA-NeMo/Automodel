@@ -242,7 +242,15 @@ class TestModuleMatcherMatch:
         matcher = ModuleMatcher(exclude_modules=["*.lm_head"])
         assert not matcher.match(nn.Linear(10, 10), name="lm_head")
         assert not matcher.match(nn.Linear(10, 10), name="model.lm_head")
+        assert matcher.match(nn.Linear(10, 10), name="model.mtp_lm_head")
         assert matcher.match(nn.Linear(10, 10), name="model.layers.0.q_proj")
+
+    def test_leading_star_dot_wildcard_does_not_match_substring_suffix(self):
+        # The dot in "*." must match a literal separator, not an arbitrary character like "_" or "k".
+        assert wildcard_match("*.up_proj", "model.layers.0.mlp.up_proj") is True
+        assert wildcard_match("*.up_proj", "up_proj") is True
+        assert wildcard_match("*.up_proj", "model.layers.0.mlp.gate_up_proj") is False
+        assert wildcard_match("*.v_proj", "model.layers.0.self_attn.qkv_proj") is False
 
     def test_target_modules_plain_name_matches_nested_module(self):
         # Documented usage (and the HF PEFT convention): plain leaf names such as "q_proj".

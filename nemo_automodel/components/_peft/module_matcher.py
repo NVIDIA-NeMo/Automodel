@@ -39,7 +39,7 @@ def _compile_wildcard_pattern(pattern: str) -> re.Pattern[str]:
     # A leading "*." may also match nothing, so "*.lm_head" also matches a top-level "lm_head".
     prefix = ""
     if pattern.startswith("*.") and len(pattern) > 2:
-        prefix = "(?:.*.)?"
+        prefix = r"(?:.*\.)?"
         pattern = pattern[2:]
     parts = re.split(r"(\.?\*)", pattern)
     regex = prefix
