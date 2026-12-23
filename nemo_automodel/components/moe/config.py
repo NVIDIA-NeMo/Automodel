@@ -15,7 +15,7 @@
 """MoE model configuration."""
 
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Literal
 
 import torch
 
@@ -43,6 +43,8 @@ class MoEConfig:
     router_bias: bool = False
     expert_bias: bool = False
     expert_activation: Literal["swiglu", "swigluoai", "quick_geglu", "geglu", "relu2"] = "swiglu"
+    # Preserve models whose low-precision numerics require routing after the down projection.
+    apply_router_weight_after_down: bool = False
     activation_alpha: float = 1.702
     activation_limit: float = 7.0
     # When > 0, ``expert_activation="swiglu"`` dispatches to a clamped FP32
@@ -50,8 +52,17 @@ class MoEConfig:
     # DeepSeek V4's official ``Expert.forward`` with ``swiglu_limit``.
     # Default 0.0 preserves the existing ``weighted_bias_swiglu_impl`` path.
     swiglu_limit: float = 0.0
+    # Step-5 clamps silu(gate); DeepSeek V4 clamps gate before SiLU.
+    swiglu_clamp_after_activation: bool = False
     softmax_before_topk: bool = False
+    router_weights_fp32: bool = False
+    router_weight_uses_score_correction_bias: bool = False
     dtype: str | torch.dtype = torch.bfloat16
+    # Storage dtype for the router gate parameters. None inherits ``dtype``.
+    # Models whose checkpoints store the gate in fp32 (e.g. MiniMax-M2) set
+    # this so the gate is fp32 from allocation on every construction path,
+    # keeping FSDP dtype groups uniform with the fp32 correction-bias buffer.
+    gate_dtype: str | torch.dtype | None = None
     shared_expert_gate: bool = False
     shared_expert_inter_dim: int | None = None
     shared_expert_activation: str = "swiglu"  # Activation for shared experts ("swiglu" or "relu2")
@@ -61,6 +72,22 @@ class MoEConfig:
     # expert selection so RL training reuses the rollout's routing decisions. See
     # nemo_automodel.components.moe.router_replay.
     enable_routing_replay: bool = False
+    # Optional per-layer configs for models whose MoE layers differ in expert count, width or
+    # top-k. Keys are backbone layer indices. When None, every MoE layer uses this config.
+    layer_configs: dict[int, "MoEConfig"] | None = None
+
+    def for_layer(self, layer_idx: int | str) -> "MoEConfig":
+        """Return the config for one backbone layer (self when layers are uniform)."""
+        if not self.layer_configs:
+            return self
+        return self.layer_configs[int(layer_idx)]
+
+    @property
+    def routed_expert_counts(self) -> list[int]:
+        """Distinct routed-expert counts across MoE layers."""
+        if not self.layer_configs:
+            return [self.n_routed_experts]
+        return sorted({c.n_routed_experts for c in self.layer_configs.values()})
 
     @property
     def expert_dim(self) -> int:
@@ -70,6 +97,8 @@ class MoEConfig:
     def __post_init__(self):
         if isinstance(self.dtype, str):
             self.dtype = dtype_from_str(self.dtype, default=torch.bfloat16)
+        if isinstance(self.gate_dtype, str):
+            self.gate_dtype = dtype_from_str(self.gate_dtype, default=torch.bfloat16)
 
 
 @dataclass
@@ -89,5 +118,28 @@ class MoEMetricsConfig:
 
     enabled: bool = False
     mode: str = "brief"
-    detailed_every_steps: Optional[int] = None
+    detailed_every_steps: int | None = None
     top_k_experts: int = 0
+
+
+@dataclass(kw_only=True, frozen=True)
+class NcclEpConfig:
+    """Configuration for the optional NCCL-EP token dispatcher (``dispatcher="nccl_ep"``).
+
+    Every EP rank and every NCCL-EP layer in a process must use the same settings.
+    NCCL-EP sizes its dispatch and combine kernels itself; its ``NCCL_EP_COMM_SMS``
+    environment variable tunes that budget.
+
+    Attributes:
+        max_tokens_per_rank: Upper bound on tokens entering one MoE layer per
+            microbatch on one rank, including masked tokens. Required when selecting
+            NCCL-EP. The transport rounds it up to a multiple of 64; inputs may be
+            shorter. Receive buffers remain dropless and are sized per dispatch.
+    """
+
+    max_tokens_per_rank: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate settings that do not depend on a CUDA device or EP group."""
+        if self.max_tokens_per_rank is not None and self.max_tokens_per_rank <= 0:
+            raise ValueError("nccl_ep.max_tokens_per_rank must be positive")

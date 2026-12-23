@@ -31,8 +31,6 @@ varlen kernels; ``causal=True`` only (zig-zag is meaningless otherwise).
 
 from __future__ import annotations
 
-from typing import Optional
-
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -58,7 +56,7 @@ class RingComm:
             recv = dist.get_global_rank(process_group, recv)
         self.send_rank, self.recv_rank = send, recv
 
-    def send_recv(self, to_send: torch.Tensor, recv_tensor: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def send_recv(self, to_send: torch.Tensor, recv_tensor: torch.Tensor | None = None) -> torch.Tensor:
         res = torch.empty_like(to_send) if recv_tensor is None else recv_tensor
         self._ops.append(dist.P2POp(dist.isend, to_send.contiguous(), self.send_rank, group=self._pg))
         self._ops.append(dist.P2POp(dist.irecv, res, self.recv_rank, group=self._pg))
@@ -98,8 +96,7 @@ def get_half_index(cu_seqlens, *, front: bool):
     return index
 
 
-@torch.jit.script
-def get_half_lse(lse, cu_seqlens, *, front: bool):
+def get_half_lse(lse: torch.Tensor, cu_seqlens: torch.Tensor, *, front: bool) -> torch.Tensor:
     """Front/back half of a ``[num_heads, seqlen]`` lse, per varlen document."""
     new_lse = torch.empty((lse.shape[0], lse.shape[1] // 2), dtype=lse.dtype, device=lse.device)
     for i in range(len(cu_seqlens) - 1):

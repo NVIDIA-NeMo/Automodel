@@ -14,9 +14,12 @@
 
 """Tests for CheckpointingConfig in config.py."""
 
+import dataclasses
+
 import pytest
 import torch
 
+from nemo_automodel.components.checkpoint._backports.filesystem import SerializationFormat
 from nemo_automodel.components.checkpoint.config import (
     CheckpointingConfig,
     _is_geq_torch_2_9,
@@ -76,6 +79,15 @@ class TestCheckpointingConfig:
         assert cfg.v4_compatible is True
         assert str(cfg.checkpoint_dir) == "/tmp/ckpt"
 
+    def test_save_optimizer_defaults_true(self):
+        # Backward-compatible default: existing configs keep saving optimizer state.
+        cfg = CheckpointingConfig(checkpoint_dir="/tmp/ckpt")
+        assert cfg.save_optimizer is True
+
+    def test_save_optimizer_can_be_disabled(self):
+        cfg = CheckpointingConfig(checkpoint_dir="/tmp/ckpt", save_optimizer=False)
+        assert cfg.save_optimizer is False
+
     def test_invalid_format_raises(self):
         with pytest.raises(AssertionError, match="Unsupported model save format"):
             CheckpointingConfig(
@@ -99,6 +111,7 @@ class TestCheckpointingConfig:
             is_peft=False,
         )
         assert cfg.is_async is False
+        assert cfg.allow_legacy_pickle_restore is False
         assert cfg.dequantize_base_checkpoint is None
         assert cfg.single_rank_consolidation is False
         assert cfg.staging_dir is None
@@ -107,6 +120,16 @@ class TestCheckpointingConfig:
         assert cfg.best_metric_key == "default"
         assert cfg.consolidation_timeout_minutes == 30
         assert cfg.max_recent_checkpoints is None
+
+    def test_allow_legacy_pickle_restore_override(self):
+        cfg = CheckpointingConfig(allow_legacy_pickle_restore=True)
+
+        assert cfg.allow_legacy_pickle_restore is True
+
+    @pytest.mark.parametrize("invalid_value", [None, 0, 1, "false", "true"])
+    def test_allow_legacy_pickle_restore_must_be_boolean(self, invalid_value):
+        with pytest.raises(ValueError, match="allow_legacy_pickle_restore must be a boolean"):
+            CheckpointingConfig(allow_legacy_pickle_restore=invalid_value)
 
     def test_consolidation_timeout_override(self):
         cfg = CheckpointingConfig(consolidation_timeout_minutes=45)
@@ -130,6 +153,33 @@ class TestCheckpointingConfig:
                 save_consolidated=False,
                 max_recent_checkpoints=1,
             )
+
+    @pytest.mark.parametrize("save_consolidated", [True, "final", "every"])
+    def test_consolidated_export_rejects_msc_checkpoint_dir(self, save_consolidated):
+        with pytest.raises(ValueError, match="not compatible with remote cloud storage"):
+            CheckpointingConfig(
+                checkpoint_dir="msc://bucket/checkpoints",
+                save_consolidated=save_consolidated,
+            )
+
+    def test_accepts_msc_dcp_checkpoint_dir(self):
+        cfg = CheckpointingConfig(
+            checkpoint_dir="msc://bucket/checkpoints",
+            save_consolidated=False,
+        )
+
+        assert cfg.checkpoint_dir == "msc://bucket/checkpoints"
+        assert cfg.save_consolidated.value == "false"
+        assert cfg.max_recent_checkpoints is None
+
+    def test_accepts_local_checkpoint_dir_with_retention(self):
+        """The rejection is scoped to remote roots; local paths keep working."""
+        cfg = CheckpointingConfig(
+            checkpoint_dir="/tmp/checkpoints",
+            save_consolidated=False,
+            max_recent_checkpoints=1,
+        )
+        assert cfg.max_recent_checkpoints == 1
 
     def test_importable_from_checkpointing(self):
         """Verify backward compat: import from checkpointing.py still works."""
@@ -173,6 +223,23 @@ class TestCheckpointingConfig:
         """Without PEFT, torch_save must be honored."""
         cfg = CheckpointingConfig(model_save_format="torch_save", is_peft=False)
         assert cfg.model_save_format.value == "torch_save"
+
+    def test_accepts_serialization_format_enum(self):
+        cfg = CheckpointingConfig(model_save_format=SerializationFormat.TORCH_SAVE)
+        assert cfg.model_save_format is SerializationFormat.TORCH_SAVE
+
+    def test_replace_preserves_model_save_format(self):
+        """dataclasses.replace re-runs __post_init__ on the already-converted Enum."""
+        cfg = CheckpointingConfig(model_save_format="torch_save")
+        copy = dataclasses.replace(cfg, checkpoint_dir="/tmp/other")
+        assert copy.model_save_format is SerializationFormat.TORCH_SAVE
+        assert str(copy.checkpoint_dir) == "/tmp/other"
+
+    def test_peft_torch_save_enum_fallback(self):
+        """The PEFT fallback applies to an Enum value, not only the raw string."""
+        cfg = CheckpointingConfig(model_save_format=SerializationFormat.TORCH_SAVE, is_peft=True)
+        assert cfg.model_save_format is SerializationFormat.SAFETENSORS
+        assert cfg.save_consolidated.value == "final"
 
 
 @pytest.mark.parametrize(

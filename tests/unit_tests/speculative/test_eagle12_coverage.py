@@ -35,11 +35,11 @@ from nemo_automodel.components.speculative.eagle.target_v12 import (
     HFEagleTargetModel,
     _shift_left_with_zero,
 )
-from nemo_automodel.recipes.llm.train_eagle1 import TrainEagle1Recipe, _all_reduce_mean
-from nemo_automodel.recipes.llm.train_eagle1 import main as eagle1_main
-from nemo_automodel.recipes.llm.train_eagle2 import TrainEagle2Recipe
-from nemo_automodel.recipes.llm.train_eagle2 import main as eagle2_main
-from nemo_automodel.recipes.llm.train_eagle3 import main as eagle3_main
+from nemo_automodel.recipes.speculative_decoding.train_eagle1 import TrainEagle1Recipe
+from nemo_automodel.recipes.speculative_decoding.train_eagle1 import main as eagle1_main
+from nemo_automodel.recipes.speculative_decoding.train_eagle2 import TrainEagle2Recipe
+from nemo_automodel.recipes.speculative_decoding.train_eagle2 import main as eagle2_main
+from nemo_automodel.recipes.speculative_decoding.train_eagle3 import main as eagle3_main
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -280,17 +280,6 @@ def test_trainer_custom_loss_weights():
 
 
 # ---------------------------------------------------------------------------
-# train_eagle1: _all_reduce_mean (non-distributed path)
-# ---------------------------------------------------------------------------
-
-
-def test_all_reduce_mean_non_distributed():
-    t = torch.tensor(4.0)
-    result = _all_reduce_mean(t)
-    assert result.item() == 4.0
-
-
-# ---------------------------------------------------------------------------
 # train_eagle1: main() / train_eagle2: main() ValueError guards
 # ---------------------------------------------------------------------------
 
@@ -351,6 +340,7 @@ class TestRecipeInternals:
         recipe.target_wrapper = HFEagleTargetModel(target)
         recipe.output_dir = tmp_path
         recipe.runtime = SimpleNamespace(global_step=5)
+        recipe.checkpoint_config = SimpleNamespace(enabled=False, allow_legacy_pickle_restore=False)
         recipe.grad_accumulation_steps = 1
         recipe.max_grad_norm = 1.0
         recipe.num_epochs = 1

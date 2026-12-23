@@ -14,24 +14,35 @@
 
 """Tests for nemo_automodel.components.optim.optimizer — typed configs + builders."""
 
+import dataclasses
+import math
+import sys
+import types
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 import torch.nn as nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Replicate, Shard
 
+from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
 from nemo_automodel.components.optim.optimizer import (
+    OPTIMIZER_CONFIG_REGISTRY,
     AdamConfig,
     AdamWConfig,
+    FusedAdamConfig,
+    GradientSketchConfig,
     LRSchedulerConfig,
     OptimizerConfig,
     OptimizerFromFactoryConfig,
     ParamGroupOverride,
-    _drop_empty_local_shards,
     build_optimizer,
     build_optimizer_config,
 )
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
+from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
 
 
 def _model():
@@ -125,6 +136,117 @@ class TestOptimizerConfigBase:
 
 
 # ---------------------------------------------------------------------------
+# Every typed-config field reaches the optimizer it builds
+# ---------------------------------------------------------------------------
+
+
+class _FieldModel(nn.Module):
+    """An embedding, a matrix with a bias, and an ``lm_head``, so each Dion grouping field shapes some group."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(8, 4)
+        self.proj = nn.Linear(4, 4)
+        self.lm_head = nn.Linear(4, 8, bias=False)
+
+
+# A value for each non-bool field that differs from its default in every config declaring it; bools are negated.
+_OTHER_VALUE = {
+    "param_group_overrides": [ParamGroupOverride("proj", lr_mult=0.5)],
+    "lr": 0.25,
+    "weight_decay": 0.25,
+    "betas": (0.5, 0.75),
+    "eps": 1e-3,
+    "master_weight_dtype": "torch.float16",
+    "master_weight_bits": 32,
+    "scalar_opt": "lion",
+    "scalar_betas": (0.5, 0.75),
+    "scalar_eps": 1e-3,
+    "scalar_lr": 0.125,
+    "embed_lr": 0.125,
+    "lm_head_lr": 0.125,
+    "adamw_param_patterns": ["proj"],
+    "mu": 0.5,
+    "epsilon": 1e-3,
+    "adjust_lr": "rms_norm",
+    "ns_steps": 3,
+    "ns_epsilon": 1e-3,
+    "muon_update_scale": 0.5,
+    "muon_beta2": 0.5,
+    "fraction": 0.5,
+    "ef_decay": 0.5,
+    "rank_fraction": 0.5,
+    "rank_multiple_of": 2,
+    "power_iters": 2,
+    "qr_method": "qr",
+}
+
+
+@pytest.fixture
+def recorded_optimizer_calls(monkeypatch):
+    """Replace every optimizer constructor the typed configs call with a recorder of ``(params, kwargs)``."""
+    from nemo_automodel.components.optim import dion as optim_dion
+    from nemo_automodel.components.optim import muown
+    from nemo_automodel.components.optim import optimizer as optimizer_module
+
+    calls = []
+
+    class Recorder:
+        def __init__(self, params, **kwargs):
+            calls.append((params, kwargs))
+            self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
+
+    monkeypatch.setattr(torch.optim, "Adam", Recorder)
+    monkeypatch.setattr(torch.optim, "AdamW", Recorder)
+    monkeypatch.setattr(muown, "Muown", Recorder)
+    for module_name, class_names in (
+        ("transformer_engine.pytorch.optimizers", ("FusedAdam",)),
+        ("flashoptim", ("FlashAdamW",)),
+        ("dion", ("Muon", "NorMuon", "Dion2", "Dion")),
+    ):
+        module = types.ModuleType(module_name)
+        for class_name in class_names:
+            setattr(module, class_name, Recorder)
+        monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(optim_dion, "_import_error", None)
+    monkeypatch.setattr(optimizer_module, "apply_fused_adam_empty_shard_patch", lambda: None)
+    return calls
+
+
+@pytest.mark.parametrize("registry_name", [name for name in OPTIMIZER_CONFIG_REGISTRY if name != "gradient_sketch"])
+def test_every_config_field_reaches_the_optimizer(registry_name, recorded_optimizer_calls):
+    # Each config names its constructor arguments, so a field it forgets to pass would be silently ignored:
+    # changing any field must change the constructor arguments or the parameter groups. gradient_sketch is
+    # skipped because it builds its native optimizer through one of the other configs.
+    model = _FieldModel()
+    param_names = {id(param): name for name, param in model.named_parameters()}
+
+    def built_with(config):
+        recorded_optimizer_calls.clear()
+        config.build(model)
+        ((params, kwargs),) = recorded_optimizer_calls
+        groups = [
+            {**group, "params": [param_names[id(p)] for p in group["params"]]}
+            if isinstance(group, dict)
+            else param_names[id(group)]
+            for group in params
+        ]
+        return groups, kwargs
+
+    default = OPTIMIZER_CONFIG_REGISTRY[registry_name]()
+    baseline = built_with(default)
+    for config_field in dataclasses.fields(default):
+        current = getattr(default, config_field.name)
+        if config_field.name in _OTHER_VALUE:
+            value = _OTHER_VALUE[config_field.name]
+        else:
+            assert isinstance(current, bool), f"add a non-default value for {config_field.name!r} to _OTHER_VALUE"
+            value = not current
+        changed = dataclasses.replace(default, **{config_field.name: value})
+        assert built_with(changed) != baseline, f"{config_field.name} does not reach the optimizer"
+
+
+# ---------------------------------------------------------------------------
 # build_optimizer (Automodel-native orchestration)
 # ---------------------------------------------------------------------------
 
@@ -212,6 +334,29 @@ class TestOptimizerFromFactoryConfig:
         assert opt.param_groups[0]["momentum"] == 0.9
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_default_fused_adam_config_steps_with_fp32_master_weights(monkeypatch):
+    """A default ``FusedAdamConfig`` builds TE FusedAdam and steps BF16 parameters with FP32 master weights."""
+    fused_adam = pytest.importorskip("transformer_engine.pytorch.optimizers.fused_adam")
+    # Building the optimizer patches these two; restore them after the test.
+    monkeypatch.setattr(fused_adam, "multi_tensor_applier", fused_adam.multi_tensor_applier)
+    monkeypatch.setattr(fused_adam.FusedAdam, "_apply_scale", fused_adam.FusedAdam._apply_scale)
+    model = nn.Linear(4, 3).to(device="cuda", dtype=torch.bfloat16)
+    before = model.weight.detach().float().clone()
+
+    (optimizer,) = FusedAdamConfig().build(model)
+    model.weight.grad = torch.ones_like(model.weight)
+    model.bias.grad = torch.ones_like(model.bias)
+    optimizer.step()
+    torch.cuda.synchronize()
+
+    assert isinstance(optimizer, fused_adam.FusedAdam)
+    master_weight = optimizer.state[model.weight]["master_param"]
+    assert master_weight.dtype == torch.float32
+    assert torch.isfinite(master_weight).all()
+    assert (master_weight < before).all()
+
+
 # ---------------------------------------------------------------------------
 # build_optimizer — (name_or_path, kwargs) tuple form
 # ---------------------------------------------------------------------------
@@ -293,13 +438,40 @@ class TestBuildOptimizerTuple:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def fake_world():
+    """Single-process fake 4-rank world for building DTensor meshes on CPU."""
+    import torch.distributed as dist
+    from torch.testing._internal.distributed.fake_pg import FakeStore
+
+    dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
+    yield
+    dist.destroy_process_group()
+
+
 def _dion_test_model():
     return nn.Sequential(nn.Embedding(8, 16), nn.Linear(16, 16, bias=False), nn.Linear(16, 8, bias=False))
 
 
+class _TransposedExperts(TransposedMatrixModule, nn.Module):
+    """Grouped experts with ``[expert, in, out]`` storage: one tall and one wide matrix shape."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate_and_up_projs = nn.Parameter(torch.randn(3, 8, 24))
+        self.down_projs = nn.Parameter(torch.randn(3, 12, 8))
+
+
+class _TransposedExpertsModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(8, 8, bias=False)
+        self.experts = _TransposedExperts()
+
+
 class TestDionFamilyConfigs:
     """The dion-family configs share a per-part Dion ``build`` (``_DionConfigBase``)
-    that runs ``build_dion_optimizer`` grouping and strips grouping-only kwargs before
+    that runs ``build_dion_optimizer`` grouping and passes only constructor fields to
     the dion constructor.  They resolve from the registry by name and from a resolved
     ``dion.*`` class via ``_target_``.  Construction tests ``importorskip`` ``dion``."""
 
@@ -345,14 +517,143 @@ class TestDionFamilyConfigs:
         assert cfg.embed_lr == pytest.approx(1e-4)
         assert cfg.lm_head_lr == pytest.approx(1e-4)
 
+    def test_dion_config_class_lookup(self):
+        from nemo_automodel.components.optim.optimizer import MuonConfig, dion_config_class
+
+        assert dion_config_class(torch.optim.AdamW) is None
+        assert dion_config_class(type("Muon", (), {"__module__": "dion.muon"})) is MuonConfig
+        with pytest.raises(TypeError, match="Unsupported dion optimizer"):
+            dion_config_class(type("Mystery", (), {"__module__": "dion.mystery"}))
+
+    @pytest.mark.skipif(not hasattr(torch.optim, "Muon"), reason="torch.optim.Muon needs PyTorch 2.9+")
+    def test_torch_muon_target_is_a_plain_factory_not_dion(self):
+        # torch.optim.Muon shares its name with dion.Muon; it must keep its own identity.
+        from nemo_automodel.components.optim.optimizer import OptimizerFromFactoryConfig, build_optimizer_config
+
+        cfg = build_optimizer_config(torch.optim.Muon, {"lr": 1e-3, "momentum": 0.8})
+        assert isinstance(cfg, OptimizerFromFactoryConfig)
+        assert cfg.factory is torch.optim.Muon
+        (opt,) = cfg.build(nn.Linear(4, 4, bias=False))
+        assert type(opt) is torch.optim.Muon
+        assert opt.param_groups[0]["momentum"] == 0.8
+
     def test_build_groups_params_and_strips_grouping_kwargs(self):
-        # build() runs Dion grouping and must not splat scalar_*/*_lr into the dion ctor.
+        # build() runs Dion grouping; scalar_*/*_lr shape the groups and never reach the dion ctor.
         pytest.importorskip("dion")
         from nemo_automodel.components.optim.optimizer import MuonConfig
 
         opt = MuonConfig(lr=5e-4, scalar_opt="adamw", embed_lr=1e-4).build(_dion_test_model())[0]
         assert type(opt).__name__ == "Muon"
         assert len(opt.param_groups) >= 2  # matrix group + scalar/embed group(s)
+
+    @pytest.mark.parametrize("adjust_lr", ["spectral_norm", "rms_norm"])
+    def test_muon_transposed_experts_match_independent_matrices(self, adjust_lr, eager_dion):
+        # Grouped experts store [expert, in, out]; Muon must update each expert like plain dion.Muon on its
+        # [out, in] transpose, including the shape-dependent LR scale and decoupled weight decay.
+        dion = pytest.importorskip("dion")
+        from nemo_automodel.components.optim.optimizer import MuonConfig
+
+        torch.manual_seed(3)
+        model = _TransposedExpertsModel()
+        lr, weight_decay = 0.02, 0.1
+        opt = MuonConfig(lr=lr, weight_decay=weight_decay, adjust_lr=adjust_lr).build(model)[0]
+        experts = (model.experts.gate_and_up_projs, model.experts.down_projs)
+        for param in experts:
+            (group,) = [g for g in opt.param_groups if any(p is param for p in g["params"])]
+            assert group["algorithm"] == "muon"
+            if adjust_lr == "spectral_norm":
+                fan_in, fan_out = param.shape[-2:]
+                assert len(group["params"]) == 1
+                assert group["adjust_lr"] is None
+                assert group["lr"] == pytest.approx(lr * math.sqrt(fan_out / fan_in))
+                assert group["lr"] * group["weight_decay"] == pytest.approx(lr * weight_decay)
+            else:
+                assert group["adjust_lr"] == adjust_lr
+
+        initial = [param.detach().clone() for param in experts]
+        references = [[nn.Parameter(matrix.detach().mT.clone()) for matrix in param] for param in experts]
+        reference_opt = dion.Muon(
+            [matrix for matrices in references for matrix in matrices],
+            lr=lr,
+            weight_decay=weight_decay,
+            adjust_lr=adjust_lr,
+            mu=0.95,
+            nesterov=False,
+            epsilon=1e-8,
+        )
+        for _ in range(3):
+            for param, matrices in zip(experts, references):
+                param.grad = torch.randn_like(param)
+                for matrix, grad in zip(matrices, param.grad):
+                    matrix.grad = grad.mT.clone()
+            opt.step()
+            reference_opt.step()
+        for param, before, matrices in zip(experts, initial, references):
+            assert not torch.allclose(param.detach(), before)
+            torch.testing.assert_close(param.detach(), torch.stack([m.detach().mT for m in matrices]))
+
+    def test_muon_expert_lr_scale_survives_scheduler(self):
+        pytest.importorskip("dion")
+        from types import SimpleNamespace
+
+        from nemo_automodel.components.optim.optimizer import MuonConfig
+
+        model = _TransposedExpertsModel()
+        opt = MuonConfig(lr=1e-3, weight_decay=0.1).build(model)[0]
+        schedule = LRSchedulerConfig(lr_warmup_steps=2, init_lr=0.0, min_lr=1e-4).build(
+            opt, SimpleNamespace(epoch_len=10, num_epochs=1, max_steps=10)
+        )[0]
+        for step in range(5):
+            if step:
+                schedule.step(1)
+            base_lr, base_wd = opt.param_groups[0]["lr"], opt.param_groups[0]["weight_decay"]
+            assert base_wd == pytest.approx(0.1)
+            for param in (model.experts.gate_and_up_projs, model.experts.down_projs):
+                (group,) = [g for g in opt.param_groups if any(p is param for p in g["params"])]
+                scale = math.sqrt(param.shape[-1] / param.shape[-2])
+                assert group["lr"] == pytest.approx(base_lr * scale)
+                assert group["weight_decay"] == pytest.approx(base_wd / scale)
+
+    @pytest.mark.parametrize(
+        ("placements", "raises"),
+        [((Replicate(), Shard(0)), False), ((Shard(1), Shard(0)), True)],
+        ids=["ep_equals_dp", "ep_below_dp"],
+    )
+    def test_muon_rejects_experts_sharded_off_its_mesh(self, fake_world, placements, raises):
+        # dion.Muon only gathers matrix shards over its DP mesh. Experts sharded only along the expert axis are
+        # updated locally; experts whose matrix axis is FSDP-sharded on ep_shard (1 < EP < DP) must fail at build.
+        pytest.importorskip("dion")
+        from nemo_automodel.components.optim.optimizer import MuonConfig
+
+        dp_mesh = init_device_mesh("cpu", (4,), mesh_dim_names=("dp_shard",))
+        moe_mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("ep_shard", "ep"))
+        model = _TransposedExpertsModel()
+        for name in ("gate_and_up_projs", "down_projs"):
+            full = getattr(model.experts, name).detach()
+            local = full.tensor_split(2, 0)[0]
+            if placements[0].is_shard():
+                local = local.tensor_split(2, 1)[0]
+            dtensor = DTensor.from_local(
+                local, moe_mesh, placements, run_check=False, shape=full.shape, stride=full.stride()
+            )
+            setattr(model.experts, name, nn.Parameter(dtensor))
+        config = MuonConfig(lr=1e-3)
+        if raises:
+            with pytest.raises(ValueError, match=r"experts\.gate_and_up_projs.*ep_size equal to the data-parallel"):
+                config.build(model, device_mesh=dp_mesh)
+        else:
+            (opt,) = config.build(model, device_mesh=dp_mesh)
+            assert {g["algorithm"] for g in opt.param_groups if g.get("matrix_transposed")} == {"muon"}
+
+    def test_muon_flatten_keeps_grouped_experts_on_the_scalar_optimizer(self):
+        # flatten=True would merge the expert axis into one matrix, so 3D experts stay on the scalar optimizer.
+        pytest.importorskip("dion")
+        from nemo_automodel.components.optim.optimizer import MuonConfig
+
+        model = _TransposedExpertsModel()
+        opt = MuonConfig(lr=1e-3, flatten=True).build(model)[0]
+        (group,) = [g for g in opt.param_groups if any(p is model.experts.down_projs for p in g["params"])]
+        assert group["algorithm"] == "adamw"
 
     @pytest.mark.parametrize("cls_name", ["Muon", "NorMuon", "Dion2", "Dion"])
     def test_all_dion_configs_build(self, cls_name):
@@ -365,8 +666,12 @@ class TestDionFamilyConfigs:
             "Dion2": opt_mod.Dion2Config,
             "Dion": opt_mod.DionConfig,
         }[cls_name]
-        opt = cfg_cls(lr=5e-4).build(_dion_test_model())[0]
+        model = _dion_test_model()
+        opt = cfg_cls(lr=5e-4, scalar_lr=1e-4, adamw_param_patterns=[r"^1\.weight$"]).build(model)[0]
         assert type(opt).__name__ == cls_name
+        (group,) = [g for g in opt.param_groups if any(p is model[1].weight for p in g["params"])]
+        assert group["algorithm"] == "adamw"
+        assert group["lr"] == pytest.approx(1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +746,27 @@ class TestLRSchedulerConfig:
         scheds = LRSchedulerConfig(lr_warmup_steps=1).build(opt, ss)
         assert scheds[0].lr_decay_steps == 20  # min(num_epochs*epoch_len=1000, max_steps=20)
 
+    def test_build_keeps_caller_param_group_lr_and_weight_decay(self):
+        # The retrieval recipes build a no-decay group and a projection group with its own lr this way.
+        decay, no_decay, projection = (torch.nn.Parameter(torch.zeros(2)) for _ in range(3))
+        opt = AdamWConfig(lr=1e-5, weight_decay=0.01).build_from_param_groups(
+            [
+                {"params": [decay]},
+                {"params": [no_decay], "weight_decay": 0.0},
+                {"params": [projection], "weight_decay": 0.0, "lr": 1e-3},
+            ]
+        )
+        ss = self._step_scheduler(epoch_len=100, num_epochs=1, max_steps=None)
+        scheduler = LRSchedulerConfig(lr_warmup_steps=10).build(opt, ss)[0]
+        scheduler.step(10)  # end of warmup: group 0 is at the optimizer's lr
+        decay_group, no_decay_group, projection_group = opt.param_groups
+
+        assert decay_group["lr"] == pytest.approx(1e-5)
+        assert decay_group["weight_decay"] == pytest.approx(0.01)
+        assert no_decay_group["weight_decay"] == 0.0
+        assert projection_group["weight_decay"] == 0.0
+        assert projection_group["lr"] == pytest.approx(1e-3)
+
 
 # ---------------------------------------------------------------------------
 # Per-parameter-group LR overrides (issue #2961)
@@ -486,6 +812,19 @@ class TestParamGroupOverrides:
         # default group is placed first so base-LR detection reads the unscaled lr.
         assert opt.param_groups[0]["lr"] == pytest.approx(1e-3)
 
+    def test_group_pattern_matches_canonical_name_through_checkpoint_wrapper(self):
+        model = _RouterModel()
+        router_weight = model.router.weight
+        model.router = checkpoint_wrapper(model.router)
+
+        opt = AdamWConfig(
+            lr=1e-3,
+            param_group_overrides=[ParamGroupOverride(r"^router\.weight$", lr_mult=0.1)],
+        ).build(model)[0]
+
+        override_group = next(group for group in opt.param_groups if group.get("lr_mult") == 0.1)
+        assert override_group["params"] == [router_weight]
+
     def test_non_matching_pattern_dropped(self, caplog):
         with caplog.at_level("WARNING"):
             opt = AdamWConfig(lr=1e-3, param_group_overrides=[ParamGroupOverride("does-not-exist", 0.5)]).build(
@@ -507,11 +846,6 @@ class TestParamGroupOverrides:
         by_mult = {g.get("lr_mult", 1.0): g for g in opt.param_groups}
         assert set(by_mult) == {0.1, 0.5}
         assert len(by_mult[0.1]["params"]) == 2  # router weight + bias only
-
-    def test_constructor_kwargs_excludes_overrides(self):
-        # param_group_overrides must not leak into the torch optimizer constructor.
-        cfg = AdamWConfig(param_group_overrides=[ParamGroupOverride("router")])
-        assert "param_group_overrides" not in cfg._constructor_kwargs()
 
     def test_scheduler_applies_lr_mult_and_wd_mult(self):
         cfg = AdamWConfig(lr=1e-3, weight_decay=0.1, param_group_overrides=[ParamGroupOverride("router", 0.1, 0.0)])
@@ -567,58 +901,68 @@ class TestParamGroupOverrides:
         assert _groups_by_role(opt)["router"]["lr_mult"] == 0.1
 
 
-def _real_param():
-    return nn.Parameter(torch.zeros(4, 4))
+class TestGradientSketchConfig:
+    def _model(self):
+        return nn.Sequential(nn.Linear(7, 5), nn.Tanh(), nn.Linear(5, 3))
 
+    def test_registered(self):
+        assert OPTIMIZER_CONFIG_REGISTRY["gradient_sketch"] is GradientSketchConfig
+        assert GradientSketchConfig.supports_megatron_fsdp_sharding is False
 
-def _empty_param():
-    # numel() == 0 stands in for a DTensor whose rank-local shard is empty:
-    # _local_numel returns .numel() for a plain tensor, so a zero-element tensor
-    # exercises the same "locally empty on this rank" path without a real mesh.
-    return nn.Parameter(torch.zeros(0, 4))
+    def test_build_wraps_native_adamw(self):
+        cfg = GradientSketchConfig(native=AdamWConfig(lr=5e-6, weight_decay=0.01), rank=3, target_modules=["0", "2"])
+        (opt,) = cfg.build(self._model())
+        assert isinstance(opt, GradientSketchOptimizer)
+        assert isinstance(opt.native, torch.optim.AdamW)
+        assert opt.param_groups[0]["lr"] == 5e-6 and opt.settings.rank == 3
 
+    def test_native_accepts_yaml_dict(self):
+        cfg = build_optimizer_config(
+            "gradient_sketch", {"native": {"_target_": "adamw", "lr": 1e-5}, "rank": 2, "target_modules": ["0"]}
+        )
+        (opt,) = cfg.build(self._model())
+        assert opt.param_groups[0]["lr"] == 1e-5
 
-class TestDropEmptyLocalShards:
-    """CPU coverage for the TE-FusedAdam zero-numel-shard guard, both input shapes.
+    def test_rejects_pipeline_parts(self):
+        class Parts(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.parts = [nn.Linear(2, 2), nn.Linear(2, 2)]
 
-    ``_drop_empty_local_shards`` guards TransformerEngine ``FusedAdam`` (whose
-    ``multi_tensor_apply`` faults on empty tensors) against FSDP2 params whose
-    rank-local shard is empty. It accepts either a flat param list or the
-    per-group dicts produced by ``param_group_overrides``; the grouped shape is
-    what per-parameter-group LR adds on top of the pre-existing flat guard.
-    """
+        with pytest.raises(NotImplementedError, match="pipeline"):
+            GradientSketchConfig(native=AdamWConfig(), target_modules=["0"]).build(Parts())
 
-    def test_flat_list_drops_empty_keeps_real(self):
-        p_real, p_empty = _real_param(), _empty_param()
-        out = _drop_empty_local_shards([p_real, p_empty])
-        assert len(out) == 1 and out[0] is p_real
+    def test_invalid_settings_raise_at_construction(self):
+        with pytest.raises(ValueError, match="rank"):
+            GradientSketchConfig(native=AdamWConfig(), rank=0)
 
-    def test_flat_list_all_empty_raises(self):
-        with pytest.raises(ValueError, match="zero-numel local shard"):
-            _drop_empty_local_shards([_empty_param(), _empty_param()])
+    def test_rejects_param_group_overrides(self):
+        with pytest.raises(ValueError, match="param_group_overrides"):
+            GradientSketchConfig(native=AdamWConfig(), param_group_overrides=[{"pattern": "bias", "lr_mult": 0.5}])
 
-    def test_param_groups_drop_empty_and_preserve_options(self):
-        p0, p1, p_empty = _real_param(), _real_param(), _empty_param()
-        groups = [
-            {"params": [p0, p_empty], "lr_mult": 1.0, "wd_mult": 1.0},
-            {"params": [p1], "lr_mult": 0.1, "wd_mult": 0.0},
-        ]
-        out = _drop_empty_local_shards(groups)
+    class _FakeMesh:
+        def __init__(self, sizes):
+            self.sizes = sizes
+            self.mesh_dim_names = tuple(sizes)
 
-        # Empty shard dropped from group 0; both groups survive with real params.
-        assert len(out) == 2
-        assert len(out[0]["params"]) == 1 and out[0]["params"][0] is p0
-        assert len(out[1]["params"]) == 1 and out[1]["params"][0] is p1
-        # Per-group LR/WD options carried through unchanged.
-        assert out[0]["lr_mult"] == 1.0 and out[0]["wd_mult"] == 1.0
-        assert out[1]["lr_mult"] == 0.1 and out[1]["wd_mult"] == 0.0
-        # Fresh dicts are returned; the input group dicts are not mutated in place.
-        assert groups[0]["params"][0] is p0 and groups[0]["params"][1] is p_empty
+        def __getitem__(self, name):
+            size = self.sizes[name]
+            return type("_Dim", (), {"size": lambda self: size})()
 
-    def test_param_group_fully_empty_raises(self):
-        groups = [
-            {"params": [_real_param()], "lr_mult": 1.0},
-            {"params": [_empty_param()], "lr_mult": 0.1},
-        ]
-        with pytest.raises(ValueError, match="param group 1"):
-            _drop_empty_local_shards(groups)
+    @pytest.mark.parametrize(
+        "sizes, message",
+        [
+            ({"dp_replicate": 2, "dp_shard": 2, "cp": 1, "tp": 1}, "HSDP"),
+            ({"dp_replicate": 1, "dp_shard": 2, "cp": 1, "tp": 2}, "tensor parallelism"),
+        ],
+    )
+    def test_build_rejects_unsupported_mesh(self, sizes, message):
+        cfg = GradientSketchConfig(native=AdamWConfig(), rank=2, target_modules=["0"])
+        with pytest.raises(ValueError, match=f"gradient sketch does not support {message}"):
+            cfg.build(self._model(), device_mesh=self._FakeMesh(sizes))
+
+    def test_build_accepts_fsdp_with_context_parallelism(self):
+        cfg = GradientSketchConfig(native=AdamWConfig(), rank=2, target_modules=["0"])
+        mesh = self._FakeMesh({"pp": 1, "dp_replicate": 1, "dp_shard": 2, "cp": 2, "tp": 1})
+        (opt,) = cfg.build(self._model(), device_mesh=mesh)
+        assert isinstance(opt, GradientSketchOptimizer)

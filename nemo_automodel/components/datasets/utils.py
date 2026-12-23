@@ -13,10 +13,16 @@
 # limitations under the License.
 
 import math
-from typing import Optional
 
+import numpy as np
 import torch
-from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
+
+from nemo_automodel.components.datasets.packing import (
+    DEFAULT_PACKED_SEQUENCE_CONTRACT,
+    PackedSequenceContract,
+    build_packed_sequence_metadata,
+    resolve_packing_contract,
+)
 
 
 def batchify(tensor, default_tensor_cls=torch.LongTensor):
@@ -29,6 +35,12 @@ def batchify(tensor, default_tensor_cls=torch.LongTensor):
     Returns:
         torch.Tensor:  The tensor with an extra dimension added if it was originally 1-dimensional.
         Otherwise, the tensor is returned as-is.
+
+    Warning:
+        A 1-D tensor is unsqueezed **in place** and returned as the same object, so the
+        caller's tensor is reshaped from ``[S]`` to ``[1, S]`` as a side effect. Do not
+        pass a tensor owned by someone else -- add the batch axis with ``unsqueeze(0)``
+        instead.
     """
     if not isinstance(tensor, torch.Tensor):
         tensor = default_tensor_cls(tensor)
@@ -50,6 +62,25 @@ def extract_key_from_dicts(batch, key):
         the dictionaries in the input batch.
     """
     return list(map(lambda x: x[key], batch))
+
+
+def is_scalar_field(value) -> bool:
+    """Return whether a batch field holds one scalar per example.
+
+    Blended pretraining datasets attach per-sample provenance (``dataset_id``)
+    as a bare numpy/Python scalar alongside sequence-valued fields. Such a field
+    must be stacked to ``[B]``, not padded as a ragged sequence -- ``len()`` of a
+    numpy scalar raises ``TypeError``.
+    """
+    if isinstance(value, torch.Tensor):
+        return value.ndim == 0
+    if isinstance(value, (str, bytes)):
+        return False
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return getattr(value, "ndim", None) == 0
 
 
 def pad_within_micro(batch, pad_token_id, pad_seq_len_divisible=None):
@@ -94,7 +125,7 @@ def find_last_non_pad_token(lst: list[int], value: int) -> int | None:
     return None
 
 
-def get_pad_token_from_key(val: str, pad_token_ids: Optional[dict[str, int]] = None) -> int | None:
+def get_pad_token_from_key(val: str, pad_token_ids: dict[str, int] | None = None) -> int | None:
     """Return the default pad token id for a batch field name."""
     PAD_TOKEN_IDS = {
         "labels": -100,
@@ -127,102 +158,11 @@ def make_attention_mask_from_labels(ids: list[int], ignore_token: int = -100) ->
     return ans
 
 
-def create_causal_mask_mapping(
-    model_config,
-    batch_size,
-    seq_len,
-    position_ids=None,
-    attention_mask=None,
-    device=None,
-):
-    """
-    Create causal mask mapping for pipeline parallelism.
-
-    This is the core mask creation logic that can be reused by different collate functions.
-    Extracts common mask creation logic to avoid duplication between collate functions.
-
-    Args:
-        model_config: HuggingFace model config
-        batch_size: Batch size
-        seq_len: Sequence length
-        position_ids: Optional position IDs tensor [batch_size, seq_len]
-        attention_mask: Optional 2D attention mask tensor [batch_size, seq_len] for padding
-        device: Device to create tensors on (defaults to cpu)
-
-    Returns:
-        dict: Mapping of mask types to 4D mask tensors
-            - "full_attention": [batch_size, 1, seq_len, seq_len]
-            - "sliding_attention": [batch_size, 1, seq_len, seq_len] (if model uses sliding window)
-    """
-    if device is None:
-        device = torch.device("cpu")
-
-    # Create position_ids if not provided
-    if position_ids is None:
-        position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
-
-    # Prepare mask creation kwargs
-    mask_kwargs = {
-        "config": model_config,
-        "inputs_embeds": torch.empty((batch_size, seq_len), device=device),
-        "attention_mask": attention_mask,
-        "past_key_values": None,  # Training only
-        "position_ids": position_ids,
-    }
-
-    # Create causal masks
-    causal_mask_mapping = {
-        "full_attention": create_causal_mask(**mask_kwargs),
-    }
-
-    # Add sliding window mask if model uses it
-    if hasattr(model_config, "sliding_window") and model_config.sliding_window is not None:
-        causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
-
-    return causal_mask_mapping
-
-
-def add_causal_masks_to_batch(batch_dict, model_config):
-    """
-    Add precomputed causal masks to an already-batched data dict.
-
-    This function is designed for datasets that yield complete batches (like MockIterableDataset),
-    where we want to add mask precomputation as a separate processing step.
-
-    Args:
-        batch: A dict or list containing a single batched dict with tensors:
-            - input_ids: [batch_size, seq_length]
-            - position_ids: [batch_size, seq_length] (optional)
-            - labels: [batch_size, seq_length]
-        model_config: HuggingFace model config for creating causal masks
-        precompute_masks: If False, skip mask creation (for compatibility with train_ft.py wrapper)
-
-    Returns:
-        dict: Same batch with added causal_mask_mapping field
-    """
-    # Extract info from batch
-    batch_size = batch_dict["input_ids"].shape[0]
-    seq_len = batch_dict["input_ids"].shape[1]
-    position_ids = batch_dict.get("position_ids")
-    attention_mask = batch_dict.get("attention_mask")  # May have padding info
-
-    # Create causal masks using the shared helper function
-    causal_mask_mapping = create_causal_mask_mapping(
-        model_config=model_config,
-        batch_size=batch_size,
-        seq_len=seq_len,
-        position_ids=position_ids,
-        attention_mask=attention_mask,
-        device=batch_dict["input_ids"].device,
-    )
-
-    batch_dict["causal_mask_mapping"] = causal_mask_mapping
-    return batch_dict
-
-
 def default_collater(
     batch: list[dict[str, list[int] | torch.Tensor]],
     pad_seq_len_divisible: int | None = None,
+    *,
+    omit_empty_padding_mask: bool = False,
 ) -> dict[str, torch.Tensor]:
     """
     Default batch collator that handles padding and batching.
@@ -235,25 +175,40 @@ def default_collater(
             sequence length, and becomes ``[B, S]`` after padding, where ``B`` is the number of examples and
             ``S`` is the padded maximum. A tensor-valued field is already batched as ``[B_i, ...]`` with
             arbitrary trailing axes and becomes ``[sum_i(B_i), ...]``. The optional
-            ``___PAD_TOKEN_IDS___`` entry is removed from the first input mapping in place.
+            ``___PAD_TOKEN_IDS___`` entry is removed from the first input mapping in place. Apart from
+            that removal, the input examples and their tensors are left unmodified.
         pad_seq_len_divisible: If set, round padded ``S`` up to a multiple of this value.
+        omit_empty_padding_mask: Omit ``padding_mask`` when it excludes no tokens. This opt-in check
+            runs during collation, normally on CPU, so models can use their implicit unpadded-input
+            path without a device synchronization in every forward. Masks containing padding remain.
 
     Returns:
         Mapping of fields to tensors. List-valued inputs become ``torch.int64`` tensors shaped ``[B, S]``;
         tensor-valued inputs preserve dtype/device and trailing layout. When ``attention_mask`` or
-        ``input_ids`` is present with shape ``[B, S]``, ``padding_mask`` is a boolean ``[B, S]`` tensor.
+        ``input_ids`` is present with shape ``[B, S]``, ``padding_mask`` is a boolean ``[B, S]`` tensor,
+        unless ``omit_empty_padding_mask`` is enabled and the mask is entirely false.
     """
     pad_token_ids = batch[0].pop("___PAD_TOKEN_IDS___", None)
     # ans contains a dict with:
     # key: str (e.g., "input_ids", "attention_mask", "labels", "loss_mask")
     # value: list[list[int]] (e.g., [[1, 2, 3], [4, 5, 6]])
     ans = {}
+    scalar_keys = set()
     for key in batch[0].keys():
         values = extract_key_from_dicts(batch, key)
-        if all(isinstance(v, torch.Tensor) for v in values):
+        if all(isinstance(v, torch.Tensor) and v.ndim > 0 for v in values):
             # Pre-batched fields: each value is a [batch_size, seq_len] tensor; concatenate along the
             # batch dim rather than treating it as a ragged list[int] to be padded.
-            ans[key] = torch.cat([batchify(v) for v in values], dim=0)
+            # These tensors belong to the caller's examples, so add the batch axis
+            # out-of-place: ``batchify`` unsqueezes 1-D input in place, which would
+            # reshape the dataset's own sample from [S] to [1, S] as a side effect.
+            ans[key] = torch.cat([v.unsqueeze(0) if v.ndim == 1 else v for v in values], dim=0)
+        elif all(is_scalar_field(v) for v in values):
+            # One scalar per example (e.g. dataset_id from a blended dataset):
+            # stack to [B]. Padding this as a ragged sequence raises, and
+            # batchify would turn [B] into [1, B].
+            ans[key] = torch.as_tensor(np.asarray(values))
+            scalar_keys.add(key)
         else:
             ans[key] = pad_within_micro(
                 values,
@@ -262,7 +217,10 @@ def default_collater(
             )
 
     # convert to tensors (already-tensor fields are passed through batchify unchanged)
-    result = {k: batchify(v if isinstance(v, torch.Tensor) else torch.LongTensor(v)) for k, v in ans.items()}
+    result = {
+        k: v if k in scalar_keys else batchify(v if isinstance(v, torch.Tensor) else torch.LongTensor(v))
+        for k, v in ans.items()
+    }
 
     # Add padding_mask. Prefer the real attention_mask: matching the pad token *value*
     # (input_ids == pad_token_id) misclassifies real tokens as padding whenever pad_token_id
@@ -273,6 +231,10 @@ def default_collater(
     elif "input_ids" in result:
         input_ids_pad_token = get_pad_token_from_key("input_ids", pad_token_ids) or 0
         result["padding_mask"] = (result["input_ids"] == input_ids_pad_token).bool()
+
+    padding_mask = result.get("padding_mask")
+    if omit_empty_padding_mask and padding_mask is not None and not padding_mask.any():
+        del result["padding_mask"]
 
     return result
 
@@ -347,15 +309,13 @@ def packed_sequence_thd_collater(batch):
         Note: seq_lens and seq_lens_padded are padded with -1000 to handle variable number of
         packed sequences per example. These sentinel values should be filtered out before use.
     """
-    # Extract and remove padding token metadata if present
-    pad_token_ids = None
-    if len(batch) > 0 and "___PAD_TOKEN_IDS___" in batch[0]:
-        pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
-        for item in batch:
-            item.pop("___PAD_TOKEN_IDS___", None)
-
     if len(batch) == 0:
         return {}
+
+    # Datasets such as LazyMappedDataset cache their samples and hand back the same dicts on
+    # every visit, so the collater reads the samples and never edits them: the next epoch
+    # groups them with other samples and must see the original fields.
+    pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
 
     # If batch items lack packed-sequence metadata (e.g. from ChatDataset),
     # synthesize seq_lens, seq_lens_padded, and position_ids so that each
@@ -364,24 +324,27 @@ def packed_sequence_thd_collater(batch):
         input_ids_pad = get_pad_token_from_key("input_ids", pad_token_ids) or 0
         max_len = max(len(item["input_ids"]) for item in batch)
 
+        unpacked = []
         for item in batch:
             cur_len = len(item["input_ids"])
-            if "attention_mask" in item:
-                actual_len = sum(item["attention_mask"])
-                item.pop("attention_mask")
-            else:
-                actual_len = cur_len
-
+            actual_len = sum(item["attention_mask"]) if "attention_mask" in item else cur_len
             pad_amount = max_len - cur_len
-            item["seq_lens"] = [actual_len]
-            # seq_lens_padded must cover the full padded length so that
-            # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
-            item["seq_lens_padded"] = [max_len]
-            item["position_ids"] = list(range(max_len))
-
+            input_ids, labels = item["input_ids"], item["labels"]
             if pad_amount > 0:
-                item["input_ids"] = list(item["input_ids"]) + [input_ids_pad] * pad_amount
-                item["labels"] = list(item["labels"]) + [-100] * pad_amount
+                input_ids = list(input_ids) + [input_ids_pad] * pad_amount
+                labels = list(labels) + [-100] * pad_amount
+            unpacked.append(
+                {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    # seq_lens_padded must cover the full padded length so that
+                    # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
+                    "seq_lens": [actual_len],
+                    "seq_lens_padded": [max_len],
+                    "position_ids": list(range(max_len)),
+                }
+            )
+        batch = unpacked
 
     tokens = batchify(torch.stack([torch.tensor(x["input_ids"]) for x in batch]))
     labels = batchify(torch.stack([torch.tensor(x["labels"]) for x in batch]))
@@ -397,6 +360,56 @@ def packed_sequence_thd_collater(batch):
         "seq_lens": seq_lens,
         "seq_lens_padded": seq_lens_padded,
         "qkv_format": "thd",
+    }
+
+
+def pack_features_for_thd(features: list[dict], *, ignore_index: int = -100) -> dict:
+    """Concatenate loose single-sequence features into one pre-packed THD record.
+
+    Each input feature holds one unpadded variable-length sequence
+    (``input_ids`` and optionally ``labels``). The output is a single record in
+    the pre-packed schema :func:`packed_sequence_thd_collater` accepts: flat
+    ``input_ids``/``labels``, ``position_ids`` restarting at every sequence
+    boundary, and per-sequence ``seq_lens``/``seq_lens_padded`` (no separator
+    tokens, so the two are equal).
+
+    Deciding *which* sequences share a pack is the caller's job (the sampler,
+    or an RL framework's microbatcher); this helper only executes the
+    concatenation.
+
+    Args:
+        features: per-example dicts with ``input_ids`` and optional ``labels``
+            (``list[int]`` or 1-D tensors). An example without ``labels``
+            contributes ``ignore_index`` at every position (no loss).
+        ignore_index: label fill value for examples without labels.
+
+    Returns:
+        One pre-packed feature record (plain lists), suitable as a batch item
+        for :func:`packed_sequence_thd_collater`.
+    """
+    if not features:
+        raise ValueError("pack_features_for_thd requires at least one feature")
+    input_ids: list[int] = []
+    labels: list[int] = []
+    position_ids: list[int] = []
+    seq_lens: list[int] = []
+    for feature in features:
+        ids = list(feature["input_ids"])
+        if not ids:
+            raise ValueError("cannot pack an empty sequence")
+        example_labels = list(feature["labels"]) if "labels" in feature else [ignore_index] * len(ids)
+        if len(example_labels) != len(ids):
+            raise ValueError(f"labels length {len(example_labels)} does not match input_ids length {len(ids)}")
+        input_ids.extend(ids)
+        labels.extend(example_labels)
+        position_ids.extend(range(len(ids)))
+        seq_lens.append(len(ids))
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "position_ids": position_ids,
+        "seq_lens": seq_lens,
+        "seq_lens_padded": list(seq_lens),
     }
 
 
@@ -419,57 +432,55 @@ def packed_sequence_thd_collater_vlm(examples, processor=None, **kwargs):
     return packed_sequence_thd_collater(examples)
 
 
-def _indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:
-    """Convert an indexed attention mask to a 4D block-causal mask.
-
-    Args:
-        attention_mask: Integer tensor of shape ``[B, S]`` where each
-            position contains the 1-based index of the sub-sequence it
-            belongs to (0 = padding).
-
-    Returns:
-        Bool tensor of shape ``[B, 1, S, S]`` suitable for
-        ``eager`` / ``sdpa`` attention backends.  ``True`` means the
-        position is **allowed** to attend.
-    """
-    # attention_mask: [B, S]
-    B, S = attention_mask.shape
-
-    # same_doc[b, i, j] = True iff positions i and j belong to the same sub-sequence
-    mask_q = attention_mask.unsqueeze(2)  # [B, S, 1]
-    mask_k = attention_mask.unsqueeze(1)  # [B, 1, S]
-    same_doc = mask_q == mask_k  # [B, S, S]
-
-    # causal: position i can attend to position j only if j <= i
-    causal = torch.ones(S, S, dtype=torch.bool, device=attention_mask.device).tril()  # [S, S]
-
-    # not_padding: both positions must be non-padding (index > 0)
-    not_padding_q = (attention_mask > 0).unsqueeze(2)  # [B, S, 1]
-    not_padding_k = (attention_mask > 0).unsqueeze(1)  # [B, 1, S]
-
-    mask_4d = same_doc & causal.unsqueeze(0) & not_padding_q & not_padding_k  # [B, S, S]
-
-    return mask_4d.unsqueeze(1)  # [B, 1, S, S]
-
-
-def neat_packed_collater(batch: list[dict], attn_implementation: str = "sdpa") -> dict:
+def neat_packed_collater(
+    batch: list[dict],
+    attn_implementation: str | None = None,
+    *,
+    packing: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+) -> dict:
     """Collater for neat-packed LLM sequences.
 
     Stacks ``input_ids``, ``labels``, ``position_ids`` and converts the
-    indexed ``attention_mask`` to the format required by the attention backend.
+    indexed ``attention_mask`` to the representation requested by ``packing``.
 
-    For flash attention (``flash_attention_2`` / ``flash_attention_3`` /
-    ``flash_attention_4``): keeps the indexed 2D mask ``[B, S]``.
-    For ``sdpa`` / ``eager``: converts to a 4D block-causal float mask.
+    ``document_ids`` keeps the indexed 2D mask ``[B, S]`` and
+    ``block_causal`` converts the mask to ``[B, 1, S, S]``. Models may
+    independently request flat-token metadata through the same contract.
+    ``flash_varlen`` keeps CPU ``_packed_seq_ids`` for the hooks installed by
+    ``configure_packing`` to convert to HF varlen kwargs at model entry. This
+    applies with or without pipeline parallelism. Direct callers using a model
+    without those hooks must explicitly convert the IDs with the model contract's
+    ``prepare_attention_inputs`` and transfer the resulting public Flash kwargs.
 
     Args:
-        batch: List of sample dicts produced by ``neat_pack_dataset``.
-        attn_implementation: Attention backend (``"flash_attention_2"``,
-            ``"sdpa"``, or ``"eager"``).
+        batch: Sample mappings from ``neat_pack_dataset``. Each holds
+            ``input_ids``, ``labels``, ``position_ids``, and indexed
+            ``attention_mask`` tensors or lists of shape [sequence].
+        attn_implementation: Deprecated attention-backend name retained for
+            Python-call compatibility during the packing-contract migration.
+        packing: Structural model contract selecting the packed mask representation.
+            Native mask collation requires a model-derived contract supplying
+            the attention conversion; recipes provide it automatically.
 
     Returns:
-        Dict with batched tensors ready for model forward.
+        Mapping with ``input_ids``, ``labels``, and ``position_ids`` of shape
+        [batch, sequence], plus a boolean ``padding_mask`` of the same shape
+        where True marks padding for token routing. ``attention_mask`` has shape
+        [batch, sequence] for document IDs or [batch, 1, sequence, sequence]
+        for block-causal masking.
+        For ``flash_varlen``, neither a mask nor flattened offsets are emitted.
+        ``_packed_seq_ids`` [batch, sequence] is always retained, so document
+        boundaries split with tokens before model-entry offset construction.
+        A contract requiring native packed-sequence metadata additionally adds
+        int64 ``packed_token_indices`` of shape [batch, sequence], containing
+        row-local token positions and -1 padding; int32 ``cu_seqlens`` of shape
+        [batch, max_documents + 1], containing row-local cumulative lengths
+        and -1 after each row's last boundary; and a Python int ``max_seqlen``.
+        Model entry flattens these into [tokens] indices into batch * sequence
+        and [documents + 1] boundaries over the unpadded token stream. These
+        are not physical offsets for pre-packed THD buffers.
     """
+    packing = resolve_packing_contract(packing, attn_implementation)
     if not batch:
         return {}
 
@@ -477,21 +488,76 @@ def neat_packed_collater(batch: list[dict], attn_implementation: str = "sdpa") -
     labels = batchify(torch.stack([torch.as_tensor(x["labels"]) for x in batch]))
     position_ids = batchify(torch.stack([torch.as_tensor(x["position_ids"]) for x in batch]))
     attention_mask = batchify(torch.stack([torch.as_tensor(x["attention_mask"]) for x in batch]))
+    packed_mask_type = packing.packed_mask_type
 
-    if attn_implementation in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
-        mask_out = attention_mask
-    else:
-        mask_out = _indexed_mask_to_4d_block_causal(attention_mask)
-
+    if packed_mask_type not in ("document_ids", "flash_varlen", "block_causal"):
+        raise ValueError(f"Unsupported packed_mask_type: {packed_mask_type!r}")
     result = {
         "input_ids": input_ids,
         "labels": labels,
         "position_ids": position_ids,
-        "attention_mask": mask_out,
+        # Token routing needs one padding bit per token, independently of the
+        # attention backend's document mask or varlen representation.
+        "padding_mask": attention_mask == 0,
     }
-    if attention_mask.max() > 1:
-        result["_packed_seq_ids"] = attention_mask
+    # Flat Flash offsets cannot be split along the batch axis; model entry builds them.
+    if packed_mask_type != "flash_varlen":
+        prepare_attention = packing.prepare_attention_inputs
+        if prepare_attention is None:
+            raise ValueError("Native packed collation requires a model-derived packing contract")
+        result.update(prepare_attention(attention_mask))
+    if packing.return_packed_sequence_metadata:
+        result.update(build_packed_sequence_metadata(attention_mask))
+    # Original boundaries are data, including when a pack contains one document.
+    result["_packed_seq_ids"] = attention_mask
     return result
+
+
+def thd_packs_batched_collater(
+    batch: list[dict[str, list[int]]],
+    packing: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
+) -> dict[str, torch.Tensor | int]:
+    """Collate THD packs into the batched format of :func:`neat_packed_collater`.
+
+    Args:
+        batch: Packs from ``pack_dataset``. Each holds ``input_ids``, ``labels`` and ``position_ids`` of
+            shape [sequence], the real document lengths ``seq_lens`` [documents] and the physical spans
+            ``seq_lens_padded`` [documents], which include the padding after each document.
+        packing: Structural model contract selecting the packed mask representation.
+
+    Returns:
+        The mapping of :func:`neat_packed_collater`. Its document IDs of shape [batch, sequence] number the
+        documents of a pack from one on their real tokens and are zero on the padding inside and after the pack.
+    """
+    rows = []
+    for pack in batch:
+        document_ids = torch.zeros(len(pack["input_ids"]), dtype=torch.long)
+        start = 0
+        for document, (real, span) in enumerate(zip(pack["seq_lens"], pack["seq_lens_padded"], strict=True), start=1):
+            document_ids[start : start + real] = document
+            start += span
+        rows.append({**pack, "attention_mask": document_ids})
+    return neat_packed_collater(rows, packing=packing)
+
+
+def neat_packs_thd_collater(batch: list[dict[str, list[int]]]) -> dict[str, torch.Tensor | str]:
+    """Collate NEAT packs into the THD format of :func:`packed_sequence_thd_collater`.
+
+    Args:
+        batch: Packs from ``neat_pack_dataset``. Each holds ``input_ids``, ``labels``, ``position_ids`` and the
+            document IDs ``attention_mask`` of shape [sequence]: the documents in order, numbered from one,
+            then padding with ID zero.
+
+    Returns:
+        The mapping of :func:`packed_sequence_thd_collater`. ``seq_lens`` of shape [batch, documents] holds
+        the tokens of each document and ``seq_lens_padded`` adds the padding after the pack to its last document.
+    """
+    rows = []
+    for pack in batch:
+        seq_lens = torch.bincount(torch.as_tensor(pack["attention_mask"]))[1:].tolist()
+        seq_lens_padded = [*seq_lens[:-1], len(pack["input_ids"]) - sum(seq_lens[:-1])]
+        rows.append({**pack, "seq_lens": seq_lens, "seq_lens_padded": seq_lens_padded})
+    return packed_sequence_thd_collater(rows)
 
 
 class SFTSingleTurnPreprocessor:

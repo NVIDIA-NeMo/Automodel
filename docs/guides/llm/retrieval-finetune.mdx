@@ -17,6 +17,14 @@ Both recipes use retrieval examples where the first passage is positive and the 
 common workflow is to train a bi-encoder, use it to mine harder negatives, then train either a stronger bi-encoder or a
 cross-encoder reranker.
 
+<Tip>
+For an end-to-end text bi-encoder workflow starting from your document corpus, follow the
+[Nemotron embedding recipe](https://github.com/NVIDIA-NeMo/Nemotron/tree/main/docs/nemotron/embed).
+It covers synthetic data generation, data preparation with hard-negative mining, fine-tuning with NeMo AutoModel,
+evaluation, model export when required, and deployment.
+
+</Tip>
+
 ## Workflow Overview
 
 Most retrieval projects move through the same loop:
@@ -38,7 +46,7 @@ a small candidate set and you want a stronger reranking stage.
 
 Before running the examples:
 
-- Use an AutoModel environment with the full GPU training dependencies installed. For multi-GPU runs, use the NGC
+- Use a NeMo AutoModel environment with the full GPU training dependencies installed. For multi-GPU runs, use the NGC
   container. For source checkouts, refer to [Installation](/get-started/installation) and run
   `uv sync --locked --all-groups --extra all`.
 - Run the commands from a source checkout or an NGC container workspace that contains the repository `examples/` tree.
@@ -53,7 +61,7 @@ Before running the examples:
 The examples use `automodel`. From a source checkout, prefix these commands with `uv run`. For direct `torchrun`
 commands, use `uv run torchrun ...` from a source checkout or activate an installed environment first.
 
-Run a one-GPU basic verification test first. The timestamped checkpoint directory keeps this command from silently
+Run a single-GPU basic verification test first. The timestamped checkpoint directory keeps this command from silently
 resuming or appending metrics to an older run:
 
 ```bash
@@ -108,7 +116,7 @@ Choose the recipe that matches your retrieval stage:
 
 The following table compares the recipe components:
 
-| Component | Bi-encoder | Cross-encoder |
+| Component | Bi-Encoder | Cross-Encoder |
 |-----------|------------|---------------|
 | Recipe | `TrainBiEncoderRecipe` | `TrainCrossEncoderRecipe` |
 | Model target | `nemo_automodel.NeMoAutoModelBiEncoder.from_pretrained` | `nemo_automodel.NeMoAutoModelCrossEncoder.from_pretrained` |
@@ -116,38 +124,54 @@ The following table compares the recipe components:
 | Collator | `BiEncoderCollator` | `CrossEncoderCollator` |
 | Training objective | Cross entropy over one positive plus negatives | Cross entropy over one positive plus negatives |
 
+For Python callers, `NeMoAutoModelCrossEncoder.from_pretrained` follows the Transformers positional argument
+convention: arguments after the checkpoint path are forwarded to the backbone constructor. Calls that previously
+passed the attention implementation as the second positional argument must now use a keyword, for example
+`NeMoAutoModelCrossEncoder.from_pretrained(checkpoint_path, attn_implementation="sdpa")`.
+
 The bi-encoder computes a query embedding and passage embeddings independently. The cross-encoder formats each
 query-passage pair into one sequence and predicts a score for each candidate passage.
 
 The following table summarizes the supported model families and their effective retrieval keyword arguments:
 
-| Model `config.model_type` | Bi-encoder behavior | Cross-encoder behavior | Effective retrieval keyword arguments |
+| Model `config.model_type` | Bi-Encoder Behavior | Cross-Encoder Behavior | Effective Retrieval Keyword Arguments |
 |---------------------------|---------------------|------------------------|----------------------------|
-| `llama`, `llama_bidirec` | Uses `LlamaBidirectionalModel` | Uses `LlamaBidirectionalForSequenceClassification` | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, and top-level recipe `temperature`. Cross-encoder: `pooling`, `num_labels`, and `temperature` on the Llama scoring config. |
-| `ministral3`, `ministral3_bidirec` | Uses `Ministral3BidirectionalModel` | Direct cross-encoder scoring is not supported by the custom retrieval registry today. Use a different direct cross-encoder backbone. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, and top-level recipe `temperature`. |
-| `llama_nemotron_vl` | Uses `LlamaNemotronVLModel` | Direct cross-encoder scoring is not supported by the custom retrieval registry today. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, and top-level recipe `temperature`. |
-| Any model type without a retrieval registry entry | Falls back to `AutoModel` | Falls back to `AutoModelForSequenceClassification` | Bi-encoder fallback receives standard Hugging Face `from_pretrained` keyword arguments. `pooling` and `l2_normalize` still apply in the AutoModel wrapper. Cross-encoder fallback forwards only `num_labels`. Custom `pooling` and `temperature` are ignored. |
+| `llama`, `llama_bidirec` | Uses `LlamaBidirectionalModel` with configurable text attention. | Uses `LlamaBidirectionalForSequenceClassification` with configurable text attention. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. Cross-encoder: `pooling`, `num_labels`, `temperature`, and `is_causal` on the Llama scoring config. |
+| `ministral3` | Uses the stock Hugging Face `Ministral3Model` with configurable text attention. | Uses the stock Hugging Face `Ministral3ForSequenceClassification` with configurable text attention. | Bi-encoder: wrapper-level `pooling`, `l2_normalize`, `is_causal`, plus top-level recipe `temperature`. Cross-encoder: forwards `num_labels` and applies `is_causal`; custom `pooling` and `temperature` are ignored. |
+| `ministral3_bidirec` | Uses the legacy custom `Ministral3BidirectionalModel` with configurable text attention. | Direct cross-encoder scoring is not supported by the custom retrieval registry. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. |
+| `llama_nemotron_vl` | Uses `LlamaNemotronVLModel` and applies the attention policy only to its language tower. | Direct cross-encoder scoring is not supported by the custom retrieval registry today. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. |
+| Any model type without a retrieval registry entry | Falls back to `AutoModel` and applies the resolved attention policy. | Falls back to `AutoModelForSequenceClassification` and applies the resolved attention policy. | Bi-encoder fallback receives standard Hugging Face `from_pretrained` keyword arguments. `pooling`, `l2_normalize`, and `is_causal` apply in the NeMo AutoModel wrapper. Cross-encoder fallback forwards `num_labels` and applies `is_causal`. Custom `pooling` and `temperature` are ignored. |
+
+For both retrieval wrappers, `model.is_causal` selects text self-attention. An explicit YAML or API value takes
+precedence over a saved `is_causal` value in the checkpoint's text config. When neither exists, a bi-encoder defaults to
+`false` for bidirectional retrieval, while a cross-encoder preserves the scoring backbone's native attention mode. The
+resolved value is saved with the text config. For composite models such as Llama Nemotron VL, the setting affects only
+the language tower and does not change vision attention.
+
+Changing this setting changes the resulting embeddings. Regenerate stored corpus embeddings before querying an index
+with a model that uses a different attention policy.
 
 Known model types with a registry entry fail fast when the requested retrieval task is unsupported rather than falling
-back silently. For example, direct `ministral3` loading is supported for bi-encoder embeddings but not for the
-cross-encoder scoring recipe. If you are extracting a text tower from a parent checkpoint, set
-`model.extract_submodel: language_model`. Extracted text backbones use the extraction path, where supported extracted
-types use registered retrieval classes and unsupported extracted types can fall back to Hugging Face sequence
-classification for cross-encoder scoring.
+back silently. For example, the legacy `ministral3_bidirec` type supports bi-encoder embeddings but not cross-encoder
+scoring. The stock `ministral3` type is not a custom registry entry, so it follows the Hugging Face fallback and supports
+both `Ministral3Model` embeddings and `Ministral3ForSequenceClassification` scoring. If you are extracting a text tower
+from a parent checkpoint, set `model.extract_submodel: language_model`. Extracted text backbones use the extraction path,
+where supported extracted types use registered retrieval classes and other extracted types can fall back to Hugging Face
+sequence classification for cross-encoder scoring.
 
-Treat unregistered decoder-only fallback models as an architecture experiment, not just a drop-in model swap. Registered
-retrieval backbones such as the Llama bidirectional path use retrieval-specific attention behavior. A vanilla
-Hugging Face `AutoModel` fallback can keep the source model's original causal behavior, which may be lower quality for
-symmetric embedding retrieval.
+Treat unregistered decoder-only fallback models as an architecture experiment, not just a drop-in model swap. The
+retrieval wrapper applies the resolved `is_causal` value to the text config and attention modules, while registered
+retrieval backbones such as the Llama path provide retrieval-specific implementations. Confirm that an unregistered
+architecture honors the selected policy before relying on it for retrieval.
 
 ## Prepare Data
 
 Use the retrieval dataset format described in [Retrieval Dataset](/datasets/retrieval-dataset). Choose the data path that
 matches the workflow you need:
 
-| Data path | Use when | Notes |
+| Data Path | Use When | Notes |
 |-----------|----------|-------|
-| `hf://` AutoModel retrieval schema | You want a tutorial run or shared public dataset | Requires an AutoModel-style HF subset with a companion corpus split. |
+| `hf://` NeMo AutoModel retrieval schema | You want a tutorial run or shared public dataset | Requires a NeMo AutoModel-style Hugging Face subset with a companion corpus split. |
 | Inline JSONL | You want a small custom run without hard-negative mining | Documents are embedded directly in each record. Pure inline records do not provide document IDs for same-document masking. |
 | Corpus ID-based JSON | You need hard-negative mining, reusable corpora, or same-document masking | Records reference document IDs in a local corpus that can be loaded by Hugging Face `datasets`. |
 | Normalized Arrow | You are training on a full-scale or image-heavy VL retrieval dataset | Prepare local corpus ID-based JSON sources on CPU, then train from portable Arrow shards with `NormalizedRetrievalDatasetConfig`. |
@@ -165,19 +189,20 @@ for local and Slurm CPU commands.
 
 The key field requirements differ by source:
 
-| Source | Required query field | Required document fields |
+| Source | Required Query Field | Required Document Fields |
 |--------|----------------------|--------------------------|
-| Corpus ID JSON | `question` | `question_id`, `corpus_id`, non-empty `pos_doc`, and present `neg_doc` |
-| `hf://` AutoModel schema | `question` | Non-empty `pos_doc`. `neg_doc` is optional in the source but required before training with negatives. |
-| Inline JSONL | `query` or `question` | non-empty `pos_doc`, and present `neg_doc` |
+| Corpus ID JSON | `question` | `question_id`, `corpus_id`, non-empty `pos_doc`, and present `neg_doc`. |
+| `hf://` NeMo AutoModel schema | `question` | Non-empty `pos_doc`. `neg_doc` is optional in the source but required before training with negatives. |
+| Inline JSONL | `query` or `question` | Non-empty `pos_doc`, and present `neg_doc`. |
 
-`neg_doc` must be present for local JSON and JSONL sources. It may be `[]` only when `n_passages: 1`. When
+`neg_doc` must be present for local JSON and JSONL sources. It can be `[]` only when `n_passages: 1`. When
 `n_passages > 1`, provide at least one negative.
 
 <Warning>
 `n_passages: 1` is useful for schema checks or custom negative strategies, but it is not a good default training setup.
 The standard bi-encoder and cross-encoder recipes need at least one negative candidate for meaningful contrastive or
 reranking supervision, unless you add a custom strategy such as qrels-aware in-batch negatives.
+
 </Warning>
 
 For quick custom experiments, inline JSONL is the simplest format. `RetrievalDatasetConfig` selects the inline loading
@@ -197,7 +222,7 @@ relevant passage as a negative. The detailed source schemas and conversion rules
 
 For larger corpora, use the corpus ID-based JSON format from the dataset guide. The same
 `nemo_automodel.components.datasets.llm.retrieval_dataset.RetrievalDatasetConfig` also loads `hf://` sources that
-already follow the AutoModel retrieval schema, such as:
+already follow the NeMo AutoModel retrieval schema, such as:
 
 ```yaml
 data_dir_list:
@@ -302,9 +327,13 @@ distributed:
 ```
 
 For a cross-encoder, change `recipe`, `model._target_`, `dataset.model_type`, and `dataloader.collate_fn`
-to the cross-encoder values shown below. Also set `model.num_labels: 1`, set the loss temperature under
-`model.temperature`, replace `q_max_len` / `p_max_len` with `rerank_max_length` in the collator, and use a separate
-`checkpoint.checkpoint_dir` such as `./output/llama3_2_1b_cross_encoder/checkpoints`.
+to the cross-encoder values in the following example. Also set `model.num_labels: 1`, choose model-side score scaling
+with `model.temperature`, replace `q_max_len` and `p_max_len` with `rerank_max_length` in the collator, and use a separate
+`checkpoint.checkpoint_dir` such as `./output/llama3_2_1b_cross_encoder/checkpoints`. The top-level `temperature`
+now scales the cross-encoder's listwise training and validation loss, as it does for the bi-encoder. When converting
+an existing cross-encoder config, set it to `1.0` to preserve the previous loss behavior. For a non-unit top-level
+temperature, keep `model.temperature: 1.0` so scores are not scaled twice. `model.temperature` also changes exported
+inference scores; the top-level temperature changes only the recipe loss.
 
 ## Configure a Bi-Encoder
 
@@ -353,11 +382,13 @@ dataloader:
 The following settings control bi-encoder behavior:
 
 - `pooling`: controls how token hidden states become one embedding. Common single-vector choices are `avg`, `cls`,
-  `last`, and `weighted_avg`. The shipped hard-negative miner currently loads the bi-encoder wrapper with its default
-  `avg` pooling and does not expose a mining override. Do not use it for a model trained with a different pooling mode or
-  with `colbert` pooling, which returns token-level embeddings.
+  `last`, and `weighted_avg`. The shipped hard-negative miner does not expose a pooling override. When a checkpoint
+  contains supported Sentence Transformers metadata, the miner restores the saved pooling mode. Otherwise, the loader
+  uses the backbone configuration or `avg`. Do not use the miner with `colbert` pooling, which returns token-level
+  embeddings.
 - `l2_normalize`: normalizes embeddings before scoring. When enabled, the recipe divides scores by `temperature`. The
-  shipped miner currently uses the bi-encoder wrapper default, `true`, and does not expose a mining override.
+  shipped miner does not expose a normalization override. When a checkpoint contains supported Sentence Transformers
+  metadata, the miner restores the saved normalization setting. Otherwise, the loader enables L2 normalization.
 - `q_max_len` and `p_max_len`: set separate truncation lengths for queries and passages.
 - `query_prefix` and `passage_prefix`: add task-specific text before tokenization. Keep these aligned between training,
   hard-negative mining, and inference.
@@ -418,6 +449,8 @@ dataloader:
 
 The following settings control cross-encoder behavior:
 
+- `model.is_causal`: optional text self-attention policy. An explicit value overrides saved metadata; when omitted, the
+  wrapper restores a saved value or preserves the scoring backbone's native mode.
 - `rerank_max_length`: maximum combined query-passage sequence length.
 - `prompt_template`: controls how the pair is serialized before tokenization. It must include `{query}` and `{passage}`.
 - `n_passages`: number of candidates per query. The positive passage must remain first in each group because labels point
@@ -461,18 +494,25 @@ gradient_accumulation_steps = global_batch_size / (local_batch_size * data_paral
 For the supported data-parallel FSDP2 configuration, `data_parallel_size` is the total GPU count. For example, two
 8-GPU nodes have `data_parallel_size: 16`.
 
+For Distributed Data Parallel (DDP) recipes, keep `distributed.static_graph: false` whenever
+`gradient_accumulation_steps > 1`. If the model
+contains parameters that do not contribute to the loss, also set `distributed.find_unused_parameters: true` when the
+static graph is disabled. Recalculate the accumulation steps after changing the GPU count, `global_batch_size`, or
+`local_batch_size`. When the result is `1` and the model follows the same execution path on every iteration, you can
+set `distributed.static_graph: true` to reduce DDP overhead.
+
 `local_batch_size` is the number of query groups per rank. For memory pressure, reduce
 `step_scheduler.local_batch_size` first, then sequence lengths (`q_max_len`, `p_max_len`, or `rerank_max_length`), then
 `n_passages`. Bi-encoders scale memory with query length plus `local_batch_size * n_passages` passage sequences.
 Cross-encoders scale with `local_batch_size * n_passages` combined query-passage sequences.
 
 Current retrieval datasets are map-style datasets loaded in each process, not streaming distributed inputs. Pre-cache
-Hugging Face data on each node or use a shared cache, and budget CPU RAM and local disk per rank for corpus-backed datasets.
+Hugging Face data on each node or use a shared cache. Budget CPU RAM and local disk per rank for corpus-backed datasets.
 
 ## Add Validation
 
 Both examples include commented `validation_dataset` and `validation_dataloader` blocks. Enable them when you have a
-held-out retrieval file. Use `RetrievalDatasetConfig` for every supported source; it selects the loading path from the
+held-out retrieval file. Use `RetrievalDatasetConfig` for every supported source. It selects the loading path from the
 source URI and file extension. This corpus-backed example mirrors the shipped configs:
 
 ```yaml
@@ -523,13 +563,12 @@ for RAG candidate generation, evaluate against a fixed held-out corpus and qrels
 3. Encode held-out queries with the matching query prefix and `q_max_len`.
 4. Report full-corpus Recall@K, MRR@K, and nDCG@K for the K values your application uses.
 
-AutoModel does not currently provide a one-command full-corpus retrieval evaluator in this guide. Use your existing
+NeMo AutoModel does not currently provide a one-command full-corpus retrieval evaluator in this guide. Use your existing
 information retrieval evaluation stack or a small script around the consolidated checkpoint. Report enough run details
-to make the result repeatable: query count, corpus size, qrels source, judged and unjudged handling, exact versus ANN
-search settings, K values, baseline checkpoint, and whether you used confidence intervals or significance tests. At
-minimum, make these script inputs explicit: a consolidated bi-encoder checkpoint, a corpus table with stable document
-IDs, a query table with stable query IDs, qrels keyed by those IDs, the query and passage prefixes and maximum lengths,
-and the K values to report.
+to make the result repeatable. Include the query count, corpus size, qrels source, judged and unjudged handling, exact
+or ANN search settings, K values, and baseline checkpoint. State whether you used confidence intervals or significance
+tests. At minimum, specify a consolidated bi-encoder checkpoint, corpus and query tables with stable IDs, and qrels
+keyed by those IDs. Also specify the query and passage prefixes, maximum lengths, and K values to report.
 
 For cross-encoders, freeze a first-stage retriever, rerank its top-K candidates, and report reranking metrics on that
 same candidate set. Also report first-stage candidate recall or coverage: if a query's positive document is missing
@@ -540,23 +579,22 @@ cross-encoder candidate-group validation directly to full-corpus bi-encoder metr
 
 Training metrics are written to `training.jsonl` under `checkpoint.checkpoint_dir`. The file logger buffers records in
 chunks before writing and flushes the remaining records on close, so `tail -f` is useful for completed or longer runs
-but may not update during a short basic verification test:
+but might not update during a short basic verification test:
 
 ```bash
 tail -f ./output/llama3_2_1b_encoder/checkpoints/training.jsonl
 ```
 
-Use standard output and error as the live per-step signals today. Watch `loss`, `grad_norm`, learning rate, GPU
-memory, and step time
-before scaling to a longer run. On preempted or timed-out jobs, recent buffered JSONL metrics may be missing even when
-standard output and error showed them.
+Use standard output and error as the live per-step signals today. Watch `loss`, `grad_norm`, learning rate, GPU memory,
+and step time before scaling to a longer run. On preempted or timed-out jobs, recent buffered JSONL metrics might be
+missing even when standard output and error showed them.
 
 The examples include a commented `wandb` block. Enable it when you want remote tracking, and tune
 `step_scheduler.log_remote_every_steps` to control remote logging cadence.
 
 ## Enable Low-Rank Adaptation (LoRA)
 
-Retrieval recipes support the same parameter-efficient fine-tuning (PEFT) block used by other AutoModel recipes.
+Retrieval recipes support the same parameter-efficient fine-tuning (PEFT) block used by other NeMo AutoModel recipes.
 Uncomment or add `peft` to train low-rank adaptation (LoRA) adapters instead of updating every weight:
 
 ```yaml
@@ -659,7 +697,7 @@ uv run torchrun \
   --mining.passage_max_length 512
 ```
 
-The mining script loads a concrete Hugging Face model path. It does not resolve AutoModel's `LATEST` keyword or pointer
+The mining script loads a concrete Hugging Face model path. It does not resolve NeMo AutoModel's `LATEST` keyword or pointer
 files. It creates the output parent directory and overwrites `train_file_output_path` if that file already exists. The
 miner preserves the input's top-level `corpus` value without rewriting relative paths.
 
@@ -672,9 +710,11 @@ Match these mining settings to training:
 - Set `use_negatives_from_file` when you want to keep existing negatives before appending mined negatives. Deduplicate
   and audit the combined list.
 
-The miner does not accept `pooling` or `l2_normalize` settings. It uses the bi-encoder wrapper defaults of `avg`
-pooling and L2 normalization. Use this helper only when those settings match training. For other settings, use a custom
-mining workflow that loads the encoder with the required wrapper arguments.
+The miner does not accept `pooling` or `l2_normalize` settings. It calls
+`NeMoAutoModelBiEncoder.from_pretrained` without those arguments. The loader restores pooling and normalization from
+supported Sentence Transformers checkpoint metadata. If the metadata is unavailable, pooling uses the backbone
+configuration or `avg`, and L2 normalization is enabled. Confirm that these fallback settings match training before
+mining from a legacy or external checkpoint.
 
 Use a new, empty `cache_embeddings_dir` for every model, input, prefix, sequence length, `corpus_chunk_size`, and world
 size. The miner reuses expected shard files even when `load_embeddings_from_cache` is `false`, and it does not record
@@ -695,7 +735,7 @@ training. If the previous run used multiple sources, list each mined source file
 but it cannot read external qrels or identify semantic duplicates. It also drops extra row metadata such as
 `original_question_id`.
 
-AutoModel does not provide a mined-negative audit or cleanup utility. Before training, verify the output:
+NeMo AutoModel does not provide a mined-negative audit or cleanup utility. Before training, verify the output:
 
 1. Every question ID is unique, every row references the declared corpus, and every document ID exists.
 2. No known positive or sibling positive appears in `neg_doc`.
@@ -718,7 +758,7 @@ checkpoint:
   save_consolidated: true
 ```
 
-Each save creates a versioned directory such as:
+Each save creates a versioned directory. The following path is an example:
 
 ```text
 ./output/llama3_2_1b_encoder/checkpoints/epoch_0_step_499/
@@ -728,7 +768,8 @@ Checkpoint directory names use the scheduler step at save time. The saved schedu
 for exact paths prefer the `Saving checkpoint to ...` log line or the `LATEST` pointer over hand-constructing a step
 number.
 
-With `save_consolidated: true` and full fine-tuning, AutoModel also writes a Hugging Face-compatible model under:
+With `save_consolidated: true` and full fine-tuning, NeMo AutoModel also writes a Hugging Face-compatible model under the
+following path:
 
 ```text
 ./output/llama3_2_1b_encoder/checkpoints/epoch_0_step_499/model/consolidated/
@@ -739,9 +780,9 @@ direct Hugging Face and mining loads expect a real exported model path. If your 
 symlink, read that file and substitute the resolved checkpoint directory before calling `from_pretrained()` or
 `mine_hard_negatives.py`.
 
-PEFT/LoRA runs save adapter artifacts under the checkpoint `model/` directory instead of the full consolidated export
-path above. Resume LoRA training from the AutoModel checkpoint directory. If you need a standalone checkpoint for
-inference or mining, first produce a Hugging Face-loadable merged encoder with your adapter workflow.
+PEFT runs using LoRA save adapter artifacts under the checkpoint `model/` directory instead of the previously described
+full consolidated export path. Resume LoRA training from the AutoModel checkpoint directory. If you need a standalone
+checkpoint for inference or mining, first produce a Hugging Face-loadable merged encoder with your adapter workflow.
 
 The `LATEST` symlink points to the most recent checkpoint when it is valid. To resume from the latest resolved
 checkpoint, set:
@@ -753,13 +794,16 @@ checkpoint:
   restore_from: LATEST
 ```
 
-`LATEST` is a resolver keyword: AutoModel follows the symlink or pointer file and can fall back to the highest
+`LATEST` is a resolver keyword: NeMo AutoModel follows the symlink or pointer file and can fall back to the highest
 `epoch_*_step_*` checkpoint directory if the pointer is not usable. An explicit restore target, including `LATEST`,
-is authoritative: AutoModel warns about an incompatibility but still restores the selected checkpoint. If
-`checkpoint.restore_from` is omitted, AutoModel selects the latest candidate and resumes only when that candidate is
-compatible. It does not continue scanning older checkpoints when the newest candidate is incompatible. Use a new or
-empty `checkpoint_dir` for fresh experiments, and rotate or clear `training.jsonl` and `validation.jsonl` if you do
-not want logs from multiple runs appended together.
+is authoritative: NeMo AutoModel warns about an incompatibility but still restores the selected checkpoint. If
+`checkpoint.restore_from` is omitted, NeMo AutoModel selects the latest candidate and resumes only when that candidate is
+compatible. When the root's `LATEST` points to another model's subdirectory, the original run can still resume from a
+compatible checkpoint directly in the root. A run without a compatible checkpoint starts fresh in a subdirectory named
+after the model. A startup warning gives the path, and relaunching the run resumes from that subdirectory. Each published
+save updates `LATEST` in both directories. Its `training.jsonl` and `validation.jsonl` stay in
+`checkpoint_dir`. Use a new or empty `checkpoint_dir` for fresh experiments, and rotate or clear `training.jsonl` and
+`validation.jsonl` if you do not want logs from multiple runs appended together.
 
 When `checkpoint.is_async: true`, the `LATEST` symlink can lag the most recent write at job end. For final mining,
 export, or evaluation workflows, prefer the explicit `epoch_*_step_*` checkpoint directory or keep async checkpointing
@@ -805,6 +849,16 @@ The example produces one scalar tensor named `score`. Its value depends on the f
 
 Use a cross-encoder checkpoint to rerank a shortlist from a retriever. Cross-encoders score each query-passage pair
 jointly, so they are usually too expensive for first-stage full-corpus search.
+
+Text reranker training with `CrossEncoderCollator` saves its `prompt_template` as a named `reranking` tokenizer
+chat template. Sentence Transformers 5.6 or later applies that template automatically when you pass query/document
+pairs to `CrossEncoder.predict`. Both direct and consolidated saves preserve the template without adding custom
+Python code to the checkpoint. Any existing model requirement for `trust_remote_code` still applies.
+
+This export path supports right truncation and templates ending in `{query}` or `{passage}`. The tokenizer must
+represent its special tokens as a single-sequence prefix and suffix with zero token type IDs. Setup rejects
+incompatible tokenizers or templates because their training tokenization cannot be preserved by this export path.
+The checkpoint's inference limit comes from `tokenizer.model_max_length`; `rerank_max_length` remains the training limit.
 
 The following example loads a cross-encoder and ranks two passages:
 
@@ -859,7 +913,7 @@ Use the following checks to diagnose common retrieval training problems:
 | Distributed launch times out | Increase `dist_env.timeout_minutes`, especially for first model downloads, slow filesystems, or multi-node runs. |
 | Batch-size assertion fails | Set `global_batch_size` to a multiple of `local_batch_size * data_parallel_size`. |
 | `training.jsonl` does not update during a basic verification test | Use standard output and error for live monitoring. JSONL metrics are buffered before flush. |
-| Run resumes unexpectedly | Use a new or empty `checkpoint_dir`. AutoModel auto-detects compatible checkpoints when `restore_from` is omitted. |
+| Run resumes unexpectedly | Use a new or empty `checkpoint_dir`. NeMo AutoModel auto-detects compatible checkpoints when `restore_from` is omitted. |
 | Different mining and training behavior | Match tokenizer settings, max lengths, and prefix text including trailing spaces across training and mining. |
 
 ## Related Files

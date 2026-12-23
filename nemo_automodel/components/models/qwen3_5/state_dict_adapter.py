@@ -27,7 +27,7 @@ loadable via ``transformers.AutoModelForImageTextToText.from_pretrained``.
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common.gated_delta_net_fp32 import (
@@ -75,20 +75,24 @@ def map_qwen3_5_mtp_to_hf_key(key: str) -> str:
 class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     """Adapter that hides the ``_fp32_params`` wrapping in saved checkpoints."""
 
+    _supports_low_memory_dcp_load = True
+
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs: Any) -> dict[str, Any]:
         hf_state_dict: dict[str, Any] = {}
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
+            if exclude_key_regex and re.match(exclude_key_regex, hf_key):
+                continue
             hf_state_dict[hf_key] = upcast_gated_delta_net_fp32_state_tensor(hf_key, value)
         return hf_state_dict
 
     def from_hf(
         self,
         hf_state_dict: dict[str, Any],
-        device_mesh: Optional[Any] = None,
+        device_mesh: Any | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         del device_mesh, kwargs
@@ -100,6 +104,9 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
         hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(fqn))
+        exclude_key_regex = kwargs.get("exclude_key_regex")
+        if exclude_key_regex and re.match(exclude_key_regex, hf_key):
+            return []
         return [(hf_key, upcast_gated_delta_net_fp32_state_tensor(hf_key, tensor))]
 
     def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:

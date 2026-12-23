@@ -13,9 +13,15 @@
 # limitations under the License.
 
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 
 class TieSupport(Enum):
@@ -33,7 +39,7 @@ class TieSupport(Enum):
     UNTIED_ONLY = "untied_only"
 
 
-def get_controlling_tie_word_embeddings(config: object) -> bool:
+def get_controlling_tie_word_embeddings(config: "PretrainedConfig") -> bool:
     """Resolve the ``tie_word_embeddings`` flag that actually controls LM-head tying.
 
     Hugging Face ties ``lm_head`` based on the top-level config flag. Full Omni
@@ -84,7 +90,7 @@ def is_tied_word_embeddings(model: nn.Module) -> bool:
 
 def _normalize_param_name(name: str) -> str:
     """Strip wrapper-specific prefixes from a parameter name."""
-    return name.replace("_orig_mod.", "")
+    return canonical_parameter_fqn(name).replace("_orig_mod.", "")
 
 
 def get_lm_head_weight_and_name(model: nn.Module) -> tuple[torch.Tensor | None, str | None]:

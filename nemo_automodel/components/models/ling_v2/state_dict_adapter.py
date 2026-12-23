@@ -64,6 +64,7 @@ _RENAME_PAIRS_HF_TO_NATIVE: tuple[tuple[str, str], ...] = (
 )
 
 _LAYER_QKV_RE = re.compile(r"^(?P<prefix>(?:.*\.)?layers\.\d+)\.attention\.query_key_value\.weight$")
+_NATIVE_LAYER_QKV_RE = re.compile(r"^(?P<prefix>(?:.*\.)?layers\.\d+)\.self_attn\.(?P<projection>[qkv])_proj\.weight$")
 
 
 def _rename_hf_to_native(key: str) -> str:
@@ -86,6 +87,8 @@ def _rename_native_to_hf(key: str) -> str:
 class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
     """State-dict adapter for BailingMoeV2 / Ling 2.0 checkpoints."""
 
+    _supports_low_memory_dcp_load = True
+
     def __init__(
         self,
         config: BailingMoeV2Config,
@@ -98,6 +101,32 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self.backend = backend
         self.dtype = dtype
         self._uses_model_prefix = True
+
+    @property
+    def supports_low_memory_dcp_load(self) -> bool:
+        """Whether Ling's DCP load needs only small fused-QKV temporary tensors."""
+        return self.moe_config is not None and super().supports_low_memory_dcp_load
+
+    def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
+        """Apply the checkpoint renames to a PEFT target-module name.
+
+        ``to_hf`` renames the adapter tensors of ``self_attn.o_proj`` to the
+        checkpoint's ``attention.dense``, so adapter_config.json has to name the
+        same module or PEFT never wraps ``attention.dense`` and drops its adapter.
+
+        Args:
+            name: Target-module path in native layout, e.g. ``model.layers.0.self_attn.o_proj``.
+            v4_compatible: Unused; both export formats use the same module names.
+
+        Returns:
+            The module path in checkpoint layout. Names without a checkpoint
+            rename, including the split ``q_proj`` / ``k_proj`` / ``v_proj``
+            whose adapter tensors keep their native names, are unchanged.
+        """
+        del v4_compatible
+        # The rename table matches whole path segments, so look the name up
+        # with a trailing separator.
+        return _rename_native_to_hf(f"{name}.")[:-1]
 
     # ---- HF -> native ----------------------------------------------------
 
@@ -149,7 +178,7 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
     def to_hf(
         self,
         state_dict: dict[str, Any],
-        exclude_key_regex: Optional[str] = None,
+        exclude_key_regex: str | None = None,
         quantization: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
@@ -167,9 +196,9 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
                     hf_state_dict[k] = v
                 continue
 
-            m = re.match(r"^(?P<prefix>(?:.*\.)?layers\.\d+)\.self_attn\.(?P<proj>[qkv])_proj\.weight$", fqn)
+            m = _NATIVE_LAYER_QKV_RE.match(fqn)
             if m:
-                pending_qkv.setdefault(m.group("prefix"), {})[m.group("proj")] = tensor
+                pending_qkv.setdefault(m.group("prefix"), {})[m.group("projection")] = tensor
                 continue
 
             hf_state_dict[_rename_native_to_hf(fqn)] = tensor
@@ -201,8 +230,8 @@ class BailingMoeV2StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         if converted is not None:
             return converted
 
-        m = re.match(r"^(?P<prefix>(?:.*\.)?layers\.\d+)\.self_attn\.(?P<proj>[qkv])_proj\.weight$", fqn)
+        m = _NATIVE_LAYER_QKV_RE.match(fqn)
         if m:
-            return [(f"{m.group('prefix')}.attention.{m.group('proj')}_proj.weight", tensor)]
+            return [(f"{m.group('prefix')}.attention.{m.group('projection')}_proj.weight", tensor)]
 
         return [(_rename_native_to_hf(fqn), tensor)]

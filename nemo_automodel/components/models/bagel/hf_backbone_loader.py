@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, Dict
 
 import torch
 
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+
 if TYPE_CHECKING:
     from nemo_automodel.components.models.bagel.configuration import BagelBackendConfig
 
@@ -46,9 +48,8 @@ def _load_siglip_vision_config(vit_path: str):
 
 def _normalize_wrapped_param_name(name: str) -> str:
     """Remove wrapper path fragments that are not part of logical parameter FQNs."""
-    for fragment in ("._checkpoint_wrapped_module", "._fsdp_wrapped_module"):
-        name = name.replace(fragment, "")
-    for fragment in ("_checkpoint_wrapped_module.", "_fsdp_wrapped_module."):
+    name = canonical_parameter_fqn(name)
+    for fragment in ("._fsdp_wrapped_module", "_fsdp_wrapped_module."):
         name = name.replace(fragment, "")
     return name
 
@@ -287,6 +288,8 @@ def build_bagel_from_hf_backbones(
 
     torch_dtype = model_cfg.get("torch_dtype", "float32")
     torch_dtype = dtype_from_str(torch_dtype) if isinstance(torch_dtype, str) else torch_dtype
+    logits_dtype = model_cfg.get("logits_dtype")
+    logits_dtype = dtype_from_str(logits_dtype) if isinstance(logits_dtype, str) else logits_dtype
     original_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch_dtype)
@@ -296,9 +299,9 @@ def build_bagel_from_hf_backbones(
             from nemo_automodel.components.utils.model_utils import init_empty_weights
 
             with no_init_weights(), init_empty_weights():
-                model = BagelForUnifiedMultimodal(bagel_config, backend=backend)
+                model = BagelForUnifiedMultimodal(bagel_config, backend=backend, logits_dtype=logits_dtype)
         else:
-            model = BagelForUnifiedMultimodal(bagel_config, backend=backend)
+            model = BagelForUnifiedMultimodal(bagel_config, backend=backend, logits_dtype=logits_dtype)
     finally:
         torch.set_default_dtype(original_dtype)
 

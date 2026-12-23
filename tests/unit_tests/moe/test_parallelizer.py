@@ -14,9 +14,20 @@
 
 import sys
 import types
+from contextlib import nullcontext
+from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from torch import nn
+
+from nemo_automodel.components.moe.config import MoEConfig
+from tests.utils.moe_config import make_moe_config
+
+# torch.utils.checkpoint.create_selective_checkpoint_contexts returns
+# ``(forward_ctx, recompute_ctx)``, and apply_ac's context wrappers unpack it,
+# so the stubs below must return a pair rather than a bare sentinel.
+SELECTIVE_CTX = ("CTX_FORWARD", "CTX_RECOMPUTE")
 
 
 class DummyParam:
@@ -43,8 +54,16 @@ class DummyExperts:
 
 
 class DummyMoE:
-    def __init__(self):
-        self.experts = DummyExperts()
+    def __init__(self, experts=None):
+        self.experts = experts if experts is not None else DummyExperts()
+
+
+class DummyDispatcherExperts(DummyExperts):
+    """Experts that build a token dispatcher from ``config.n_routed_experts``, like ``GroupedExpertsDeepEP``."""
+
+    def __init__(self, n_routed_experts):
+        super().__init__()
+        self.config = types.SimpleNamespace(n_routed_experts=n_routed_experts)
 
 
 class DummyBlock:
@@ -68,12 +87,27 @@ class LayerContainer:
 
 
 class DummyModel:
-    def __init__(self, blocks, embed_tokens=None, lm_head=None, audio_tower=None, visual=None):
+    def __init__(self, blocks, embed_tokens=None, embed_norm=None, lm_head=None, audio_tower=None, visual=None):
         self.layers = LayerContainer(blocks)
         self.embed_tokens = embed_tokens
+        self.embed_norm = embed_norm
         self.lm_head = lm_head
         self.audio_tower = audio_tower
         self.visual = visual
+
+    def parameters(self):
+        """Aggregate child parameters like ``nn.Module.parameters()``."""
+        for child in (
+            self.layers,
+            self.embed_tokens,
+            self.embed_norm,
+            self.lm_head,
+            self.audio_tower,
+            self.visual,
+        ):
+            child_parameters = getattr(child, "parameters", None)
+            if callable(child_parameters):
+                yield from child_parameters()
 
 
 def _install_torch_and_layers_stubs(monkeypatch):
@@ -84,15 +118,35 @@ def _install_torch_and_layers_stubs(monkeypatch):
     nn_stub = types.ModuleType("torch.nn")
 
     class Parameter:
-        def __init__(self, data=None):
+        def __init__(self, data=None, requires_grad=True):
             self.data = data
+            self.requires_grad = requires_grad
 
     class Module:
         pass
 
+    # Real containers, so production code can use plain ``isinstance`` checks and
+    # runtime ``torch.Tensor`` annotations instead of defensive ``getattr``.
+    # Without these the stub silently changes container-detection behavior, and
+    # modules annotated with ``torch.Tensor`` (e.g. ``shared/tied_weights.py``)
+    # only import when some earlier test happened to cache them under real torch.
+    class ModuleList(list):
+        def named_children(self):
+            return [(str(i), child) for i, child in enumerate(self)]
+
+    class ModuleDict(dict):
+        def named_children(self):
+            return list(self.items())
+
+    class Tensor:
+        pass
+
     nn_stub.Parameter = Parameter
     nn_stub.Module = Module
+    nn_stub.ModuleList = ModuleList
+    nn_stub.ModuleDict = ModuleDict
     torch_stub.nn = nn_stub
+    torch_stub.Tensor = Tensor
 
     # cuda submodule
     cuda_stub = types.ModuleType("torch.cuda")
@@ -130,10 +184,16 @@ def _install_torch_and_layers_stubs(monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
+    class CPUOffloadPolicy:
+        def __init__(self, *args, **kwargs):
+            pass
+
     class OffloadPolicy:
         def __init__(self, *args, **kwargs):
             pass
 
+    fsdp_stub.MixedPrecisionPolicy = MixedPrecisionPolicy
+    fsdp_stub.CPUOffloadPolicy = CPUOffloadPolicy
     fsdp_fully_stub.MixedPrecisionPolicy = MixedPrecisionPolicy
     fsdp_fully_stub.OffloadPolicy = OffloadPolicy
 
@@ -150,8 +210,13 @@ def _install_torch_and_layers_stubs(monkeypatch):
         def __init__(self, *args, **kwargs):
             pass
 
+    class Replicate:
+        def __init__(self, *args, **kwargs):
+            pass
+
     tensor_stub.distribute_module = distribute_module
     tensor_stub.distribute_tensor = distribute_tensor
+    tensor_stub.Replicate = Replicate
     tensor_stub.Shard = Shard
 
     # tensor.parallel
@@ -174,7 +239,15 @@ def _install_torch_and_layers_stubs(monkeypatch):
     def checkpoint_wrapper(*args, **kwargs):
         return args[0]
 
+    class CheckpointImpl:
+        NO_REENTRANT = "no_reentrant"
+        REENTRANT = "reentrant"
+
     cpw_stub.checkpoint_wrapper = checkpoint_wrapper
+    # components/distributed/activation_checkpointing.py imports this at module
+    # scope; without it that module only imports when an earlier test happened to
+    # cache it under real torch, making this file order-dependent.
+    cpw_stub.CheckpointImpl = CheckpointImpl
 
     # utils module hierarchy
     utils_stub = types.ModuleType("torch.utils")
@@ -204,13 +277,19 @@ def _install_torch_and_layers_stubs(monkeypatch):
         PREFER_RECOMPUTE = 2
 
     def create_selective_checkpoint_contexts(policy_factory):
-        return "CTX"
+        return SELECTIVE_CTX
 
     utils_checkpoint_stub.CheckpointPolicy = CheckpointPolicy
+    utils_checkpoint_stub._allowed_determinism_checks_to_fns = {"default": object(), "none": object()}
     utils_checkpoint_stub.create_selective_checkpoint_contexts = create_selective_checkpoint_contexts
 
-    # ops.aten.mm.default sentinel
-    aten = types.SimpleNamespace(mm=types.SimpleNamespace(default=object()))
+    # Router ops used by the targeted activation-checkpointing policy.
+    aten = types.SimpleNamespace(
+        mm=types.SimpleNamespace(default=object()),
+        addmm=types.SimpleNamespace(default=object()),
+        linear=types.SimpleNamespace(default=object()),
+        topk=types.SimpleNamespace(default=object()),
+    )
     torch_stub.ops = types.SimpleNamespace(aten=aten)
 
     # dtype and device classes for type annotations
@@ -220,8 +299,12 @@ def _install_torch_and_layers_stubs(monkeypatch):
     class device:
         pass
 
+    class Tensor:
+        pass
+
     torch_stub.dtype = dtype
     torch_stub.device = device
+    torch_stub.Tensor = Tensor
 
     # common dtypes referenced by code
     torch_stub.bfloat16 = object()
@@ -261,7 +344,11 @@ def _install_torch_and_layers_stubs(monkeypatch):
     class MoE:
         pass
 
+    class Gate:
+        pass
+
     layers_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
+    layers_stub.Gate = Gate
     layers_stub.MoE = MoE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.layers", layers_stub)
 
@@ -275,6 +362,21 @@ def _install_torch_and_layers_stubs(monkeypatch):
     experts_stub.GroupedExpertsTE = GroupedExpertsTE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.experts", experts_stub)
 
+    # The fake model trees contain no checkpoint-packed operands.
+    packed_stub = types.ModuleType("nemo_automodel.components.moe.quantized_experts")
+    packed_stub.packed_expert_parameters = lambda _model: set()
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.quantized_experts", packed_stub)
+
+    # Stub MoK experts to keep this import-isolation test independent of the
+    # real DTensor stack, just like the TE and DeepEP expert implementations.
+    mok_experts_stub = types.ModuleType("nemo_automodel.components.moe.mok_experts")
+
+    class GroupedExpertsMoK:
+        pass
+
+    mok_experts_stub.GroupedExpertsMoK = GroupedExpertsMoK
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.mok_experts", mok_experts_stub)
+
 
 def _import_parallelizer_with_stubs(monkeypatch):
     import importlib
@@ -284,18 +386,41 @@ def _import_parallelizer_with_stubs(monkeypatch):
         "nemo_automodel.components.moe.parallelizer",
         "nemo_automodel.components.moe.layers",
         "nemo_automodel.components.moe.experts",
+        "nemo_automodel.components.moe.mok_experts",
         "nemo_automodel.components.distributed.pipelining",
+        "nemo_automodel.components.distributed.pipelining.config",
         "nemo_automodel.components.distributed.pipelining.hf_utils",
         "nemo_automodel.components.distributed.mesh_utils",
+        "nemo_automodel.components.distributed.parallelizer_utils",
     ]:
-        if mod in sys.modules:
-            sys.modules.pop(mod)
+        # Restore both import caches after the test. Otherwise later files keep
+        # collected classes while imports/patches resolve freshly loaded ones.
+        parent_name, _, attribute = mod.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None:
+            monkeypatch.delattr(parent, attribute, raising=False)
+        monkeypatch.delitem(sys.modules, mod, raising=False)
 
     _install_torch_and_layers_stubs(monkeypatch)
 
-    # Stub the pipelining module and hf_utils
+    # parallelizer imports the real fsdp_patches; load it before the package below is replaced by a stub whose
+    # __path__ is empty, so this file also passes when it runs first (or alone) in a pytest process.
+    importlib.import_module("nemo_automodel.components.distributed.fsdp_patches")
+
+    # Stub the distributed package, config normalization, pipelining module, and hf_utils.
+    distributed_stub = types.ModuleType("nemo_automodel.components.distributed")
+    distributed_stub.__path__ = []
+    config_stub = types.ModuleType("nemo_automodel.components.distributed.config")
+    config_stub.normalize_activation_checkpointing_scope = lambda scope: (
+        (scope,) if isinstance(scope, str) else tuple(scope)
+    )
     pipelining_stub = types.ModuleType("nemo_automodel.components.distributed.pipelining")
+    pipelining_stub.__path__ = []
+    pipelining_config_stub = types.ModuleType("nemo_automodel.components.distributed.pipelining.config")
     hf_utils_stub = types.ModuleType("nemo_automodel.components.distributed.pipelining.hf_utils")
+
+    class PipelineConfig:
+        pass
 
     def get_text_module(model):
         """Return model.model if exists, otherwise model."""
@@ -303,10 +428,15 @@ def _import_parallelizer_with_stubs(monkeypatch):
             return model.model
         return model
 
+    pipelining_config_stub.PipelineConfig = PipelineConfig
     hf_utils_stub.get_text_module = get_text_module
+    pipelining_stub.config = pipelining_config_stub
     pipelining_stub.hf_utils = hf_utils_stub
 
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed", distributed_stub)
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.config", config_stub)
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.pipelining", pipelining_stub)
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.pipelining.config", pipelining_config_stub)
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.pipelining.hf_utils", hf_utils_stub)
 
     mesh_utils_stub = types.ModuleType("nemo_automodel.components.distributed.mesh_utils")
@@ -314,10 +444,94 @@ def _import_parallelizer_with_stubs(monkeypatch):
     mesh_utils_stub.get_fsdp_dp_mesh = lambda mesh, *_axis_names: mesh[("dp_replicate", "dp_shard_cp")]
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.mesh_utils", mesh_utils_stub)
 
+    parallelizer_utils_stub = types.ModuleType("nemo_automodel.components.distributed.parallelizer_utils")
+
+    def fully_shard_by_dtype(
+        module,
+        *,
+        mesh,
+        mp_policy,
+        offload_policy,
+        fp32_compute_module_names=(),
+        reshard_after_forward=None,
+        ignored_params=None,
+        model_parallelizer=None,
+    ):
+        kwargs = {
+            "mesh": mesh,
+            "mp_policy": mp_policy,
+            "offload_policy": offload_policy,
+        }
+        if reshard_after_forward is not None:
+            kwargs["reshard_after_forward"] = reshard_after_forward
+        if ignored_params:
+            kwargs["ignored_params"] = ignored_params
+        shard_module = (
+            sys.modules["nemo_automodel.components.moe.parallelizer"].fully_shard
+            if model_parallelizer is None
+            else model_parallelizer._fully_shard_module
+        )
+        shard_module(module, **kwargs)
+
+    parallelizer_utils_stub.fully_shard_by_dtype = fully_shard_by_dtype
+    parallelizer_utils_stub.fully_shard_across_blocks = lambda blocks, module_names, **kwargs: set()
+    parallelizer_utils_stub.get_internal_fsdp_mp_policy = lambda mp_policy: ("INTERNAL_MP_POLICY", mp_policy)
+    parallelizer_utils_stub.configure_fsdp_unused_param_reduction = lambda module: 0
+
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo_automodel.components.distributed.parallelizer_utils",
+        parallelizer_utils_stub,
+    )
+    distributed_package = importlib.import_module("nemo_automodel.components.distributed")
+    monkeypatch.setattr(distributed_package, "parallelizer_utils", parallelizer_utils_stub, raising=False)
+
     # Stub dtype_from_str utility
     shared_utils_stub = types.ModuleType("nemo_automodel.shared.utils")
     shared_utils_stub.dtype_from_str = lambda val, default=None: default
     monkeypatch.setitem(sys.modules, "nemo_automodel.shared.utils", shared_utils_stub)
+
+    tied_weights_stub = types.ModuleType("nemo_automodel.shared.tied_weights")
+    tied_weights_stub.ensure_tied_lm_head = lambda model: None
+    monkeypatch.setitem(sys.modules, "nemo_automodel.shared.tied_weights", tied_weights_stub)
+
+    activation_checkpointing_stub = types.ModuleType("nemo_automodel.components.distributed.activation_checkpointing")
+    activation_checkpointing_stub.ensure_fsdp_ops_sac_ignored = lambda: None
+    activation_checkpointing_stub.ensure_profiler_ops_sac_ignored = lambda: None
+    activation_checkpointing_stub.ensure_moe_recompute_cache_ops_sac_ignored = lambda: None
+    activation_checkpointing_stub.transformer_engine_attention_backend_snapshot_context_fn = lambda context_fn=None: (
+        context_fn() if context_fn is not None else (nullcontext(), nullcontext())
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo_automodel.components.distributed.activation_checkpointing",
+        activation_checkpointing_stub,
+    )
+
+    # apply_ac wraps each block's context in the DeepEP dispatch-replay channel,
+    # which imports fused_a2a lazily. Stub it so this module does not depend on
+    # some earlier test having imported it under the real torch.
+    from nemo_automodel.shared.recompute_replay import RecomputeReplay
+
+    fused_a2a_stub = types.ModuleType("nemo_automodel.components.moe.megatron.fused_a2a")
+    fused_a2a_stub.deepep_dispatch_replay = RecomputeReplay("DeepEP dispatch (stub)")
+    fused_a2a_stub.hybridep_dispatch_replay = RecomputeReplay("HybridEP dispatch (stub)")
+    fused_a2a_stub.moe_combine_replay = RecomputeReplay("MoE combine (stub)")
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo_automodel.components.moe.megatron.fused_a2a",
+        fused_a2a_stub,
+    )
+
+    distributed_config_stub = types.ModuleType("nemo_automodel.components.distributed.config")
+    distributed_config_stub.normalize_activation_checkpointing_scope = lambda value: (
+        (value,) if isinstance(value, str) else tuple(value or ("all",))
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "nemo_automodel.components.distributed.config",
+        distributed_config_stub,
+    )
 
     parallel_styles_stub = types.ModuleType("nemo_automodel.components.distributed.parallel_styles")
     parallel_styles_stub.translate_to_lora = lambda style: style
@@ -328,6 +542,24 @@ def _import_parallelizer_with_stubs(monkeypatch):
     )
 
     return importlib.import_module("nemo_automodel.components.moe.parallelizer")
+
+
+def test_stub_import_restores_real_module_identity() -> None:
+    import importlib
+
+    module_names = (
+        "nemo_automodel.components.moe.layers",
+        "nemo_automodel.components.distributed.pipelining.config",
+        "nemo_automodel.components.distributed.mesh_utils",
+    )
+    original_modules = {name: importlib.import_module(name) for name in module_names}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _import_parallelizer_with_stubs(monkeypatch)
+
+    for name, module in original_modules.items():
+        assert importlib.import_module(name) is module
+        parent_name, _, attribute = name.rpartition(".")
+        assert getattr(importlib.import_module(parent_name), attribute) is module
 
 
 def test_expert_parallel_apply_calls_distribute_module(monkeypatch):
@@ -361,7 +593,7 @@ def test_expert_parallel_partition_fn_shards_and_dispatcher(monkeypatch):
             super().__init__()
             self.dispatch_called_with = None
 
-        def init_token_dispatcher(self, ep_mesh):
+        def init_token_dispatcher(self, ep_mesh, max_num_local_experts=None):
             self.dispatch_called_with = ep_mesh
 
         # override register_parameter to avoid strict type checks
@@ -471,6 +703,138 @@ def test_apply_ep_parallelizes_moe_experts(monkeypatch):
     assert isinstance(kwargs["parallelize_plan"], P.ExpertParallel)
 
 
+def _dispatcher_moe(n_routed_experts):
+    return DummyMoE(DummyDispatcherExperts(n_routed_experts))
+
+
+def test_max_local_experts_per_rank_is_the_largest_layer_per_ep_rank(monkeypatch):
+    """Layers with 240 to 496 routed experts on 8 EP ranks need a buffer for 62 experts per rank."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    layers = [_dispatcher_moe(240), _dispatcher_moe(496), _dispatcher_moe(368)]
+
+    assert P.max_local_experts_per_rank(layers, ep_size=8) == 62
+    assert P.max_local_experts_per_rank([_dispatcher_moe(64), _dispatcher_moe(64)], ep_size=8) == 8
+    assert P.max_local_experts_per_rank([], ep_size=8) == 0
+
+
+def test_max_local_experts_per_rank_counts_te_experts_and_skips_experts_without_a_dispatcher(monkeypatch):
+    """The count comes from the experts that build a dispatcher; a layer without one adds nothing."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+
+    class DummyTEExperts(DummyDispatcherExperts):
+        pass
+
+    monkeypatch.setattr(P, "GroupedExpertsTE", DummyTEExperts)
+    layers = [DummyMoE(DummyTEExperts(96)), DummyMoE()]
+
+    assert P.max_local_experts_per_rank(layers, ep_size=8) == 12
+    assert P.max_local_experts_per_rank([DummyMoE()], ep_size=8) == 0
+
+
+def test_apply_ep_accepts_a_moe_layer_that_only_has_shardable_experts(monkeypatch):
+    """A layer with no ``n_routed_experts`` and experts with no ``config`` is still made expert parallel.
+
+    ``apply_ep`` needs only ``experts`` whose parameters shard on dim 0; the HSDP replica-sync
+    functional test drives it with such a layer.
+    """
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    moe = DummyMoE()
+    assert not hasattr(moe, "n_routed_experts") and not hasattr(moe.experts, "config")
+    ep_mesh = type("Mesh", (), {"size": lambda self: 2})()
+
+    P.apply_ep(DummyModel([DummyBlock(mlp=moe)]), ep_mesh)
+
+    (call,) = parallelize_module_mock.call_args_list
+    assert call.kwargs["module"] is moe.experts
+    assert call.kwargs["parallelize_plan"].max_num_local_experts == 0
+
+
+def test_apply_ep_gives_every_layer_the_largest_per_rank_expert_count(monkeypatch):
+    """Each layer's dispatcher is built with the maximum over all layers, not only its own expert count."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    model = DummyModel([DummyBlock(mlp=_dispatcher_moe(n)) for n in (240, 496, 368)])
+    ep_mesh = type("Mesh", (), {"size": lambda self: 8})()
+
+    P.apply_ep(model, ep_mesh)
+
+    plans = [call.kwargs["parallelize_plan"] for call in parallelize_module_mock.call_args_list]
+    assert [plan.max_num_local_experts for plan in plans] == [62, 62, 62]
+
+
+def test_apply_ep_on_a_uniform_model_passes_the_layers_own_per_rank_count(monkeypatch):
+    """With one expert count the value equals what each layer requests on its own."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    model = DummyModel([DummyBlock(mlp=_dispatcher_moe(64)) for _ in range(3)])
+    ep_mesh = type("Mesh", (), {"size": lambda self: 8})()
+
+    P.apply_ep(model, ep_mesh)
+
+    plans = [call.kwargs["parallelize_plan"] for call in parallelize_module_mock.call_args_list]
+    assert [plan.max_num_local_experts for plan in plans] == [8, 8, 8]
+
+
+def test_expert_parallel_hands_the_maximum_to_the_deepep_experts_dispatcher(monkeypatch):
+    """ExpertParallel passes its model-wide maximum to the experts' ``init_token_dispatcher``."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "distribute_tensor", lambda param, mesh, placements: MagicMock())
+    monkeypatch.setattr(P, "Shard", lambda dim: object())
+
+    class FakeDeepEPExperts:
+        init_token_dispatcher = MagicMock()
+
+        def named_parameters(self, recurse=False):
+            return iter(())
+
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", FakeDeepEPExperts)
+    device_mesh = type("Mesh", (), {"ndim": 1})()
+
+    P.ExpertParallel(62)._partition_fn("experts", FakeDeepEPExperts(), device_mesh)
+
+    FakeDeepEPExperts.init_token_dispatcher.assert_called_once_with(ep_mesh=device_mesh, max_num_local_experts=62)
+
+
+def test_apply_ep_excludes_te_owned_experts_from_tp_replica_sync(monkeypatch):
+    """TE's plain local expert tensors remain owned by the folded EP mesh."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+
+    class DummyGroupedExpertsTE:
+        def __init__(self):
+            self.config = types.SimpleNamespace(n_routed_experts=8)
+            self.init_token_dispatcher = MagicMock()
+
+    experts = DummyGroupedExpertsTE()
+    moe = DummyMoE()
+    moe.experts = experts
+    block = DummyBlock(mlp=moe)
+    model = DummyModel([block])
+    ep_mesh = type("Mesh", (), {"size": lambda self: 2})()
+    moe_mesh = object()
+
+    monkeypatch.setattr(P, "GroupedExpertsTE", DummyGroupedExpertsTE)
+    exclude_mock = MagicMock()
+    tp_replicas_stub = types.ModuleType("nemo_automodel.components.distributed.tp_replicas")
+    tp_replicas_stub.exclude_from_tp_replica_sync = exclude_mock
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.tp_replicas", tp_replicas_stub)
+
+    P.apply_ep(model, ep_mesh, moe_mesh=moe_mesh)
+
+    experts.init_token_dispatcher.assert_called_once_with(ep_mesh=ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=4)
+    exclude_mock.assert_called_once_with(experts)
+
+
 def test_apply_ep_parallelizes_diffusion_style_block_moe(monkeypatch):
     """Diffusion Gemma exposes the MoE branch as block.moe, not block.mlp."""
     P = _import_parallelizer_with_stubs(monkeypatch)
@@ -499,13 +863,13 @@ def test_apply_ac_wraps_blocks_with_and_without_context(monkeypatch):
     P = _import_parallelizer_with_stubs(monkeypatch)
     wrapper_returns = [object(), object()]
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         assert preserve_rng_state is True
         # if ignore_router=True, context_fn should be provided
         return wrapper_returns.pop(0)
 
     wrapper_mock = MagicMock(side_effect=fake_wrapper)
-    ctx_mock = MagicMock(return_value="CTX")
+    ctx_mock = MagicMock(return_value=SELECTIVE_CTX)
     monkeypatch.setattr(P, "ptd_checkpoint_wrapper", wrapper_mock)
     monkeypatch.setattr(P, "create_selective_checkpoint_contexts", ctx_mock)
 
@@ -525,16 +889,40 @@ def test_apply_ac_wraps_blocks_with_and_without_context(monkeypatch):
     model.layers.registered.clear()
 
     P.apply_ac(model, ignore_router=False, hidden_size=7168, num_experts=256)
-    # context_fn should not be passed (3rd arg remains default None)
+    # Router replay does not need a selective policy, but TE attention still
+    # receives a context that preserves its forward-time backend cache.
     for _, kwargs in wrapper_mock.call_args_list:
-        assert "context_fn" not in kwargs or kwargs["context_fn"] is None
+        assert callable(kwargs["context_fn"])
     assert len(model.layers.registered) == 2
+
+
+@pytest.mark.parametrize("selective", [False, True])
+def test_apply_ac_skips_model_owned_eager_block(monkeypatch, selective):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    if selective:
+        dense_stub = types.ModuleType("nemo_automodel.components.distributed.activation_checkpointing")
+        dense_stub.make_selective_checkpoint_context_fn = MagicMock(return_value=object())
+        dense_stub.SELECTIVE_AC_WRAPPER_FLAG = "_nemo_selective_ac"
+        dense_stub.transformer_engine_attention_backend_snapshot_context_fn = lambda context_fn=None: context_fn
+        monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.activation_checkpointing", dense_stub)
+
+    eager_block = DummyBlock()
+    eager_block._nemo_disable_activation_checkpointing = True
+    wrapped_block = types.SimpleNamespace()
+    wrapper_mock = MagicMock(return_value=wrapped_block)
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", wrapper_mock)
+
+    model = DummyModel([DummyBlock(), eager_block])
+    P.apply_ac(model, ignore_router=True, hidden_size=7168, num_experts=256, selective=selective)
+
+    wrapper_mock.assert_called_once()
+    assert model.layers.registered == {"0": wrapped_block}
 
 
 def test_apply_ac_warns_when_router_is_recomputed(monkeypatch):
     P = _import_parallelizer_with_stubs(monkeypatch)
     monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kw: block))
-    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", MagicMock(return_value="CTX"))
+    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", MagicMock(return_value=SELECTIVE_CTX))
     logger_mock = MagicMock()
     monkeypatch.setattr(P, "logger", logger_mock)
 
@@ -543,10 +931,79 @@ def test_apply_ac_warns_when_router_is_recomputed(monkeypatch):
     assert logger_mock.warning.call_count == 1
     assert "ignore_router_for_ac" in logger_mock.warning.call_args[0][0]
 
-    # ignore_router=True (the default) saves the router output -> no warning.
+    # ignore_router=True (the default) saves the router projection and top-k outputs -> no warning.
     logger_mock.reset_mock()
     P.apply_ac(DummyModel([DummyBlock()]), ignore_router=True, hidden_size=7168, num_experts=256)
     logger_mock.warning.assert_not_called()
+
+
+@pytest.mark.parametrize("selective", [False, True])
+def test_apply_ac_replays_hybridep_layout_for_full_and_selective_ac(monkeypatch, selective):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.dispatcher_backend = "hybridep"
+
+    class HybridEPModel(DummyModel):
+        def modules(self):
+            return iter((self, expert))
+
+    if selective:
+        activation_checkpointing_stub = sys.modules["nemo_automodel.components.distributed.activation_checkpointing"]
+        activation_checkpointing_stub.make_selective_checkpoint_context_fn = lambda: (
+            lambda: (nullcontext(), nullcontext())
+        )
+        activation_checkpointing_stub.SELECTIVE_AC_WRAPPER_FLAG = "_nemo_selective_ac"
+
+    replay_wrapper = MagicMock(side_effect=lambda context_fn: context_fn)
+    monkeypatch.setattr(P, "_replay_hybridep_dispatch_on_recompute", replay_wrapper)
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    P.apply_ac(
+        HybridEPModel([DummyBlock()]),
+        ignore_router=True,
+        hidden_size=7168,
+        num_experts=384,
+        selective=selective,
+    )
+
+    replay_wrapper.assert_called_once()
+
+
+@pytest.mark.parametrize("ignore_router", [True, False])
+@pytest.mark.parametrize("selective", [True, False])
+def test_apply_ac_rejects_capacity_mode_only_on_the_path_without_replay(monkeypatch, ignore_router, selective):
+    """Capacity mode needs the dispatch layout replayed on recompute: full AC with ignore_router=False has no
+    recorder, so the recompute dispatch would be sized to the capacity while the calibration dispatch was not."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.dispatcher_backend = "hybridep"
+    expert.dispatcher_capacity_factor = 1.5
+
+    class HybridEPModel(DummyModel):
+        def modules(self):
+            return iter((self, expert))
+
+    if selective:
+        activation_checkpointing_stub = sys.modules["nemo_automodel.components.distributed.activation_checkpointing"]
+        activation_checkpointing_stub.make_selective_checkpoint_context_fn = lambda: (
+            lambda: (nullcontext(), nullcontext())
+        )
+        activation_checkpointing_stub.SELECTIVE_AC_WRAPPER_FLAG = "_nemo_selective_ac"
+    monkeypatch.setattr(P, "_replay_hybridep_dispatch_on_recompute", lambda context_fn: context_fn)
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    run = lambda: P.apply_ac(  # noqa: E731
+        HybridEPModel([DummyBlock()]),
+        ignore_router=ignore_router,
+        hidden_size=7168,
+        num_experts=384,
+        selective=selective,
+    )
+    if not ignore_router and not selective:
+        with pytest.raises(ValueError, match="dispatcher_capacity_factor needs the routing pinned"):
+            run()
+    else:
+        run()
 
 
 def test_apply_ac_uses_generic_wrapper_even_when_block_local_checkpointing_is_available(monkeypatch):
@@ -575,7 +1032,7 @@ def test_apply_ac_uses_generic_wrapper_even_when_block_local_checkpointing_is_av
     assert model.layers.registered["0"] is wrapped
 
 
-def test_apply_ac_custom_policy_respects_hidden_and_expert_dims(monkeypatch):
+def test_apply_ac_custom_policy_saves_router_projection_and_topk(monkeypatch):
     P = _import_parallelizer_with_stubs(monkeypatch)
 
     captured_policy = None
@@ -583,12 +1040,16 @@ def test_apply_ac_custom_policy_respects_hidden_and_expert_dims(monkeypatch):
     def fake_create_selective_checkpoint_contexts(policy_cb):
         nonlocal captured_policy
         captured_policy = policy_cb
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         assert preserve_rng_state is True
         assert callable(context_fn)
-        assert context_fn() == "CTX"
+        # The selective contexts are wrapped for DeepEP dispatch replay, so what
+        # comes back is the wrapper's pair rather than SELECTIVE_CTX itself.
+        forward_ctx, recompute_ctx = context_fn()
+        assert hasattr(forward_ctx, "__enter__")
+        assert hasattr(recompute_ctx, "__enter__")
         return block
 
     monkeypatch.setattr(P, "create_selective_checkpoint_contexts", fake_create_selective_checkpoint_contexts)
@@ -608,10 +1069,12 @@ def test_apply_ac_custom_policy_respects_hidden_and_expert_dims(monkeypatch):
 
     policy = captured_policy
     must_save = policy(None, torch_stub.ops.aten.mm.default, object(), rhs_match)
+    must_save_topk = policy(None, torch_stub.ops.aten.topk.default, object(), 2)
     prefer_recompute_shape = policy(None, torch_stub.ops.aten.mm.default, object(), rhs_mismatch)
     prefer_recompute_func = policy(None, object(), object(), rhs_match)
 
     assert must_save == P.CheckpointPolicy.MUST_SAVE
+    assert must_save_topk == P.CheckpointPolicy.MUST_SAVE
     assert prefer_recompute_shape == P.CheckpointPolicy.PREFER_RECOMPUTE
     assert prefer_recompute_func == P.CheckpointPolicy.PREFER_RECOMPUTE
 
@@ -631,6 +1094,9 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
     fully_shard_mock = MagicMock()
     mp_policy_mock = MagicMock(return_value="MP_POLICY")
     shard_sentinel = object()
+    replicate_sentinel = object()
+    correction_bias = object()
+    distributed_correction_bias = object()
 
     def fake_shard(dim):
         assert dim == 1
@@ -638,14 +1104,20 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
 
     monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
     monkeypatch.setattr(P, "MixedPrecisionPolicy", mp_policy_mock)
+    monkeypatch.setattr(P, "Replicate", MagicMock(return_value=replicate_sentinel))
     monkeypatch.setattr(P, "Shard", fake_shard)
+    distribute_tensor_mock = MagicMock(return_value=distributed_correction_bias)
+    monkeypatch.setattr(P, "distribute_tensor", distribute_tensor_mock)
 
     block = DummyBlock(mlp=DummyMoE())
+    block.mlp.gate = P.Gate()
+    block.mlp.gate.e_score_correction_bias = correction_bias
     embed = object()
+    embed_norm = object()
     lm = object()
-    model = DummyModel([block], embed_tokens=embed, lm_head=lm)
+    model = DummyModel([block], embed_tokens=embed, embed_norm=embed_norm, lm_head=lm)
 
-    fsdp_mesh = type("Mesh", (), {"size": lambda self: 2})()
+    fsdp_mesh = type("Mesh", (), {"ndim": 1, "size": lambda self: 2})()
     ep_shard_mesh = type("Mesh", (), {"size": lambda self: 2})()
     offload_policy = object()
 
@@ -658,6 +1130,13 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
         offload_policy=offload_policy,
     )
 
+    distribute_tensor_mock.assert_called_once_with(
+        correction_bias,
+        device_mesh=fsdp_mesh,
+        placements=[replicate_sentinel],
+    )
+    assert block.mlp.gate.e_score_correction_bias is distributed_correction_bias
+
     # Experts should have a dedicated shard call
     experts = block.mlp.experts
     experts_call = _find_call_by_first_arg(fully_shard_mock, experts)
@@ -666,6 +1145,7 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
     assert experts_kwargs["mesh"] is ep_shard_mesh
     assert experts_kwargs["reshard_after_forward"] is False
     assert experts_kwargs["offload_policy"] is offload_policy
+    assert experts_kwargs["mp_policy"] == ("INTERNAL_MP_POLICY", "MP_POLICY")
     assert callable(experts_kwargs["shard_placement_fn"])  # lambda _: Shard(1)
 
     # Block should be sharded with ignored_params when ep_enabled
@@ -677,9 +1157,12 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
     ignored = block_kwargs.get("ignored_params")
     assert isinstance(ignored, set) and len(ignored) == len(list(experts.parameters()))
 
-    # embed, lm_head and model should also be sharded on fsdp_mesh
+    # embed, post-embedding norm, lm_head and model should also be sharded on fsdp_mesh
     embed_call = _find_call_by_first_arg(fully_shard_mock, embed)
     assert embed_call is not None and embed_call[1]["mesh"] is fsdp_mesh
+
+    embed_norm_call = _find_call_by_first_arg(fully_shard_mock, embed_norm)
+    assert embed_norm_call is not None and embed_norm_call[1]["mesh"] is fsdp_mesh
 
     lm_call = _find_call_by_first_arg(fully_shard_mock, lm)
     assert lm_call is not None and lm_call[1]["mesh"] is fsdp_mesh
@@ -688,84 +1171,208 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
     assert model_call is not None and model_call[1]["mesh"] is fsdp_mesh
 
 
-def test_shard_fp32_param_holders_shards_each_holder(monkeypatch):
-    """``_shard_fp32_param_holders`` fully_shards each model-owned fp32 holder."""
+@pytest.fixture
+def packed_lora_fsdp(monkeypatch: pytest.MonkeyPatch) -> tuple[nn.ModuleDict, MagicMock]:
+    from nemo_automodel.components._peft.lora import patch_linear_module
+    from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
+    from nemo_automodel.components.moe import parallelizer
+
+    linear = ModelOptLinear(nn.Linear(16, 16, bias=False), "W4A16_NVFP4")
+    projection = patch_linear_module(linear, dim=2, use_triton=False)
+    model = nn.ModuleDict({"layers": nn.ModuleList([projection])})
+    shard = MagicMock()
+    monkeypatch.setattr(parallelizer, "fully_shard", shard)
+    monkeypatch.setattr(parallelizer.parallelizer_utils, "fully_shard", shard)
+    return model, shard
+
+
+def test_apply_fsdp_replicates_packed_operands_but_shards_lora(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, shard = packed_lora_fsdp
+    projection = model.layers[0]
+    apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
+
+    packed = {projection.weight, projection.weight_scale, projection.weight_scale_2}
+    for module in (projection, model):
+        (call,) = [call for call in shard.call_args_list if call.args[0] is module]
+        assert call.kwargs["ignored_params"] == packed
+    assert set(projection.parameters()) - packed == {projection.lora_A.weight, projection.lora_B.weight}
+
+
+def test_apply_fsdp_rejects_trainable_replicated_packed_operand(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, _ = packed_lora_fsdp
+    model.layers[0].weight_scale_2.requires_grad_(True)
+    with pytest.raises(
+        ValueError, match=r"must be frozen.*not be synchronized across ranks.*layers\.0\.weight_scale_2"
+    ):
+        apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
+
+
+def test_apply_fsdp_installs_accumulated_grad_guard(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    guard_mock = MagicMock()
+    fully_shard_mock = MagicMock()
+    monkeypatch.setattr(P, "_patch_fsdp_accumulated_grad_guard", guard_mock)
+    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
+
+    P.apply_fsdp(
+        model=DummyModel([DummyBlock(mlp=DummyMoE())]),
+        fsdp_mesh=object(),
+        ep_enabled=False,
+        ep_shard_enabled=False,
+    )
+
+    guard_mock.assert_called_once_with()
+
+
+def test_apply_fsdp_rejects_mok_mxfp8_with_ep_shard(monkeypatch):
     P = _import_parallelizer_with_stubs(monkeypatch)
 
-    fully_shard_mock = MagicMock()
-    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    class MoKExperts(DummyExperts):
+        def __init__(self):
+            super().__init__()
+            self.runtime = types.SimpleNamespace(mok_config=types.SimpleNamespace(precision="mxfp8"))
 
-    holder_param = object()
+    class MoEModule:
+        def __init__(self):
+            self.experts = MoKExperts()
+            self.gate = None
 
-    class Holder:
-        def parameters(self, recurse=False):
-            return iter([holder_param])
+    monkeypatch.setattr(P, "MoE", MoEModule)
+    monkeypatch.setattr(P, "GroupedExpertsMoK", MoKExperts)
+    monkeypatch.setattr(P, "fully_shard", MagicMock())
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
 
-    holder = Holder()
-    block = type(
-        "Block",
-        (),
-        {"named_modules": lambda self: iter([("", self), ("linear_attn._fp32_params", holder)])},
-    )()
-
-    mesh = object()
-    ignored = P._shard_fp32_param_holders(block, mesh, reshard_after_forward=False, offload_policy=None)
-
-    assert ignored == {holder_param}
-    holder_call = _find_call_by_first_arg(fully_shard_mock, holder)
-    assert holder_call is not None
-    _, kwargs = holder_call
-    assert kwargs["mesh"] is mesh
-    assert kwargs["reshard_after_forward"] is False
+    with pytest.raises(ValueError, match="MoK MXFP8 currently requires ep_shard size 1"):
+        P.apply_fsdp(
+            model=DummyModel([DummyBlock(mlp=MoEModule())]),
+            fsdp_mesh=object(),
+            ep_enabled=True,
+            ep_shard_enabled=True,
+            ep_shard_mesh=object(),
+        )
 
 
-def test_apply_fsdp_shards_model_owned_fp32_holders(monkeypatch):
-    """apply_fsdp shards each model-owned ``_fp32_params`` holder per block."""
+def test_apply_fsdp_routes_strict_fp32_contract_and_expert_exclusions_to_shared_sharder(monkeypatch):
+    """MoE uses the dense dtype-aware sharder with the model and EP contracts."""
     P = _import_parallelizer_with_stubs(monkeypatch)
     monkeypatch.setattr(P, "MoE", DummyMoE)
     fully_shard_mock = MagicMock()
     monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
-    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="FP32_MP"))
+    shared_sharder_mock = MagicMock()
+    monkeypatch.setattr(P.parallelizer_utils, "fully_shard_by_dtype", shared_sharder_mock)
 
-    holder_param = object()
-
-    class Holder:
-        def parameters(self, recurse=False):
-            return iter([holder_param])
-
-    holder = Holder()
-
-    class BlockWithHolder:
-        def __init__(self):
-            self.mlp = DummyMoE()
-
-        def named_modules(self):
-            return iter([("", self), ("linear_attn._fp32_params", holder)])
-
-    block = BlockWithHolder()
+    block = DummyBlock(mlp=DummyMoE())
     model = DummyModel([block])
+    model._keep_in_fp32_modules_strict = ["mlp.gate.weight", "mlp.gate.e_score_correction_bias"]
     fsdp_mesh = object()
     mp_policy = MagicMock()
+    offload_policy = object()
 
     P.apply_fsdp(
         model=model,
         fsdp_mesh=fsdp_mesh,
-        ep_enabled=False,
+        ep_enabled=True,
         ep_shard_enabled=False,
-        ep_shard_mesh=None,
         mp_policy=mp_policy,
+        offload_policy=offload_policy,
+        reshard_after_forward=True,
     )
 
-    # The holder is sharded as its own fp32 unit before the block-level shard.
-    holder_call = _find_call_by_first_arg(fully_shard_mock, holder)
-    assert holder_call is not None
-    _, holder_kwargs = holder_call
-    assert holder_kwargs["mesh"] is fsdp_mesh
-    assert holder_kwargs["mp_policy"] == "FP32_MP"
+    shared_sharder_mock.assert_called_once_with(
+        block,
+        mesh=fsdp_mesh,
+        mp_policy=mp_policy,
+        offload_policy=offload_policy,
+        fp32_compute_module_names=(
+            "mlp.gate.weight",
+            "mlp.gate.e_score_correction_bias",
+        ),
+        reshard_after_forward=True,
+        ignored_params=set(block.mlp.experts.parameters()),
+        model_parallelizer=None,
+    )
 
-    block_call = _find_call_by_first_arg(fully_shard_mock, block)
-    assert block_call is not None
-    assert holder_param in block_call[1]["ignored_params"]
+
+class _HolderBlock(DummyBlock):
+    """A block with one fp32 holder parameter beside its MoE experts."""
+
+    def __init__(self):
+        super().__init__(mlp=DummyMoE())
+        self.sinks = DummyParam()
+
+    def parameters(self):
+        yield self.sinks
+        yield from self.mlp.experts.parameters()
+
+
+def test_apply_fsdp_routes_declared_cross_block_holders_to_one_shared_unit(monkeypatch):
+    """Holders named in ``_fsdp_shard_across_blocks`` go to ``fully_shard_across_blocks`` once, before the
+    per-block units, and the parameters it owns stay out of the block's dtype unit."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    fully_shard_mock = MagicMock()
+    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    shared_sharder_mock = MagicMock()
+    monkeypatch.setattr(P.parallelizer_utils, "fully_shard_by_dtype", shared_sharder_mock)
+    block = _HolderBlock()
+    cross_block_mock = MagicMock(return_value={block.sinks})
+    monkeypatch.setattr(P.parallelizer_utils, "fully_shard_across_blocks", cross_block_mock)
+    model = DummyModel([block])
+    model._fsdp_shard_across_blocks = ["attn.sinks_param"]
+    fsdp_mesh = object()
+    mp_policy = MagicMock()
+    offload_policy = object()
+
+    P.apply_fsdp(
+        model=model,
+        fsdp_mesh=fsdp_mesh,
+        ep_enabled=True,
+        ep_shard_enabled=False,
+        mp_policy=mp_policy,
+        offload_policy=offload_policy,
+        reshard_after_forward=True,
+    )
+
+    cross_block_mock.assert_called_once_with(
+        [block],
+        ("attn.sinks_param",),
+        mesh=fsdp_mesh,
+        mp_policy=mp_policy,
+        offload_policy=offload_policy,
+        shard_module=fully_shard_mock,
+    )
+    ignored = shared_sharder_mock.call_args.kwargs["ignored_params"]
+    assert block.sinks in ignored
+    assert set(block.mlp.experts.parameters()) <= ignored
+
+
+def test_apply_fsdp_without_cross_block_declaration_leaves_the_shared_unit_alone(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "fully_shard", MagicMock())
+    cross_block_mock = MagicMock(return_value=set())
+    monkeypatch.setattr(P.parallelizer_utils, "fully_shard_across_blocks", cross_block_mock)
+
+    P.apply_fsdp(
+        model=DummyModel([DummyBlock(mlp=DummyMoE())]),
+        fsdp_mesh=object(),
+        ep_enabled=True,
+        ep_shard_enabled=False,
+        mp_policy=MagicMock(),
+        offload_policy=object(),
+    )
+
+    cross_block_mock.assert_not_called()
 
 
 def test_apply_fsdp_skips_separate_wrapping_for_tied_embeddings(monkeypatch):
@@ -853,6 +1460,51 @@ def test_apply_fsdp_without_ep_enabled_has_no_ignored_params(monkeypatch):
     assert block_kwargs.get("ignored_params") is None
 
 
+def test_apply_fsdp_prepares_and_excludes_final_model_owned_dtensor_identity(monkeypatch):
+    """The model hook runs before every FSDP unit snapshots ignored params."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    fully_shard_mock = MagicMock()
+    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
+
+    # ``_import_parallelizer_with_stubs`` gives the module its own minimal
+    # ``torch.nn.Parameter`` class.  Use that exact runtime class so this test
+    # exercises the production type guard instead of mixing the real and
+    # stubbed torch modules.
+    distributed_weight = P.nn.Parameter()
+
+    class ModelOwnedDTensorBlock(DummyBlock):
+        def parameters(self):
+            yield distributed_weight
+
+    class ModelOwnedDTensorModel(DummyModel):
+        def parameters(self):
+            yield distributed_weight
+
+        def _nemo_prepare_model_owned_dtensors(self, mesh):
+            assert mesh is fsdp_mesh
+            return {distributed_weight}
+
+    block = ModelOwnedDTensorBlock(mlp=DummyMoE())
+    model = ModelOwnedDTensorModel([block])
+    fsdp_mesh = object()
+
+    P.apply_fsdp(
+        model=model,
+        fsdp_mesh=fsdp_mesh,
+        ep_enabled=False,
+        ep_shard_enabled=False,
+    )
+
+    block_call = _find_call_by_first_arg(fully_shard_mock, block)
+    assert block_call is not None
+    assert block_call[1]["ignored_params"] == {distributed_weight}
+    root_call = _find_call_by_first_arg(fully_shard_mock, model)
+    assert root_call is not None
+    assert root_call[1]["ignored_params"] == {distributed_weight}
+
+
 @pytest.mark.parametrize(
     "audio_trainable, visual_trainable",
     [
@@ -868,14 +1520,17 @@ def test_apply_fsdp_handles_multimodal_components(monkeypatch, audio_trainable, 
     monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
 
     logging_mock = MagicMock()
-    monkeypatch.setattr(P.logging, "info", logging_mock)
+    monkeypatch.setattr(P.logger, "info", logging_mock)
 
     class Tower:
         def __init__(self, requires_grad):
-            self._params = [types.SimpleNamespace(requires_grad=requires_grad)]
+            self._params = [DummyParam(requires_grad=requires_grad)]
 
         def parameters(self):
             return iter(self._params)
+
+        def named_children(self):
+            return []
 
     audio_tower = Tower(audio_trainable)
     visual_tower = Tower(visual_trainable)
@@ -890,15 +1545,205 @@ def test_apply_fsdp_handles_multimodal_components(monkeypatch, audio_trainable, 
         ep_shard_mesh=None,
     )
 
-    audio_call = _find_call_by_first_arg(fully_shard_mock, audio_tower)
-    visual_call = _find_call_by_first_arg(fully_shard_mock, visual_tower)
-    assert (audio_call is not None) == audio_trainable
-    assert (visual_call is not None) == visual_trainable
-
+    assert (_find_call_by_first_arg(fully_shard_mock, audio_tower) is not None) == audio_trainable
+    assert (_find_call_by_first_arg(fully_shard_mock, visual_tower) is not None) == visual_trainable
     if not audio_trainable:
-        logging_mock.assert_any_call("Skipping FSDP wrap for frozen audio tower")
+        logging_mock.assert_any_call(
+            "Keeping frozen multimodal module %s at FSDP policy %s",
+            "audio_tower",
+            "root",
+        )
     if not visual_trainable:
-        logging_mock.assert_any_call("Skipping FSDP wrap for frozen visual tower")
+        logging_mock.assert_any_call(
+            "Keeping frozen multimodal module %s at FSDP policy %s",
+            "visual",
+            "root",
+        )
+
+
+@pytest.mark.parametrize(
+    "frozen_multimodal_sharding, expected_tower_sharded, expected_ignored_params",
+    [
+        ("root", False, None),
+        ("per_layer", True, None),
+        ("replicate", False, "frozen"),
+    ],
+)
+def test_apply_fsdp_applies_nested_frozen_multimodal_policy(
+    monkeypatch, frozen_multimodal_sharding, expected_tower_sharded, expected_ignored_params
+):
+    """Gemma4-style nested towers honor root, per-layer, and replicate policies."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+
+    fully_shard_mock = MagicMock()
+    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
+
+    def vlm_get_text_module(module):
+        return module.language_model if hasattr(module, "language_model") else module
+
+    monkeypatch.setattr(P, "get_text_module", vlm_get_text_module)
+
+    class TreeModule:
+        def __init__(self, params=None, **children):
+            self._params = params or []
+            self._children = children
+            for name, child in children.items():
+                setattr(self, name, child)
+
+        def parameters(self):
+            for param in self._params:
+                yield param
+            for child in self._children.values():
+                parameters = getattr(child, "parameters", None)
+                if callable(parameters):
+                    yield from parameters()
+
+        def named_children(self):
+            return list(self._children.items())
+
+        def named_modules(self):
+            yield "", self
+            for child_name, child in self._children.items():
+                yield child_name, child
+                child_named_modules = getattr(child, "named_modules", None)
+                if not callable(child_named_modules):
+                    continue
+                for sub_name, submodule in child_named_modules():
+                    if sub_name:
+                        yield f"{child_name}.{sub_name}", submodule
+
+    block = DummyBlock(mlp=DummyMoE())
+    shared_weight = DummyParam(requires_grad=True)
+    vision_param = DummyParam(requires_grad=False)
+    embed_vision_param = DummyParam(requires_grad=False)
+
+    embed_tokens = types.SimpleNamespace(weight=shared_weight)
+    lm_head = types.SimpleNamespace(weight=shared_weight)
+    language_model = DummyModel([block], embed_tokens=embed_tokens)
+    language_model.parameters = lambda: iter([shared_weight])
+    language_model.named_modules = lambda: iter([("", language_model)])
+
+    vision_tower = TreeModule(params=[vision_param])
+    embed_vision = TreeModule(params=[embed_vision_param])
+    inner_model = TreeModule(language_model=language_model, vision_tower=vision_tower, embed_vision=embed_vision)
+    outer_model = TreeModule(model=inner_model)
+    outer_model.lm_head = lm_head
+
+    P.apply_fsdp(
+        model=outer_model,
+        fsdp_mesh=object(),
+        ep_enabled=True,
+        ep_shard_enabled=False,
+        ep_shard_mesh=None,
+        wrap_outer_model=True,
+        frozen_multimodal_sharding=frozen_multimodal_sharding,
+    )
+
+    assert (_find_call_by_first_arg(fully_shard_mock, vision_tower) is not None) is expected_tower_sharded
+    assert (_find_call_by_first_arg(fully_shard_mock, embed_vision) is not None) is expected_tower_sharded
+    assert _find_call_by_first_arg(fully_shard_mock, language_model) is None
+
+    outer_call = _find_call_by_first_arg(fully_shard_mock, outer_model)
+    assert outer_call is not None
+    ignored_params = outer_call[1].get("ignored_params")
+    if expected_ignored_params is None:
+        assert ignored_params is None
+    else:
+        assert ignored_params == {vision_param, embed_vision_param}
+
+
+def test_apply_fsdp_rejects_root_policy_without_an_owner_for_frozen_multimodal_params(monkeypatch):
+    """A nested frozen tower cannot use root policy when the outer root is disabled."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "fully_shard", MagicMock())
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
+
+    class Tower:
+        def __init__(self):
+            self._params = [DummyParam(requires_grad=False)]
+
+        def parameters(self):
+            return iter(self._params)
+
+    class OuterModel:
+        def __init__(self):
+            self.model = DummyModel([DummyBlock()])
+            self.vision_tower = Tower()
+
+        def named_modules(self):
+            yield "", self
+            yield "vision_tower", self.vision_tower
+
+    with pytest.raises(ValueError, match="requires wrap_outer_model=True.*vision_tower"):
+        P.apply_fsdp(
+            model=OuterModel(),
+            fsdp_mesh=object(),
+            ep_enabled=False,
+            ep_shard_enabled=False,
+            wrap_outer_model=False,
+            frozen_multimodal_sharding="root",
+        )
+
+
+@pytest.mark.parametrize(
+    "frozen_multimodal_sharding, tower_trainable, expected_tower_sharded",
+    [
+        ("per_layer", False, True),
+        ("replicate", False, False),
+        ("root", True, True),
+    ],
+)
+def test_apply_fsdp_without_outer_root_allows_supported_multimodal_policies(
+    monkeypatch,
+    frozen_multimodal_sharding,
+    tower_trainable,
+    expected_tower_sharded,
+):
+    """Per-layer, replicate, and trainable towers do not require an outer root."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    fully_shard_mock = MagicMock()
+    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
+    monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
+
+    class Tower:
+        def __init__(self):
+            self._params = [
+                DummyParam(requires_grad=False),
+                DummyParam(requires_grad=tower_trainable),
+            ]
+
+        def parameters(self):
+            return iter(self._params)
+
+        def named_children(self):
+            return []
+
+    class OuterModel:
+        def __init__(self):
+            self.model = DummyModel([DummyBlock()])
+            self.vision_tower = Tower()
+
+        def named_modules(self):
+            yield "", self
+            yield "vision_tower", self.vision_tower
+
+    model = OuterModel()
+    P.apply_fsdp(
+        model=model,
+        fsdp_mesh=object(),
+        ep_enabled=False,
+        ep_shard_enabled=False,
+        wrap_outer_model=False,
+        frozen_multimodal_sharding=frozen_multimodal_sharding,
+    )
+
+    assert (_find_call_by_first_arg(fully_shard_mock, model.vision_tower) is not None) is expected_tower_sharded
+    assert _find_call_by_first_arg(fully_shard_mock, model.model) is not None
+    assert _find_call_by_first_arg(fully_shard_mock, model) is None
 
 
 class MeshView:
@@ -977,7 +1822,7 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     # model.model.moe_config.n_routed_experts must be divisible by ep size (2)
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -999,7 +1844,7 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     apply_ep_mock.assert_called_once()
     # AC enabled
     apply_ac_mock.assert_called_once_with(
-        model, ignore_router=True, selective=False, activation_checkpointing_scope="all"
+        model, ignore_router=True, selective=False, activation_checkpointing_scope="all", moe_only=False
     )
     # FSDP called with combined flags and derived meshes
     args, kwargs = apply_fsdp_mock.call_args
@@ -1015,6 +1860,30 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     assert ep_enabled is True
     assert ep_shard_enabled is True
     assert ep_shard_mesh_arg.size() == 2
+    assert kwargs.get("frozen_multimodal_sharding") == "root"
+
+
+def test_parallelize_model_passes_frozen_multimodal_sharding_to_apply_fsdp(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    apply_fsdp_mock = MagicMock()
+    monkeypatch.setattr(P, "apply_ep", MagicMock())
+    monkeypatch.setattr(P, "apply_ac", MagicMock())
+    monkeypatch.setattr(P, "apply_fsdp", apply_fsdp_mock)
+
+    world_mesh = FakeWorldMesh({"dp": 2, ("dp",): 2}, mesh_dim_names=["dp"])
+    model = type("Outer", (), {"moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)})()
+
+    P.parallelize_model(
+        model=model,
+        world_mesh=world_mesh,
+        moe_mesh=None,
+        dp_axis_names=("dp",),
+        frozen_multimodal_sharding="replicate",
+    )
+
+    apply_fsdp_mock.assert_called_once()
+    _, kwargs = apply_fsdp_mock.call_args
+    assert kwargs["frozen_multimodal_sharding"] == "replicate"
 
 
 def test_parallelize_model_accepts_top_level_moe_config(monkeypatch):
@@ -1028,7 +1897,7 @@ def test_parallelize_model_accepts_top_level_moe_config(monkeypatch):
 
     world_mesh = FakeWorldMesh({"dp": 1, ("dp",): 1}, mesh_dim_names=["dp"])
     moe_mesh = FakeMoeMesh({"ep": 2})
-    model = type("Outer", (), {"moe_config": type("MC", (), {"n_routed_experts": 4})()})()
+    model = type("Outer", (), {"moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)})()
 
     P.parallelize_model(
         model=model,
@@ -1053,7 +1922,7 @@ def test_parallelize_model_rejects_missing_safe_tp_plan_and_invalid_ep_divisibil
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 3})()  # not divisible by 2
+            self.moe_config = make_moe_config(n_routed_experts=3, dim=8, moe_inter_dim=16)  # not divisible by 2
 
     class Outer:
         def __init__(self):
@@ -1220,7 +2089,14 @@ def test_parallelize_model_applies_tp_before_cp_ep_ac_and_fsdp(monkeypatch):
     model = type(
         "Outer",
         (),
-        {"moe_config": type("MC", (), {"n_routed_experts": 4})()},
+        {
+            "moe_config": make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16),
+            "supports": types.SimpleNamespace(
+                mtp_enabled=False,
+                supports_mtp_cp=False,
+                supports_mtp_cp_pp=False,
+            ),
+        },
     )()
 
     P.parallelize_model(
@@ -1232,9 +2108,10 @@ def test_parallelize_model_applies_tp_before_cp_ep_ac_and_fsdp(monkeypatch):
         tp_axis_name="tp",
         ep_axis_name="ep",
         activation_checkpointing=True,
+        reapply_trainability=lambda _model: calls.append("trainability"),
     )
 
-    assert calls == ["tp", "tie", "cp", "ep", "ac", "fsdp"]
+    assert calls == ["tp", "tie", "cp", "ep", "ac", "trainability", "fsdp"]
     assert model._nemo_moe_tp_requires_replica_sync is True
     assert model._nemo_moe_tp_requires_pretrained_weights is True
     P._resolve_moe_tp_plan.assert_called_once_with(
@@ -1307,7 +2184,7 @@ def test_apply_fsdp_with_lm_head_precision_fp32(monkeypatch):
     assert lm_call is not None
     _, lm_kwargs = lm_call
 
-    # Verify custom MixedPrecisionPolicy was created with fp32 for all dtypes
+    # Verify custom MixedPrecisionPolicy was created with fp32 parameters and reductions
     assert mp_policy_mock.call_count >= 2  # default + lm_head
     # Find the call for lm_head's custom policy
     fp32_policy_calls = [
@@ -1315,7 +2192,8 @@ def test_apply_fsdp_with_lm_head_precision_fp32(monkeypatch):
         for call in mp_policy_mock.call_args_list
         if call[1].get("param_dtype") == torch_stub.float32
         and call[1].get("reduce_dtype") == torch_stub.float32
-        and call[1].get("output_dtype") == torch_stub.float32
+        # The head returns its own logits_dtype, so the policy does not cast the output.
+        and "output_dtype" not in call[1]
     ]
     assert len(fp32_policy_calls) == 1
 
@@ -1351,22 +2229,24 @@ def test_apply_fsdp_without_lm_head_precision_uses_default_policy(monkeypatch):
     assert mp_policy_mock.call_count == 1
 
 
-def test_apply_fsdp_uses_dsv4_wrapper_only_for_deepseek_v4(monkeypatch):
-    """DeepSeek-V4 gets its model-specific dtype wrapper without changing generic MoE FSDP."""
+@pytest.mark.parametrize("model_owned_sharding", [False, True])
+def test_apply_fsdp_uses_sidecar_sharder_or_default(
+    monkeypatch: pytest.MonkeyPatch, model_owned_sharding: bool
+) -> None:
+    """Language and multimodal units share the sidecar-selected FSDP primitive."""
     P = _import_parallelizer_with_stubs(monkeypatch)
     monkeypatch.setattr(P, "MoE", DummyMoE)
-
-    fully_shard_mock = MagicMock()
-    monkeypatch.setattr(P, "fully_shard", fully_shard_mock)
-
-    dsv4_fsdp_stub = types.ModuleType("nemo_automodel.components.models.deepseek_v4.fsdp")
-    dsv4_fully_shard_mock = MagicMock()
-    dsv4_fsdp_stub.fully_shard_deepseek_v4 = dsv4_fully_shard_mock
-    monkeypatch.setitem(sys.modules, "nemo_automodel.components.models.deepseek_v4.fsdp", dsv4_fsdp_stub)
-
+    default_shard = MagicMock()
+    model_shard = MagicMock()
+    monkeypatch.setattr(P, "fully_shard", default_shard)
     block = DummyBlock(mlp=DummyMoE())
     model = DummyModel([block])
-    model.config = types.SimpleNamespace(model_type="deepseek_v4")
+    model.visual = DummyExperts()
+    model_parallelizer = None
+    if model_owned_sharding:
+        model_parallelizer = types.SimpleNamespace(
+            _fully_shard_module=model_shard,
+        )
 
     P.apply_fsdp(
         model=model,
@@ -1374,10 +2254,14 @@ def test_apply_fsdp_uses_dsv4_wrapper_only_for_deepseek_v4(monkeypatch):
         ep_enabled=False,
         ep_shard_enabled=False,
         lm_head_precision=None,
+        model_parallelizer=model_parallelizer,
     )
 
-    assert _find_call_by_first_arg(dsv4_fully_shard_mock, block) is not None
-    assert _find_call_by_first_arg(fully_shard_mock, block) is None
+    selected = model_shard if model_owned_sharding else default_shard
+    other = default_shard if model_owned_sharding else model_shard
+    for module in (block, model.visual, model):
+        assert _find_call_by_first_arg(selected, module) is not None
+        assert _find_call_by_first_arg(other, module) is None
 
 
 def test_parallelize_model_passes_lm_head_precision_to_apply_fsdp(monkeypatch):
@@ -1395,7 +2279,7 @@ def test_parallelize_model_passes_lm_head_precision_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -1454,7 +2338,7 @@ def test_apply_fsdp_with_lm_head_precision_string_input(monkeypatch):
     lm_call = _find_call_by_first_arg(fully_shard_mock, lm)
     assert lm_call is not None
 
-    # Verify custom MixedPrecisionPolicy was created with fp32 for all dtypes
+    # Verify custom MixedPrecisionPolicy was created with fp32 parameters and reductions
     assert mp_policy_mock.call_count >= 2  # default + lm_head
     # Find the call for lm_head's custom policy
     fp32_policy_calls = [
@@ -1462,7 +2346,8 @@ def test_apply_fsdp_with_lm_head_precision_string_input(monkeypatch):
         for call in mp_policy_mock.call_args_list
         if call[1].get("param_dtype") == torch_stub.float32
         and call[1].get("reduce_dtype") == torch_stub.float32
-        and call[1].get("output_dtype") == torch_stub.float32
+        # The head returns its own logits_dtype, so the policy does not cast the output.
+        and "output_dtype" not in call[1]
     ]
     assert len(fp32_policy_calls) == 1
 
@@ -1480,7 +2365,7 @@ def test_parallelize_model_with_lm_head_precision_string_input(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -1621,7 +2506,7 @@ def test_parallelize_model_passes_wrap_outer_model_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -1656,7 +2541,7 @@ def test_parallelize_model_wrap_outer_model_defaults_to_true(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -1699,9 +2584,9 @@ def test_apply_ac_derives_hidden_size_and_num_experts_from_config(monkeypatch):
                     break
             if captured_hidden_size is not None:
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()  # Trigger the context function to capture values
         return block
@@ -1775,9 +2660,9 @@ def test_apply_ac_derives_num_experts_from_num_local_experts(monkeypatch):
             result = policy_cb(None, torch_stub.ops.aten.mm.default, object(), rhs)
             if result == P.CheckpointPolicy.MUST_SAVE:
                 captured_num_experts = ne
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -1817,9 +2702,9 @@ def test_apply_ac_accepts_explicit_hidden_size_and_num_experts(monkeypatch):
         if result == P.CheckpointPolicy.MUST_SAVE:
             captured_hidden_size = 512
             captured_num_experts = 32
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -1856,9 +2741,9 @@ def test_apply_ac_explicit_params_override_config(monkeypatch):
         if result == P.CheckpointPolicy.MUST_SAVE:
             captured_hidden_size = 1024
             captured_num_experts = 64
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -1904,9 +2789,9 @@ def test_apply_ac_derives_from_llm_config(monkeypatch):
                     break
             if captured_hidden_size is not None:
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -1952,7 +2837,7 @@ def test_apply_ac_text_config_takes_priority_over_llm_config(monkeypatch):
                     break
             if captured_hidden_size is not None:
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
     monkeypatch.setattr(P, "create_selective_checkpoint_contexts", fake_create_selective_checkpoint_contexts)
     monkeypatch.setattr(
@@ -2011,7 +2896,7 @@ def test_apply_ac_routes_through_get_text_module(monkeypatch):
         return m.language_model if hasattr(m, "language_model") else m
 
     monkeypatch.setattr(P, "get_text_module", vlm_get_text_module)
-    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", MagicMock(return_value="CTX"))
+    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", MagicMock(return_value=SELECTIVE_CTX))
     monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda b, **kw: b))
 
     lm_blocks = [DummyBlock(), DummyBlock()]
@@ -2039,7 +2924,7 @@ def test_parallelize_model_passes_ignore_router_for_ac_to_apply_ac(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2076,7 +2961,7 @@ def test_parallelize_model_ignore_router_for_ac_defaults_to_true(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2112,7 +2997,7 @@ def test_parallelize_model_passes_selective_to_apply_ac(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2145,6 +3030,7 @@ def test_apply_ac_selective_wraps_blocks_with_shared_policy(monkeypatch):
     dense_stub = types.ModuleType("nemo_automodel.components.distributed.activation_checkpointing")
     dense_stub.make_selective_checkpoint_context_fn = MagicMock(return_value=sentinel_ctx)
     dense_stub.SELECTIVE_AC_WRAPPER_FLAG = sentinel_flag
+    dense_stub.transformer_engine_attention_backend_snapshot_context_fn = lambda context_fn=None: context_fn
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.activation_checkpointing", dense_stub)
 
     wrapped = []
@@ -2153,9 +3039,10 @@ def test_apply_ac_selective_wraps_blocks_with_shared_policy(monkeypatch):
         def __init__(self, block):
             self.block = block
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         assert preserve_rng_state is True
-        assert context_fn is sentinel_ctx
+        assert callable(context_fn)
+        assert context_fn() is sentinel_ctx
         w = _Wrapper(block)
         wrapped.append(w)
         return w
@@ -2175,6 +3062,53 @@ def test_apply_ac_selective_wraps_blocks_with_shared_policy(monkeypatch):
     # (preserving the selective policy) rather than collapsing to inner compile.
     for w in wrapped:
         assert getattr(w, sentinel_flag, False) is True
+
+
+@pytest.mark.parametrize("selective", [False, True])
+def test_apply_ac_repeated_mtp_checkpoints_dense_blocks_and_skips_moe(monkeypatch, selective):
+    """Weight-tied MTP AC skips only blocks with the unsafe shared experts group."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+
+    if selective:
+        sentinel_flag = "_nemo_selective_ac"
+        dense_stub = types.ModuleType("nemo_automodel.components.distributed.activation_checkpointing")
+        dense_stub.make_selective_checkpoint_context_fn = MagicMock(return_value=object())
+        dense_stub.SELECTIVE_AC_WRAPPER_FLAG = sentinel_flag
+        dense_stub.transformer_engine_attention_backend_snapshot_context_fn = lambda context_fn=None: context_fn
+        monkeypatch.setitem(sys.modules, "nemo_automodel.components.distributed.activation_checkpointing", dense_stub)
+
+    wrapped = []
+
+    class _Wrapper:
+        def __init__(self, block):
+            self.block = block
+
+    def fake_wrapper(block, **_kwargs):
+        wrapper = _Wrapper(block)
+        wrapped.append(wrapper)
+        return wrapper
+
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=fake_wrapper))
+
+    backbone = DummyBlock(mlp=object())
+    mtp_attention = DummyBlock(mlp=object())
+    mtp_moe = DummyBlock(mlp=DummyMoE())
+    model = types.SimpleNamespace(
+        model=DummyModel([backbone]),
+        mtp=types.SimpleNamespace(
+            layers=LayerContainer([mtp_attention, mtp_moe]),
+            mtp_config=types.SimpleNamespace(use_repeated_layer=True),
+        ),
+    )
+
+    P.apply_ac(model, selective=selective, hidden_size=8, num_experts=4)
+
+    assert [wrapper.block for wrapper in wrapped] == [backbone, mtp_attention]
+    assert set(model.model.layers.registered) == {"0"}
+    assert set(model.mtp.layers.registered) == {"0"}
+    if selective:
+        assert all(getattr(wrapper, sentinel_flag, False) for wrapper in wrapped)
 
 
 # ============================================================================
@@ -2271,9 +3205,9 @@ def test_apply_ac_derives_num_experts_from_moe_num_experts(monkeypatch):
             if result == P.CheckpointPolicy.MUST_SAVE:
                 captured_num_experts = ne
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -2314,9 +3248,9 @@ def test_apply_ac_prefers_num_experts_over_moe_num_experts(monkeypatch):
             if result == P.CheckpointPolicy.MUST_SAVE:
                 captured_num_experts = ne
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -2358,9 +3292,9 @@ def test_apply_ac_derives_num_experts_from_moe_config(monkeypatch):
             if result == P.CheckpointPolicy.MUST_SAVE:
                 captured_num_experts = ne
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -2371,12 +3305,9 @@ def test_apply_ac_derives_num_experts_from_moe_config(monkeypatch):
     class Config:
         hidden_size = 256
 
-    class MoeConfig:
-        n_routed_experts = 32
-
     class Inner:
         def __init__(self):
-            self.moe_config = MoeConfig()
+            self.moe_config = make_moe_config(n_routed_experts=32, dim=256, moe_inter_dim=16)
             self.layers = LayerContainer([DummyBlock()])
 
     class Outer:
@@ -2406,9 +3337,9 @@ def test_apply_ac_prefers_moe_config_over_config_attrs(monkeypatch):
             if result == P.CheckpointPolicy.MUST_SAVE:
                 captured_num_experts = ne
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -2420,12 +3351,9 @@ def test_apply_ac_prefers_moe_config_over_config_attrs(monkeypatch):
         hidden_size = 256
         num_experts = 64  # Should be ignored in favor of moe_config
 
-    class MoeConfig:
-        n_routed_experts = 32
-
     class Inner:
         def __init__(self):
-            self.moe_config = MoeConfig()
+            self.moe_config = make_moe_config(n_routed_experts=32, dim=256, moe_inter_dim=16)
             self.layers = LayerContainer([DummyBlock()])
 
     class Outer:
@@ -2533,7 +3461,7 @@ def test_parallelize_model_passes_mp_policy_to_apply_fsdp(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2567,7 +3495,7 @@ def test_parallelize_model_mp_policy_defaults_to_none(monkeypatch):
 
     class Inner:
         def __init__(self):
-            self.moe_config = type("MC", (), {"n_routed_experts": 4})()
+            self.moe_config = make_moe_config(n_routed_experts=4, dim=8, moe_inter_dim=16)
 
     class Outer:
         def __init__(self):
@@ -2607,9 +3535,9 @@ def test_apply_ac_derives_hidden_size_and_num_experts_from_text_config(monkeypat
                     break
             if captured_hidden_size is not None:
                 break
-        return "CTX"
+        return SELECTIVE_CTX
 
-    def fake_wrapper(block, preserve_rng_state, context_fn=None):
+    def fake_wrapper(block, preserve_rng_state, determinism_check=None, context_fn=None):
         if context_fn is not None:
             context_fn()
         return block
@@ -2980,3 +3908,134 @@ def test_apply_cp_mixed_full_and_linear_attention(monkeypatch):
     te_attn.set_context_parallel_group.assert_called_once()
     # linear_attention block: cp_mesh attached
     assert linear_attn._cp_mesh is cp_mesh
+
+
+@pytest.mark.parametrize("ignore_router", [True, False])
+def test_apply_ac_installs_the_moe_recompute_cache_for_both_router_modes(monkeypatch, ignore_router):
+    """BackendConfig.dispatcher_recompute_cache: the cache scope is installed whether the router is saved
+    (layout replay active) or recomputed (ignore_router_for_ac=False: no layout replay)."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.dispatcher_backend = "hybridep"
+    expert.dispatcher_recompute_cache = "combine"
+
+    class HybridEPModel(DummyModel):
+        def modules(self):
+            return iter((self, expert))
+
+    cache_wrapper = MagicMock(side_effect=lambda context_fn: context_fn)
+    monkeypatch.setattr(P, "_cache_moe_combine_on_recompute", cache_wrapper)
+    monkeypatch.setattr(P, "_replay_hybridep_dispatch_on_recompute", MagicMock(side_effect=lambda c: c))
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    P.apply_ac(HybridEPModel([DummyBlock()]), ignore_router=ignore_router, hidden_size=7168, num_experts=384)
+
+    cache_wrapper.assert_called_once()
+
+
+def test_apply_ac_leaves_the_moe_recompute_cache_out_for_moe_only_regions(monkeypatch):
+    """checkpoint_moe_only (#4231) wraps the MoE sub-block alone: that region ends at the combine, whose output is
+    held by the consumer outside the region, so its recompute never re-runs the combine and the cache stays out."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.dispatcher_backend = "hybridep"
+    expert.dispatcher_recompute_cache = "moe_tail"
+
+    class HybridEPModel(DummyModel):
+        def modules(self):
+            return iter((self, expert))
+
+    cache_wrapper = MagicMock(side_effect=lambda context_fn: context_fn)
+    monkeypatch.setattr(P, "_cache_moe_combine_on_recompute", cache_wrapper)
+    monkeypatch.setattr(P, "_replay_hybridep_dispatch_on_recompute", MagicMock(side_effect=lambda c: c))
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    P.apply_ac(HybridEPModel([DummyBlock()]), ignore_router=True, moe_only=True, hidden_size=7168, num_experts=384)
+
+    cache_wrapper.assert_not_called()
+
+
+def test_apply_ac_leaves_the_moe_recompute_cache_out_when_no_expert_asks_for_it(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.dispatcher_backend = "hybridep"
+    expert.dispatcher_recompute_cache = "none"
+
+    class HybridEPModel(DummyModel):
+        def modules(self):
+            return iter((self, expert))
+
+    cache_wrapper = MagicMock(side_effect=lambda context_fn: context_fn)
+    monkeypatch.setattr(P, "_cache_moe_combine_on_recompute", cache_wrapper)
+    monkeypatch.setattr(P, "_replay_hybridep_dispatch_on_recompute", MagicMock(side_effect=lambda c: c))
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    P.apply_ac(HybridEPModel([DummyBlock()]), ignore_router=False, hidden_size=7168, num_experts=384)
+
+    cache_wrapper.assert_not_called()
+
+
+def test_router_save_policy_matches_every_per_layer_expert_count(monkeypatch):
+    """A tuple of expert counts saves the router projection of each differently sized layer."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    torch_stub = sys.modules["torch"]
+    hidden_size = 17
+    policy = P.router_save_checkpoint_policy(hidden_size, (31, 47))
+
+    def _mm(num_experts):
+        rhs = type("Mat", (), {"shape": (hidden_size, num_experts)})()
+        return policy(None, torch_stub.ops.aten.mm.default, object(), rhs)
+
+    assert _mm(31) == P.CheckpointPolicy.MUST_SAVE
+    assert _mm(47) == P.CheckpointPolicy.MUST_SAVE
+    assert _mm(39) == P.CheckpointPolicy.PREFER_RECOMPUTE
+
+
+def _per_layer_moe_config(*expert_counts: int) -> MoEConfig:
+    """Config whose MoE layer ``i`` has ``expert_counts[i]`` routed experts."""
+    base = make_moe_config(n_routed_experts=expert_counts[0], dim=8, moe_inter_dim=16)
+    base.layer_configs = {layer: replace(base, n_routed_experts=count) for layer, count in enumerate(expert_counts)}
+    return base
+
+
+def test_apply_ac_reads_per_layer_expert_counts_from_moe_config(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    captured = {}
+
+    def fake_policy(hidden_size, num_experts):
+        captured["num_experts"] = num_experts
+        return lambda *args, **kwargs: None
+
+    monkeypatch.setattr(P, "router_save_checkpoint_policy", fake_policy)
+    monkeypatch.setattr(P, "create_selective_checkpoint_contexts", lambda policy: SELECTIVE_CTX)
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kwargs: block))
+
+    model = DummyModel([DummyBlock()])
+    model.moe_config = _per_layer_moe_config(31, 47)
+    P.apply_ac(model, ignore_router=True, hidden_size=17)
+    assert captured["num_experts"] == (31, 47)
+
+    model.moe_config = make_moe_config(n_routed_experts=31, dim=8, moe_inter_dim=16)
+    P.apply_ac(model, ignore_router=True, hidden_size=17)
+    assert captured["num_experts"] == 31
+
+
+def test_parallelize_model_checks_ep_divisibility_for_every_layer_count(monkeypatch):
+    """The first layer's count divides the EP degree; a later layer's count does not."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    moe_config = _per_layer_moe_config(4, 6, 7)
+    model = type("Outer", (), {"moe_config": moe_config})()
+    world_mesh = FakeWorldMesh({("dp",): 1, "tp": 1, "cp": 1}, mesh_dim_names=["dp", "tp", "cp"])
+
+    with pytest.raises(AssertionError, match="n_routed_experts 7 must be divisible"):
+        P.parallelize_model(
+            model=model,
+            world_mesh=world_mesh,
+            moe_mesh=FakeMoeMesh({"ep": 2}),
+            dp_axis_names=("dp",),
+            cp_axis_name=None,
+            tp_axis_name=None,
+            ep_axis_name="ep",
+            ep_shard_axis_names=None,
+            activation_checkpointing=False,
+        )

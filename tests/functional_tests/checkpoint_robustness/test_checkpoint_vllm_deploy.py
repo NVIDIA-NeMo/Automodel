@@ -14,7 +14,7 @@
 
 """Test that a checkpoint can be loaded by vLLM and produces correct greedy outputs.
 
-Default mode: compare vLLM (model_impl="transformers") against HF token-for-token.
+Default mode: compare greedy prefixes from vLLM and HF, allowing near-ties.
 Smoke test mode (--vllm_smoke_test): verify the model loads into vLLM's native backend
 and produces non-empty output, without HF comparison.
 
@@ -36,14 +36,90 @@ import gc
 import os
 import sys
 import tempfile
+from collections.abc import Collection, Sequence
 
+import pytest
 import torch
+
+# Let Triton skip Mamba scan configurations that exceed the GPU's shared memory.
+pytestmark = pytest.mark.triton_autotune
 
 PROMPTS = [
     "The capital of France is",
     "def fibonacci(n):\n    ",
     "Explain quantum computing in simple terms:",
 ]
+MIN_MATCH_PREFIX = 5
+# Engines can split a near-tie between two tokens even when the checkpoint loaded correctly.
+NEAR_TIE_LOGPROB_GAP = 0.5
+
+
+def _assert_greedy_token_match(
+    hf_tokens: list[int],
+    vllm_tokens: list[int],
+    prompt: str,
+    prompt_index: int,
+    eos_token_ids: int | Collection[int] | None,
+    hf_step_logprobs: Sequence[torch.Tensor] = (),
+) -> int:
+    """Check the greedy prefix, allowing a near-tie at the first mismatch.
+
+    Outputs shorter than ``MIN_MATCH_PREFIX`` must match exactly and end in EOS.
+
+    Args:
+        hf_tokens: Generated HF token IDs without the prompt.
+        vllm_tokens: Generated vLLM token IDs without the prompt.
+        prompt: Input text for diagnostics.
+        prompt_index: Prompt number for diagnostics.
+        eos_token_ids: Accepted end-of-sequence IDs for short outputs.
+        hf_step_logprobs: One tensor of shape [vocab] per generated prefix step,
+            computed from HF's processed greedy scores. An empty sequence
+            requires an exact prefix match.
+
+    Returns:
+        The number of identical leading tokens, excluding any near-tie.
+    """
+    match_len = next(
+        (j for j, (a, b) in enumerate(zip(hf_tokens, vllm_tokens)) if a != b),
+        min(len(hf_tokens), len(vllm_tokens)),
+    )
+
+    if min(len(hf_tokens), len(vllm_tokens)) < MIN_MATCH_PREFIX:
+        assert hf_tokens and vllm_tokens, (
+            f"Empty output for prompt {prompt_index}: HF={len(hf_tokens)}, vLLM={len(vllm_tokens)}"
+        )
+        assert hf_tokens == vllm_tokens, (
+            f"Short greedy outputs differ for prompt {prompt_index}: {prompt!r}\n"
+            f"  Outputs shorter than {MIN_MATCH_PREFIX} tokens must match completely.\n"
+            f"  HF:   {hf_tokens}\n  vLLM: {vllm_tokens}"
+        )
+        expected_eos_ids = {eos_token_ids} if isinstance(eos_token_ids, int) else set(eos_token_ids or ())
+        assert hf_tokens[-1] in expected_eos_ids and vllm_tokens[-1] in expected_eos_ids, (
+            f"Short greedy outputs for prompt {prompt_index} did not end in a configured EOS token: {prompt!r}\n"
+            f"  Expected EOS token IDs: {sorted(expected_eos_ids)}\n"
+            f"  HF:   {hf_tokens}\n  vLLM: {vllm_tokens}"
+        )
+        return match_len
+
+    gap_note = ""
+    if match_len < min(MIN_MATCH_PREFIX, len(hf_step_logprobs)):
+        step_logprobs = hf_step_logprobs[match_len]
+        gap = float(step_logprobs[hf_tokens[match_len]] - step_logprobs[vllm_tokens[match_len]])
+        if gap <= NEAR_TIE_LOGPROB_GAP:
+            print(
+                f"Prompt {prompt_index}: HF and vLLM split a near-tie at token {match_len} (HF log-prob gap {gap:.4f})"
+            )
+            return match_len
+        gap_note = f"  HF log-prob gap between the two picks: {gap:.4f} (near-tie limit {NEAR_TIE_LOGPROB_GAP}).\n"
+
+    assert match_len >= MIN_MATCH_PREFIX, (
+        f"Token mismatch for prompt {prompt_index}: {prompt!r}\n"
+        f"  HF and vLLM agree on only {match_len} leading token(s) (require >= {MIN_MATCH_PREFIX}).\n"
+        f"  Early divergence can indicate a broken checkpoint load.\n"
+        f"{gap_note}"
+        f"  HF:   {hf_tokens[:20]}...\n  vLLM: {vllm_tokens[:20]}..."
+    )
+    return match_len
 
 
 def _extract_custom_args(argv):
@@ -93,6 +169,7 @@ def _resolve_args(custom_args):
     model_cfg = cfg.get("model", {})
     tokenizer_cfg = cfg.get("tokenizer", {})
     ci_cfg = cfg.get("ci", {})
+    ckpt_robustness_cfg = ci_cfg.get("checkpoint_robustness") or {}
 
     # -- model_path and adapter_path --
     if mode == "peft":
@@ -115,6 +192,8 @@ def _resolve_args(custom_args):
     # -- tokenizer --
     if "tokenizer" in custom_args:
         tokenizer = custom_args["tokenizer"]
+    elif ckpt_robustness_cfg.get("tokenizer_name"):
+        tokenizer = ckpt_robustness_cfg["tokenizer_name"]
     elif tokenizer_cfg.get("pretrained_model_name_or_path"):
         tokenizer = tokenizer_cfg["pretrained_model_name_or_path"]
     else:
@@ -123,7 +202,6 @@ def _resolve_args(custom_args):
     # -- flags --
     # trust_remote_code placement varies: top-level `model:` or nested under
     # `ci.checkpoint_robustness:`. Accept any source that says true.
-    ckpt_robustness_cfg = ci_cfg.get("checkpoint_robustness") or {}
     trust_remote_code = bool(
         custom_args.get("trust_remote_code")
         or model_cfg.get("trust_remote_code")
@@ -148,13 +226,18 @@ def _resolve_args(custom_args):
     }
 
 
+def _tokenize_for_generation(tokenizer, prompt, device):
+    """Tokenize a prompt using only inputs accepted by causal LM generation."""
+    return tokenizer(prompt, return_tensors="pt", return_token_type_ids=False).to(device)
+
+
 # Extract custom args at module level before pytest processes them.
 _custom_args, _remaining_argv = _extract_custom_args(sys.argv)
 sys.argv = _remaining_argv
 
 
 def test_vllm_greedy_matches_hf():
-    """Load a checkpoint with HF and vLLM, then verify greedy outputs match token-for-token."""
+    """Check greedy prefixes against HF or run a vLLM-only smoke test."""
 
     args = _resolve_args(_custom_args)
     model_path = args["model_path"]
@@ -205,7 +288,6 @@ def test_vllm_greedy_matches_hf():
             print(f"Prompt {idx}: PASS ({len(tokens)} tokens generated)")
         return
 
-    # Default mode: compare vLLM (model_impl="transformers") against HF token-for-token.
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -227,22 +309,43 @@ def test_vllm_greedy_matches_hf():
 
     hf_model.eval()
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=trust_remote_code)
+    eos_token_ids = hf_model.generation_config.eos_token_id
+    if eos_token_ids is None:
+        eos_token_ids = tokenizer.eos_token_id
 
     hf_outputs = []
+    hf_step_logprobs = []
     for idx, prompt in enumerate(PROMPTS):
-        inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        inputs = _tokenize_for_generation(tokenizer, prompt, device)
         with torch.no_grad():
-            output_ids = hf_model.generate(**inputs, do_sample=False, max_new_tokens=max_new_tokens)
-        generated = output_ids[0, inputs["input_ids"].shape[1] :]
-        hf_outputs.append(generated.tolist())
+            output = hf_model.generate(
+                **inputs,
+                do_sample=False,
+                max_new_tokens=max_new_tokens,
+                # Greedy decoding selects from scores after penalties and token suppression.
+                output_scores=True,
+                return_dict_in_generate=True,
+            )
+        generated = output.sequences[0, inputs["input_ids"].shape[1] :].tolist()
+        hf_outputs.append(generated)
+        hf_step_logprobs.append(
+            [torch.log_softmax(scores[0].float(), dim=-1).cpu() for scores in output.scores[:MIN_MATCH_PREFIX]]
+        )
+        del output  # Release the KV cache and full score history before the next generation or vLLM load.
         print(f"[HF] Prompt {idx}: generated {len(generated)} tokens")
 
     merged_dir = None
     if adapter_path is not None and merge_lora:
         merged_dir = tempfile.mkdtemp(prefix="merged_adapter_", dir=os.path.dirname(os.path.normpath(adapter_path)))
         print(f"[merge] merging adapter into base model -> {merged_dir}")
-        hf_model.merge_and_unload().save_pretrained(merged_dir)
+        merged_model = hf_model.merge_and_unload()
+        # Some checkpoints carry top_p with sampling disabled. HF ignores it during
+        # greedy generation, but rejects it when saving the merged model's config.
+        if not merged_model.generation_config.do_sample:
+            merged_model.generation_config.top_p = 1.0
+        merged_model.save_pretrained(merged_dir)
         tokenizer.save_pretrained(merged_dir)
+        del merged_model
 
     del hf_model
     if adapter_path is not None:
@@ -291,23 +394,8 @@ def test_vllm_greedy_matches_hf():
         vllm_outputs.append(tokens)
         print(f"[vLLM] Prompt {idx}: generated {len(tokens)} tokens")
 
-    MIN_MATCH_PREFIX = 5
     for i, prompt in enumerate(PROMPTS):
         hf_tokens = hf_outputs[i]
         vllm_tokens = vllm_outputs[i]
-        assert min(len(hf_tokens), len(vllm_tokens)) >= MIN_MATCH_PREFIX, (
-            f"Too few tokens for prompt {i}: HF={len(hf_tokens)}, vLLM={len(vllm_tokens)} "
-            f"(need >= {MIN_MATCH_PREFIX} generated tokens to compare)"
-        )
-        match_len = next(
-            (j for j, (a, b) in enumerate(zip(hf_tokens, vllm_tokens)) if a != b),
-            min(len(hf_tokens), len(vllm_tokens)),
-        )
-        assert match_len >= MIN_MATCH_PREFIX, (
-            f"Token mismatch for prompt {i}: {prompt!r}\n"
-            f"  HF and vLLM agree on only {match_len} leading token(s) (require >= {MIN_MATCH_PREFIX}).\n"
-            f"  Divergence within the first tokens indicates a broken checkpoint load; "
-            f"later divergence is expected fp nondeterminism between engines.\n"
-            f"  HF:   {hf_tokens[:20]}...\n  vLLM: {vllm_tokens[:20]}..."
-        )
+        match_len = _assert_greedy_token_match(hf_tokens, vllm_tokens, prompt, i, eos_token_ids, hf_step_logprobs[i])
         print(f"Prompt {i}: PASS ({match_len}/{min(len(hf_tokens), len(vllm_tokens))} leading tokens match)")

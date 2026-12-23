@@ -20,7 +20,7 @@ Several CUDA runtime components initialize lazily on first use:
   each dtype;
 - Triton autotuners benchmark every candidate config on a kernel's first
   launch (flash-linear-attention's gated-delta-rule backward kernels are the
-  heavy case);
+  heavy case, as are Mamba SSD backward kernels);
 - NCCL creates a process group's communicator (and cudaMallocs its scratch
   buffers outside the torch caching-allocator pool) on the group's first
   collective.
@@ -37,6 +37,7 @@ Prewarms are opt-in from the recipe config::
     prewarm:
       cublas_backward: true
       fla_gdn_autotune: true
+      mamba_ssd_autotune: true
       comm_groups: true
 
 All prewarms are best-effort: failures are logged and never abort setup.
@@ -47,6 +48,7 @@ enabling them does not change the subsequent training trajectory.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -54,6 +56,8 @@ from typing import Any, Protocol, runtime_checkable
 import torch
 from torch.distributed.device_mesh import DeviceMesh
 
+from nemo_automodel.components.training._mamba_ssd_prewarm import _prewarm_mamba_ssd_autotune
+from nemo_automodel.components.training._prewarm_utils import _resolve_cuda_device
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 
 logger = logging.getLogger(__name__)
@@ -69,20 +73,40 @@ class PrewarmConfig:
         fla_gdn_autotune: Pre-populate the flash-linear-attention
             gated-delta-net Triton autotune caches for every GDN shape in the
             model.
+        mamba_ssd_autotune: Pre-populate the Mamba SSD Triton autotune caches
+            for every Mamba mixer shape in the model.
         comm_groups: Eagerly create the NCCL communicators that grad-norm
             clipping will use on its first collective.
+        pipeline_stage_compile: Under pipeline parallelism, run one forward +
+            backward microbatch on every local pipeline stage before the
+            training loop, with inputs shaped from the stage's static
+            ``inputs_meta``. The first real step otherwise pays each stage's
+            one-time compile / JIT / autotune (torch.compile islands, Triton
+            kernels, HybridEP, FLA) *serially* along the pipeline, because a
+            stage cannot start until its predecessor's first microbatch
+            arrives: on a 64-node Kimi-K3 run (pp8) iteration 0 took 600 s
+            versus 70 s on the same stack without PP. Stages warm concurrently
+            here, so the first step pays one stage's compile, not eight.
+            Gradients produced by the warmup are dropped and the RNG state is
+            restored; expert-parallel dispatch runs for real within each
+            stage's EP group.
     """
 
     cublas_backward: bool = False
     fla_gdn_autotune: bool = False
+    mamba_ssd_autotune: bool = False
     comm_groups: bool = False
+    pipeline_stage_compile: bool = False
 
     def apply(
         self,
         *,
         model_parts: list[torch.nn.Module],
         device: torch.device | int | str | None,
+        batch_size: int = 1,
         pp_mesh: DeviceMesh | None = None,
+        ep_mesh: DeviceMesh | None = None,
+        stages: list[Any] | None = None,
     ) -> None:
         """Run the enabled prewarms.
 
@@ -90,9 +114,18 @@ class PrewarmConfig:
             model_parts: The (already parallelized) model parts.
             device: The device assigned to this rank, or None when no
                 accelerator is available.
+            batch_size: Per-rank training batch size. FLA keys its dense GDN
+                cumulative-sum autotuner on this value.
             pp_mesh: The pipeline-parallel submesh, if pipeline parallelism is
                 enabled (its process group is warmed for the grad-norm
                 all-reduce).
+            ep_mesh: The flat expert-parallel submesh, if EP is enabled. TE
+                grouped expert params never carry the EP axis in their own
+                placements, so the enumeration cannot discover this group
+                either; grad clipping all-reduces expert norms over it.
+            stages: The local ``PipelineStage`` objects (``AutoPipeline.info.stages``)
+                when pipeline parallelism is enabled; ``pipeline_stage_compile``
+                reads their ``inputs_meta`` and runs their ``submod``.
         """
         if self.cublas_backward:
             try:
@@ -101,32 +134,24 @@ class PrewarmConfig:
                 logger.exception("cuBLAS backward prewarm failed; continuing without it.")
         if self.fla_gdn_autotune:
             try:
-                _prewarm_fla_gdn_autotune(model_parts, device)
+                _prewarm_fla_gdn_autotune(model_parts, device, batch_size=batch_size)
             except Exception:
                 logger.exception("fla GDN autotune prewarm failed; continuing without it.")
+        if self.mamba_ssd_autotune:
+            try:
+                _prewarm_mamba_ssd_autotune(model_parts, device)
+            except Exception:
+                logger.exception("Mamba SSD autotune prewarm failed; continuing without it.")
         if self.comm_groups:
             try:
-                _prewarm_comm_groups(model_parts, device, pp_mesh=pp_mesh)
+                _prewarm_comm_groups(model_parts, device, pp_mesh=pp_mesh, ep_mesh=ep_mesh)
             except Exception:
                 logger.exception("Communication-group prewarm failed; continuing without it.")
-
-
-def _resolve_cuda_device(device: torch.device | int | str | None, label: str) -> torch.device | None:
-    """Normalize ``device`` and return it if it is a usable CUDA device, else None."""
-    if device is None:
-        logger.info("Skipping %s prewarm: no device assigned.", label)
-        return None
-    device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-    if not torch.cuda.is_available() or device.type != "cuda":
-        logger.info(
-            "Skipping %s prewarm: device=%s cuda_available=%s",
-            label,
-            device,
-            torch.cuda.is_available(),
-        )
-        return None
-    torch.cuda.set_device(device)
-    return device
+        if self.pipeline_stage_compile:
+            try:
+                _prewarm_pipeline_stages(stages, device)
+            except Exception:
+                logger.exception("Pipeline-stage compile prewarm failed; continuing without it.")
 
 
 def _prewarm_cublas_backward(device: torch.device | int | str | None, size: int = 16) -> bool:
@@ -186,9 +211,10 @@ def _collect_gdn_autotune_shapes(
     """Discover the gated-delta-net kernel shapes present in ``model_parts``.
 
     A module counts as a GDN attention module when it structurally matches
-    :class:`_GDNAttention`. The fla autotune caches are keyed on (H, K, V[,
-    BT]) -- never on sequence length or batch -- so one tiny warmup per unique
-    shape covers the real workload.
+    :class:`_GDNAttention`. Most fla autotune caches are keyed on
+    ``(H, K, V[, BT])`` rather than sequence length. Dense cumulative-sum
+    kernels additionally key on batch size; that runtime value is handled by
+    the warmup rather than shape discovery.
 
     Args:
         model_parts: Model parts to scan for GDN modules.
@@ -217,29 +243,35 @@ def _prewarm_fla_gdn_autotune(
     model_parts: list[torch.nn.Module],
     device: torch.device | int | str | None,
     seq_len: int = 64,
+    batch_size: int = 1,
 ) -> bool:
     """Pre-populate fla gated-delta-net autotune caches before large activations exist.
 
     On its first launch each Triton-autotuned kernel benchmarks all candidate
     configs; when that first launch is the step-1 backward at peak memory, the
     benchmark allocations can fail with ``Triton Error [CUDA]: out of
-    memory``. The autotune cache keys are shape-based -- (H, K, V) and the
-    chunk size, never the sequence length -- so launching each kernel once
-    here with tiny tensors caches the winning configs for the real workload.
+    memory``. The autotune cache keys include shape, chunk size, and
+    variable-length mode, but not sequence length. Dense cumulative-sum
+    kernels additionally key on batch size, so the real per-rank batch size
+    is used for that path.
 
-    Two warmups run per unique GDN shape found in ``model_parts``:
+    Three warmup paths run per unique GDN shape found in ``model_parts``:
 
     1. the context-parallel backward kernels (pre-process and state merge),
-       which the end-to-end warmup below cannot reach, and
-    2. a tiny end-to-end fwd+bwd through the public ``chunk_gated_delta_rule``
-       op, which covers every autotuned kernel in its call graph (per-kernel
-       prewarms alone are whack-a-mole: warming one kernel just moves the
-       step-1 autotune OOM to the next cold kernel).
+       which the end-to-end warmups below cannot reach,
+    2. a dense end-to-end fwd+bwd using the real per-rank batch size, and
+    3. a packed end-to-end fwd+bwd with ``cu_seqlens``.
+
+    The end-to-end paths cover every autotuned kernel in the public
+    ``chunk_gated_delta_rule`` call graph. Per-kernel prewarms alone are
+    whack-a-mole: warming one kernel just moves the step-1 autotune OOM to the
+    next cold kernel.
 
     Args:
         model_parts: Model parts to scan for GDN modules.
         device: Target CUDA device (skipped when None or not CUDA).
         seq_len: Warmup sequence length (not part of the autotune key).
+        batch_size: Per-rank dense training batch size.
 
     Returns:
         True if at least the end-to-end prewarm ran, False if skipped.
@@ -260,7 +292,7 @@ def _prewarm_fla_gdn_autotune(
     )
 
     _prewarm_fla_gdn_cp_kernels(shapes, device, seq_len)
-    return _prewarm_fla_gdn_end_to_end(shapes, device, seq_len)
+    return _prewarm_fla_gdn_end_to_end(shapes, device, seq_len, batch_size)
 
 
 # Keyword arguments the launches in _prewarm_fla_gdn_cp_kernels pass to the
@@ -281,12 +313,13 @@ _FLA_PRE_PROCESS_BWD_KERNEL_ARGS = frozenset(
         "scale",
         "T",
         "H",
+        "HV",
         "K",
         "V",
         "BT",
         "BK1",
-        "USE_EXP2",
         "BLOCK_SIZE",
+        "USE_BG",
     )
 )
 _FLA_MERGE_FWD_BWD_KERNEL_ARGS = frozenset(
@@ -299,7 +332,7 @@ _FLA_MERGE_FWD_BWD_KERNEL_ARGS = frozenset(
         "init_offsets",
         "h0_seq_ids",
         "h0",
-        "H",
+        "HV",
         "K",
         "V",
         "BK",
@@ -394,6 +427,8 @@ def _prewarm_fla_gdn_cp_kernels(
         return
 
     with torch.no_grad():
+        # num_heads is the value-head count. The GDN modules repeat q and k to it before
+        # calling fla, so the kernels see H == HV.
         for (num_heads, head_k_dim, head_v_dim, dtype), module_name in shapes.items():
             block_size = 32 if head_k_dim <= 64 else 64
             bk1 = triton.next_power_of_2(head_k_dim)
@@ -435,12 +470,13 @@ def _prewarm_fla_gdn_cp_kernels(
                         scale=1.0,
                         T=seq_len,
                         H=num_heads,
+                        HV=num_heads,
                         K=head_k_dim,
                         V=head_v_dim,
                         BT=64,
                         BK1=bk1,
-                        USE_EXP2=False,
                         BLOCK_SIZE=block_size,
+                        USE_BG=False,
                     )
                     torch.cuda.synchronize(device)
                 except Exception:
@@ -456,8 +492,8 @@ def _prewarm_fla_gdn_cp_kernels(
             # backward the first CP rank skips pre_process_bwd_kernel_merged
             # and hits merge_fwd_bwd_kernel cold; its autotuner then
             # benchmarks its configs at peak backward memory. The autotune
-            # key is (H, K, V) -- num_ranks and rank are not part of it -- so
-            # a tiny launch here caches the winning config for real world
+            # key is (HV, K, V) -- num_ranks and rank are not part of it --
+            # so a tiny launch here caches the winning config for real world
             # sizes.
             #
             # CP-mode indexing inside the kernel: the BWD variant reads
@@ -472,7 +508,7 @@ def _prewarm_fla_gdn_cp_kernels(
                 dtype=torch.float32,
             )
 
-            def _merge_grid(meta, _V=head_v_dim, _H=num_heads):
+            def _merge_grid(meta: dict[str, Any], _V: int = head_v_dim, _H: int = num_heads) -> tuple[int, int]:
                 return (triton.cdiv(_V, meta["BV"]), _H)
 
             try:
@@ -486,7 +522,7 @@ def _prewarm_fla_gdn_cp_kernels(
                         init_offsets=None,
                         h0_seq_ids=None,
                         h0=None,
-                        H=num_heads,
+                        HV=num_heads,
                         K=head_k_dim,
                         V=head_v_dim,
                         BK=bk1,
@@ -506,18 +542,24 @@ def _prewarm_fla_gdn_end_to_end(
     shapes: dict[tuple[int, int, int, torch.dtype], str],
     device: torch.device,
     seq_len: int,
+    batch_size: int = 1,
 ) -> bool:
-    """Run a tiny fwd+bwd through ``chunk_gated_delta_rule`` per unique shape.
+    """Run dense and packed fwd+bwd warmups through ``chunk_gated_delta_rule``.
 
     This caches the autotune config of every kernel in the op's call graph
-    (chunk fwd, dqkwg backward, dhu pre-process, ...) while the allocator pool
-    is empty. Must run with grad enabled so the backward kernels fire.
+    (chunk fwd, dqkwg backward, dhu pre-process, ...) for both
+    ``IS_VARLEN=False`` and ``IS_VARLEN=True`` while the allocator pool is
+    empty. Must run with grad enabled so the backward kernels fire. The dense
+    path uses the real per-rank batch size because FLA's cumulative-sum
+    autotuner includes it in its cache key; packed GDN always flattens to
+    batch size 1.
 
     Args:
         shapes: Mapping of ``(num_v_heads, head_k_dim, head_v_dim, dtype)`` to
             a module name, as returned by :func:`_collect_gdn_autotune_shapes`.
         device: Target CUDA device.
         seq_len: Warmup sequence length (not part of the autotune key).
+        batch_size: Per-rank batch size for the dense path.
 
     Returns:
         True if the warmup ran for at least one shape.
@@ -528,25 +570,72 @@ def _prewarm_fla_gdn_end_to_end(
         return False
 
     ran = False
-    device_index = device.index if device.index is not None else torch.cuda.current_device()
-    with torch.random.fork_rng(devices=[device_index]):
+    rng_devices = []
+    if device.type == "cuda":
+        device_index = device.index if device.index is not None else torch.cuda.current_device()
+        rng_devices = [device_index]
+    with torch.random.fork_rng(devices=rng_devices), torch.enable_grad():
         for (num_heads, head_k_dim, head_v_dim, dtype), module_name in shapes.items():
-            q = k = v = g = beta = out = None
-            try:
-                q = torch.randn((1, seq_len, num_heads, head_k_dim), device=device, dtype=dtype, requires_grad=True)
-                k = torch.randn((1, seq_len, num_heads, head_k_dim), device=device, dtype=dtype, requires_grad=True)
-                v = torch.randn((1, seq_len, num_heads, head_v_dim), device=device, dtype=dtype, requires_grad=True)
-                g = torch.zeros((1, seq_len, num_heads), device=device, dtype=torch.float32, requires_grad=True)
-                beta = torch.full((1, seq_len, num_heads), 0.5, device=device, dtype=dtype, requires_grad=True)
-                out, _ = chunk_gated_delta_rule(q, k, v, g=g, beta=beta, use_qk_l2norm_in_kernel=True)
-                out.sum().backward()
-                torch.cuda.synchronize(device)
-                ran = True
-            except Exception:
-                logger.exception("fla GDN end-to-end prewarm failed for %s; continuing.", module_name)
-            finally:
-                del q, k, v, g, beta, out
-                torch.cuda.empty_cache()
+            for mode, warmup_batch_size in (("dense", batch_size), ("packed", 1)):
+                q = k = v = g = beta = cu_seqlens = out = None
+                try:
+                    q = torch.randn(
+                        (warmup_batch_size, seq_len, num_heads, head_k_dim),
+                        device=device,
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    k = torch.randn_like(q, requires_grad=True)
+                    v = torch.randn(
+                        (warmup_batch_size, seq_len, num_heads, head_v_dim),
+                        device=device,
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    g = torch.zeros(
+                        (warmup_batch_size, seq_len, num_heads),
+                        device=device,
+                        dtype=torch.float32,
+                        requires_grad=True,
+                    )
+                    beta = torch.full(
+                        (warmup_batch_size, seq_len, num_heads),
+                        0.5,
+                        device=device,
+                        dtype=dtype,
+                        requires_grad=True,
+                    )
+                    if mode == "packed":
+                        cu_seqlens = torch.tensor([0, seq_len], device=device, dtype=torch.long)
+                    logger.info(
+                        "Prewarming fla GDN %s path | module=%s B=%d H=%d K=%d V=%d dtype=%s",
+                        mode,
+                        module_name,
+                        warmup_batch_size,
+                        num_heads,
+                        head_k_dim,
+                        head_v_dim,
+                        dtype,
+                    )
+                    out, _ = chunk_gated_delta_rule(
+                        q,
+                        k,
+                        v,
+                        g=g,
+                        beta=beta,
+                        use_qk_l2norm_in_kernel=True,
+                        cu_seqlens=cu_seqlens,
+                    )
+                    out.sum().backward()
+                    if device.type == "cuda":
+                        torch.cuda.synchronize(device)
+                    ran = True
+                except Exception:
+                    logger.exception("fla GDN %s end-to-end prewarm failed for %s; continuing.", mode, module_name)
+                finally:
+                    del q, k, v, g, beta, cu_seqlens, out
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
 
     logger.info("Finished fla GDN autotune prewarm.")
     return ran
@@ -556,6 +645,7 @@ def _prewarm_comm_groups(
     model_parts: list[torch.nn.Module],
     device: torch.device | int | str | None,
     pp_mesh: DeviceMesh | None = None,
+    ep_mesh: DeviceMesh | None = None,
 ) -> int:
     """Eagerly create the NCCL communicators gradient-norm clipping will use.
 
@@ -577,6 +667,9 @@ def _prewarm_comm_groups(
             also all-reduces the total norm across the PP group, but
             parameters are never sharded along pp, so the placement
             enumeration alone cannot discover that group.
+        ep_mesh: Flat expert-parallel submesh, if enabled. TE grouped expert
+            params never carry the EP axis in their placements either, and
+            ``clip_grad_norm`` all-reduces their norm contribution over it.
 
     Returns:
         The number of process groups warmed.
@@ -608,11 +701,13 @@ def _prewarm_comm_groups(
                 seen.add(id(group))
                 groups.append(group)
 
-    if pp_mesh is not None:
+    for extra_mesh, axis in ((pp_mesh, "PP"), (ep_mesh, "EP")):
+        if extra_mesh is None:
+            continue
         try:
-            group = pp_mesh.get_group()
+            group = extra_mesh.get_group()
         except Exception:
-            logger.exception("Failed to resolve the PP mesh process group; skipping its prewarm.")
+            logger.exception("Failed to resolve the %s mesh process group; skipping its prewarm.", axis)
             group = None
         if group is not None and id(group) not in seen:
             seen.add(id(group))
@@ -627,3 +722,114 @@ def _prewarm_comm_groups(
         torch.cuda.synchronize(device)
     logger.info("Prewarmed %d process group(s) for grad-norm clipping.", len(groups))
     return len(groups)
+
+
+def _prewarm_pipeline_stages(stages: list[Any] | None, device: torch.device | int | str | None) -> int:
+    """Run one forward + backward microbatch on every local pipeline stage.
+
+    Each stage's inputs are built from its static ``inputs_meta`` (set by
+    ``pipelining.functional`` before the first step): random ids in
+    ``[1, vocab)`` for integer inputs, small random activations for floating
+    inputs. All ranks of a stage call this together, so FSDP all-gathers and
+    expert-parallel dispatch inside the stage see their full groups; different
+    stages run concurrently, which is the whole point. The warmup's gradients
+    are discarded, the module's train/eval flag is restored and the CPU and
+    device RNG states are forked so data order and initialisation after the
+    prewarm are unchanged.
+
+    Args:
+        stages: Local ``PipelineStage`` objects; None or empty (no PP) is a no-op.
+        device: Device for the synthetic inputs.
+
+    Returns:
+        The number of stages warmed.
+    """
+    if not stages:
+        logger.info("Skipping pipeline-stage compile prewarm: no pipeline stages.")
+        return 0
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
+    device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
+    fork_devices = (
+        [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+    )
+    warmed = 0
+    t0 = time.perf_counter()
+    with torch.random.fork_rng(devices=fork_devices):
+        for stage in stages:
+            submod = getattr(stage, "submod", None)
+            metas = getattr(stage, "inputs_meta", None)
+            if submod is None or not metas:
+                logger.info("Skipping pipeline-stage compile prewarm for a stage without inputs_meta.")
+                continue
+            vocab = getattr(getattr(submod, "config", None), "vocab_size", None) or 32000
+            inputs: list[torch.Tensor] = []
+            for meta in metas:
+                if meta.is_floating_point():
+                    inputs.append(
+                        torch.randn(meta.shape, dtype=meta.dtype, device=device).mul_(0.02).requires_grad_(True)
+                    )
+                else:
+                    inputs.append(torch.randint(1, int(vocab), meta.shape, dtype=meta.dtype, device=device))
+            was_training = submod.training
+            submod.train()
+            t_fwd = time.perf_counter()
+            out = submod(*inputs)
+            tensors = _floating_tensors(out)
+            if not tensors:
+                raise RuntimeError(
+                    "pipeline-stage compile prewarm: the stage produced no floating-point output to backpropagate"
+                )
+            loss = torch.sum(torch.stack([t.float().sum() for t in tensors]))
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_bwd = time.perf_counter()
+            loss.backward()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_end = time.perf_counter()
+            for p in submod.parameters():
+                p.grad = None
+            submod.train(was_training)
+            del out, tensors, loss, inputs
+            logger.info(
+                "Pipeline-stage compile prewarm: stage %d forward %.1f s, backward %.1f s.",
+                warmed,
+                t_bwd - t_fwd,
+                t_end - t_bwd,
+            )
+            warmed += 1
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    logger.info("Pipeline-stage compile prewarm: %d stage(s) warmed in %.1f s.", warmed, time.perf_counter() - t0)
+    _log_compile_times()
+    return warmed
+
+
+def _log_compile_times(max_lines: int = 12) -> None:
+    """Log torch.compile's per-phase compile-time table (what the prewarm actually paid for)."""
+    try:
+        from torch._dynamo.utils import compile_times
+
+        table = compile_times(repr="str", aggregate=True)
+    except Exception:  # pragma: no cover - dynamo unavailable or API drift
+        return
+    if table:
+        lines = str(table).splitlines()
+        logger.info("torch.compile time by phase (aggregate):\n%s", "\n".join(lines[:max_lines]))
+
+
+def _floating_tensors(out: Any) -> list[torch.Tensor]:
+    """Collect the floating-point tensors of a stage output (tensor, tuple/list, or a ModelOutput-like object)."""
+    if torch.is_tensor(out):
+        return [out] if out.is_floating_point() else []
+    if isinstance(out, (tuple, list)):
+        return [t for item in out for t in _floating_tensors(item)]
+    if isinstance(out, dict):
+        return [t for item in out.values() for t in _floating_tensors(item)]
+    found: list[torch.Tensor] = []
+    for name in ("logits", "last_hidden_state", "hidden_states"):
+        value = getattr(out, name, None)
+        if value is not None:
+            found.extend(_floating_tensors(value))
+    return found

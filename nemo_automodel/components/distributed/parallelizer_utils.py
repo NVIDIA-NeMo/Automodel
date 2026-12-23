@@ -12,27 +12,116 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
+from collections import defaultdict
 from copy import copy
-from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Sequence, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import (
+    FSDPModule,
     MixedPrecisionPolicy,
     OffloadPolicy,
     fully_shard,
 )
 
+from nemo_automodel.components.distributed.fsdp_patches import (
+    patch_fsdp_restore_unused_param_grads as _patch_fsdp_restore_unused_param_grads,
+)
+from nemo_automodel.components.distributed.fsdp_patches import (
+    patch_fsdp_uniform_reduce_dtype as _patch_fsdp_uniform_reduce_dtype,
+)
+from nemo_automodel.components.distributed.fsdp_patches import (
+    patch_fsdp_unused_param_reduction as _patch_fsdp_unused_param_reduction,
+)
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+
 UniformSubtreeItem = Union[Tuple[nn.Module, torch.dtype], Tuple[str, nn.Module, torch.dtype]]
+
+__all__ = [
+    "fully_shard_by_dtype",
+    "get_internal_fsdp_mp_policy",
+    "reject_unsupported_mtp_cp",
+    "reject_unsupported_mtp_cp_pp",
+]
+
+
+logger = logging.getLogger(__name__)
+
+
+def reject_unsupported_mtp_cp(model: nn.Module) -> None:
+    """Reject enabled MTP when the model has not declared CP support."""
+    if model.supports.mtp_enabled and not model.supports.supports_mtp_cp:
+        raise RuntimeError(f"{type(model).__name__} does not support MTP with context parallelism")
+
+
+def reject_unsupported_mtp_cp_pp(model: nn.Module, *, pp_size: int | None = None) -> None:
+    """Reject unsupported MTP+CP+PP before parallelizing the model.
+
+    Call only when context parallelism is active.
+
+    Args:
+        model: Model whose MTP capabilities are checked.
+        pp_size: Pipeline mesh size, when available. The legacy stage hook
+            also detects trimmed stages when the supplied mesh omits PP.
+    """
+    if not model.supports.mtp_enabled or model.supports.supports_mtp_cp_pp:
+        return
+    is_pp_stage_fn = getattr(model, "_is_pipeline_parallel_stage", None)
+    if (pp_size is not None and pp_size > 1) or (callable(is_pp_stage_fn) and is_pp_stage_fn()):
+        raise NotImplementedError(
+            "MTP with context and pipeline parallelism is not supported; use PP size 1 or CP size 1"
+        )
+
+
+def configure_fsdp_unused_param_reduction(module: nn.Module) -> int:
+    """Reduce zero gradients for FSDP parameters unused on a local CP rank.
+
+    Packed or modality-dependent context-parallel batches may execute a module
+    on only a subset of ranks. FSDP must still issue the same reduce-scatter
+    sequence everywhere; otherwise a rank with ``grad is None`` can omit a
+    collective and discard peer contributions. PyTorch's public API fills the
+    missing local contribution with zero, analogous to DDP unused-parameter
+    handling. AutoModel keeps a compatibility fallback for supported PyTorch
+    versions that predate that public API. A parameter that no rank of its
+    reduction used keeps ``grad is None`` instead of the reduced zero, so the
+    optimizer skips it as it would without context parallelism.
+
+    Args:
+        module: Root module containing the FSDP units to configure.
+
+    Returns:
+        Number of FSDP units configured.
+    """
+    fsdp_modules = [candidate for candidate in module.modules() if isinstance(candidate, FSDPModule)]
+    if not fsdp_modules:
+        return 0
+
+    # Install first so the zero fill below wraps it: the filled zero is in param
+    # dtype and must be aligned with the peers' reduce-dtype accumulations before
+    # the group reaches ``foreach_reduce``.
+    _patch_fsdp_uniform_reduce_dtype()
+    if hasattr(fsdp_modules[0], "set_reduce_scatter_unused_params"):
+        for fsdp_module in fsdp_modules:
+            fsdp_module.set_reduce_scatter_unused_params(True, recurse=False)
+    else:
+        _patch_fsdp_unused_param_reduction()
+    # Installed after the fill so its post-backward probe sees gradients before the zero fill.
+    _patch_fsdp_restore_unused_param_grads()
+    return len(fsdp_modules)
 
 
 def iter_maximal_uniform_dtype_subtrees(
     module: nn.Module,
     *,
     include_buffers: bool = True,
-    tensor_pred: Optional[Callable[[torch.Tensor], bool]] = None,
-    dtype_of: Optional[Callable[[torch.Tensor], torch.dtype]] = None,
+    tensor_pred: Callable[[torch.Tensor], bool] | None = None,
+    dtype_of: Callable[[torch.Tensor], torch.dtype] | None = None,
     return_paths: bool = False,
 ) -> Iterator[UniformSubtreeItem]:
     """
@@ -98,12 +187,16 @@ def iter_maximal_uniform_dtype_subtrees(
 
 def _group_params_by_dtype(
     layer: nn.Module,
-    dtype_of: Optional[Callable[[torch.Tensor], torch.dtype]] = None,
+    dtype_of: Callable[[torch.Tensor], torch.dtype] | None = None,
+    ignored_params: set[nn.Parameter] | None = None,
 ) -> Dict[torch.dtype, List[nn.Parameter]]:
     if dtype_of is None:
         dtype_of = lambda t: t.dtype
+    ignored_param_ids = {id(param) for param in ignored_params or ()}
     ans: Dict[torch.dtype, List[nn.Parameter]] = {}
     for name, param in layer.named_parameters():
+        if id(param) in ignored_param_ids:
+            continue
         dtype = dtype_of(param)
         if dtype not in ans:
             ans[dtype] = []
@@ -120,39 +213,109 @@ def _get_module_from_path(layer: nn.Module, path: str) -> nn.Module:
 def _fully_shard(
     module: nn.Module,
     mesh: DeviceMesh,
-    mp_policy: Optional[MixedPrecisionPolicy],
-    offload_policy: Optional[OffloadPolicy],
+    mp_policy: MixedPrecisionPolicy | None,
+    offload_policy: OffloadPolicy | None,
     reshard_after_forward: bool | int | None = None,
+    ignored_params: set[nn.Parameter] | None = None,
+    *,
+    shard_module: Callable[..., None],
 ) -> None:
     if isinstance(module, nn.ModuleList):
         for layer in module:
-            _fully_shard(layer, mesh, mp_policy, offload_policy, reshard_after_forward)
+            _fully_shard(
+                layer,
+                mesh,
+                mp_policy,
+                offload_policy,
+                reshard_after_forward,
+                ignored_params,
+                shard_module=shard_module,
+            )
     else:
-        kwargs = {
-            "mesh": mesh,
-            "mp_policy": mp_policy,
-            "offload_policy": offload_policy,
-        }
-        if reshard_after_forward is not None:
-            kwargs["reshard_after_forward"] = reshard_after_forward
-        fully_shard(module, **kwargs)
+        _call_fully_shard(
+            module,
+            mesh,
+            mp_policy,
+            offload_policy,
+            reshard_after_forward,
+            ignored_params,
+            shard_module=shard_module,
+        )
+
+
+def _call_fully_shard(
+    module: nn.Module,
+    mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy | None,
+    offload_policy: OffloadPolicy | None,
+    reshard_after_forward: bool | int | None = None,
+    ignored_params: set[nn.Parameter] | None = None,
+    *,
+    shard_module: Callable[..., None],
+) -> None:
+    kwargs = {
+        "mesh": mesh,
+        "mp_policy": mp_policy,
+        "offload_policy": offload_policy,
+    }
+    if reshard_after_forward is not None:
+        kwargs["reshard_after_forward"] = reshard_after_forward
+
+    if ignored_params:
+        module_param_ids = {id(param) for param in module.parameters()}
+        module_ignored_params = {param for param in ignored_params if id(param) in module_param_ids}
+        if module_ignored_params:
+            kwargs["ignored_params"] = module_ignored_params
+
+    shard_module(module, **kwargs)
 
 
 def _mp_policy_with_param_dtype(
-    mp_policy: Optional[MixedPrecisionPolicy],
+    mp_policy: MixedPrecisionPolicy | None,
     param_dtype: torch.dtype,
-) -> Optional[MixedPrecisionPolicy]:
+) -> MixedPrecisionPolicy | None:
     if mp_policy is None:
         return None
     mp_policy_copy = copy(mp_policy)
     object.__setattr__(mp_policy_copy, "param_dtype", param_dtype)
+    if param_dtype == torch.float32:
+        object.__setattr__(mp_policy_copy, "reduce_dtype", torch.float32)
+        # FP32 compute modules own any required input cast. Casting at the nested
+        # FSDP boundary changes the module-visible input dtype and can make an
+        # activation-checkpoint recompute disagree with the original forward.
+        object.__setattr__(mp_policy_copy, "cast_forward_inputs", False)
+    return mp_policy_copy
+
+
+def get_internal_fsdp_mp_policy(
+    mp_policy: MixedPrecisionPolicy | None,
+) -> MixedPrecisionPolicy | None:
+    """Clone an FSDP policy without imposing an external output dtype.
+
+    Internal FSDP units are implementation details inside a parent module's
+    forward. Their outputs may feed an unwrapped sibling before another FSDP
+    input cast, so they preserve the wrapped module's natural output dtype.
+
+    Args:
+        mp_policy: Mixed-precision policy inherited from the enclosing FSDP
+            boundary, or ``None`` when mixed precision is disabled.
+
+    Returns:
+        A cloned policy with ``output_dtype=None``, or ``None`` when no policy
+        was provided. Parameter, reduction, and input-cast settings are unchanged.
+    """
+    if mp_policy is None:
+        return None
+    mp_policy_copy = copy(mp_policy)
+    object.__setattr__(mp_policy_copy, "output_dtype", None)
     return mp_policy_copy
 
 
 def _make_compute_dtype_fn(
     module: nn.Module,
-    mp_policy: Optional[MixedPrecisionPolicy],
+    mp_policy: MixedPrecisionPolicy | None,
     fp32_compute_module_names: Tuple[str, ...],
+    ignored_params: set[nn.Parameter] | None = None,
 ) -> Callable[[torch.Tensor], torch.dtype]:
     """Build the per-parameter *compute* dtype resolver used to group FSDP units.
 
@@ -165,32 +328,27 @@ def _make_compute_dtype_fn(
          dtype recorded at load time (see ``_restore_loaded_model_dtype``). This makes
          any checkpoint-loaded model keep its intrinsically-fp32 params in fp32 compute
          automatically, even after storage was upcast for fp32 master weights.
-      3. Fallback -- when the tensor carries no compute hint, the result depends on
-         whether the module's floating-point *storage* is uniform:
-           * uniform storage -- ``mp_policy.param_dtype`` (the requested mixed-precision
-             compute dtype, typically bf16). This is the fp32-master-weights case: the
-             uniform-fp32 storage is artificially widened and should compute in the
-             policy dtype. Falls back to the storage dtype when no policy is given.
-           * mixed storage -- the tensor's own storage dtype. A param whose storage
-             differs from its peers is intrinsically that dtype (not a master weight),
-             so it must compute in it. Applying the policy here would force differently
-             stored params into one compute dtype and re-introduce the mixed *original*
-             dtype that stock FSDP2 rejects (``_init_mp_dtypes``).
+      3. Fallback -- when the tensor carries no compute hint, an fp32 storage under a
+         lower-precision policy is an fp32 master weight and computes in
+         ``mp_policy.param_dtype`` (the requested compute dtype, typically bf16); any
+         other storage keeps its own dtype (and so does the fp32 case when no policy is
+         given). Resolved per-param -- a single genuinely lower-precision sibling (e.g.
+         Qwen3.5-MoE's bf16 ``shared_expert_gate``) no longer forces the layer's fp32
+         master weights into fp32 compute. Intrinsic fp32 is already covered by #1/#2;
+         the grouping still keeps each FSDP unit uniform in trainable storage dtype.
+         See NVIDIA-NeMo/Automodel#3327.
 
     Non-floating tensors always keep their storage dtype.
     """
     policy_dtype = getattr(mp_policy, "param_dtype", None)
 
-    # The policy fallback only represents "fp32 master weights -> compute in policy
-    # dtype" when the module's floating storage is uniform. If storage is already
-    # mixed, unhinted params keep their storage dtype instead (see precedence above).
-    floating_storage_dtypes = {t.dtype for t in (*module.parameters(), *module.buffers()) if t.dtype.is_floating_point}
-    storage_is_uniform = len(floating_storage_dtypes) <= 1
+    ignored_param_ids = {id(param) for param in ignored_params or ()}
 
     pinned_ids: Set[int] = set()
     if fp32_compute_module_names:
         for name, tensor in (*module.named_parameters(), *module.named_buffers()):
-            if any(token in name for token in fp32_compute_module_names):
+            name = canonical_parameter_fqn(name)
+            if id(tensor) not in ignored_param_ids and any(token in name for token in fp32_compute_module_names):
                 pinned_ids.add(id(tensor))
 
     def compute_dtype_of(t: torch.Tensor) -> torch.dtype:
@@ -201,20 +359,109 @@ def _make_compute_dtype_fn(
         recorded = getattr(t, "_hf_compute_dtype", None)
         if recorded is not None and recorded.is_floating_point:
             return recorded
-        if policy_dtype is not None and storage_is_uniform:
+        # Unhinted fp32 storage under a lower-precision policy is an fp32 master
+        # weight -> compute in the policy dtype (intrinsic fp32 handled by #1/#2).
+        if policy_dtype is not None and t.dtype == torch.float32 and policy_dtype != torch.float32:
             return policy_dtype
         return t.dtype
 
     return compute_dtype_of
 
 
+def fully_shard_across_blocks(
+    blocks: Sequence[nn.Module],
+    module_names: Sequence[str],
+    *,
+    mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy | None,
+    offload_policy: OffloadPolicy | None,
+    shard_module: Callable[..., None] = fully_shard,
+) -> set[nn.Parameter]:
+    """Put every block's instance of the named fp32 parameter holders into one FSDP unit.
+
+    FSDP2 registers a unit's post-backward hook on the forward *inputs* of its modules. A module whose
+    forward ignores its input (DeepSeek-V4's attention sinks: ``DeepseekV4FP32Parameter`` returns its
+    weight and drops the reference tensor) therefore never triggers it, and FSDP2's root post-backward
+    callback reduce-scatters such units one by one after the whole backward — on the critical path,
+    CPU-bound, with the GPU idle (40 units ≈ 40 serialised collectives per step). One unit for all
+    blocks' instances turns that into a single reduce-scatter; ``reshard_after_forward=False`` keeps
+    the few kilobytes unsharded so the step also pays one all-gather instead of one per block and
+    per activation-checkpoint recompute. That is also why ``reshard_after_forward`` is hard-coded here
+    rather than threaded from the caller like every other ``fully_shard`` call in the parallelizer: a
+    resharded unit would be re-gathered inside every checkpoint recompute, which is exactly the per-block
+    cost this unit removes, and the memory it keeps resident is a few kilobytes. Numerics are unchanged:
+    the parameters stay FSDP-sharded fp32 DTensors with the same reduce dtype.
+
+    Args:
+        blocks: Decoder blocks (checkpoint wrappers included) whose submodules are searched.
+        module_names: Dotted module names relative to a block (``"attn.sinks_param"``); each name
+            becomes one cross-block unit. Sourced from the model's ``_fsdp_shard_across_blocks``.
+        mesh: FSDP mesh of the blocks.
+        mp_policy: The blocks' mixed-precision policy; the unit computes and reduces in fp32 and returns its
+            natural fp32 outputs (the policy's ``output_dtype`` is cleared, as for every internal unit).
+        offload_policy: Parameter/gradient offload policy.
+        shard_module: FSDP primitive (``fully_shard`` or a model parallelizer's override).
+
+    Returns:
+        The parameters now owned by the cross-block units. Callers pass them as ``ignored_params``
+        to the per-block sharding so no block-level unit claims them again.
+
+    Raises:
+        ValueError: when a matched module holds a non-fp32 parameter — the unit's policy is fp32 only.
+    """
+    owned: set[nn.Parameter] = set()
+    if not module_names:
+        return owned
+    # An internal unit like the per-dtype ones: fp32 parameters and reductions, no input cast, and no external
+    # output dtype — with an explicit ``output_dtype`` (bf16) FSDP would otherwise round every holder's fp32 sink
+    # before attention reads it.
+    fp32_policy = get_internal_fsdp_mp_policy(_mp_policy_with_param_dtype(mp_policy, torch.float32))
+    for module_name in module_names:
+        suffix = "." + module_name
+        modules = [
+            module
+            for block in blocks
+            for name, module in block.named_modules()
+            if name == module_name or name.endswith(suffix)
+        ]
+        if not modules:
+            continue
+        params = {param for module in modules for param in module.parameters()}
+        if not params:
+            continue
+        dtypes = {param.dtype for param in params}
+        if dtypes != {torch.float32}:
+            raise ValueError(
+                f"fully_shard_across_blocks expects fp32 parameters under {module_name!r}, got {sorted(map(str, dtypes))}"
+            )
+        shard_module(
+            modules,
+            mesh=mesh,
+            mp_policy=fp32_policy,
+            offload_policy=offload_policy,
+            reshard_after_forward=False,
+        )
+        logger.info(
+            "FSDP: one unit for %d x %s (%d fp32 parameters, unsharded once per step)",
+            len(modules),
+            module_name,
+            len(params),
+        )
+        # fully_shard replaces the modules' parameters with sharded DTensor parameters: collect the
+        # objects the per-block sharding will see, not the ones it just consumed.
+        owned |= {param for module in modules for param in module.parameters()}
+    return owned
+
+
 def fully_shard_by_dtype(
     module: nn.Module,
     mesh: DeviceMesh,
-    mp_policy: Optional[MixedPrecisionPolicy],
-    offload_policy: Optional[OffloadPolicy],
+    mp_policy: MixedPrecisionPolicy | None,
+    offload_policy: OffloadPolicy | None,
     fp32_compute_module_names: Tuple[str, ...] = (),
     reshard_after_forward: bool | int | None = None,
+    ignored_params: set[nn.Parameter] | None = None,
+    model_parallelizer: "ModelParallelizer | None" = None,
 ) -> None:
     """Fully shard a module so every parameter computes in its required dtype.
 
@@ -232,65 +479,165 @@ def fully_shard_by_dtype(
 
       * 1 compute dtype  -> shard the whole module once.
       * 2 compute dtypes -> shard the minority-dtype subtrees on their own, then shard
-        the parent with the majority dtype (keeps the bulk as one FSDP unit).
+        the parent with the majority dtype (keeps the bulk as one FSDP unit). On equal
+        tensor counts the group that computes in ``mp_policy.param_dtype`` stays with
+        the parent.
       * 3+ compute dtypes -> shard every maximal compute-dtype-uniform subtree on its own.
+
+    Dtype-specific child units are internal to the enclosing module's forward, so they
+    preserve their module's natural output dtype. Any enclosing FSDP boundary created
+    by this function retains the caller's ``output_dtype`` as its external contract.
 
     Args:
         fp32_compute_module_names: Parameter/buffer name substrings that must compute in
             fp32 (e.g. ``("_fp32_params",)`` for Qwen3.5's GatedDeltaNet fp32 holder).
-            Sourced from the model's ``_keep_in_fp32_modules_strict``.
+            Sourced from the model's ``_keep_in_fp32_modules_strict``. Matched callable
+            modules must cast their own inputs when required; their nested FP32 FSDP
+            units preserve the parent activation dtype at the module boundary.
         reshard_after_forward: Optional FSDP2 reshard override for this module.
             ``None`` leaves the caller's default FSDP2 behavior unchanged.
+        ignored_params: Parameters already owned by another FSDP or parallelism
+            unit. They are excluded from dtype grouping and forwarded to the
+            enclosing FSDP unit.
+        model_parallelizer: Optional model sidecar that owns the
+            FSDP primitive.
     """
-    compute_dtype_of = _make_compute_dtype_fn(module, mp_policy, fp32_compute_module_names)
+    shard_module = fully_shard if model_parallelizer is None else model_parallelizer._fully_shard_module
+    ignored_params = set(ignored_params or ())
+    ignored_param_ids = {id(param) for param in ignored_params}
+    compute_dtype_of = _make_compute_dtype_fn(
+        module,
+        mp_policy,
+        fp32_compute_module_names,
+        ignored_params=ignored_params,
+    )
 
-    # FSDP2 requires every param group to be uniform in *storage* (original) dtype
-    # -- ``_init_mp_dtypes`` asserts ``{p.orig_dtype}`` is a singleton -- while a group's
-    # ``param_dtype`` controls *compute* dtype. These are independent axes, so we group by
-    # the (storage, compute) pair: this keeps each FSDP unit storage-uniform (satisfying the
-    # assertion even when two different storage dtypes share one compute dtype, e.g. bf16 and
-    # fp32 weights both computing in bf16) while still splitting params that need a different
-    # compute dtype. ``key[1]`` is the compute dtype used as the unit's ``param_dtype``.
-    group_key_of = lambda t: (t.dtype, compute_dtype_of(t))
+    # FSDP requires uniform *trainable* storage dtype per FSDP unit.
+    # Frozen bases may join adapters with different storage but identical compute.
+    # Normalize frozen grouping keys only when that compute group has one trainable
+    # dtype; retain storage isolation for mixed trainable dtypes.
+    trainable_dtypes_by_compute: dict[torch.dtype, set[torch.dtype]] = defaultdict(set)
+    for param in module.parameters():
+        if id(param) not in ignored_param_ids and param.requires_grad:
+            trainable_dtypes_by_compute[compute_dtype_of(param)].add(param.dtype)
+
+    def group_key_of(tensor: torch.Tensor) -> tuple[torch.dtype, torch.dtype]:
+        """Resolve grouping for an arbitrary-shaped parameter or buffer.
+
+        Args:
+            tensor: Parameter or buffer of arbitrary shape; DTensor global shape
+                and mesh placements are not changed.
+
+        Returns:
+            Trainable storage compatibility dtype and compute dtype for grouping.
+        """
+        compute_dtype = compute_dtype_of(tensor)
+        storage_dtype = tensor.dtype
+        if not tensor.requires_grad:
+            trainable_dtypes = trainable_dtypes_by_compute[compute_dtype]
+            if len(trainable_dtypes) == 1:
+                storage_dtype = next(iter(trainable_dtypes))
+        return storage_dtype, compute_dtype
 
     # calling _group_params_by_dtype is not optimal here, because we may
     # end up with two traversals over the module, but this code is not in the hot path.
-    grouped_params = _group_params_by_dtype(module, dtype_of=group_key_of)
+    grouped_params = _group_params_by_dtype(
+        module,
+        dtype_of=group_key_of,
+        ignored_params=ignored_params,
+    )
     if len(grouped_params) == 0:
+        if ignored_params:
+            _call_fully_shard(
+                module,
+                mesh,
+                mp_policy,
+                offload_policy,
+                reshard_after_forward,
+                ignored_params,
+                shard_module=shard_module,
+            )
         return
     elif len(grouped_params) == 1:
         key = next(iter(grouped_params))
-        kwargs = {
-            "mesh": mesh,
-            "mp_policy": _mp_policy_with_param_dtype(mp_policy, key[1]),
-            "offload_policy": offload_policy,
-        }
-        if reshard_after_forward is not None:
-            kwargs["reshard_after_forward"] = reshard_after_forward
-        fully_shard(module, **kwargs)
-    else:
-        least_items_key = min(grouped_params.items(), key=lambda x: len(x[1]))[0]
-        for path, mod, key in iter_maximal_uniform_dtype_subtrees(
+        _call_fully_shard(
             module,
-            tensor_pred=torch.is_floating_point,
-            dtype_of=group_key_of,
-            return_paths=True,
-        ):
-            if (len(grouped_params) == 2 and key == least_items_key) or len(grouped_params) > 2:
-                _fully_shard(
-                    _get_module_from_path(module, path),
-                    mesh=mesh,
-                    mp_policy=_mp_policy_with_param_dtype(mp_policy, key[1]),
-                    offload_policy=offload_policy,
-                    reshard_after_forward=reshard_after_forward,
-                )
+            mesh,
+            _mp_policy_with_param_dtype(mp_policy, key[1]),
+            offload_policy,
+            reshard_after_forward,
+            ignored_params,
+            shard_module=shard_module,
+        )
+    else:
+        # On equal counts the group that computes in the policy dtype stays with the parent unit.
+        policy_dtype = None if mp_policy is None else mp_policy.param_dtype
+        least_items_key = min(grouped_params.items(), key=lambda x: (len(x[1]), x[0][1] == policy_dtype))[0]
+        uniform_subtrees = list(
+            iter_maximal_uniform_dtype_subtrees(
+                module,
+                tensor_pred=lambda tensor: torch.is_floating_point(tensor) and id(tensor) not in ignored_param_ids,
+                dtype_of=group_key_of,
+                return_paths=True,
+            )
+        )
+        selected_subtrees = [
+            (path, key, subtree)
+            for path, subtree, key in uniform_subtrees
+            if (len(grouped_params) == 2 and key == least_items_key) or len(grouped_params) > 2
+        ]
+
+        expected_keys = {least_items_key} if len(grouped_params) == 2 else set(grouped_params)
+        expected_param_ids = {id(param) for key in expected_keys for param in grouped_params[key]}
+        covered_param_ids = {
+            id(param)
+            for _, _, subtree in selected_subtrees
+            for param in subtree.parameters()
+            if id(param) not in ignored_param_ids
+        }
+        unresolved_param_ids = expected_param_ids - covered_param_ids
+        if unresolved_param_ids:
+            unresolved_names = [name for name, param in module.named_parameters() if id(param) in unresolved_param_ids]
+            raise ValueError(
+                "FSDP could not isolate parameters with a distinct dtype from siblings in the same module: "
+                f"{', '.join(unresolved_names)}. Place them in a dedicated parameter-owning module."
+            )
+
+        for path, key, _ in selected_subtrees:
+            subtree_kwargs = {
+                "mesh": mesh,
+                "mp_policy": get_internal_fsdp_mp_policy(_mp_policy_with_param_dtype(mp_policy, key[1])),
+                "offload_policy": offload_policy,
+                "reshard_after_forward": reshard_after_forward,
+            }
+            if ignored_params:
+                subtree_kwargs["ignored_params"] = ignored_params
+            _fully_shard(
+                _get_module_from_path(module, path),
+                shard_module=shard_module,
+                **subtree_kwargs,
+            )
         if len(grouped_params) == 2:
             parent_key = next(key for key in grouped_params if key != least_items_key)
-            kwargs = {
-                "mesh": mesh,
-                "mp_policy": _mp_policy_with_param_dtype(mp_policy, parent_key[1]),
-                "offload_policy": offload_policy,
-            }
-            if reshard_after_forward is not None:
-                kwargs["reshard_after_forward"] = reshard_after_forward
-            fully_shard(module, **kwargs)
+            parent_policy = _mp_policy_with_param_dtype(mp_policy, parent_key[1])
+            _call_fully_shard(
+                module,
+                mesh,
+                parent_policy,
+                offload_policy,
+                reshard_after_forward,
+                ignored_params,
+                shard_module=shard_module,
+            )
+        elif ignored_params:
+            # Preserve the caller's FSDP ownership boundary after every managed
+            # parameter has been assigned to a dtype-specific child unit.
+            _call_fully_shard(
+                module,
+                mesh,
+                mp_policy,
+                offload_policy,
+                reshard_after_forward,
+                ignored_params,
+                shard_module=shard_module,
+            )

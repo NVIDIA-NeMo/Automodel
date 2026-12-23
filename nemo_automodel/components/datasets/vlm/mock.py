@@ -33,10 +33,12 @@ sequence.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy as np
 from PIL import Image
+
+from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 
 _WORD_POOL = (
     "the image shows a landscape with mountains and rivers flowing through "
@@ -84,7 +86,7 @@ class MockVlmDatasetConfig:
     seed: int = 0
     """Random seed for reproducibility."""
 
-    def build(self) -> list[dict[str, object]]:
+    def build(self) -> list[ConversationSample]:
         """Build the mock VLM dataset from this config."""
         return build_mock_vlm_dataset(
             num_samples=self.num_samples,
@@ -103,8 +105,8 @@ def build_mock_vlm_dataset(
     num_images_per_sample: int = 1,
     image_size: Tuple[int, int] = (256, 256),
     prompt: str = "Describe this image.",
-    responses: Optional[List[str]] = None,
-    max_length: Optional[int] = None,
+    responses: List[str] | None = None,
+    max_length: int | None = None,
     seed: int = 0,
     **kwargs,
 ) -> list:

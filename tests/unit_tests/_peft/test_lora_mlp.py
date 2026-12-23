@@ -16,6 +16,10 @@
 
 # ruff: noqa: E741
 
+import functools
+import types
+
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -170,6 +174,32 @@ def test_fused_helper_declines_on_dropout_and_dora():
     assert fused_lora_swiglu_mlp(gate, up, down, x) is None
 
 
+def test_fused_helper_declines_on_biased_base():
+    """A biased base projection must decline fusion: the fused forward has no bias term.
+
+    ``F.linear(x, base_weight)`` in the fused path drops the bias, so fusing a biased MLP would
+    train on silently wrong math (models plumb this from ``config.mlp_bias``).
+    """
+    from nemo_automodel.components._peft.lora_mlp import _fusible, install_fused_lora_mlp
+    from nemo_automodel.components.moe.layers import MLP
+
+    torch.manual_seed(0)
+    H, I, R = 64, 96, 8
+    biased = MLP(dim=H, inter_dim=I, backend="torch", dtype=torch.float32, activation="swiglu", bias=True)
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        setattr(biased, proj, patch_linear_module(getattr(biased, proj), dim=R, alpha=R, use_triton=False))
+        nn.init.normal_(getattr(biased, proj).lora_B.weight, std=0.02)
+        with torch.no_grad():
+            getattr(biased, proj).bias.normal_(std=0.5)
+
+    assert not _fusible(biased.gate_proj)
+    assert install_fused_lora_mlp(biased) == 0
+    assert fused_lora_swiglu_mlp(biased.gate_proj, biased.up_proj, biased.down_proj, torch.randn(2, 16, H)) is None
+
+    # The unbiased counterpart still fuses, so the gate is not over-broad.
+    assert install_fused_lora_mlp(_lora_swiglu_mlp(H, I, R)) == 1
+
+
 def test_fused_helper_declines_on_quantized_base():
     """QLoRA/quantized base weights are packed buffers, not a 2D (out, in) matrix; the fused path
     must decline so the per-linear (dequantizing) path handles them.
@@ -261,6 +291,9 @@ def test_is_silu_swiglu_mlp_detects_hf_style_activation():
             self.down_proj = nn.Linear(16, 8, bias=False)
             self.act_fn = act
 
+        def forward(self, x):
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
     class _HFSiLUActivation(nn.Module):  # mimics transformers SiLUActivation (not nn.SiLU)
         def forward(self, x):
             return F.silu(x)
@@ -304,3 +337,237 @@ def test_apply_lora_respects_memory_efficient_lora_toggle():
     assert not getattr(mlp, "_lora_mlp_fused", False)
     assert mlp.forward.__func__ is original_forward
     assert install_fused_lora_mlp(mlp) == 0
+
+
+_PROJS = ("gate_proj", "up_proj", "down_proj")
+
+
+def _mixed_precision_mlp(activation, memory_efficient, lora_dtype=None):
+    """A BF16-weight MLP with LoRA applied through the production entry point.
+
+    ``apply_lora_to_linear_modules`` is what training actually calls: it patches the projections and
+    then installs the fused MLP wrapper, so this exercises the real routing rather than reaching for
+    the fused helpers directly.
+    """
+    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+    from nemo_automodel.components.moe.layers import MLP
+
+    torch.manual_seed(0)
+    # FSDP2 param_dtype=bf16 leaves the frozen base weights in bf16.
+    mlp = MLP(dim=32, inter_dim=48, backend="torch", dtype=torch.bfloat16, activation=activation)
+    config = PeftConfig(
+        target_modules=list(_PROJS),
+        dim=4,
+        # alpha != dim: PeftConfig.scale is alpha/dim, and scale==1.0 would hide a dropped scale.
+        alpha=12,
+        use_triton=False,
+        use_memory_efficient_lora=memory_efficient,
+        lora_dtype=lora_dtype,
+    )
+    apply_lora_to_linear_modules(mlp, config)
+    for proj in _PROJS:
+        mod = getattr(mlp, proj, None)
+        if mod is not None:  # lora_B inits to zeros; randomize so the LoRA path is exercised
+            nn.init.normal_(mod.lora_B.weight, std=0.02)
+    return mlp
+
+
+def _lora_grads(mlp):
+    return {
+        f"{proj}.{ab}": getattr(getattr(mlp, proj), ab).weight.grad
+        for proj in _PROJS
+        if getattr(mlp, proj, None) is not None
+        for ab in ("lora_A", "lora_B")
+    }
+
+
+def _autocast_backward(mlp, x0, gout):
+    """Run one forward/backward under BF16 autocast, as mixed-precision training does."""
+    x = x0.clone().requires_grad_(True)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = mlp(x)
+    (out.float() * gout).sum().backward()
+    return out, x.grad, _lora_grads(mlp)
+
+
+def _rel(a, b):
+    return (a.float() - b.float()).abs().max().item() / (b.float().abs().max().item() + 1e-9)
+
+
+@pytest.mark.parametrize(
+    ("activation", "expected_backward"),
+    [("swiglu", "LoRASwiGLUMLPFunctionBackward"), ("relu2", "LoRAReLU2MLPFunctionBackward")],
+)
+@pytest.mark.parametrize(
+    ("case", "act_dtype", "lora_dtype"),
+    [
+        # FSDP2 param_dtype=bf16 with output_dtype=fp32: fp32 activations meet bf16 compute weights.
+        ("fp32_activations", torch.float32, None),
+        # lora_dtype keeps the adapters in another dtype than the (bf16) base weights.
+        ("fp32_adapters", torch.bfloat16, torch.float32),
+    ],
+)
+def test_fused_mlp_mixed_dtype_matches_unfused(case, act_dtype, lora_dtype, activation, expected_backward):
+    """The fused MLP must handle every mixed-dtype layout the per-linear path handles, and agree with it.
+
+    Both fused paths used to raise "expected m1 and m2 to have the same dtype" here: the custom
+    backward recomputed its matmuls outside autocast (so an fp32 saved activation met bf16 weights),
+    and the forward's ``addmm_`` is not autocast-eligible (so an fp32 adapter met the bf16 base).
+    """
+    lora_grad_dtype = lora_dtype or torch.bfloat16
+    fused = _mixed_precision_mlp(activation, memory_efficient=True, lora_dtype=lora_dtype)
+    unfused = _mixed_precision_mlp(activation, memory_efficient=False, lora_dtype=lora_dtype)
+    assert getattr(fused, "_lora_mlp_fused", False), "production entry point did not install the fused MLP"
+    assert not getattr(unfused, "_lora_mlp_fused", False)
+
+    x0 = torch.randn(2, 8, 32, dtype=act_dtype)
+    gout = torch.randn(2, 8, 32, dtype=torch.float32)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert type(fused(x0).grad_fn).__name__ == expected_backward  # fusion is really routed to
+
+    out_f, dx_f, grads_f = _autocast_backward(fused, x0, gout)
+    out_u, dx_u, grads_u = _autocast_backward(unfused, x0, gout)
+
+    # Every gradient must come back in the dtype of the input it belongs to.
+    assert dx_f.dtype == dx_u.dtype == act_dtype
+    for name, grad in grads_f.items():
+        assert grad is not None and grad.dtype == lora_grad_dtype, name
+
+    assert _rel(out_f, out_u) < 2e-2
+    assert _rel(dx_f, dx_u) < 2e-2
+    for name in grads_f:
+        assert _rel(grads_f[name], grads_u[name]) < 2e-2, f"grad mismatch for {name}"
+
+
+class _HFStyleMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.gate_proj = nn.Linear(8, 16, bias=False)
+        self.up_proj = nn.Linear(8, 16, bias=False)
+        self.down_proj = nn.Linear(16, 8, bias=False)
+        self.act_fn = nn.SiLU()
+
+    def forward(self, x):
+        return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+
+def _patch_projections(mlp: nn.Module) -> None:
+    for proj in ("gate_proj", "up_proj", "down_proj"):
+        setattr(mlp, proj, patch_linear_module(getattr(mlp, proj), dim=4, alpha=4, use_triton=False))
+
+
+def test_is_silu_swiglu_mlp_checks_forward_semantics():
+    """HF-style MLPs are fused only when the forward they run is plain ``down(act_fn(gate(x)) * up(x))``."""
+    from nemo_automodel.components._peft.lora_mlp import _is_silu_swiglu_mlp, install_fused_lora_mlp
+
+    class _TwoLine(_HFStyleMLP):  # the spelling most Transformers MLPs use
+        def forward(self, hidden_state: torch.Tensor) -> torch.Tensor:
+            """Plain SwiGLU."""
+            down_proj = self.down_proj(self.act_fn(self.gate_proj(hidden_state)) * self.up_proj(hidden_state))
+            return down_proj
+
+    class _FalconH1Style(_HFStyleMLP):
+        def __init__(self):
+            super().__init__()
+            self.gate_multiplier = 2.0
+            self.down_multiplier = 0.5
+
+        def forward(self, x):
+            y = self.up_proj(x) * self.act_fn(self.gate_proj(x) * self.gate_multiplier)
+            return self.down_proj(y) * self.down_multiplier
+
+    class _SubNormMLP(_HFStyleMLP):
+        def __init__(self):
+            super().__init__()
+            self.sub_norm = nn.LayerNorm(16)
+
+        def forward(self, x):
+            return self.down_proj(self.sub_norm(self.act_fn(self.gate_proj(x)) * self.up_proj(x)))
+
+    class _ClampedMLP(_HFStyleMLP):
+        def forward(self, x):
+            return self.down_proj((self.act_fn(self.gate_proj(x)) * self.up_proj(x)).clamp(-5.0, 5.0))
+
+    assert _is_silu_swiglu_mlp(_HFStyleMLP())
+    assert _is_silu_swiglu_mlp(_TwoLine())
+    assert not _is_silu_swiglu_mlp(_FalconH1Style())
+    assert not _is_silu_swiglu_mlp(_SubNormMLP())
+    assert not _is_silu_swiglu_mlp(_ClampedMLP())
+
+    # An instance-level forward is the one that runs: a wrapper around the plain forward is not plain.
+    doubled = _HFStyleMLP()
+    doubled.forward = lambda x: _HFStyleMLP.forward(doubled, x) * 2.0
+    assert not _is_silu_swiglu_mlp(doubled)
+    wrapped = _HFStyleMLP()
+    wrapped.forward = functools.wraps(wrapped.forward)(lambda x: _HFStyleMLP.forward(wrapped, x) * 2.0)
+    assert not _is_silu_swiglu_mlp(wrapped)
+    partial = _HFStyleMLP()
+    partial.forward = functools.partial(_HFStyleMLP.forward, partial)  # no source to read
+    assert not _is_silu_swiglu_mlp(partial)
+
+    # End-to-end: Falcon-H1-style MLP keeps its multipliers when LoRA is installed.
+    torch.manual_seed(0)
+    mlp = _FalconH1Style()
+    x = torch.randn(2, 4, 8)
+    expected = mlp(x)
+    _patch_projections(mlp)
+    assert install_fused_lora_mlp(mlp) == 0
+    assert not getattr(mlp, "_lora_mlp_fused", False)
+    torch.testing.assert_close(mlp(x), expected)
+
+
+def test_liger_bound_forward_remains_fusible():
+    """liger-kernel binds its own plain SwiGLU ``forward`` onto MLP instances; those must stay fused."""
+    from nemo_automodel.components._peft.lora_mlp import install_fused_lora_mlp
+
+    class LigerSiLUMulFunction:  # stands in for liger-kernel's autograd function of the same name
+        @staticmethod
+        def apply(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            return F.silu(gate) * up
+
+    class _LigerSwiGLUMLP:  # the forward of liger-kernel's LigerSwiGLUMLP, as written there
+        def forward(self, x):
+            return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj(x), self.up_proj(x)))
+
+    mlp = _HFStyleMLP()
+    mlp.forward = types.MethodType(_LigerSwiGLUMLP.forward, mlp)
+    _patch_projections(mlp)
+    assert install_fused_lora_mlp(mlp) == 1
+    assert getattr(mlp, "_lora_mlp_fused", False)
+
+
+def test_falcon_h1_lora_preserves_mlp_multipliers():
+    """Regression for #5380: FalconH1MLP applies mlp_multipliers in forward and must not be fused."""
+    transformers = pytest.importorskip("transformers")
+    FalconH1Config = getattr(transformers, "FalconH1Config", None)
+    if FalconH1Config is None:
+        pytest.skip("FalconH1 is not available in installed transformers")
+    from transformers.models.falcon_h1.modeling_falcon_h1 import FalconH1MLP
+
+    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+
+    cfg = FalconH1Config(hidden_size=64, intermediate_size=128, mlp_multipliers=[2.0, 0.5])
+    x = torch.randn(2, 12, cfg.hidden_size, generator=torch.Generator().manual_seed(0))
+
+    def _run(memory_efficient: bool | None) -> tuple[torch.Tensor, bool]:
+        torch.manual_seed(0)
+        mlp = FalconH1MLP(cfg).eval()
+        if memory_efficient is not None:
+            peft = PeftConfig(
+                target_modules=["gate_proj", "up_proj", "down_proj"],
+                dim=4,
+                alpha=8,
+                use_triton=False,
+                use_memory_efficient_lora=memory_efficient,
+            )
+            assert apply_lora_to_linear_modules(mlp, peft) == 3
+        with torch.no_grad():
+            return mlp(x), bool(getattr(mlp, "_lora_mlp_fused", False))
+
+    base_out, _ = _run(None)
+    fused_out, fused = _run(True)
+    unfused_out, _ = _run(False)
+
+    assert not fused
+    torch.testing.assert_close(fused_out, base_out)
+    torch.testing.assert_close(fused_out, unfused_out)

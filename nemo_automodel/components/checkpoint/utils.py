@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel
 from transformers.modeling_utils import _get_resolved_checkpoint_files, load_state_dict
 
 from nemo_automodel.shared.tied_weights import (
@@ -38,9 +39,29 @@ from nemo_automodel.shared.tied_weights import (
     has_local_tied_lm_head as has_local_tied_lm_head,
 )
 
+# Values consumed by the checkpoint resolver: scalar download options, proxy maps,
+# and an optional in-memory tensor state dictionary.
+_CheckpointLoadValue = str | bool | os.PathLike[str] | Mapping[str, str] | Mapping[str, torch.Tensor] | None
+
+
 logger = logging.getLogger(__name__)
-_AUTOMODEL_CHECKPOINT_RE = re.compile(r"^epoch_\d+_step_(\d+)$")
+_AUTOMODEL_CHECKPOINT_RE = re.compile(r"^epoch_(\d+)_step_(\d+)$")
 _CHECKPOINT_STEP_RE = re.compile(r"step_(\d+)$")
+_INCOMPLETE_CHECKPOINT_MARKER = ".incomplete"
+
+
+def unwrap_ddp_model(model: nn.Module) -> nn.Module:
+    """Return the module DDP wraps, which owns the model metadata and parameter names DDP hides.
+
+    Args:
+        model: A model or pipeline-stage part, optionally wrapped in ``DistributedDataParallel``.
+
+    Returns:
+        ``model.module`` for a DDP-wrapped model, otherwise ``model`` itself.
+    """
+    if isinstance(model, DistributedDataParallel):
+        return model.module
+    return model
 
 
 def get_rank_safe() -> int:
@@ -111,17 +132,65 @@ def _checkpoint_step_num(path: Path) -> int:
     return int(match.group(1)) if match else -1
 
 
+def _checkpoint_sort_key(path: Path) -> tuple[int, int]:
+    """Order optimizer steps first, then the completed epoch frontier at a tie."""
+    canonical = _AUTOMODEL_CHECKPOINT_RE.fullmatch(path.name)
+    epoch = int(canonical.group(1)) if canonical is not None else -1
+    return _checkpoint_step_num(path), epoch
+
+
 def _list_existing_checkpoints(ckpt_root: Path) -> list[Path]:
     """Return existing checkpoint directories whose names end in ``step_<N>``."""
     if not ckpt_root.exists():
         return []
     checkpoints = [path for path in ckpt_root.glob("*step_*") if path.is_dir() and not path.is_symlink()]
-    return sorted((path for path in checkpoints if _checkpoint_step_num(path) >= 0), key=_checkpoint_step_num)
+    return sorted((path for path in checkpoints if _checkpoint_step_num(path) >= 0), key=_checkpoint_sort_key)
 
 
 def list_automodel_checkpoints(ckpt_root: Path) -> list[Path]:
     """Return canonical AutoModel ``epoch_<E>_step_<S>`` checkpoint directories."""
     return [path for path in _list_existing_checkpoints(ckpt_root) if _AUTOMODEL_CHECKPOINT_RE.fullmatch(path.name)]
+
+
+def is_cloud_path(path: str | Path) -> bool:
+    """Check if path is a cloud storage path (MSC)."""
+    return os.fspath(path).startswith("msc://")
+
+
+def mark_checkpoint_incomplete(checkpoint_dir: str | Path) -> None:
+    """Mark a checkpoint directory as still being written.
+
+    A save that is interrupted (wall-clock limit, preemption, OOM) leaves the
+    directory behind with only some of its components written. The marker makes
+    that state observable so a resumed run neither loads nor retains it; it is
+    removed by :func:`clear_checkpoint_incomplete` once the checkpoint is
+    published.
+
+    Args:
+        checkpoint_dir: Directory of the checkpoint being written.
+    """
+    (Path(checkpoint_dir) / _INCOMPLETE_CHECKPOINT_MARKER).touch(exist_ok=True)
+
+
+def clear_checkpoint_incomplete(checkpoint_dir: str | Path) -> None:
+    """Clear the marker written by :func:`mark_checkpoint_incomplete`.
+
+    Args:
+        checkpoint_dir: Directory of the checkpoint that finished writing.
+    """
+    (Path(checkpoint_dir) / _INCOMPLETE_CHECKPOINT_MARKER).unlink(missing_ok=True)
+
+
+def is_checkpoint_incomplete(checkpoint_dir: str | Path) -> bool:
+    """Return whether a checkpoint directory was left behind by an interrupted save.
+
+    Args:
+        checkpoint_dir: Directory to inspect.
+
+    Returns:
+        True when the in-progress marker is still present.
+    """
+    return (Path(checkpoint_dir) / _INCOMPLETE_CHECKPOINT_MARKER).exists()
 
 
 def _resolve_checkpoint_pointer_target(ckpt_root: Path, raw_target: str) -> Path | None:
@@ -226,20 +295,49 @@ def resolve_restore_from_to_checkpoint_dir(checkpoint_dir: str | Path, restore_f
     Returns:
         - str: resolved checkpoint directory
         - None: if restore_from='LATEST' but no checkpoint found (caller should start fresh)
+
+    Raises:
+        RuntimeError: If restore_from selects a checkpoint that an interrupted save
+            left incomplete.
     """
-    # Handle checkpoint-root pointers such as LATEST and LOWEST_VAL.
+    # Handle checkpoint-root pointers such as LATEST and LOWEST_VAL. A pointer whose
+    # target an interrupted save left incomplete is not resumable. LATEST falls back
+    # to the most recent complete checkpoint below; any other pointer raises, because
+    # falling through would return the pointer path itself, which resolves straight
+    # back to the incomplete target.
     if os.path.sep not in restore_from and not os.path.isabs(restore_from):
         pointed_checkpoint = read_checkpoint_pointer(checkpoint_dir, restore_from)
         if pointed_checkpoint is not None and pointed_checkpoint.is_dir():
-            return os.fspath(pointed_checkpoint)
+            if not is_checkpoint_incomplete(pointed_checkpoint):
+                return os.fspath(pointed_checkpoint)
+            if restore_from.upper() != "LATEST":
+                raise RuntimeError(
+                    f"checkpoint.restore_from={restore_from!r} points at {pointed_checkpoint}, which an "
+                    "interrupted save left incomplete. Set checkpoint.restore_from to a complete "
+                    "checkpoint directory, or remove the pointer to fall back to the most recent one."
+                )
+            logger.warning(
+                "checkpoint.restore_from=%r points at %s, which an interrupted save left incomplete; "
+                "falling back to the most recent complete checkpoint",
+                restore_from,
+                pointed_checkpoint,
+            )
     if restore_from.upper() == "LATEST":
         return find_latest_checkpoint(checkpoint_dir)
 
     # If restore_from is just a directory name (no path separator), treat it as
     # relative to checkpoint_dir. Otherwise use as-is (absolute or relative path).
     if os.path.sep not in restore_from and not os.path.isabs(restore_from):
-        return os.path.join(checkpoint_dir, restore_from)
-    return restore_from
+        resolved_checkpoint = os.path.join(checkpoint_dir, restore_from)
+    else:
+        resolved_checkpoint = restore_from
+
+    if is_checkpoint_incomplete(resolved_checkpoint):
+        raise RuntimeError(
+            f"checkpoint.restore_from={restore_from!r} resolves to {resolved_checkpoint}, which an interrupted "
+            "save left incomplete. Set checkpoint.restore_from to a complete checkpoint directory."
+        )
+    return resolved_checkpoint
 
 
 def format_missing_checkpoint_dir_error(checkpoint_dir: str, restore_from: str, resolved_ckpt_dir: str) -> str:
@@ -272,13 +370,24 @@ def format_missing_checkpoint_dir_error(checkpoint_dir: str, restore_from: str, 
     return "\n".join(error_msg)
 
 
-def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
+def find_latest_checkpoint(checkpoint_dir: str | Path, *, direct_only: bool = False) -> str | Path | None:
     """
     Resolve the most recent checkpoint directory.
 
     Preference order:
       1) Valid LATEST symlink or txt file under checkpoint_dir
-      2) Highest step directory under checkpoint_dir whose name ends in ``step_<N>``
+      2) Highest step directory under checkpoint_dir whose name ends in ``step_<N>``,
+         preferring the later epoch frontier when canonical checkpoint steps tie
+
+    Directories left behind by an interrupted save are skipped at both steps.
+    The LATEST target needs the same filter as the step scan: re-saving a step
+    whose directory LATEST already points at leaves the pointer aimed at a
+    directory that is being rewritten, so an interruption there would otherwise
+    resume from a partially written checkpoint.
+
+    Args:
+        checkpoint_dir: Root to search.
+        direct_only: Ignore a LATEST pointer outside the immediate children of the root.
 
     Returns:
         Path (or str) of the latest checkpoint directory, or None.
@@ -288,14 +397,20 @@ def find_latest_checkpoint(checkpoint_dir: str | Path) -> str | Path | None:
         return
 
     latest = read_checkpoint_pointer(root, "LATEST")
-    if latest is not None and latest.is_dir():
-        return os.fspath(latest)
+    if latest is not None and latest.is_dir() and (not direct_only or latest.parent == Path(os.path.abspath(root))):
+        if not is_checkpoint_incomplete(latest):
+            return os.fspath(latest)
+        logger.warning(
+            "LATEST points at %s, which an interrupted save left incomplete; "
+            "falling back to the most recent complete checkpoint",
+            latest,
+        )
 
-    checkpoint_files = _list_existing_checkpoints(root)
+    checkpoint_files = [path for path in _list_existing_checkpoints(root) if not is_checkpoint_incomplete(path)]
     if not checkpoint_files:
         return
 
-    latest = max(checkpoint_files, key=_checkpoint_step_num)
+    latest = max(checkpoint_files, key=_checkpoint_sort_key)
     if _checkpoint_step_num(latest) == -1:
         return
 
@@ -419,7 +534,7 @@ def materialize_missing_tied_lm_head(
 def _get_checkpoint_tensor_dtypes(
     pretrained_model_name_or_path: str,
     hf_config: Any,
-    load_kwargs: Mapping[str, object] | None = None,
+    load_kwargs: Mapping[str, _CheckpointLoadValue] | None = None,
 ) -> dict[str, torch.dtype]:
     """Inspect checkpoint tensors and return their exact dtypes by key.
 

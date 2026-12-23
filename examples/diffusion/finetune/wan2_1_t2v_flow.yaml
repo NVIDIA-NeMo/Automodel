@@ -71,8 +71,9 @@ flow_matching:
 
 fsdp:
   tp_size: 1
-  # Context parallelism (Ulysses attention via diffusers>=0.39): set cp_size > 1 to
-  # shard the video token sequence across GPUs for long sequences. The post-patchify
+  # Context parallelism (Ulysses/Ring attention via diffusers>=0.40): set cp_size > 1 to
+  # shard the video token sequence across GPUs for long sequences (optionally split with
+  # cp_ring_degree up to 2 without activation checkpointing, and cp_ulysses_degree). The post-patchify
   # sequence length must be divisible by cp_size, and dp_size must satisfy
   # dp * tp * cp * pp == world size (e.g. dp_size: 4, cp_size: 2 on 8 GPUs).
   cp_size: 1
@@ -96,5 +97,7 @@ checkpoint:
   restore_from: null
 
 ci:
+  nemo_ci_schedule: nightly,release
+  cluster_tag: h100
   recipe_owner: pthombre
   time: "00:30:00"

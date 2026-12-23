@@ -538,6 +538,8 @@ def test_make_cp_batch_for_te_basic(monkeypatch):
         "position_ids": position_ids,
         "seq_lens": seq_lens,
         "seq_lens_padded": seq_lens_padded,
+        "pixel_values": torch.randn(1, 3, 8, 12),
+        "_global_vision_mask": input_ids == 7,
     }
 
     def mock_get_rank(group=None):
@@ -557,7 +559,7 @@ def test_make_cp_batch_for_te_basic(monkeypatch):
     # Mock at the module level where it's imported
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 
@@ -580,6 +582,42 @@ def test_make_cp_batch_for_te_basic(monkeypatch):
 
     # Verify cu_seqlens are properly formatted
     assert result["cu_seqlens"].dtype == torch.int32
+    assert result["pixel_values"] is batch["pixel_values"]
+    assert result["_global_vision_mask"] is batch["_global_vision_mask"]
+
+
+def test_make_cp_batch_for_te_multi_chunk(monkeypatch):
+    """The num_chunks > 1 path shards and stacks every pipeline chunk.
+
+    Covers the per-chunk shard call, which the single-chunk test does not reach.
+    """
+    cp_mesh = _DummySubMesh(size=2)
+
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        "labels": torch.tensor([[10, 20, 30, 40], [50, 60, 70, 80]]),
+        "position_ids": torch.tensor([[0, 1, 2, 3], [0, 1, 2, 3]]),
+        "seq_lens": torch.tensor([[4], [4]]),
+        "seq_lens_padded": torch.tensor([[4], [4]]),
+    }
+
+    class MockTex:
+        @staticmethod
+        def thd_get_partitioned_indices(cu_seqlens_padded, total_tokens, cp_size, cp_rank):
+            return torch.arange(total_tokens)
+
+    import sys
+
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+
+    result = _cu.make_cp_batch_for_te(cp_mesh=cp_mesh, batch=batch, num_chunks=2)
+
+    assert result["qkv_format"] == "thd"
+    assert result["input_ids"].shape[0] == 2
+    assert result["padding_mask"].shape == result["input_ids"].shape
+    assert torch.equal(result["cu_seqlens_padded"], result["cu_seqlens"])
+    assert result["pad_between_seqs"] is False
 
 
 def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
@@ -596,7 +634,7 @@ def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
 
     import sys
 
-    sys.modules["transformer_engine_torch"] = MockTex
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
 
     monkeypatch.setattr(torch.distributed, "get_rank", mock_get_rank)
 
@@ -605,14 +643,17 @@ def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
         "input_ids": torch.tensor([1, 2, 3, 4]),
         "labels": torch.tensor([10, 20, 30, 40]),
         "position_ids": torch.tensor([0, 1, 2, 3]),
-        "cu_seqlens": torch.tensor([0, 4], dtype=torch.int32),
+        "cu_seqlens": torch.tensor([0, 3], dtype=torch.int32),
         "cu_seqlens_padded": torch.tensor([0, 4], dtype=torch.int32),
+        "pad_between_seqs": True,
     }
 
     result, local_indices = _cu._shard_thd_chunk_for_te(batch, cp_mesh, "thd", -1000, 0)
 
     assert "input_ids" in result
     assert "attention_mask" not in result
+    assert torch.equal(result["cu_seqlens_padded"], result["cu_seqlens"])
+    assert result["pad_between_seqs"] is False
     # the partition IS the local-token global index map (mock returns arange)
     assert torch.equal(local_indices, torch.arange(4))
 
@@ -688,6 +729,24 @@ def test_synthesize_single_document_seq_ids_noop_when_present():
     assert torch.equal(batch["_packed_seq_ids"], existing)
 
 
+def test_synthesize_single_document_seq_ids_from_thd_seq_lens_padded():
+    # THD collates carry document boundaries only in `seq_lens_padded` (-1000 sentinels pad rows);
+    # each document must get its own id so the ring never attends across a boundary.
+    batch = {
+        "input_ids": torch.zeros(2, 6, dtype=torch.long),
+        "seq_lens": torch.tensor([[2, 3, 1], [5, -1000, -1000]]),
+        "seq_lens_padded": torch.tensor([[2, 3, 1], [6, -1000, -1000]]),
+    }
+    _cm._synthesize_single_document_seq_ids(batch, 6)
+    assert torch.equal(batch["_packed_seq_ids"], torch.tensor([[1, 1, 2, 2, 2, 3], [1, 1, 1, 1, 1, 1]]))
+
+
+def test_synthesize_single_document_seq_ids_rejects_thd_lengths_not_covering_sequence():
+    batch = {"input_ids": torch.zeros(1, 6, dtype=torch.long), "seq_lens_padded": torch.tensor([[2, 3]])}
+    with pytest.raises(ValueError, match="must cover exactly"):
+        _cm._synthesize_single_document_seq_ids(batch, 6)
+
+
 def test_sharder_constructor_derives_magi_and_thd_without_sharding(monkeypatch):
     """An enabled magi occupies the same _make_cp_batch_and_ctx rung as the TE
     path: (nullcontext, prepped batch), never the torch-native CP context."""
@@ -746,6 +805,7 @@ def test_magi_state_is_derived_from_live_model():
 def test_sharder_constructor_derives_te_from_model_and_thd_from_batch(monkeypatch):
     """A TE model and THD batch resolve a sharder without recipe-owned flags."""
     seen = {}
+    local_indices = torch.tensor([1, 0])
 
     def fake_make_cp_batch_for_te(
         cp_mesh, batch, *, padding_token_id, qkv_format, num_chunks, seq_lens_padding_value, return_local_indices=False
@@ -753,7 +813,7 @@ def test_sharder_constructor_derives_te_from_model_and_thd_from_batch(monkeypatc
         seen.update(
             cp_mesh=cp_mesh, pad=padding_token_id, fmt=qkv_format, chunks=num_chunks, sent=seq_lens_padding_value
         )
-        return ({"thd": True}, None) if return_local_indices else {"thd": True}
+        return ({"thd": True}, local_indices) if return_local_indices else {"thd": True}
 
     monkeypatch.setattr(_cu, "make_cp_batch_for_te", fake_make_cp_batch_for_te)
 
@@ -770,7 +830,8 @@ def test_sharder_constructor_derives_te_from_model_and_thd_from_batch(monkeypatc
     assert not seen
     ctx, batch = sharder.shard(batch)
     assert ctx is contextlib.nullcontext
-    assert batch == {"thd": True}
+    assert batch["thd"] is True
+    assert torch.equal(batch["_thd_local_indices"], local_indices)
     assert seen["cp_mesh"] is device_mesh["cp"]
     assert (seen["pad"], seen["fmt"], seen["chunks"], seen["sent"]) == (7, "thd", 3, -1000)
 
@@ -986,7 +1047,8 @@ def test_te_sharder_captures_row_shape(monkeypatch):
     local_indices = torch.tensor([0, 1, 2, 3])  # identity partition (cp fake)
 
     def fake_make_cp_batch_for_te(cp_mesh, batch, *, return_local_indices=False, **kwargs):
-        return ({"thd": True}, local_indices) if return_local_indices else {"thd": True}
+        prepped = {**batch, "thd": True}
+        return (prepped, local_indices) if return_local_indices else prepped
 
     monkeypatch.setattr(_cu, "make_cp_batch_for_te", fake_make_cp_batch_for_te)
 
@@ -995,7 +1057,10 @@ def test_te_sharder_captures_row_shape(monkeypatch):
         cp1, None, magi=None, is_thd=True, num_chunks=1, seq_lens_padding_value=-1000, model=None
     )
     sharder = _construct_strategy_sharder(strategy, _DummyDeviceMesh(cp_size=1, tp_size=1))
-    sharder.shard({"input_ids": torch.arange(4).view(2, 2)})
+    model_payload = object()
+    _, sharded = sharder.shard({"input_ids": torch.arange(4).view(2, 2), "_model_owned_payload": model_payload})
+    assert sharded["_model_owned_payload"] is model_payload
+    torch.testing.assert_close(sharded["_thd_local_indices"], local_indices)
     assert sharder.shard_layout.input_row_shape == (2, 2)
     assert sharder.shard_layout.padded_seq_len == 4
 

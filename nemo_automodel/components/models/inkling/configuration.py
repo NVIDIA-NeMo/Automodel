@@ -59,7 +59,7 @@ class InklingTextConfig(PretrainedConfig):
         mlp_layer_types: list[str] | None = None,
         intermediate_size: int = 24576,
         hidden_act: str = "silu",
-        moe_intermediate_size: int = 3072,
+        moe_intermediate_size: int | None = None,
         n_routed_experts: int = 256,
         num_experts_per_tok: int = 6,
         n_shared_experts: int = 2,
@@ -68,6 +68,7 @@ class InklingTextConfig(PretrainedConfig):
         logits_mup_width_multiplier: float = 24.0,
         rms_norm_eps_moe_gate: float = 1e-6,
         attention_dropout: float = 0.0,
+        use_cache: bool = True,
         initializer_range: float = 0.02,
         pad_token_id: int | None = None,
         bos_token_id: int | None = 1,
@@ -89,6 +90,9 @@ class InklingTextConfig(PretrainedConfig):
             layer_types = ["hybrid_sliding" if i in local_layers else "hybrid" for i in range(num_hidden_layers)]
         if mlp_layer_types is None:
             mlp_layer_types = ["dense" if i < dense_mlp_idx else "sparse" for i in range(num_hidden_layers)]
+        if moe_intermediate_size is None:
+            # Raw checkpoints use intermediate_size for experts and a separate dense width.
+            moe_intermediate_size = intermediate_size if dense_intermediate_size is not None else 3072
         if dense_intermediate_size is not None:
             intermediate_size = dense_intermediate_size
 
@@ -123,6 +127,7 @@ class InklingTextConfig(PretrainedConfig):
         self.logits_mup_width_multiplier = logits_mup_width_multiplier
         self.rms_norm_eps_moe_gate = rms_norm_eps_moe_gate
         self.attention_dropout = attention_dropout
+        self.use_cache = use_cache
         self.initializer_range = initializer_range
         self.num_mtp_layers = num_mtp_layers
         self.chain_hidden_post_norm = chain_hidden_post_norm
@@ -161,6 +166,7 @@ class InklingAudioConfig(PretrainedConfig):
         "num_codebooks": "n_mel_bins",
         "codebook_size": "mel_vocab_size",
         "hidden_size": "text_hidden_size",
+        "text_hidden_size": "decoder_dmodel",
     }
 
     def __init__(
@@ -185,7 +191,11 @@ class InklingVisionConfig(PretrainedConfig):
 
     model_type = "inkling_vision"
     base_config_key = "vision_config"
-    attribute_map = {"num_hidden_layers": "n_layers"}
+    attribute_map = {
+        "num_hidden_layers": "n_layers",
+        "num_channels": "n_channels",
+        "text_hidden_size": "decoder_dmodel",
+    }
 
     def __init__(
         self,
@@ -246,10 +256,10 @@ class InklingConfig(PretrainedConfig):
         self.vision_config = self._coerce_sub_config(vision_config, InklingVisionConfig)
         self.vision_config.text_hidden_size = self.text_config.hidden_size
         self.audio_config.text_hidden_size = self.text_config.hidden_size
-        self.image_token_id = image_token_id
-        self.audio_token_id = audio_token_id
-        self.image_bos_token_id = image_bos_token_id
-        self.audio_bos_token_id = audio_bos_token_id
+        self.image_token_id = 200054 if image_token_id is None else image_token_id
+        self.audio_token_id = 200053 if audio_token_id is None else audio_token_id
+        self.image_bos_token_id = 200005 if image_bos_token_id is None else image_bos_token_id
+        self.audio_bos_token_id = 200020 if audio_bos_token_id is None else audio_bos_token_id
         self.mtp_config = mtp_config
         super().__init__(**kwargs)
 

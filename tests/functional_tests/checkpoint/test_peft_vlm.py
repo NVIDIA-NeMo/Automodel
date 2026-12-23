@@ -634,6 +634,7 @@ def test_hf_peft_checkpoint():
         "dropout": 0.0,
         "dropout_position": "post",
         "exclude_modules": ["*vision_tower*", "*vision*", "*visual*", "*image_encoder*", "*lm_head*"],
+        "expert_weight_format": "unquantized",
         "lora_A_init": "xavier",
         "lora_dtype": None,
         "match_all_linear": False,
@@ -691,8 +692,7 @@ def test_hf_peft_checkpoint():
         "step_scheduler.pt",
         "dataloader/dataloader_dp_rank_0.pt",
         "dataloader/dataloader_dp_rank_1.pt",
-        "rng/rng_dp_rank_0.pt",
-        "rng/rng_dp_rank_1.pt",
+        *[f"rng/rng_global_rank_{global_rank}.pt" for global_rank in range(torch.distributed.get_world_size())],
         "model/adapter_model.safetensors",
         "model/adapter_config.json",
         "model/automodel_peft_config.json",
@@ -856,7 +856,7 @@ def test_hf_peft_checkpoint():
     # compare the recipe configs
     with open(Path(trainer.checkpointer.config.checkpoint_dir) / "epoch_0_step_9" / "config.yaml", "r") as f:
         restored_config = yaml.safe_load(f)
-    compare_configs(trainer.cfg.raw_config, restored_config)
+    compare_configs(trainer.cfg.to_yaml_dict(use_orig_values=True), restored_config)
 
     # ---------------------------------------------------------------------
     # Compare the flattened in-memory model state with the on-disk view

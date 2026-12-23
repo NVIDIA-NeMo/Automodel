@@ -24,6 +24,8 @@ GPU tests are skipped when CUDA is not available.
 
 import json
 import tempfile
+from collections import Counter
+from itertools import islice
 from pathlib import Path
 from typing import Dict, List
 
@@ -31,7 +33,9 @@ import pytest
 import torch
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.diffusion.collate_fns import (
+    TextToVideoDataloaderConfig,
     _build_multiresolution_dataloader_core,
     collate_fn_production,
 )
@@ -41,6 +45,7 @@ from nemo_automodel.components.datasets.diffusion.sampler import (
 from nemo_automodel.components.datasets.diffusion.text_to_image_dataset import (
     TextToImageDataset,
 )
+from nemo_automodel.recipes._typed_config import RecipeConfig
 
 # ============================================================================
 # Fixtures and Helpers
@@ -408,9 +413,6 @@ class TestSequentialBucketSamplerCPU:
 
         batches = list(sampler)
 
-        # Get batch sizes
-        batch_sizes = [len(batch) for batch in batches]
-
         # With multiple resolutions, batch sizes should vary
         # (or at least be calculated dynamically)
         assert len(batches) > 0
@@ -643,6 +645,70 @@ class TestSequentialBucketSamplerCPU:
 
             assert first_half + second_half == full_batches, f"Resume failed for rank {rank}"
 
+    def test_resume_twice_within_epoch(self, simple_dataset):
+        """Test a checkpoint taken after a resume still resumes at the right batch.
+
+        Run 1 stops after ``k1`` batches and checkpoints. Run 2 resumes, stops after
+        ``k2`` more batches and checkpoints again. Run 3 resumes from that second
+        checkpoint. The three runs together must replay the epoch exactly once.
+        """
+        seed = 42
+        batch_size = 2
+
+        def make_sampler():
+            return SequentialBucketSampler(
+                simple_dataset,
+                base_batch_size=batch_size,
+                num_replicas=1,
+                rank=0,
+                seed=seed,
+            )
+
+        full_sampler = make_sampler()
+        full_sampler.set_epoch(0)
+        full_batches = list(full_sampler)
+        k1, k2 = 3, 2
+        assert len(full_batches) > k1 + k2, "Need enough batches to resume twice"
+
+        consumed = []
+
+        run1 = make_sampler()
+        run1.set_epoch(0)
+        for batch in run1:
+            consumed.append(batch)
+            if len(consumed) == k1:
+                break
+        state1 = run1.state_dict()
+
+        run2 = make_sampler()
+        run2.load_state_dict(state1)
+        for batch in run2:
+            consumed.append(batch)
+            if len(consumed) == k1 + k2:
+                break
+        state2 = run2.state_dict()
+        assert state2["batches_yielded"] == k1 + k2
+
+        run3 = make_sampler()
+        run3.load_state_dict(state2)
+        consumed.extend(run3)
+
+        assert consumed == full_batches
+
+    @pytest.mark.cpu_only
+    def test_restored_position_belongs_to_its_epoch(self, simple_dataset) -> None:
+        """A pending cursor replaces earlier progress and cannot carry into a different epoch."""
+        sampler = SequentialBucketSampler(simple_dataset, base_batch_size=2, num_replicas=1, rank=0)
+        next(iter(sampler))
+        state = {"epoch": 3, "batches_yielded": 2}
+        sampler.load_state_dict(state)
+        sampler.set_epoch(3)
+        assert sampler.state_dict() == state
+
+        sampler.set_epoch(4)
+        assert sampler.state_dict() == {"epoch": 4, "batches_yielded": 0}
+        assert len(list(sampler)) == len(sampler)
+
     def test_batches_yielded_resets_each_iteration(self, simple_dataset):
         """Test _batches_yielded resets to 0 at the start of each __iter__."""
         sampler = SequentialBucketSampler(
@@ -808,6 +874,38 @@ class TestCollateFnProductionCPU:
 
 class TestBuildMultiresolutionDataloaderCoreCPU:
     """CPU tests for _build_multiresolution_dataloader_core."""
+
+    @pytest.mark.cpu_only
+    def test_video_loader_resume_preserves_training_rng(self, tmp_path: Path) -> None:
+        """Starting and resuming the shared diffusion loader must not advance global CPU RNG."""
+        rows = []
+        for i in range(4):
+            path = tmp_path / f"sample-{i}.meta"
+            torch.save(
+                {"video_latents": torch.full((1, 1, 1, 2, 2), float(i)), "text_embeddings": torch.zeros(1, 1, 2)}, path
+            )
+            rows.append({"cache_file": str(path), "bucket_resolution": [16, 16]})
+        (tmp_path / "rows.json").write_text(json.dumps(rows))
+        (tmp_path / "metadata.json").write_text(json.dumps({"shards": ["rows.json"]}))
+        config = TextToVideoDataloaderConfig(cache_dir=str(tmp_path), num_workers=0, pin_memory=False)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            loader = config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader
+            initial_rng = torch.get_rng_state()
+            iterator = iter(loader)
+            assert torch.equal(torch.get_rng_state(), initial_rng)
+            next(iterator)
+            checkpoint = loader.state_dict()
+            training_rng = torch.get_rng_state()
+            expected_latents = next(iterator)["video_latents"]
+            expected_noise = torch.randn_like(expected_latents)
+
+            resumed = config.build(dp_rank=0, dp_world_size=1, batch_size=1).dataloader
+            resumed.load_state_dict(checkpoint)
+            torch.set_rng_state(training_rng)
+            actual_latents = next(iter(resumed))["video_latents"]
+            assert torch.equal(actual_latents, expected_latents)
+            assert torch.equal(torch.randn_like(actual_latents), expected_noise)
 
     def test_build_dataloader_returns_tuple(self, simple_dataset):
         """Test function returns dataloader and sampler."""
@@ -1346,3 +1444,90 @@ class TestDataloaderIntegration:
 
         for i, (expected, actual) in enumerate(zip(full_latents, all_latents)):
             assert torch.equal(expected, actual), f"Batch {i} latents differ after resume"
+
+    @pytest.mark.parametrize("k2", [pytest.param(0, marks=pytest.mark.cpu_only), 2])
+    def test_stateful_dataloader_resume_twice_within_epoch(self, simple_dataset, k2: int) -> None:
+        """Test two mid-epoch save/load cycles replay every batch exactly once."""
+
+        def make_dataloader():
+            dataloader, sampler = _build_multiresolution_dataloader_core(
+                collate_fn=collate_fn_production,
+                dataset=simple_dataset,
+                batch_size=2,
+                dp_rank=0,
+                dp_world_size=1,
+                num_workers=0,
+                pin_memory=False,
+            )
+            sampler.set_epoch(0)
+            return dataloader
+
+        full_paths = [tuple(batch["image_path"]) for batch in make_dataloader()]
+        k1 = 3
+        assert len(full_paths) > k1 + k2
+
+        seen = []
+        run1 = make_dataloader()
+        for batch in run1:
+            seen.append(tuple(batch["image_path"]))
+            if len(seen) == k1:
+                break
+        state = run1.state_dict()
+
+        run2 = make_dataloader()
+        run2.load_state_dict(state)
+        if k2:
+            seen.extend(tuple(batch["image_path"]) for batch in islice(run2, k2))
+        state = run2.state_dict()
+
+        run3 = make_dataloader()
+        run3.load_state_dict(state)
+        seen.extend(tuple(batch["image_path"]) for batch in run3)
+
+        assert seen == full_paths
+
+
+@pytest.mark.parametrize(
+    "num_samples,batch_size,resolutions,dp_world_size,expected_sizes,repeated_indices",
+    [
+        (8, 16, [(256, 256)], 1, [8], []),
+        (5, 4, [(256, 256)], 1, [4, 1], []),
+        (6, 4, [(256, 256), (256, 512)], 1, [3, 3], []),
+        (8, 16, [(256, 256)], 2, [4], []),
+        (5, 4, [(256, 256)], 2, [3], [0]),
+        (6, 4, [(256, 256), (256, 512)], 2, [2, 2], [0, 1]),
+    ],
+)
+def test_validation_config_keeps_real_cache_bucket_tails(
+    tmp_path, num_samples, batch_size, resolutions, dp_world_size, expected_sizes, repeated_indices
+):
+    MockCacheBuilder(tmp_path, num_samples=num_samples).build_cache(resolutions=resolutions)
+    node = {
+        "_target_": "nemo_automodel.components.datasets.diffusion.build_text_to_image_multiresolution_dataloader",
+        "cache_dir": str(tmp_path),
+        "shuffle": False,
+        "num_workers": 0,
+        "pin_memory": False,
+    }
+    cfg = RecipeConfig(ConfigNode({"data": {"dataloader": dict(node), "validation_dataloader": dict(node)}}))
+    seen_indices = Counter()
+    for rank in range(dp_world_size):
+        built = cfg.diffusion_validation_dataloader.build(
+            dp_rank=rank, dp_world_size=dp_world_size, batch_size=batch_size
+        )
+
+        batches = list(built.dataloader)
+
+        assert [batch["image_latents"].shape[0] for batch in batches] == expected_sizes
+        assert len(built.dataloader) == len(expected_sizes)
+        assert built.drop_last is False
+        seen_indices.update(index for indices in built.sampler for index in indices)
+
+        training = cfg.diffusion_dataloader.build(dp_rank=rank, dp_world_size=dp_world_size, batch_size=batch_size)
+        assert training.drop_last is True
+        assert training.sampler.drop_last is True
+        assert [batch["image_latents"].shape[0] for batch in training.dataloader] == [
+            size for size in expected_sizes if size == batch_size
+        ]
+
+    assert seen_indices == Counter(range(num_samples)) + Counter(repeated_indices)

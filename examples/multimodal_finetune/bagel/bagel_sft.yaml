@@ -27,6 +27,7 @@ model:
   # Transformer Engine is enabled for BAGEL's language-model Linear and RMSNorm layers.
   # mot_grouped / fused_swiglu / fused_rope are throughput optimizations (see BagelBackendConfig).
   backend:
+    _target_: nemo_automodel.components.models.bagel.configuration.BagelBackendConfig
     linear: te
     rms_norm: te
     mot_grouped: true
@@ -60,8 +61,6 @@ distributed:
   mp_policy:
     param_dtype: bfloat16
     reduce_dtype: bfloat16
-    output_dtype: bfloat16
-    cast_forward_inputs: true
 
 dataset:
   # Replace these paths with prepared BAGEL-format data.
@@ -186,3 +185,7 @@ wandb:
   project: bagel-finetuning
   mode: disabled
   name: bagel_7b_mot_sft
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

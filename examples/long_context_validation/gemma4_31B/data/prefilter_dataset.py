@@ -73,7 +73,7 @@ import json
 import logging
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 logging.basicConfig(
     level=logging.INFO,
@@ -153,8 +153,10 @@ def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:
             for i, call in enumerate(tool_calls):
                 fn = call.get("function") or {}
                 args = fn.get("arguments")
-                if args is None:
-                    args = ""
+                if args is None or args == "":
+                    # NeMoAutoTokenizer only decodes JSON-object strings, and the Gemma4 template raises on
+                    # any other string, so a call without arguments needs "{}" rather than "".
+                    args = "{}"
                 elif not isinstance(args, str):
                     args = json.dumps(args)
                 cleaned.append(
@@ -179,7 +181,7 @@ def clean_message(msg: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def parse_and_clean(messages_str: str, tools_str: Optional[str]) -> tuple[List[Dict[str, Any]], Optional[List[Dict]]]:
+def parse_and_clean(messages_str: str, tools_str: str | None) -> tuple[List[Dict[str, Any]], List[Dict] | None]:
     """Parse the JSON-string ``messages``/``tools`` columns and clean messages.
 
     Args:
@@ -204,7 +206,7 @@ def parse_and_clean(messages_str: str, tools_str: Optional[str]) -> tuple[List[D
 # ---------------------------------------------------------------------------
 
 
-def _auto_num_proc(dataset_len: int, requested: Optional[int] = None) -> int:
+def _auto_num_proc(dataset_len: int, requested: int | None = None) -> int:
     """Pick a worker count: explicit value, else ~80% of CPUs, clamped sanely."""
     if requested is not None:
         return max(1, requested)
@@ -227,7 +229,7 @@ def load_raw_dataset(dataset_id: str, name: str, split: str, max_samples: int):
     return load_dataset(dataset_id, data_files=data_files, split=split_arg)
 
 
-def add_token_lengths(dataset, tokenizer, num_proc: Optional[int] = None):
+def add_token_lengths(dataset, tokenizer, num_proc: int | None = None):
     """Add an exact ``n_tokens`` column (tools-aware, untruncated) and a ``valid`` flag.
 
     Keeps ``messages``/``tools`` as their original string columns to avoid Arrow
@@ -305,30 +307,36 @@ def print_coverage_curve(lengths: List[int], candidate_seq_lens: List[int]) -> N
 # ---------------------------------------------------------------------------
 
 
-def _cache_root(cache_dir: Optional[str]) -> str:
+def _cache_root(cache_dir: str | None) -> str:
     if cache_dir:
         return cache_dir
     hf_home = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
     return os.path.join(hf_home, "coderforge_cached")
 
 
-def analyzed_cache_path(cache_dir: Optional[str], dataset_id: str, split: str, model: str, chat_template) -> str:
+def analyzed_cache_path(cache_dir: str | None, dataset_id: str, split: str, model: str, chat_template) -> str:
     """Deterministic path for the analyzed (parsed + clean + n_tokens) JSONL cache."""
     ds_name = dataset_id.replace("/", "_")
     model_short = model.rstrip("/").split("/")[-1]
-    config_hash = hashlib.md5(f"{dataset_id}|{split}|{model}|{chat_template}".encode()).hexdigest()[:8]
+    # Key on the template's contents, not its path: n_tokens depends on the rendering, so editing the
+    # template in place must not reuse a cache measured with the old one.
+    if chat_template and os.path.isfile(chat_template):
+        with open(chat_template, "rb") as f:
+            chat_template = hashlib.md5(f.read()).hexdigest()
+    # "dict-args": caches written before tool-call arguments were decoded for the template are stale.
+    config_hash = hashlib.md5(f"{dataset_id}|{split}|{model}|{chat_template}|dict-args".encode()).hexdigest()[:8]
     fname = f"{ds_name}_{split}_{model_short}_{config_hash}_analyzed.jsonl"
     return os.path.join(_cache_root(cache_dir), "analyzed", fname)
 
 
-def filtered_cache_path(cache_dir: Optional[str], dataset_id: str, split: str, seq_length: int) -> str:
+def filtered_cache_path(cache_dir: str | None, dataset_id: str, split: str, seq_length: int) -> str:
     """Deterministic directory for a training-ready, length-filtered JSONL."""
     ds_name = dataset_id.replace("/", "_")
     dirname = f"{ds_name}_{split}_seq{seq_length}"
     return os.path.join(_cache_root(cache_dir), dirname)
 
 
-def write_analyzed_jsonl(dataset, path: str, reward_threshold: Optional[float]) -> List[int]:
+def write_analyzed_jsonl(dataset, path: str, reward_threshold: float | None) -> List[int]:
     """Write the analyzed JSONL (clean messages/tools + n_tokens) and return kept lengths."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lengths: List[int] = []
@@ -436,10 +444,11 @@ def main() -> None:
         logger.info("Reusing analyzed cache: %s (use --force_analyze to rebuild)", analyzed_path)
         lengths = read_analyzed_jsonl(analyzed_path)
     else:
-        from transformers import AutoTokenizer
+        from nemo_automodel import NeMoAutoTokenizer
 
         logger.info("Loading tokenizer: %s", args.model)
-        tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+        # Same loader as the recipe, so lengths are measured on the rendering training sees.
+        tokenizer = NeMoAutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
         if args.chat_template:
             from nemo_automodel.components.datasets.llm.formatting_utils import _resolve_chat_template
 

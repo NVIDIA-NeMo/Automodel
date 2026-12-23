@@ -21,6 +21,8 @@ import nemo_automodel.components.datasets.llm.retrieval_collator as rc
 
 
 class FakeTokenizer:
+    model_input_names = ["input_ids", "attention_mask", "token_type_ids"]
+
     def __call__(
         self,
         texts: List[str],
@@ -67,6 +69,27 @@ class FakeTokenizer:
             "input_ids": torch.tensor(input_ids, dtype=torch.long),
             "attention_mask": torch.tensor(attention_masks, dtype=torch.long),
         }
+
+
+class StrictTokenizerWithoutTokenTypeIds(FakeTokenizer):
+    """Tokenizer that mirrors MistralCommonBackend's supported call surface."""
+
+    model_input_names = ["input_ids", "attention_mask"]
+
+    def __call__(
+        self,
+        texts: List[str],
+        max_length: int,
+        padding: Any,
+        truncation: bool,
+    ) -> Dict[str, List[List[int]]]:
+        return super().__call__(
+            texts,
+            max_length=max_length,
+            padding=padding,
+            truncation=truncation,
+            return_token_type_ids=False,
+        )
 
 
 def test_unpack_doc_values():
@@ -117,6 +140,17 @@ def test_collator_end_to_end_no_prefix():
     assert out["d_input_ids"].shape == out["d_attention_mask"].shape
 
 
+def test_collator_omits_unsupported_return_token_type_ids_kwarg():
+    collator = rc.BiEncoderCollator(
+        tokenizer=StrictTokenizerWithoutTokenTypeIds(), q_max_len=16, p_max_len=16, padding=True
+    )
+
+    out = collator(_make_batch(num_examples=2, docs_per_example=2))
+
+    assert out["q_input_ids"].shape[0] == 2
+    assert out["d_input_ids"].shape[0] == 4
+
+
 def test_collator_emits_passage_doc_ids_for_complete_nonempty_ids():
     collator = rc.BiEncoderCollator(tokenizer=FakeTokenizer(), q_max_len=16, p_max_len=16, padding=True)
     batch = _make_batch(num_examples=2, docs_per_example=2)
@@ -127,10 +161,10 @@ def test_collator_emits_passage_doc_ids_for_complete_nonempty_ids():
 
     expected = torch.tensor(
         [
-            rc._doc_id_str_to_int64("positive-0"),
-            rc._doc_id_str_to_int64("negative-0"),
-            rc._doc_id_str_to_int64("positive-1"),
-            rc._doc_id_str_to_int64("negative-1"),
+            3258356477587863190,
+            5914043119314688128,
+            8193369221281001877,
+            2309675609176336901,
         ],
         dtype=torch.long,
     )

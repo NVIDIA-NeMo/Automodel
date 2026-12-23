@@ -23,28 +23,16 @@ module in a new directory (e.g., qwen2_bidirectional/) with its own ModelClass e
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Tuple, Union
 
 import torch
 import torch.nn as nn
 from torch.nn import BCEWithLogitsLoss, CrossEntropyLoss, MSELoss
 from transformers import initialization as init
-from transformers.cache_utils import Cache, DynamicCache
-from transformers.masking_utils import create_bidirectional_mask
-from transformers.modeling_outputs import BaseModelOutputWithPast, SequenceClassifierOutputWithPast
+from transformers.cache_utils import Cache
+from transformers.modeling_outputs import SequenceClassifierOutputWithPast
 from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaModel, LlamaPreTrainedModel
-from transformers.processing_utils import Unpack
-from transformers.utils import TransformersKwargs
-
-try:
-    from nemo_automodel.shared.import_utils import get_check_model_inputs_decorator
-
-    check_model_inputs = get_check_model_inputs_decorator()
-except ImportError:
-    # Fallback to no-op decorator if import fails
-    def check_model_inputs(func):
-        return func
 
 
 class LlamaBidirectionalConfig(LlamaConfig):
@@ -57,35 +45,37 @@ class LlamaBidirectionalConfig(LlamaConfig):
 
     model_type = "llama_bidirec"
 
+    # Declared as dataclass fields so Transformers 5.22 keeps these model-owned
+    # values out of the generation-parameter rejection during save_pretrained.
+    pooling: str = "avg"
+    temperature: float = 1.0
+
     def __init__(
         self,
         pooling: str = "avg",
         temperature: float = 1.0,
-        **kwargs,
-    ):
+        is_causal: bool = False,
+        **kwargs: Any,
+    ) -> None:
         """
         Initialize LlamaBidirectionalConfig.
 
         Args:
             pooling: Pooling strategy ('avg', 'cls', 'last', etc.)
             temperature: Temperature for scaling logits
+            is_causal: Whether to use causal rather than bidirectional attention.
             **kwargs: Additional arguments passed to LlamaConfig
         """
         self.pooling = pooling
         self.temperature = temperature
-        super().__init__(**kwargs)
+        super().__init__(is_causal=is_causal, **kwargs)
 
 
 class LlamaBidirectionalModel(LlamaModel):
     """
-    Llama Model with bidirectional attention.
+    Llama retrieval model with a configurable attention mode.
 
-    This model removes causal masking from all attention layers, allowing tokens
-    to attend to all other tokens in the sequence. This is useful for embedding
-    and retrieval tasks where bidirectional context is beneficial.
-
-    The model is auto-discovered by ModelRegistry via the ModelClass export,
-    enabling it to be loaded via NeMoAutoModelBiEncoder.from_pretrained().
+    False preserves legacy bidirectional behavior; true uses the stock Llama causal mask.
     """
 
     config_class = LlamaBidirectionalConfig
@@ -99,7 +89,7 @@ class LlamaBidirectionalModel(LlamaModel):
         supports_pp: bool = False
         supports_ep: bool = False
 
-    def __init__(self, config: LlamaConfig):
+    def __init__(self, config: LlamaConfig) -> None:
         """
         Initialize LlamaBidirectionalModel.
 
@@ -107,65 +97,11 @@ class LlamaBidirectionalModel(LlamaModel):
             config: Model configuration
         """
         super().__init__(config)
-        # Disable causal attention for all layers
+        # Transformers mask builders read this per-attention flag; dual-mode parity tests guard that upstream contract.
+        is_causal = getattr(config, "is_causal", False)
+        config.is_causal = is_causal
         for layer in self.layers:
-            layer.self_attn.is_causal = False
-
-    @check_model_inputs
-    def forward(
-        self,
-        input_ids: Optional[torch.LongTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[Cache] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        cache_position: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> BaseModelOutputWithPast:
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
-        if inputs_embeds is None:
-            inputs_embeds: torch.Tensor = self.embed_tokens(input_ids)
-
-        if use_cache and past_key_values is None:
-            past_key_values = DynamicCache(config=self.config)
-
-        if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            cache_position: torch.Tensor = torch.arange(
-                past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
-            )
-
-        if position_ids is None:
-            position_ids = cache_position.unsqueeze(0)
-
-        bidirectional_mask = create_bidirectional_mask(
-            config=self.config,
-            inputs_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-        )
-
-        hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
-            hidden_states = decoder_layer(
-                hidden_states,
-                attention_mask=bidirectional_mask,
-                position_ids=position_ids,
-                past_key_values=past_key_values,
-                cache_position=cache_position,
-                position_embeddings=position_embeddings,
-                **kwargs,
-            )
-
-        hidden_states = self.norm(hidden_states)
-        return BaseModelOutputWithPast(
-            last_hidden_state=hidden_states,
-            past_key_values=past_key_values,
-        )
+            layer.self_attn.is_causal = is_causal
 
 
 def _pool(last_hidden_states: torch.Tensor, attention_mask: torch.Tensor, pool_type: str) -> torch.Tensor:
@@ -217,6 +153,15 @@ class LlamaBidirectionalForSequenceClassification(LlamaPreTrainedModel):
         # Initialize weights and apply final processing
         self.post_init()
 
+    @property
+    def effective_score_temperature(self) -> float:
+        """Return the temperature applied to score logits by this model.
+
+        Returns:
+            The divisor applied inside the scoring backbone.
+        """
+        return float(self.config.temperature)
+
     # TODO: remove this once we upgrade to transformers 5.9.x
     @torch.no_grad()
     def _init_weights(self, module):
@@ -233,16 +178,16 @@ class LlamaBidirectionalForSequenceClassification(LlamaPreTrainedModel):
 
     def forward(
         self,
-        input_ids: Optional[torch.LongTensor] = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[Union[Cache, List[torch.FloatTensor]]] = None,
-        inputs_embeds: Optional[torch.FloatTensor] = None,
-        labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
-        output_hidden_states: Optional[bool] = None,
-        return_dict: Optional[bool] = None,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values: Union[Cache, List[torch.FloatTensor]] | None = None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
         **kwargs,
     ) -> Union[Tuple, SequenceClassifierOutputWithPast]:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
@@ -315,12 +260,12 @@ ModelClass = [LlamaBidirectionalModel, LlamaBidirectionalForSequenceClassificati
 
 
 def _register_with_hf_auto_classes():
-    """Register bidirectional models with HuggingFace Auto classes.
+    """Register bidirectional Llama types with Hugging Face Auto classes.
 
-    This is needed so that AutoModel.from_config(LlamaBidirectionalConfig)
-    works inside LlamaForSequenceClassification.__init__.
+    Enables ``AutoConfig``, ``AutoModel``, and ``AutoModelForSequenceClassification``
+    to resolve their corresponding bidirectional config and model classes.
     """
-    from transformers import AutoConfig, AutoModel
+    from transformers import AutoConfig, AutoModel, AutoModelForSequenceClassification
 
     try:
         AutoConfig.register(LlamaBidirectionalConfig.model_type, LlamaBidirectionalConfig)
@@ -328,6 +273,12 @@ def _register_with_hf_auto_classes():
         pass  # Already registered
     try:
         AutoModel.register(LlamaBidirectionalConfig, LlamaBidirectionalModel)
+    except ValueError:
+        pass  # Already registered
+    try:
+        AutoModelForSequenceClassification.register(
+            LlamaBidirectionalConfig, LlamaBidirectionalForSequenceClassification
+        )
     except ValueError:
         pass  # Already registered
 

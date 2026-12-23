@@ -138,6 +138,14 @@ def _init_named_mesh(
     device_type = _mesh_device_type()
     backend_override = _nccl_backend_override(spec.axes, device_type=device_type, timeout_minutes=timeout_minutes)
     if ranks is None:
+        if backend_override is not None:
+            # A world-sized axis reuses the default process group, which already has the
+            # configured timeout. Overriding it would allocate another world-sized communicator.
+            backend_override = {
+                axis: backend_override[axis]
+                for axis, size in zip(spec.axes, spec.shape)
+                if not _can_reuse_default_group(size)
+            } or None
         device_mesh = init_device_mesh(
             device_type=device_type,
             mesh_shape=spec.shape,
@@ -176,22 +184,29 @@ def _nccl_backend_override(
     device_type: str,
     timeout_minutes: int | None,
 ):
-    """Create per-axis NCCL options for DeviceMesh subgroups.
+    """Create per-axis timeout options without replacing the default backend.
 
     ``init_process_group(timeout=...)`` configures the default process group, but
     ``init_device_mesh`` creates additional per-axis process groups. Without a
     backend override those groups keep PyTorch's default NCCL timeout.
+    Preserve composite backends so CPU-offloaded tensors can still use Gloo.
     """
     if timeout_minutes is None or device_type != "cuda":
         return None
 
     timeout = datetime.timedelta(minutes=timeout_minutes)
+    backend = dist.get_backend() if dist.is_initialized() else "nccl"
     override = {}
     for axis in axes:
         options = dist.ProcessGroupNCCL.Options()
         options._timeout = timeout
-        override[axis] = ("nccl", options)
+        override[axis] = (backend, options)
     return override
+
+
+def _can_reuse_default_group(group_size: int) -> bool:
+    """Return whether a mesh dimension spans the default process group."""
+    return dist.is_initialized() and group_size == dist.get_world_size()
 
 
 def _validate_mesh_spec(spec: _MeshSpec) -> None:
@@ -216,9 +231,15 @@ def _register_flattened_axes(
         timeout_minutes=timeout_minutes,
     )
     for flattened_axis, source_axes in flattened_axes.items():
-        flattened_mesh = device_mesh[source_axes]._flatten(
+        source_mesh = device_mesh[source_axes]
+        backend_override = backend_overrides.get(flattened_axis) if backend_overrides else None
+        # The default process group already has the configured timeout. Supplying
+        # an override for the same world-sized ranks would allocate another NCCL communicator.
+        if backend_override is not None and _can_reuse_default_group(source_mesh.size()):
+            backend_override = None
+        flattened_mesh = source_mesh._flatten(
             mesh_dim_name=flattened_axis,
-            backend_override=backend_overrides.get(flattened_axis) if backend_overrides else None,
+            backend_override=backend_override,
         )
         device_mesh._flatten_mapping.setdefault(flattened_axis, flattened_mesh)
 
@@ -423,19 +444,30 @@ def _unflatten_compat(
     *,
     timeout_minutes: int | None = None,
 ) -> DeviceMesh:
-    """Unflatten a mesh with its NCCL timeout, including the PyTorch 2.9 fallback."""
+    """Unflatten a mesh with its NCCL timeout, including the PyTorch 2.9 fallback.
+
+    PyTorch reuses the default process group for a world-sized dimension only
+    when no backend override is supplied. The default group already has the
+    configured distributed timeout, so omitting that redundant override avoids
+    allocating another NCCL communicator.
+    """
     if hasattr(flat_mesh, "_unflatten"):
         if timeout_minutes is not None and flat_mesh.device_type == "cuda":
-            return flat_mesh._unflatten(
-                axis,
-                sizes,
+            backend_override = _nccl_backend_override(
                 names,
-                backend_override=_nccl_backend_override(
-                    names,
-                    device_type=flat_mesh.device_type,
-                    timeout_minutes=timeout_minutes,
-                ),
+                device_type=flat_mesh.device_type,
+                timeout_minutes=timeout_minutes,
             )
+            backend_override = {
+                name: backend_override[name] for name, size in zip(names, sizes) if not _can_reuse_default_group(size)
+            }
+            if backend_override:
+                return flat_mesh._unflatten(
+                    axis,
+                    sizes,
+                    names,
+                    backend_override=backend_override,
+                )
         return flat_mesh._unflatten(axis, sizes, names)
     new_mesh_tensor = flat_mesh.mesh.reshape(sizes)
     from torch.distributed.device_mesh import DeviceMesh as _DeviceMesh

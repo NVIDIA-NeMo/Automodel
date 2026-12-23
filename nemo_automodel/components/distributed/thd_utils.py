@@ -15,6 +15,73 @@
 import torch
 
 
+def thd_padding_mask_from_token_ids(input_ids: torch.Tensor, padding_token_id: int) -> torch.Tensor:
+    """Mark padding by token value, rejecting a pad id that is also content.
+
+    Only for callers with no pack metadata. A value comparison is correct just
+    when the pad id fills a right-padded tail and appears nowhere else, so
+    validate exactly that: a colliding id then fails loudly instead of silently
+    masking content out of the MoE experts. GLM-5.2, for instance, sets
+    ``pad_token_id`` to ``<|endoftext|>``, which is also its first
+    ``eos_token_id``.
+
+    Args:
+        input_ids: Token ids ``[total_tokens]``.
+        padding_token_id: Token id used as filler.
+
+    Returns:
+        Boolean tensor ``[total_tokens]``; True marks padding.
+
+    Raises:
+        ValueError: If ``padding_token_id`` also occurs as content.
+    """
+    padding = input_ids == padding_token_id
+    real = int((~padding).sum().item())
+    if not torch.equal(padding, torch.arange(input_ids.shape[0], device=input_ids.device) >= real):
+        raise ValueError(
+            f"padding_token_id={padding_token_id} also occurs as content, so padding cannot be inferred "
+            "from token values. Supply seq_lens/seq_lens_padded (or an unused padding_token_id)."
+        )
+    return padding
+
+
+def _thd_padding_mask(
+    *,
+    total_tokens: int,
+    valid_seq_lens: torch.Tensor,
+    valid_seq_lens_padded: torch.Tensor | None,
+    device: torch.device,
+) -> torch.Tensor:
+    """Mark padding slots in a packed THD stream from the pack layout.
+
+    Sequence ``i`` occupies ``[start_i, start_i + padded_i)`` and only its first
+    ``real_i`` slots hold tokens, so everything else is padding regardless of
+    which token id fills it. Deriving this by comparing against a pad token id
+    instead misclassifies real tokens whenever that id is also content -- see
+    :func:`thd_padding_mask_from_token_ids` for the metadata-free fallback.
+
+    Args:
+        total_tokens: Length of the packed stream.
+        valid_seq_lens: Real (unpadded) length of each packed sequence.
+        valid_seq_lens_padded: Slot count reserved for each packed sequence, or
+            None when sequences carry no individual padding.
+        device: Device of the packed stream.
+
+    Returns:
+        Boolean tensor ``[total_tokens]``; True marks padding.
+    """
+    reals = valid_seq_lens.to(device=device, dtype=torch.long)
+    slots = reals if valid_seq_lens_padded is None else valid_seq_lens_padded.to(device=device, dtype=torch.long)
+    starts = torch.cat([torch.zeros(1, dtype=torch.long, device=device), torch.cumsum(slots, dim=0)])
+
+    positions = torch.arange(total_tokens, device=device)
+    # Slots past the last sequence are trailing pack pad; clamp so the gather is
+    # in range and mark them below.
+    segment = torch.clamp(torch.searchsorted(starts[1:], positions, right=True), max=reals.numel() - 1)
+    padding = (positions - starts[segment]) >= reals[segment]
+    return padding | (positions >= int(starts[-1].item()))
+
+
 def process_input_for_thd(
     batch: dict[str, torch.Tensor],
     seq_lens_padding_value: int = -1000,
@@ -45,9 +112,15 @@ def process_input_for_thd(
             - 'seq_lens_padded': Padded sequence lengths tensor of shape [batch_size, num_packs]
                 containing lengths including separator tokens. Values matching
                 seq_lens_padding_value indicate padding and are filtered out.
+            - Optional _packed_seq_ids: Selected subdocument IDs [batch_size, seq_len],
+                matching attention boundaries. Zero marks padding.
+            - Optional document_ids: Original membership [batch_size, seq_len] for
+                an explicit model consumer; it does not override attention or loss.
         seq_lens_padding_value: Value used to indicate padding in seq_lens/seq_lens_padded
             tensors that should be filtered out (default: -1000)
-        padding_token_id: Token ID used for padding in input_ids to generate padding_mask (default: 0)
+        padding_token_id: Filler token id. The padding mask is derived from the pack
+            layout, so this is only consulted by callers that have no pack metadata
+            (see thd_padding_mask_from_token_ids).
 
     Returns:
         Dictionary containing:
@@ -63,16 +136,18 @@ def process_input_for_thd(
                 purely at the end (cp_size == 1), the last entry is grown to total_tokens to absorb
                 that pad and avoid TE's ``pad_between_seqs=True`` path; see the absorption block in
                 the function body for the gate.
-            - 'cu_seqlens_padded': (optional) Cumulative PADDED sequence lengths tensor of the same
-                shape as ``cu_seqlens``. Only emitted when it differs from ``cu_seqlens`` after
-                absorption (i.e., when padding lives between sub-sequences, which is the CP case).
-                Forwarded to TE as ``cu_seqlens_q_padded`` / ``cu_seqlens_kv_padded`` with
-                ``pad_between_seqs=True`` so the kernel reads memory offsets from the padded
-                variant while attending only over the real-length slots.
+            - 'cu_seqlens_padded': Cumulative physical sequence boundaries, retained whenever
+                seq_lens_padded is provided, including when equal to cu_seqlens.
+            - 'pad_between_seqs': Whether the complete physical and attention boundary arrays
+                differ after trailing-pad absorption. This controls TE dispatch independently
+                of the presence of physical metadata needed by other consumers such as MTP.
             - 'max_seqlen': Scalar int32 tensor equal to ``max(cu_seqlens[i+1] - cu_seqlens[i])``
                 after any absorption. Honors TE's contract that
                 ``max_seqlen_q >= max(cu_seqlens_q[i+1] - cu_seqlens_q[i])``.
             - 'padding_mask': Boolean tensor of shape [total_tokens] indicating padding positions
+            - Optional _packed_seq_ids: Selected IDs [total_tokens], made distinct across
+                batch documents while preserving zero-valued padding. Optional
+                document_ids are transformed independently to the same layout.
             - Non-tensor keys from input batch are preserved (e.g., 'qkv_format')
 
     Example:
@@ -130,6 +205,8 @@ def process_input_for_thd(
     cu_seqlens = None
     cu_seqlens_padded = None
     max_seqlen = None
+    valid_seq_lens = None
+    valid_seq_lens_padded = None
     if seq_lens is not None:
         seq_lens_flat = seq_lens.reshape(-1)
         valid_seq_lens = seq_lens_flat[seq_lens_flat != seq_lens_padding_value]
@@ -151,10 +228,9 @@ def process_input_for_thd(
             )
             cu_seqlens_padded = cu_seqlens_padded.to(dtype=torch.int32).to(device=valid_seq_lens_padded.device)
 
-        # Trailing-only pack-pad (cp_size==1): absorb into cu_seqlens[-1] so
-        # the emit gate below drops cu_seqlens_padded and TE skips its
-        # pad_between_seqs=True path. CP>1 differs in multiple entries and
-        # falls through; both arrays are emitted and TE handles padding.
+        # Absorb trailing-only pack padding into the final attention segment.
+        # Both boundary arrays are retained; their equality disables TE's
+        # separate-padding path. Internal padding keeps distinct boundaries.
         if (
             cu_seqlens is not None
             and cu_seqlens_padded is not None
@@ -176,18 +252,36 @@ def process_input_for_thd(
         if cu_seqlens is not None and cu_seqlens.numel() > 1:
             max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().to(dtype=torch.int32)
 
+    if valid_seq_lens is None:
+        padding_mask = thd_padding_mask_from_token_ids(input_ids_thd, padding_token_id)
+    else:
+        padding_mask = _thd_padding_mask(
+            total_tokens=int(total_tokens),
+            valid_seq_lens=valid_seq_lens,
+            valid_seq_lens_padded=valid_seq_lens_padded,
+            device=input_ids_thd.device,
+        )
+
     result = {
         "input_ids": input_ids_thd,
         "position_ids": position_ids_thd,
         "cu_seqlens": cu_seqlens,
         "labels": labels_thd,
-        "padding_mask": (input_ids_thd == padding_token_id),
+        "padding_mask": padding_mask,
     }
-    # Emit cu_seqlens_padded only when it differs from cu_seqlens — its
-    # presence is what flips TE's pad_between_seqs=True path in
-    # attention/utils.py.
-    if cu_seqlens_padded is not None and not torch.equal(cu_seqlens_padded, cu_seqlens):
+    for key in ("_packed_seq_ids", "document_ids"):
+        document_ids = batch.get(key)
+        if document_ids is not None:
+            if document_ids.shape != labels.shape:
+                raise ValueError(f"THD {key} must match labels [batch, sequence]")
+            # IDs are local to each batch document; make them unique before flattening.
+            offsets = torch.cat([document_ids.new_zeros(1), document_ids.amax(dim=1).cumsum(0)[:-1]])
+            result[key] = torch.where(document_ids > 0, document_ids + offsets[:, None], 0).reshape(-1)
+    # Physical boundaries are data, not a backend switch. Decide padding once
+    # for this stream, comparing the entire arrays (including the final offset).
+    if cu_seqlens_padded is not None:
         result["cu_seqlens_padded"] = cu_seqlens_padded
+        result["pad_between_seqs"] = not torch.equal(cu_seqlens_padded, cu_seqlens)
     if max_seqlen is not None:
         result["max_seqlen"] = max_seqlen
 
@@ -231,7 +325,8 @@ def split_batch_into_thd_chunks(
             If num_chunks <= 1, returns the result from process_input_for_thd directly.
         seq_lens_padding_value: Value used to indicate padding in seq_lens/seq_lens_padded
             tensors and for padding cu_seqlens to uniform length (default: -1000)
-        padding_token_id: Token ID used for padding in input_ids to generate padding_mask (default: 0)
+        padding_token_id: Filler token id. Only consulted by the metadata-free
+            fallback when a chunk has no pack metadata.
 
     Returns:
         Dictionary containing:
@@ -243,9 +338,9 @@ def split_batch_into_thd_chunks(
                 seq_lens_padding_value across chunks for rectangularity). Built from seq_lens
                 (real lengths) per chunk; see ``process_input_for_thd`` for the absorption
                 semantics applied per chunk.
-            - 'cu_seqlens_padded': (optional) Same shape, emitted whenever ANY chunk emits it.
-                For chunks that absorbed (no separate padded variant), this row equals the
-                chunk's ``cu_seqlens``.
+            - 'cu_seqlens_padded': Same shape, retained when physical lengths are provided.
+            - 'pad_between_seqs' is not copied across chunks: each microbatch resolves it
+                from its own boundary arrays at model entry.
             - 'max_seqlen': [num_chunks] per-chunk scalar tensor.
             - 'padding_mask': [num_chunks, tokens_per_chunk]
             - Non-tensor keys from input batch are preserved
@@ -310,8 +405,7 @@ def split_batch_into_thd_chunks(
         "cu_seqlens": pad_and_stack([c["cu_seqlens"] for c in chunk_results], seq_lens_padding_value),
         "padding_mask": torch.stack([c["padding_mask"] for c in chunk_results]),
     }
-    # Emit cu_seqlens_padded whenever any chunk emits it; absorbed chunks
-    # fall back to their cu_seqlens (semantically equal) for rectangularity.
+    # Stack physical boundaries independently of the per-microbatch padding decision.
     if any("cu_seqlens_padded" in c for c in chunk_results):
         stacked["cu_seqlens_padded"] = pad_and_stack(
             [c.get("cu_seqlens_padded", c["cu_seqlens"]) for c in chunk_results],
@@ -319,5 +413,10 @@ def split_batch_into_thd_chunks(
         )
     if all("max_seqlen" in c for c in chunk_results):
         stacked["max_seqlen"] = torch.stack([c["max_seqlen"] for c in chunk_results])
-    stacked.update({k: v for k, v in chunk_results[0].items() if not isinstance(v, torch.Tensor)})
+    for key in ("_packed_seq_ids", "document_ids"):
+        if all(key in c for c in chunk_results):
+            stacked[key] = torch.stack([c[key] for c in chunk_results])
+    stacked.update(
+        {k: v for k, v in chunk_results[0].items() if not isinstance(v, torch.Tensor) and k != "pad_between_seqs"}
+    )
     return stacked

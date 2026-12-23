@@ -14,7 +14,7 @@
 
 import contextlib
 from functools import partial
-from typing import Any, List, Optional, Set
+from typing import Any, List, Set
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -22,12 +22,16 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     ShardLayout,
+    THDBatchConsumer,
     identity_local_indices,
     round_robin_local_indices,
     shard_batch_identity,
     shard_batch_load_balanced,
 )
-from nemo_automodel.components.distributed.thd_utils import split_batch_into_thd_chunks
+from nemo_automodel.components.distributed.thd_utils import (
+    split_batch_into_thd_chunks,
+    thd_padding_mask_from_token_ids,
+)
 
 
 @contextlib.contextmanager
@@ -115,7 +119,7 @@ def create_context_parallel_ctx(
     cp_buffers: List[torch.Tensor],
     cp_seq_dims: List[int],
     cp_no_restore_buffers: Set[torch.Tensor],
-    cp_rotate_method: Optional[str] = None,
+    cp_rotate_method: str | None = None,
 ):
     """
     Create a context parallel context.
@@ -384,13 +388,14 @@ def _prepare_cp_sharder(
     num_chunks: int = 1,
     loss_mask: torch.Tensor | None = None,
     invoke_pre_embed: bool = True,
-    extra_seq_buffers: Optional[dict[str, int]] = None,
+    extra_seq_buffers: dict[str, int] | None = None,
 ) -> ContextParallelSharder:
     """Resolve and configure a CP sharder for its public constructor.
 
     The model hook may return a ContextParallelSharder; otherwise this
     function resolves a framework-owned sharder from the live model's attention
-    backend and the batch's token layout. When CP is active and the model exposes
+    backend and the batch's token layout. A THDBatchConsumer can request shared
+    CP1 normalization without constructing or importing a sharder. When CP is active and the model exposes
     ``prepare_model_inputs_for_cp``, that sharder-only hook is invoked directly as
     a plain method (it constructs a sharder and touches no weights; embed / vision
     splice / sequence shard run in the model's own forward per microbatch).
@@ -423,10 +428,11 @@ def _prepare_cp_sharder(
     has_hook = model is not None and hasattr(model, "prepare_model_inputs_for_cp")
     effective_cp_size = _mesh_dim_size(device_mesh, "cp")
 
-    # llm-domain magi replaces the whole batch prep (no model has both a CP
-    # hook and magi); vlm-domain magi composes with the vision pre-embed.
-    magi_replaces_hook = magi_enabled and getattr(magi_state, "domain", "llm") == "llm"
     model_owns_thd = batch_is_thd and bool(getattr(model, "supports_thd", False))
+    model_owns_magi = model_owns_thd and "magi" in getattr(model, "_packed_cp_attn_backends", ())
+    # Native THD models can own mask keys and token dispatch even for plain
+    # text. Generic HF Magi continues to prepare batches without a model hook.
+    magi_replaces_hook = magi_enabled and getattr(magi_state, "domain", "llm") == "llm" and not model_owns_magi
     if (effective_cp_size > 1 or model_owns_thd) and has_hook and not magi_replaces_hook and invoke_pre_embed:
         # Every CP hook is sharder-only: it constructs a ContextParallelSharder
         # and consumes nothing (embed / vision splice / sequence shard happen in the
@@ -435,6 +441,17 @@ def _prepare_cp_sharder(
         prepared = model.prepare_model_inputs_for_cp(batch, num_chunks=num_chunks)
         cp_sharder = prepared.get("cp_sharder")
         batch.update({key: value for key, value in prepared.items() if key != "cp_sharder"})
+
+    if (
+        batch_is_thd
+        and invoke_pre_embed
+        and cp_sharder is None
+        and isinstance(model, THDBatchConsumer)
+        and model.requires_thd_batch_preparation
+    ):
+        if effective_cp_size > 1 or num_chunks != 1:
+            raise ValueError("Shared THD batch preparation requires CP1 and a single non-pipeline chunk")
+        backend_uses_thd = True
 
     cp_mesh = _get_submesh(device_mesh, "cp")
     if backend_uses_thd and extra_seq_buffers:
@@ -461,14 +478,14 @@ def _prepare_cp_sharder(
 
 def _resolve_cp_sharder(
     cp_mesh,
-    model_sharder: Optional[ContextParallelSharder],
+    model_sharder: ContextParallelSharder | None,
     *,
     magi,
     is_thd: bool,
     num_chunks: int,
     seq_lens_padding_value: int,
     model,
-    extra_seq_buffers: Optional[dict[str, int]] = None,
+    extra_seq_buffers: dict[str, int] | None = None,
 ) -> ContextParallelSharder:
     """Resolve the ContextParallelSharder for this forward: model-owned > magi > TE > generic > none.
 
@@ -553,6 +570,10 @@ def _resolve_cp_sharder(
             )
             layout = None
             if local_indices is not None:
+                # Model-owned THD consumers need the exact partition applied to
+                # input_ids. Keep that map with the local batch while ShardLayout
+                # exposes the same tensor through the generic token verbs.
+                prepped["_thd_local_indices"] = local_indices
                 layout = ShardLayout(
                     local_token_global_indices=local_indices,
                     padded_seq_len=row_shape[0] * row_shape[1] if row_shape is not None else None,
@@ -613,8 +634,8 @@ def _make_cp_batch_and_ctx(
     seq_lens_padding_value: int = -1000,
     magi=None,
     model=None,
-    cp_sharder: Optional[ContextParallelSharder] = None,
-    extra_seq_buffers: Optional[dict[str, int]] = None,
+    cp_sharder: ContextParallelSharder | None = None,
+    extra_seq_buffers: dict[str, int] | None = None,
 ):
     """
     Resolve a ContextParallelSharder and shard the batch; a no-op when no CP prep applies.
@@ -755,7 +776,10 @@ def make_cp_batch_for_te(
         raise ValueError(f"Currently only 'thd' format is supported, got: {qkv_format}")
 
     batch = split_batch_into_thd_chunks(
-        batch, num_chunks=num_chunks, seq_lens_padding_value=seq_lens_padding_value, padding_token_id=padding_token_id
+        batch,
+        num_chunks=num_chunks,
+        seq_lens_padding_value=seq_lens_padding_value,
+        padding_token_id=padding_token_id,
     )
 
     if cp_mesh is None or cp_mesh.size() <= 1:
@@ -788,6 +812,8 @@ def make_cp_batch_for_te(
         "labels": torch.stack([chunk["labels"] for chunk in chunks]),
         "position_ids": torch.stack([chunk["position_ids"] for chunk in chunks]),
         "cu_seqlens": torch.stack([chunk["cu_seqlens"] for chunk in chunks]),
+        "cu_seqlens_padded": torch.stack([chunk["cu_seqlens_padded"] for chunk in chunks]),
+        "pad_between_seqs": False,
         "max_seqlen": torch.stack([chunk["max_seqlen"] for chunk in chunks]),
         "qkv_format": qkv_format,
         "padding_mask": torch.stack([chunk["padding_mask"] for chunk in chunks]),
@@ -835,17 +861,41 @@ def _shard_thd_chunk_for_te(
         if key in batch:
             batch[key] = batch[key].index_select(0, local_indices)
 
+    # Keep model-owned payloads (for example VLM media) by default. Only remove
+    # source metadata that is invalid after the THD CP conversion; the update
+    # below replaces every transformed field with its authoritative local value.
+    output_batch = batch.copy()
+    output_batch.pop("attention_mask", None)
+
     max_seqlen = (filtered_cu_seqlens_padded[1:] - filtered_cu_seqlens_padded[:-1]).max().item()
-    output_batch = {
-        "input_ids": batch["input_ids"].to(torch.int64).contiguous(),
-        "labels": batch["labels"].to(torch.int64).contiguous(),
-        "position_ids": batch["position_ids"].to(torch.int64).contiguous(),
-        "cu_seqlens": cu_seqlens_padded.to(torch.int32).contiguous(),
-        "max_seqlen": torch.tensor(max_seqlen).to(torch.int32).to(device=cu_seqlens_padded.device),
-        "qkv_format": qkv_format,
-        "padding_mask": (batch["input_ids"] == padding_token_id).bool().contiguous(),
-        "cp_size": cp_size,
-        "cp_rank": cp_rank,
-    }
+    output_batch.update(
+        {
+            "input_ids": batch["input_ids"].to(torch.int64).contiguous(),
+            "labels": batch["labels"].to(torch.int64).contiguous(),
+            "position_ids": batch["position_ids"].to(torch.int64).contiguous(),
+            # CP attention already includes each document's trailing pad slots.
+            # Retain the same physical boundaries without enabling padding dispatch.
+            "cu_seqlens": cu_seqlens_padded.to(torch.int32).contiguous(),
+            "cu_seqlens_padded": cu_seqlens_padded.to(torch.int32).contiguous(),
+            "pad_between_seqs": False,
+            "max_seqlen": torch.tensor(max_seqlen).to(torch.int32).to(device=cu_seqlens_padded.device),
+            "qkv_format": qkv_format,
+            "cp_size": cp_size,
+            "cp_rank": cp_rank,
+        }
+    )
+
+    # Already partitioned above with the same local_indices as input_ids. Only
+    # fall back to the token-value comparison when the caller supplied no mask;
+    # it rejects a pad id that is also content instead of silently masking it.
+    if "padding_mask" in batch:
+        output_batch["padding_mask"] = batch["padding_mask"].bool().contiguous()
+    else:
+        output_batch["padding_mask"] = thd_padding_mask_from_token_ids(
+            output_batch["input_ids"], padding_token_id
+        ).contiguous()
 
     return output_batch, local_indices
+
+
+__all__ = ["attach_te_context_parallel"]
