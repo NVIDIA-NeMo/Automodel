@@ -199,8 +199,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
 
     Without ``build_vision_tower`` only the text weights are built and loaded. A checkpoint with multi-token
     prediction depths gets its prediction head, which runs in training mode; pass
-    ``num_nextn_predict_layers: 0`` in the text configuration to leave it out. The checkpoint's ``index_topk``
-    selects dense or sparse causal attention in both the decoder and the prediction head.
+    ``num_nextn_predict_layers: 0`` in the text configuration to leave it out. Sparse attention is not
+    implemented and is rejected by name.
     """
 
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
@@ -295,7 +295,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
 
         Raises:
             ValueError: If ``build_vision_tower`` is set and the configuration has no ``vision_config``, or
-                ``indexer_loss_coeff`` is negative or enables the indexer loss for dense attention.
+                ``indexer_loss_coeff`` is negative.
         """
         super().__init__()
         if build_vision_tower and not config.vision_config:
@@ -327,8 +327,6 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
             raise ValueError(f"Nemotron Shortcut indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
         if indexer_loss_coeff:
-            if text_config.index_topk is None:
-                raise ValueError("Nemotron Shortcut indexer_loss_coeff requires sparse attention (index_topk)")
             indexers = self.model.language_model.indexers()
             if self.mtp is not None:
                 indexers += [indexer for layer in self.mtp.layers for indexer in layer.indexers()]

@@ -504,9 +504,9 @@ def _hidden_keys(
 class Nemotron4Attention(nn.Module):
     """Causal grouped-query attention without positional encoding.
 
-    When ``index_topk`` is set and the row is longer, every query attends only to the keys selected by the
-    indexer. Otherwise it attends to every visible key using the dense kernel, or the route kernel under
-    context parallelism.
+    The attention is sparse: in a row longer than ``index_topk`` every query attends only the keys that
+    ``Nemotron4Indexer`` selects for it. A row of at most ``index_topk`` tokens keeps every visible key and runs
+    the dense kernel call; under context parallelism it goes to the route kernel with every visible key.
 
     ``attn='fa4'`` hands the selected key positions to the FlashAttention 4 route kernel, which holds one byte
     per query and key for all heads and no score matrix: the path for training. ``attn='sdpa'`` turns them into
@@ -550,7 +550,7 @@ class Nemotron4Attention(nn.Module):
             num_gqa_groups=self.num_kv_heads,
         )
         indexer_cls = Nemotron4Indexer if config.index_num_heads is None else Nemotron4MultiHeadIndexer
-        self.indexer = indexer_cls(config, dtype) if config.index_topk is not None else None
+        self.indexer = indexer_cls(config, dtype)
 
     def forward(
         self,
@@ -572,9 +572,7 @@ class Nemotron4Attention(nn.Module):
         """
         batch, sequence, _ = hidden_states.shape
         indexer_input = hidden_states
-        train_indexer = (
-            self.indexer is not None and self.indexer.loss_coeff > 0 and self.training and torch.is_grad_enabled()
-        )
+        train_indexer = self.indexer.loss_coeff > 0 and self.training and torch.is_grad_enabled()
         query = self.q_proj(hidden_states).view(batch, sequence, self.num_heads, self.head_dim)
         key = self.k_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
         value = self.v_proj(hidden_states).view(batch, sequence, self.num_kv_heads, self.head_dim)
@@ -593,7 +591,7 @@ class Nemotron4Attention(nn.Module):
             # Every rank attends from its own tokens to the keys and values of the whole rows.
             key, value = gather_sequence(key, cp), gather_sequence(value, cp)
             first, keys = cp.rank * sequence, key.shape[1]
-        sparse = self.indexer is not None and keys > self.indexer.index_topk
+        sparse = keys > self.indexer.index_topk
         selected = self.indexer(indexer_input, attention_mask, rows) if sparse else None
         indexer_loss = None
         if train_indexer:
@@ -679,10 +677,8 @@ class Nemotron4Block(nn.Module):
         )
 
     def indexers(self) -> list[Nemotron4IndexerBase]:
-        """Return the indexer if this block uses sparse attention."""
-        if self.is_mixer or self.mlp is not None or self.self_attn.indexer is None:
-            return []
-        return [self.self_attn.indexer]
+        """Return the indexer of this block's attention; none for a GDP or an MLP block."""
+        return [] if self.is_mixer or self.mlp is not None else [self.self_attn.indexer]
 
     def forward(
         self,
@@ -763,8 +759,8 @@ class Nemotron4ShortcutMoEBlock(nn.Module):
         self.moe_residual_connection = Nemotron4WideResidualConnection(num_streams, max_forget)
 
     def indexers(self) -> list[Nemotron4IndexerBase]:
-        """Return the indexer if this block uses sparse attention."""
-        return [self.self_attn.indexer] if self.is_attention and self.self_attn.indexer is not None else []
+        """Return the indexer of this block's attention; none for a GDP mixer."""
+        return [self.self_attn.indexer] if self.is_attention else []
 
     def forward(
         self,

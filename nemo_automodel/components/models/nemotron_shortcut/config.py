@@ -136,8 +136,10 @@ class Nemotron4TextConfig(PretrainedConfig):
     Field names, defaults and meanings are those of the checkpoint's ``text_config`` block. A field that a
     checkpoint omits takes the default of the reference implementation, which is the value the checkpoint was
     exported with: ``moe_router_bias_space="score"``, no ``gdp_g_clamp_value`` and no multi-token prediction.
-    ``layer_types`` is required. Attention is dense and causal when ``index_topk`` is None. Otherwise each
-    query keeps the ``index_topk`` visible keys that the indexer scores highest. ``attn='fa4'`` is the training
+    ``layer_types`` and ``index_topk`` have no default; ``require_supported`` rejects a config without them.
+
+    Attention is sparse: every attention keeps, for each query, the ``index_topk`` visible keys that a one-head
+    indexer of width ``index_head_dim`` scores highest; see ``Nemotron4Indexer``. ``attn='fa4'`` is the training
     path and ``attn='sdpa'`` the CPU and FP32 reference.
     """
 
@@ -277,12 +279,17 @@ class Nemotron4TextConfig(PretrainedConfig):
         """Reject what this implementation does not run; the model constructor calls it.
 
         Raises:
-            ValueError: If the config has no ``layer_types``.
+            ValueError: If the config has no ``layer_types`` or no ``index_topk``.
             NotImplementedError: If the config asks for a non-default MoE, activation or residual variant.
         """
         if not self.layer_types:
             raise ValueError(
                 "Nemotron Shortcut needs layer_types from the checkpoint config; there is no default layout"
+            )
+        if self.index_topk is None:
+            raise ValueError(
+                "Nemotron Shortcut needs index_topk from the checkpoint config: every model of the family runs sparse "
+                "attention, and a config without it is not supported"
             )
         if self.moe_shortcut_post_norm:
             raise NotImplementedError("Nemotron Shortcut moe_shortcut_post_norm=True is not implemented")

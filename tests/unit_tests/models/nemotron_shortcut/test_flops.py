@@ -54,5 +54,3 @@ def test_flops_equal_a_count_over_the_built_weights() -> None:
     assert model_flops(text, gbs=ROWS, seq_len=SEQUENCE) == expected
     assert get_flops_formula_for_hf_config(model.config)(model.config, gbs=ROWS, seq_len=SEQUENCE) == expected
     assert model_flops(text, gbs=ROWS, seq_len=3) == _count(model, 3)
-    dense = make_model(index_topk=None)
-    assert model_flops(dense.config.text_config, gbs=ROWS, seq_len=3) == _count(model, 3)
