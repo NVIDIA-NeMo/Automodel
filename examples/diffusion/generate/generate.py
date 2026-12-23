@@ -224,7 +224,9 @@ def _apply_scheduler_config_overrides(pipe: "DiffusionPipeline", cfg: "ConfigNod
         return
     overrides = overrides.to_dict()
     scheduler_cls = type(pipe.scheduler)
-    unknown = sorted(set(overrides) - set(pipe.scheduler.config))
+    # Metadata such as _class_name is in the config too, but from_config does not apply it.
+    fields = {name for name in pipe.scheduler.config if not name.startswith("_")}
+    unknown = sorted(set(overrides) - fields)
     if unknown:
         raise ValueError(
             f"model.scheduler_config_overrides has fields that {scheduler_cls.__name__} does not define: {unknown}"

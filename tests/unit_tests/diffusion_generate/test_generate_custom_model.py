@@ -161,12 +161,15 @@ def test_scheduler_config_overrides_rebuild_scheduler():
     assert pipe.scheduler.sigmas[-2] == pytest.approx(0.1)
 
 
-def test_scheduler_config_overrides_reject_unknown_fields():
+@pytest.mark.parametrize("field", ["use_dynamic_shiftng", "_class_name"])
+def test_scheduler_config_overrides_reject_unknown_fields(tmp_path, field):
     from diffusers import FlowMatchEulerDiscreteScheduler
 
-    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler())
-    cfg = SimpleNamespace(model=SimpleNamespace(scheduler_config_overrides=_Node(use_dynamic_shiftng=True)))
-    with pytest.raises(ValueError, match="use_dynamic_shiftng"):
+    # Loaded from a checkpoint, the config also holds _class_name, but overriding it changes nothing.
+    FlowMatchEulerDiscreteScheduler().save_pretrained(tmp_path)
+    pipe = SimpleNamespace(scheduler=FlowMatchEulerDiscreteScheduler.from_pretrained(tmp_path))
+    cfg = SimpleNamespace(model=SimpleNamespace(scheduler_config_overrides=_Node(**{field: "x"})))
+    with pytest.raises(ValueError, match=field):
         gen._apply_scheduler_config_overrides(pipe, cfg)
 
 
