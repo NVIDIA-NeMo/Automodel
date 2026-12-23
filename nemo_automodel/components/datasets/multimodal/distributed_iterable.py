@@ -26,13 +26,38 @@ import copy
 import logging
 import random
 from collections.abc import Iterator, Mapping
-from typing import Any
+from typing import Any, NotRequired, TypedDict
 
 import torch
 
 logger = logging.getLogger(__name__)
 
 WorkerStatus = int | list[int]
+
+
+class _PlanItem(TypedDict):
+    type: str
+    enable_cfg: int
+    loss: int
+    special_token_loss: int
+    special_token_label: int | None
+    split_start: NotRequired[bool]
+    split_end: NotRequired[bool]
+    frame_delta: NotRequired[int]
+
+
+class _DataIndexes(TypedDict):
+    data_indexes: WorkerStatus
+    worker_id: int
+    dataset_name: str
+
+
+class _Sample(TypedDict):
+    image_tensor_list: list[torch.Tensor]
+    text_ids_list: list[list[int]]
+    sequence_plan: list[_PlanItem]
+    num_tokens: int
+    data_indexes: _DataIndexes
 
 
 class DistributedIterableDataset(torch.utils.data.IterableDataset):
@@ -75,8 +100,7 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
         self.data_status = copy.deepcopy(data_status)
         self._resume_data_status = copy.deepcopy(data_status)
 
-    # Any: each subclass reads back only the shape it saved.
-    def _get_worker_data_status(self, worker_id: int) -> Any:
+    def _get_worker_data_status(self, worker_id: int) -> WorkerStatus | None:
         if self.data_status is None:
             return None
         return self.data_status[worker_id]
@@ -138,8 +162,7 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
         if len(self.data_paths_per_rank) == 0:
             raise ValueError(f"Dataset {self.dataset_name} assigned no data paths to rank {self.local_rank}.")
 
-    # Any: (paths, worker_id), or None before data_paths is set; subclasses unpack it after setting paths.
-    def get_data_paths_per_worker(self) -> Any:
+    def get_data_paths_per_worker(self) -> tuple[list[str | tuple[str, str] | tuple[str, int]], int] | None:
         if self.data_paths is None:
             return None
 
@@ -176,5 +199,5 @@ class DistributedIterableDataset(torch.utils.data.IterableDataset):
 
         return data_paths_per_worker[::-1], worker_id
 
-    def __iter__(self) -> Iterator[dict[str, Any]]:
+    def __iter__(self) -> Iterator[_Sample]:
         raise NotImplementedError
