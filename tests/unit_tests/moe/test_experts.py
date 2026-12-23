@@ -4040,13 +4040,17 @@ class TestGroupedExpertsConvergenceFixes:
 
     @pytest.mark.parametrize("route_after_down", [False, True])
     @pytest.mark.parametrize("grouped", [False, True])
-    def test_no_grad_accumulation_keeps_post_down_routing_fp32(self, config, monkeypatch, route_after_down, grouped):
+    @pytest.mark.parametrize("top_k", [2, 4])
+    def test_no_grad_accumulation_keeps_sensitive_routes_fp32(
+        self, config, monkeypatch, route_after_down, grouped, top_k
+    ):
+        config.n_activated_experts = top_k
         config.apply_router_weight_after_down = route_after_down
         experts = self._init_experts(config)
         x = torch.ones(4, config.dim, dtype=torch.bfloat16)
         mask = torch.ones(4, dtype=torch.bool)
-        weights = torch.full((4, 2), 0.5, dtype=x.dtype)
-        indices = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]])
+        weights = torch.full((4, top_k), 1.0 / top_k, dtype=x.dtype)
+        indices = (torch.arange(4)[:, None] + torch.arange(top_k)) % 4
         captured = []
         name = "_forward_grouped_mm" if grouped else "_forward_loop"
         target = getattr(experts, name)
@@ -4069,7 +4073,7 @@ class TestGroupedExpertsConvergenceFixes:
             output = experts(x, mask, weights, indices)
 
         assert output.dtype == x.dtype
-        assert captured == [torch.float32, torch.float32 if route_after_down else x.dtype]
+        assert captured == [torch.float32, torch.float32 if route_after_down or top_k > 2 else x.dtype]
 
     # --- Test 3: Loop path matches grouped_mm (restructured to use WeightedSwiGLUFunction) ---
 
