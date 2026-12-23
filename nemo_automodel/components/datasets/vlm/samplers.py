@@ -12,14 +12,70 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import logging
 import math
 import time
+from collections.abc import Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict
 
 import torch
 from torch.utils.data import Sampler
 
+if TYPE_CHECKING:
+    from datasets import Dataset as HfDataset
+    from transformers import ProcessorMixin
+
+    from nemo_automodel.components.datasets.vlm.conversation import ConversationSample, MediaValue
+
+    class _IndexedSampleDataset(Protocol):
+        """Sized, indexable dataset yielding conversation samples."""
+
+        def __len__(self) -> int: ...
+
+        def __getitem__(self, index: int, /) -> ConversationSample | Mapping[str, MediaValue]: ...
+
+    _SampleRecord: TypeAlias = ConversationSample | Mapping[str, MediaValue]
+    _SampleDataset: TypeAlias = _IndexedSampleDataset | HfDataset
+
 logger = logging.getLogger(__name__)
+
+
+class ImageResizeConfig(TypedDict):
+    """Processor-derived image smart-resize parameters for media token estimation."""
+
+    patch_size: int
+    merge_size: int
+    factor: int
+    min_pixels: int
+    max_pixels: int
+
+
+class VideoResizeConfig(TypedDict):
+    """Processor-derived video smart-resize parameters for media token estimation."""
+
+    patch_size: int
+    merge_size: int
+    temporal_patch_size: int
+    factor: int
+    min_pixels: int
+    max_pixels: int
+    fps: float
+    min_frames: int
+    max_frames: int
+
+
+def _as_int(value: MediaValue) -> int:
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"Expected numeric metadata value, got {type(value).__name__}")
+
+
+def _as_float(value: MediaValue) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise TypeError(f"Expected numeric metadata value, got {type(value).__name__}")
 
 
 # ---------------------------------------------------------------------------
@@ -29,7 +85,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def _smart_resize_image(height, width, factor=28, min_pixels=56 * 56, max_pixels=14 * 14 * 4 * 1280):
+def _smart_resize_image(
+    height: int,
+    width: int,
+    factor: int = 28,
+    min_pixels: int = 56 * 56,
+    max_pixels: int = 14 * 14 * 4 * 1280,
+) -> tuple[int, int]:
     """Compute the resized (height, width) for an image, matching
     ``transformers.models.qwen2_vl.image_processing_qwen2_vl.smart_resize``.
     """
@@ -47,8 +109,14 @@ def _smart_resize_image(height, width, factor=28, min_pixels=56 * 56, max_pixels
 
 
 def _smart_resize_video(
-    num_frames, height, width, temporal_factor=2, factor=32, min_pixels=128 * 128, max_pixels=16 * 16 * 2 * 2 * 2 * 6144
-):
+    num_frames: int,
+    height: int,
+    width: int,
+    temporal_factor: int = 2,
+    factor: int = 32,
+    min_pixels: int = 128 * 128,
+    max_pixels: int = 16 * 16 * 2 * 2 * 2 * 6144,
+) -> tuple[int, int]:
     """Compute the resized (height, width) for a video, matching
     ``transformers.models.qwen3_vl.video_processing_qwen3_vl.smart_resize``.
     """
@@ -66,7 +134,7 @@ def _smart_resize_video(
     return h_bar, w_bar
 
 
-class LengthGroupedSampler(Sampler):
+class LengthGroupedSampler(Sampler[int]):
     """Sampler that groups samples by total token count for balanced
     distributed training.
 
@@ -87,16 +155,27 @@ class LengthGroupedSampler(Sampler):
             for accurate media token estimation via ``smart_resize``.
     """
 
-    def __init__(self, dataset, seed=42, processor=None, max_length=None, batch_size=1):
-        self.dataset = dataset
-        self.seed = seed
-        self.epoch = 0
-        self.max_length = max_length
-        self.batch_size = max(1, batch_size)
+    def __init__(
+        self,
+        dataset: _SampleDataset,
+        seed: int = 42,
+        processor: ProcessorMixin | None = None,
+        max_length: int | None = None,
+        batch_size: int = 1,
+    ) -> None:
+        self.dataset: _SampleDataset = dataset
+        self.seed: int = seed
+        self.epoch: int = 0
+        self.max_length: int | None = max_length
+        self.batch_size: int = max(1, batch_size)
 
         # Extract processor config for accurate media token estimation
-        self._image_cfg = self._extract_image_config(processor) if processor is not None else None
-        self._video_cfg = self._extract_video_config(processor) if processor is not None else None
+        self._image_cfg: ImageResizeConfig | None = (
+            self._extract_image_config(processor) if processor is not None else None
+        )
+        self._video_cfg: VideoResizeConfig | None = (
+            self._extract_video_config(processor) if processor is not None else None
+        )
 
         if self._image_cfg is not None:
             logger.info("LengthGroupedSampler image config: %s", self._image_cfg)
@@ -104,10 +183,12 @@ class LengthGroupedSampler(Sampler):
             logger.info("LengthGroupedSampler video config: %s", self._video_cfg)
 
         # Compute text and media tokens separately for two-level sorting
+        self.text_lengths: list[int]
+        self.media_lengths: list[int]
         self.text_lengths, self.media_lengths = self._compute_or_load_lengths(dataset)
 
         # Total token count per sample (text + media) — used for sorting
-        self.lengths = [t + m for t, m in zip(self.text_lengths, self.media_lengths)]
+        self.lengths: list[int] = [t + m for t, m in zip(self.text_lengths, self.media_lengths)]
 
         # Pre-filter overlong samples using estimated lengths.
         # PreTokenizedDatasetWrapper still acts as a safety-net retry for the
@@ -134,7 +215,7 @@ class LengthGroupedSampler(Sampler):
 
         # Sort by total tokens (descending), then shuffle within small
         # buckets each epoch to add randomness while preserving grouping.
-        self.sorted_indices = sorted(
+        self.sorted_indices: list[int] = sorted(
             kept,
             key=lambda i: self.lengths[i],
             reverse=True,
@@ -151,7 +232,7 @@ class LengthGroupedSampler(Sampler):
             if dist.is_initialized():
                 count = torch.tensor(len(self.sorted_indices), dtype=torch.long).cuda()
                 dist.all_reduce(count, op=dist.ReduceOp.MIN)
-                min_count = count.item()
+                min_count = int(count.item())
                 if min_count < len(self.sorted_indices):
                     logger.info(
                         "LengthGroupedSampler: truncating from %d to %d samples "
@@ -166,16 +247,16 @@ class LengthGroupedSampler(Sampler):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _get_raw_samples(dataset):
+    def _get_raw_samples(dataset: _SampleDataset) -> list[_SampleRecord] | None:
         """Unwrap dataset wrappers to get the underlying list for direct access."""
-        raw = dataset
+        raw: _SampleDataset = dataset
         while hasattr(raw, "dataset"):
-            raw = raw.dataset
+            raw = getattr(raw, "dataset")
         if isinstance(raw, list):
             return raw
         return None
 
-    def _compute_or_load_lengths(self, dataset):
+    def _compute_or_load_lengths(self, dataset: _SampleDataset) -> tuple[list[int], list[int]]:
         """Compute token lengths with direct list access for speed."""
         # Access underlying list directly, bypassing wrapper __getitem__ overhead
         raw_samples = self._get_raw_samples(dataset)
@@ -213,7 +294,8 @@ class LengthGroupedSampler(Sampler):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_image_config(processor):
+    def _extract_image_config(processor: ProcessorMixin) -> ImageResizeConfig | None:
+        # HuggingFace ProcessorMixin sets sub-processor attributes dynamically per subclass.
         ip = getattr(processor, "image_processor", None)
         if ip is None:
             return None
@@ -221,12 +303,14 @@ class LengthGroupedSampler(Sampler):
         if not isinstance(patch_size, int):
             # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
             return None
-        merge_size = getattr(ip, "merge_size", 2)
+        merge_size = int(getattr(ip, "merge_size", 2))
         # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
         # fall back to ip.size dict with both Qwen-style and HF-style keys.
         size = getattr(ip, "size", {}) or {}
-        min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
-        max_pixels = (
+        min_pixels = int(
+            getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
+        )
+        max_pixels = int(
             getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
         )
         return {
@@ -238,26 +322,29 @@ class LengthGroupedSampler(Sampler):
         }
 
     @staticmethod
-    def _extract_video_config(processor):
+    def _extract_video_config(processor: ProcessorMixin) -> VideoResizeConfig | None:
+        # HuggingFace ProcessorMixin sets sub-processor attributes dynamically per subclass.
         vp = getattr(processor, "video_processor", None)
         if vp is None:
             return None
-        patch_size = getattr(vp, "patch_size", 16)
-        merge_size = getattr(vp, "merge_size", 2)
-        temporal_patch_size = getattr(vp, "temporal_patch_size", 2)
+        patch_size = int(getattr(vp, "patch_size", 16))
+        merge_size = int(getattr(vp, "merge_size", 2))
+        temporal_patch_size = int(getattr(vp, "temporal_patch_size", 2))
         # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
         # fall back to vp.size dict with both Qwen-style and HF-style keys.
         size = getattr(vp, "size", {}) or {}
-        min_pixels = getattr(vp, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 128 * 128
-        max_pixels = (
+        min_pixels = int(
+            getattr(vp, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 128 * 128
+        )
+        max_pixels = int(
             getattr(vp, "max_pixels", None)
             or size.get("max_pixels")
             or size.get("longest_edge")
             or 16 * 16 * 2 * 2 * 2 * 6144
         )
-        fps = getattr(vp, "fps", 2.0)
-        min_frames = getattr(vp, "min_frames", 4)
-        max_frames = getattr(vp, "max_frames", 768)
+        fps = float(getattr(vp, "fps", 2.0))
+        min_frames = int(getattr(vp, "min_frames", 4))
+        max_frames = int(getattr(vp, "max_frames", 768))
         return {
             "patch_size": patch_size,
             "merge_size": merge_size,
@@ -274,9 +361,11 @@ class LengthGroupedSampler(Sampler):
     # Media token estimation (accurate, using smart_resize)
     # ------------------------------------------------------------------
 
-    def _estimate_image_tokens(self, img_meta):
+    def _estimate_image_tokens(self, img_meta: Sequence[int | float]) -> int:
         """Estimate token count for one image from its ``[height, width]`` metadata."""
         cfg = self._image_cfg
+        if cfg is None:
+            raise RuntimeError("Cannot estimate image tokens without an extracted image processor config.")
         height, width = int(img_meta[0]), int(img_meta[1])
         resized_h, resized_w = _smart_resize_image(
             height,
@@ -288,11 +377,13 @@ class LengthGroupedSampler(Sampler):
         merge_length = cfg["merge_size"] ** 2
         return (resized_h // cfg["patch_size"]) * (resized_w // cfg["patch_size"]) // merge_length
 
-    def _estimate_video_tokens(self, vid_meta):
+    def _estimate_video_tokens(self, vid_meta: Sequence[int | float]) -> int:
         """Estimate token count for one video from its
         ``[total_frames, height, width, fps, duration]`` metadata.
         """
         cfg = self._video_cfg
+        if cfg is None:
+            raise RuntimeError("Cannot estimate video tokens without an extracted video processor config.")
         total_frames = int(vid_meta[0])
         height = int(vid_meta[1])
         width = int(vid_meta[2])
@@ -335,53 +426,74 @@ class LengthGroupedSampler(Sampler):
     # Length estimation
     # ------------------------------------------------------------------
 
-    def _estimate_tokens(self, example):
+    def _estimate_tokens(self, example: _SampleRecord) -> tuple[int, int]:
         """Return ``(text_tokens, media_tokens)`` for one example.
 
         Uses pre-computed ``_text_tokens`` / ``_media_tokens`` when available
         (written by ``scripts/precompute_tokens.py``).  Otherwise falls back
         to heuristic estimation.
         """
+        conversation = example.get("conversation", [])
+        messages = conversation if isinstance(conversation, list) else []
+
         # --- text tokens ---
         precomputed_text = example.get("_text_tokens")
         if precomputed_text is not None:
-            text_tokens = int(precomputed_text)
+            text_tokens = _as_int(precomputed_text)
         else:
             # Fallback: heuristic ~1 token per 3 chars
             total_chars = 0
-            for msg in example.get("conversation", []):
+            for msg in messages:
+                if not isinstance(msg, Mapping):
+                    continue
                 content = msg.get("content", [])
                 if isinstance(content, str):
                     total_chars += len(content)
                 elif isinstance(content, list):
                     for item in content:
-                        if item.get("type") == "text":
-                            total_chars += len(item.get("text", ""))
+                        if isinstance(item, Mapping) and item.get("type") == "text":
+                            text = item.get("text", "")
+                            if isinstance(text, str):
+                                total_chars += len(text)
             text_tokens = total_chars // 3
 
         # --- media tokens (always computed from config, never cached) ---
         media_count = 0
-        for msg in example.get("conversation", []):
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                continue
             content = msg.get("content", [])
             if isinstance(content, list):
                 for item in content:
-                    if item.get("type") in ("image", "video"):
+                    if isinstance(item, Mapping) and item.get("type") in ("image", "video"):
                         media_count += 1
 
         mm_meta = example.get("mm_inputs_meta")
-        if mm_meta is not None and (self._image_cfg is not None or self._video_cfg is not None):
+        if isinstance(mm_meta, Mapping) and (self._image_cfg is not None or self._video_cfg is not None):
             media_tokens = 0
             images_meta = mm_meta.get("images_meta")
-            if images_meta and self._image_cfg is not None:
+            if isinstance(images_meta, (list, tuple)) and self._image_cfg is not None:
                 for img_meta in images_meta:
                     if img_meta is not None:
-                        media_tokens += self._estimate_image_tokens(img_meta)
+                        if not isinstance(img_meta, (list, tuple)):
+                            raise TypeError(f"Expected sequence for image metadata, got {type(img_meta).__name__}")
+                        media_tokens += self._estimate_image_tokens((_as_int(img_meta[0]), _as_int(img_meta[1])))
 
             videos_meta = mm_meta.get("videos_meta")
-            if videos_meta and self._video_cfg is not None:
+            if isinstance(videos_meta, (list, tuple)) and self._video_cfg is not None:
                 for vid_meta in videos_meta:
                     if vid_meta is not None:
-                        media_tokens += self._estimate_video_tokens(vid_meta)
+                        if not isinstance(vid_meta, (list, tuple)):
+                            raise TypeError(f"Expected sequence for video metadata, got {type(vid_meta).__name__}")
+                        media_tokens += self._estimate_video_tokens(
+                            (
+                                _as_int(vid_meta[0]),
+                                _as_int(vid_meta[1]),
+                                _as_int(vid_meta[2]),
+                                _as_float(vid_meta[3]),
+                                _as_float(vid_meta[4]),
+                            )
+                        )
         else:
             media_tokens = media_count * 500
 
@@ -391,11 +503,11 @@ class LengthGroupedSampler(Sampler):
     # Sampler protocol
     # ------------------------------------------------------------------
 
-    def set_epoch(self, epoch):
+    def set_epoch(self, epoch: int) -> None:
         """Set the epoch for deterministic shuffling (standard PyTorch pattern)."""
         self.epoch = epoch
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[int]:
         # Deterministic generator seeded identically on every rank.
         # All ranks share the same seed + epoch → same chunk permutation →
         # chunk K on every rank corresponds to similar total tokens
@@ -412,11 +524,11 @@ class LengthGroupedSampler(Sampler):
         bs = self.batch_size
         chunks = [self.sorted_indices[i : i + bs] for i in range(0, len(self.sorted_indices), bs)]
         chunk_perm = torch.randperm(len(chunks), generator=g)
-        indices = []
+        indices: list[int] = []
         for ci in chunk_perm:
-            indices.extend(chunks[ci])
+            indices.extend(chunks[int(ci.item())])
 
         return iter(indices)
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.sorted_indices)

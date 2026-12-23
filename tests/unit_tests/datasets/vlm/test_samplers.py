@@ -14,8 +14,12 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from nemo_automodel.components.datasets.vlm.samplers import (
+    ImageResizeConfig,
     LengthGroupedSampler,
+    VideoResizeConfig,
     _smart_resize_image,
     _smart_resize_video,
 )
@@ -612,3 +616,63 @@ class TestPreFilterThreshold:
         # rule, and the gap grows with context length (0.4% headroom at 128k).
         assert "1.2" not in line
         assert str(int(self.MAX_LENGTH * 1.2)) not in line
+
+
+class TestTypedContracts:
+    def test_estimate_image_tokens_requires_image_config(self):
+        sampler = LengthGroupedSampler(_make_dataset([_text_msg("hello")]), seed=0)
+        with pytest.raises(RuntimeError, match="image processor config"):
+            sampler._estimate_image_tokens([280, 560])
+
+    def test_estimate_video_tokens_requires_video_config(self):
+        sampler = LengthGroupedSampler(_make_dataset([_text_msg("hello")]), seed=0)
+        with pytest.raises(RuntimeError, match="video processor config"):
+            sampler._estimate_video_tokens([10, 320, 320, 30.0, 0.333])
+
+    def test_unwraps_nested_dataset_wrappers_without_indexing_wrapper(self):
+        raw = _make_dataset([_text_msg("a" * 30), _text_msg("b" * 90)])
+
+        class _Wrapper:
+            def __init__(self, inner):
+                self.dataset = inner
+
+            def __len__(self):
+                return len(self.dataset)
+
+            def __getitem__(self, index):
+                raise AssertionError("Wrapper __getitem__ must not be called when raw list is reachable")
+
+        wrapped = _Wrapper(_Wrapper(raw))
+        sampler = LengthGroupedSampler(wrapped, seed=0)
+        assert sampler.lengths == [10, 30]
+        assert sampler.sorted_indices == [1, 0]
+
+    def test_invalid_media_metadata_entry_raises_type_error(self):
+        processor = _make_processor()
+        bad_shape = {
+            "conversation": _media_msg(n_images=1),
+            "mm_inputs_meta": {"images_meta": ["not-a-pair"]},
+        }
+        with pytest.raises(TypeError, match="Expected sequence for image metadata"):
+            LengthGroupedSampler([bad_shape], seed=0, processor=processor)
+
+        bad_value = {
+            "conversation": _media_msg(n_images=1),
+            "mm_inputs_meta": {"images_meta": [[None, 560]]},
+        }
+        with pytest.raises(TypeError, match="Expected numeric metadata value"):
+            LengthGroupedSampler([bad_value], seed=0, processor=processor)
+
+    def test_extracted_configs_match_typed_dict_schema(self):
+        processor = _make_processor(video_fps=2)
+        img_cfg = LengthGroupedSampler._extract_image_config(processor)
+        vid_cfg = LengthGroupedSampler._extract_video_config(processor)
+
+        assert img_cfg is not None
+        assert set(img_cfg.keys()) == set(ImageResizeConfig.__annotations__.keys())
+        assert all(isinstance(v, int) for v in img_cfg.values())
+
+        assert vid_cfg is not None
+        assert set(vid_cfg.keys()) == set(VideoResizeConfig.__annotations__.keys())
+        assert isinstance(vid_cfg["fps"], float)
+        assert all(isinstance(v, int) for k, v in vid_cfg.items() if k != "fps")
