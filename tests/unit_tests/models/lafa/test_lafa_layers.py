@@ -245,6 +245,19 @@ def test_rounding_the_frequencies_changes_the_tables():
     assert torch.equal(unrounded[0], cos[0])
 
 
+@pytest.mark.parametrize("weight_dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str)
+def test_rotary_tables_round_to_the_declared_dtype_whatever_the_weight_dtype(weight_dtype):
+    config = _rotary_config(1000000.0)
+    rotary = LafaRotaryEmbedding(config, "model", rope_fusion=False)
+    rotary.set_declared_dtype(torch.bfloat16)
+
+    cos, sin = _tables(rotary, 256, weight_dtype)
+
+    angles = _analytic_angles(config, 256, round_to=torch.bfloat16)
+    torch.testing.assert_close(cos, angles.cos(), atol=1e-6, rtol=0)
+    torch.testing.assert_close(sin, angles.sin(), atol=1e-6, rtol=0)
+
+
 def test_rotary_tables_are_rebuilt_when_the_weight_dtype_changes():
     config = _rotary_config()
     rotary = LafaRotaryEmbedding(config, "model", rope_fusion=False)

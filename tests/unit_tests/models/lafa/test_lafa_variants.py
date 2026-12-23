@@ -33,6 +33,7 @@ import numpy as np
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
+from transformers import PreTrainedModel, Qwen2Config
 from transformers.initialization import no_init_weights
 
 from nemo_automodel import NeMoAutoModelForCausalLM
@@ -328,6 +329,46 @@ def test_from_pretrained_loads_released_layout(name, tmp_path):
     batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
     with torch.no_grad():
         assert torch.equal(loaded(**batch).logits, reference(**batch).logits)
+
+
+@pytest.mark.parametrize("loader", ["transformers", "nemo"])
+def test_rotary_rounding_survives_a_float32_load_and_a_resave(tmp_path, loader):
+    backbone = Qwen2Config(
+        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+        num_key_value_heads=1, tie_word_embeddings=False, dtype="bfloat16",
+    )  # fmt: skip
+    config = LafaConfig(backbone_config=backbone, dtype="bfloat16")
+    # The base method writes a plain Transformers checkpoint; NeMo's own save needs a Checkpointer.
+    PreTrainedModel.save_pretrained(LafaForCausalLM(config, BACKEND), tmp_path / "saved")
+
+    def on_cpu(*args: object, **kwargs: object) -> torch.nn.Module:
+        return apply_model_infrastructure(*args, **{**kwargs, "device": torch.device("cpu")})
+
+    def load(path):
+        if loader == "transformers":
+            return LafaForCausalLM.from_pretrained(path, dtype=torch.float32)
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(auto_model, "apply_model_infrastructure", on_cpu),
+        ):
+            return NeMoAutoModelForCausalLM.from_pretrained(
+                str(path), torch_dtype=torch.float32, backend=BACKEND, attn_implementation="sdpa",
+                use_liger_kernel=False, use_sdpa_patching=False,
+            )  # fmt: skip
+
+    loaded = load(tmp_path / "saved")
+    PreTrainedModel.save_pretrained(loaded, tmp_path / "resaved")
+
+    for model in (loaded, load(tmp_path / "resaved")):
+        assert model.backbone.model.embed_tokens.weight.dtype == torch.float32
+        assert model.config.rotary_rounding_dtype == "bfloat16"
+        rotary = model.backbone.model.rotary_emb
+        rotary.set_weight_dtype(torch.float32)
+        cos, sin = rotary(torch.zeros(1, 1), torch.arange(512).unsqueeze(0))
+        head_dim = 8
+        inv_freq = 1.0 / backbone.rope_parameters["rope_theta"] ** (torch.arange(0, head_dim, 2).float() / head_dim)
+        angles = torch.outer(torch.arange(512).float(), inv_freq.to(torch.bfloat16).float())
+        torch.testing.assert_close(sin[0], torch.cat((angles, angles), dim=-1).sin(), atol=1e-6, rtol=0)
 
 
 @pytest.mark.parametrize("name", RELEASED_NAMES)

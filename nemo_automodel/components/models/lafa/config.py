@@ -150,8 +150,12 @@ class LafaConfig(PreTrainedConfig):
     setting it leaves out takes the original FlowModelWrapper default. ``noise_sigma`` is the standard deviation of
     the embedding table, which scales the flow noise. ``weight_variant`` says whether the saved weights are the raw
     training weights or their EMA. ``provenance`` is free-form export metadata. ``rotary_buffer_dtype`` is the
-    original's choice between rotary frequencies rounded to the embedding weight's dtype (``"model"``, as the
+    original's choice between rotary frequencies rounded to the model's dtype (``"model"``, as the
     released checkpoints set it) and left in float32. The cos/sin tables are float32 either way.
+
+    ``rotary_rounding_dtype`` is the dtype ``"model"`` rounds to. Left out, it is the dtype the backbone config
+    declares, so loading the weights in another dtype does not change the frequencies. It stays None under
+    ``"float32"``, and for a backbone config without a dtype, where the embedding weight's dtype decides.
 
     ``tie_word_embeddings`` defaults to the backbone's value and must agree with it.
     """
@@ -164,6 +168,7 @@ class LafaConfig(PreTrainedConfig):
     weight_variant: Literal["raw", "ema"] = "raw"
     provenance: dict[str, str | None] | None = None
     rotary_buffer_dtype: Literal["model", "float32"] = "model"
+    rotary_rounding_dtype: Literal["float16", "bfloat16", "float32"] | None = None
     tie_word_embeddings: bool | None = None
 
     def __post_init__(self, **kwargs: _JsonValue) -> None:
@@ -183,6 +188,11 @@ class LafaConfig(PreTrainedConfig):
                     f"got {backbone_type!r}."
                 )
             self.backbone_config = AutoConfig.for_model(str(backbone_type), **backbone)
+        # A load option replaces `dtype`, and NeMo's loader also writes it onto the backbone config. Record the declared
+        # dtype here, while both still hold what the checkpoint says, so it is saved with the config.
+        declared = self.backbone_config.dtype
+        if self.rotary_buffer_dtype == "model" and self.rotary_rounding_dtype is None and declared is not None:
+            self.rotary_rounding_dtype = str(declared).removeprefix("torch.")
         self.flow_config = {} if self.flow_config is None else self.flow_config.copy()
         self.provenance = {} if self.provenance is None else self.provenance.copy()
         if self.tie_word_embeddings is None:

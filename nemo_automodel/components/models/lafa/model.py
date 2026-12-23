@@ -74,6 +74,9 @@ from nemo_automodel.components.utils.model_utils import _full_tensor
 
 __all__ = ["LafaForCausalLM", "LafaOutput"]
 
+# The values of ``LafaConfig.rotary_rounding_dtype``.
+_ROUNDING_DTYPES = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
+
 
 class LafaModel(nn.Module):
     """The decoder stack: token embedding, time-modulated decoder layers, final norm and RoPE.
@@ -274,6 +277,8 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         self.backbone = LafaBackbone(
             backbone_config, self.backend, config.rotary_buffer_dtype, logits_dtype=logits_dtype
         )
+        if config.rotary_rounding_dtype is not None:
+            self.backbone.model.rotary_emb.set_declared_dtype(_ROUNDING_DTYPES[config.rotary_rounding_dtype])
         self.time_embed = LafaTimestepEmbedder(hidden_size, self.backend)
         self.adaln_layers = nn.ModuleList(
             [

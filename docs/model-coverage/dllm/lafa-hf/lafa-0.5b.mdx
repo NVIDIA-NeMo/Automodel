@@ -16,7 +16,7 @@ from nemo_automodel import NeMoAutoModelForCausalLM
 model = NeMoAutoModelForCausalLM.from_pretrained("lafa-hf/lafa-0.5B")
 ```
 
-`LafaForCausalLM` implements the training forward: it packs the clean sequence with a noised copy of it and returns the logits. The 0.5B checkpoint loads strictly. In float32 its logits match the original implementation's on the unit-test fixtures; in bfloat16 they agree only up to rounding, so expect small differences. The RoPE frequencies follow the checkpoint's `rotary_buffer_dtype` (`"model"`: rounded to the weight dtype). Training and sampling are not covered here.
+`LafaForCausalLM` implements the training forward: it packs the clean sequence with a noised copy of it and returns the logits. The 0.5B checkpoint loads strictly. In float32 its logits match the original implementation's on the unit-test fixtures; in bfloat16 they agree only up to rounding, so expect small differences. The RoPE frequencies follow the checkpoint's `rotary_buffer_dtype` (`"model"`: rounded to the dtype the checkpoint declares, saved as `rotary_rounding_dtype`, whatever dtype the weights are loaded in). Training and sampling are not covered here.
 
 ## Convert an Autoregressive Checkpoint
 

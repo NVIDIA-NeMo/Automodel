@@ -370,11 +370,11 @@ class LafaQwen3DecoderLayer(Qwen3DecoderLayer):
 class LafaRotaryEmbedding(Qwen2RotaryEmbedding):
     """Qwen2 rotary tables that follow Lafa's ``rotary_buffer_dtype`` setting.
 
-    The released checkpoints set it to ``"model"``: the original then rounds the inverse frequencies to the dtype of
-    the embedding weight when it loads the model (``modeling_lafa.py`` lines 70-78) and builds the angles from the
-    rounded values in float32. ``"float32"`` keeps the frequencies unrounded, as the shared Qwen2 embedding does. The
-    cos/sin tables stay float32 either way.
+    The released checkpoints set it to ``"model"``: the original then rounds the inverse frequencies to the model's
+    dtype (``modeling_lafa.py`` lines 70-78) and builds the angles from the rounded values in float32. ``"float32"``
+    keeps the frequencies unrounded, as the shared Qwen2 embedding does. The cos/sin tables stay float32 either way.
 
+    ``set_declared_dtype`` fixes the dtype ``"model"`` rounds to. Without it, that is the embedding weight's dtype:
     ``_keep_in_fp32_modules`` keeps this module's own buffers in float32, so the caller passes the weight dtype through
     ``set_weight_dtype`` before each forward.
     """
@@ -392,6 +392,7 @@ class LafaRotaryEmbedding(Qwen2RotaryEmbedding):
         """
         super().__init__(config=config, rope_fusion=rope_fusion)
         self.rotary_buffer_dtype = rotary_buffer_dtype
+        self._declared_dtype: torch.dtype | None = None
         self._rounding_dtype = torch.float32
         # The shared class recomputes the inverse frequencies from this function whenever it builds its tables.
         self._unrounded_inv_freq = self._inv_freq_compute_fn
@@ -402,16 +403,29 @@ class LafaRotaryEmbedding(Qwen2RotaryEmbedding):
         inv_freq, attention_scaling = self._unrounded_inv_freq(config, device)
         return inv_freq.to(self._rounding_dtype), attention_scaling
 
+    def set_declared_dtype(self, declared_dtype: torch.dtype) -> None:
+        """Fix the dtype ``"model"`` rounds to, whatever dtype the weights have. No effect under ``"float32"``.
+
+        Args:
+            declared_dtype: ``LafaConfig.rotary_rounding_dtype``.
+        """
+        if self.rotary_buffer_dtype == "model":
+            self._declared_dtype = declared_dtype
+            self._rounding_dtype = declared_dtype
+            self._cos_cache = None
+
     def set_weight_dtype(self, weight_dtype: torch.dtype) -> None:
         """Say which dtype the token embedding weight has; call it before ``forward`` on every pass.
 
-        Under ``"model"`` the frequencies are rounded to ``weight_dtype``, and the cached tables are rebuilt if that
-        rounding changed. Under ``"float32"`` the argument has no effect.
+        Under ``"model"`` with no declared dtype the frequencies are rounded to ``weight_dtype``, and the cached tables
+        are rebuilt if that rounding changed. Otherwise the argument has no effect.
 
         Args:
             weight_dtype: Dtype of the token embedding weight.
         """
-        rounding_dtype = weight_dtype if self.rotary_buffer_dtype == "model" else torch.float32
+        if self.rotary_buffer_dtype != "model" or self._declared_dtype is not None:
+            return
+        rounding_dtype = weight_dtype
         if rounding_dtype != self._rounding_dtype:
             self._rounding_dtype = rounding_dtype
             self._cos_cache = None  # the cached tables carry the old rounding; the next forward rebuilds them
