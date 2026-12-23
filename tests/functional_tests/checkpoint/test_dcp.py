@@ -972,7 +972,7 @@ def test_dcp_checkpoint():
         "optim",
         "step_scheduler.pt",
         "dataloader/dataloader_dp_rank_0.pt",
-        "rng/rng_dp_rank_0.pt",
+        *[f"rng/rng_global_rank_{global_rank}.pt" for global_rank in range(torch.distributed.get_world_size())],
         "model/__0_0.distcp",
         "model/__1_0.distcp",
         "model/.metadata",
@@ -985,7 +985,6 @@ def test_dcp_checkpoint():
     ]
     if trainer._get_dp_group_size() > 1:
         output_files.append("dataloader/dataloader_dp_rank_1.pt")
-        output_files.append("rng/rng_dp_rank_1.pt")
 
     for file in output_files:
         path = Path(trainer.checkpointer.config.checkpoint_dir) / "epoch_0_step_9" / file
@@ -1050,7 +1049,7 @@ def test_dcp_checkpoint():
     # compare the recipe configs
     with open(Path(trainer.checkpointer.config.checkpoint_dir) / "epoch_0_step_9" / "config.yaml", "r") as f:
         restored_config = yaml.safe_load(f)
-    compare_configs(trainer.cfg.raw_config, restored_config)
+    compare_configs(trainer.cfg.to_yaml_dict(use_orig_values=True), restored_config)
 
     # the saved optimizer state has an "optim." prefix that DCP adds.
     # For the on-disk view to match, it needs to be prepended with the "optim." prefix

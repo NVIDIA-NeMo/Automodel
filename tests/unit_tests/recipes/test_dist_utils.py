@@ -19,20 +19,28 @@ Typed validation tests live in ``tests/unit_tests/distributed/test_mesh.py``.
 
 import pytest
 import torch
+from torch.distributed.fsdp import MixedPrecisionPolicy
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
     DistributedSetup,
     FSDP2Config,
     MegatronFSDPConfig,
     MoEParallelizerConfig,
+    MultimodalDistributedConfig,
+    MultimodalVisionConfig,
 )
+from nemo_automodel.components.distributed.cp_vision_frame_shard import CpVisionFrameShardingConfig
 from nemo_automodel.components.distributed.mesh import MeshAxisName, MeshContext, ParallelismSizes
 from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
 from nemo_automodel.recipes._dist_utils import (
+    _distributed_cfg_to_dict,
     create_distributed_setup_from_config,
     parse_distributed_section,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 class _FakeAxis:
@@ -79,6 +87,45 @@ class TestParsing:
     def test_default_strategy_is_fsdp2(self):
         result = parse_distributed_section({})
         assert isinstance(result["strategy_config"], FSDP2Config)
+
+    @pytest.mark.parametrize("path", ["strategy", "strategy_target", "moe_target"])
+    @pytest.mark.parametrize("cast_forward_inputs", [None, False, True])
+    @pytest.mark.parametrize("output_dtype", ["omitted", None, "bfloat16", "float32"])
+    def test_mp_policy_cast_defaults_and_overrides(self, path, cast_forward_inputs, output_dtype):
+        policy_kwargs = {"param_dtype": "bfloat16", "reduce_dtype": "float32"}
+        if output_dtype != "omitted":
+            policy_kwargs["output_dtype"] = output_dtype
+        if path != "strategy":
+            policy_kwargs["_target_"] = MixedPrecisionPolicy
+        if cast_forward_inputs is not None:
+            policy_kwargs["cast_forward_inputs"] = cast_forward_inputs
+        cfg = (
+            {"ep_size": 2, "moe": {"mp_policy": policy_kwargs}}
+            if path == "moe_target"
+            else {"mp_policy": policy_kwargs}
+        )
+        result = parse_distributed_section(cfg)
+        config = result["moe_parallel_config" if path == "moe_target" else "strategy_config"]
+        assert config.mp_policy.cast_forward_inputs is (False if cast_forward_inputs is None else cast_forward_inputs)
+        assert config.mp_policy.param_dtype is torch.bfloat16
+        assert config.mp_policy.reduce_dtype is torch.float32
+        expected_output_dtype = {"omitted": None, None: None, "bfloat16": torch.bfloat16, "float32": torch.float32}
+        assert config.mp_policy.output_dtype is expected_output_dtype[output_dtype]
+
+    @pytest.mark.parametrize("moe", [False, True])
+    def test_mp_policy_custom_factory_and_object_are_preserved(self, moe):
+        policy = MixedPrecisionPolicy(param_dtype=torch.float16, output_dtype=torch.float32, cast_forward_inputs=True)
+
+        def factory(param_dtype: torch.dtype) -> MixedPrecisionPolicy:
+            assert param_dtype is torch.float16
+            return policy
+
+        for value in (policy, {"_target_": factory, "param_dtype": "float16"}):
+            cfg = {"ep_size": 2, "moe": {"mp_policy": value}} if moe else {"mp_policy": value}
+            result = parse_distributed_section(cfg)
+            assert result["moe_parallel_config" if moe else "strategy_config"].mp_policy is policy
+            assert policy.cast_forward_inputs is True
+            assert policy.output_dtype is torch.float32
 
     @pytest.mark.parametrize("strategy", ["megatron_fsdp", "megatron-fsdp", "mfsdp"])
     def test_megatron_fsdp_names(self, strategy):
@@ -135,6 +182,57 @@ class TestParsing:
         result = parse_distributed_section(cfg)
         assert result["strategy_config"].sequence_parallel is True
         assert result["strategy_config"].defer_fsdp_grad_sync is False
+
+    def test_vision_frame_sharding_is_typed_under_multimodal(self):
+        cfg = {
+            "strategy": "fsdp2",
+            "multimodal": {
+                "vision": {
+                    "frame_sharding": {
+                        "enabled": True,
+                        "mesh_dims": ["cp"],
+                        "min_tokens": 0,
+                        "min_local_patch_rows": 128,
+                        "cost_alpha": 0,
+                    }
+                }
+            },
+        }
+
+        result = parse_distributed_section(cfg)
+
+        policy = result["strategy_config"].multimodal.vision.frame_sharding
+        assert policy == CpVisionFrameShardingConfig(
+            enabled=True,
+            mesh_dims=("cp",),
+            min_tokens=0,
+            min_local_patch_rows=128,
+            cost_alpha=0,
+        )
+        assert cfg["multimodal"]["vision"]["frame_sharding"]["mesh_dims"] == ["cp"]
+
+    @pytest.mark.parametrize("mesh_dims", [["cp", "tp"], ["tp"], []])
+    def test_vision_frame_sharding_rejects_unsupported_mesh_dims(self, mesh_dims):
+        with pytest.raises(ValueError, match=r'mesh_dims currently supports only \["cp"\]'):
+            parse_distributed_section(
+                {
+                    "strategy": "fsdp2",
+                    "multimodal": {"vision": {"frame_sharding": {"mesh_dims": mesh_dims}}},
+                }
+            )
+
+    def test_vision_frame_sharding_rejects_non_list_mesh_dims(self):
+        with pytest.raises(TypeError, match="mesh_dims must be a list"):
+            parse_distributed_section(
+                {
+                    "strategy": "fsdp2",
+                    "multimodal": {"vision": {"frame_sharding": {"mesh_dims": "cp"}}},
+                }
+            )
+
+    def test_flat_cp_vision_frame_sharding_key_is_rejected(self):
+        with pytest.raises(ValueError, match="cp_vision_frame_sharding"):
+            parse_distributed_section({"strategy": "fsdp2", "cp_vision_frame_sharding": {"enabled": True}})
 
     def test_config_dict_not_mutated(self):
         original = {"strategy": "fsdp2", "tp_size": 2, "activation_checkpointing": True}
@@ -196,9 +294,10 @@ class TestPipeline:
         assert result["pp_enabled"] is False
         assert "pipeline parallelism is disabled" in caplog.text
 
-    def test_pipeline_dtype_defaults_to_mp_policy_output_dtype(self):
-        """Unset pipeline.dtype is derived from the FSDP mp_policy output dtype (bf16 default)."""
+    def test_pipeline_dtype_defaults_to_param_dtype_when_output_is_preserved(self):
+        """Without an output cast, ordinary BF16 computation still uses BF16 pipeline buffers."""
         result = parse_distributed_section({"pp_size": 2, "pipeline": {}})
+        assert result["strategy_config"].mp_policy.output_dtype is None
         assert result["pipeline_config"].dtype == torch.bfloat16
 
     def test_pipeline_dtype_explicit_match_kept(self, caplog):
@@ -378,6 +477,17 @@ class TestActivationCheckpointingParsing:
         assert result["strategy_config"].activation_checkpointing is False
         assert result["activation_checkpointing"] == "selective"
 
+    def test_moe_mode_allowed_for_ep_only(self):
+        result = parse_distributed_section(
+            {"strategy": "fsdp2", "activation_checkpointing": "moe", "ep_size": 2, "moe": {}}
+        )
+        assert result["strategy_config"].activation_checkpointing is False
+        assert result["activation_checkpointing"] == "moe"
+        with pytest.raises(ValueError, match="activation_checkpointing='moe'"):
+            parse_distributed_section({"strategy": "fsdp2", "activation_checkpointing": "moe", "ep_size": 1})
+        with pytest.raises(ValueError, match="activation_checkpointing='moe'"):
+            parse_distributed_section({"strategy": "ddp", "activation_checkpointing": "moe"})
+
     def test_unknown_activation_checkpointing_mode_rejected(self):
         with pytest.raises(ValueError, match="activation_checkpointing"):
             parse_distributed_section({"strategy": "fsdp2", "activation_checkpointing": "sometimes"})
@@ -443,6 +553,26 @@ class TestValidation:
         cfg = {"strategy": "fsdp2", meta_key: "value"}
         result = parse_distributed_section(cfg)
         assert isinstance(result["strategy_config"], FSDP2Config)
+
+    @pytest.mark.parametrize("policy", ["root", "per_layer", "replicate"])
+    def test_fsdp2_accepts_frozen_multimodal_sharding(self, policy):
+        result = parse_distributed_section({"strategy": "fsdp2", "multimodal": {"frozen_sharding": policy}})
+        assert result["strategy_config"].multimodal.frozen_sharding == policy
+
+    def test_fsdp2_defaults_frozen_multimodal_sharding_to_root(self):
+        result = parse_distributed_section({"strategy": "fsdp2"})
+        assert result["strategy_config"].multimodal == MultimodalDistributedConfig(frozen_sharding="root")
+        assert result["strategy_config"].multimodal.vision == MultimodalVisionConfig()
+        assert result["strategy_config"].multimodal.vision.frame_sharding.mesh_dims == ("cp",)
+
+    @pytest.mark.parametrize("policy", ["off", "shard"])
+    def test_fsdp2_rejects_unknown_frozen_multimodal_sharding(self, policy):
+        with pytest.raises(ValueError, match="distributed.multimodal.frozen_sharding"):
+            parse_distributed_section({"strategy": "fsdp2", "multimodal": {"frozen_sharding": policy}})
+
+    def test_fsdp2_rejects_unmerged_flat_frozen_multimodal_sharding_key(self):
+        with pytest.raises(ValueError, match="frozen_multimodal_sharding"):
+            parse_distributed_section({"strategy": "fsdp2", "frozen_multimodal_sharding": "root"})
 
 
 # ---------------------------------------------------------------------------
@@ -675,3 +805,31 @@ class TestCreateDistributedSetupFromConfigWorldSizeAutoDetect:
 
         assert result.strategy_config.sequence_parallel is True
         assert result.strategy_config.defer_fsdp_grad_sync is False
+
+    def test_none_cfg_builds_default_fsdp2(self, patched_mesh):
+        """``cfg=None`` resolves to the default FSDP2 setup on the given world size (the
+        path dspark's ``shard_dense_target`` uses when a config omits ``distributed:``)."""
+        result = create_distributed_setup_from_config(None, world_size=4)
+
+        assert isinstance(result, DistributedSetup)
+        assert isinstance(result.strategy_config, FSDP2Config)
+        assert patched_mesh["world_size"] == 4
+
+    def test_confignode_without_distributed_block_fails_loud(self, patched_mesh):
+        """A config object lacking the ``distributed:`` block keeps its fail-loud contract:
+        a mis-nested block in a config that requires one must not silently build a default
+        FSDP2 setup. Callers with an optional block pass ``None`` instead."""
+        with pytest.raises(AttributeError):
+            create_distributed_setup_from_config(ConfigNode({}), world_size=4)
+
+    def test_confignode_with_distributed_block_is_honoured(self, patched_mesh):
+        """A present ``distributed:`` block on a ConfigNode is read from the object path."""
+        result = create_distributed_setup_from_config(ConfigNode({"distributed": {"strategy": "ddp"}}), world_size=2)
+
+        assert isinstance(result.strategy_config, DDPConfig)
+        assert patched_mesh["world_size"] == 2
+
+
+def test_distributed_cfg_to_dict_confignode_with_block_returns_block():
+    cfg = ConfigNode({"distributed": {"strategy": "fsdp2", "dp_size": 4}})
+    assert _distributed_cfg_to_dict(cfg) == {"strategy": "fsdp2", "dp_size": 4}

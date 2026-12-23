@@ -11,6 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+import logging
+import sys
+import types
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -27,7 +31,12 @@ from nemo_automodel.components.datasets.vlm.pp_media import (
     prepare_vlm_media_for_pp,
     stage_vlm_media_for_pp,
 )
+from nemo_automodel.components.distributed.cp_vision_frame_shard import CpVisionFrameShardingConfig
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
+from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.models.qwen3_5.packing import HostTensor
+from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.optim.optimizer import LRSchedulerConfig, build_optimizer_config
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 from nemo_automodel.recipes._typed_config import (
@@ -39,6 +48,7 @@ from nemo_automodel.recipes._typed_config import (
 from nemo_automodel.recipes.vlm.finetune import (
     FinetuneRecipeForVLM,
     _get_model_name,
+    _maybe_downgrade_loss_fn,
     build_model,
 )
 
@@ -215,6 +225,36 @@ def test_build_model_passes_freeze_config():
     assert captured_kwargs["freeze_config"] == {"freeze_language_model": False, "freeze_vision_tower": True}
 
 
+@pytest.mark.parametrize("load_metadata_with_gloo", [False, True])
+def test_build_model_passes_load_metadata_with_gloo(load_metadata_with_gloo):
+    """The checkpoint load transport flag reaches model instantiation unchanged."""
+    from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
+
+    captured_kwargs = {}
+
+    class CapturingModelConfig:
+        def __init__(self):
+            self._target_ = NeMoAutoModelForImageTextToText.from_pretrained
+
+        def instantiate(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return DummyModel()
+
+        def get(self, key, default=None):
+            return getattr(self, key, default)
+
+    with patch("nemo_automodel.recipes.vlm.finetune._supports_logits_to_keep", return_value=True):
+        build_model(
+            cfg_model=CapturingModelConfig(),
+            cfg_freeze=None,
+            cfg_peft=None,
+            seed=123,
+            load_metadata_with_gloo=load_metadata_with_gloo,
+        )
+
+    assert captured_kwargs["load_metadata_with_gloo"] is load_metadata_with_gloo
+
+
 def test_build_model_passes_distributed_setup():
     """Distributed policy is passed through the single setup object."""
     from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
@@ -381,9 +421,11 @@ class _TensorModel(torch.nn.Module):
 
 
 @pytest.mark.cuda(False)
-def test_run_train_step_supports_tensor_outputs(monkeypatch):
+@pytest.mark.parametrize("grad_norm_backend", [None, "triton", "te"])
+def test_run_train_step_supports_tensor_outputs(monkeypatch: pytest.MonkeyPatch, grad_norm_backend: str | None) -> None:
+    """Check tensor outputs and norm backend selection through a native optimizer step."""
     recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
-    recipe.dist_env = SimpleNamespace(device="cpu")
+    recipe.dist_env = SimpleNamespace(device="cpu", world_size=1)
     recipe.device_mesh = None
     recipe.moe_mesh = None
     recipe.loss_fn = object()
@@ -396,7 +438,9 @@ def test_run_train_step_supports_tensor_outputs(monkeypatch):
     # so non-drafter test paths skip the log line.
     recipe.step_scheduler = SimpleNamespace(step=0, epoch=0, is_remote_logging_step=False)
     recipe.checkpointer = SimpleNamespace(maybe_wait_for_staging=lambda: None)
-    recipe.cfg = _Cfg(fp8=None)
+    recipe.cfg = ConfigNode(
+        {"fp8": None, **({"clip_grad_norm": {"backend": grad_norm_backend}} if grad_norm_backend is not None else {})}
+    )
     recipe.lr_scheduler = None
     recipe.timestamp = 0.0
     recipe.distributed_config = None
@@ -419,8 +463,8 @@ def test_run_train_step_supports_tensor_outputs(monkeypatch):
         return torch.tensor(1.0, requires_grad=True)
 
     monkeypatch.setattr(
-        "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-        lambda device_mesh, batch: (lambda: nullcontext(), batch),
+        "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+        lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
     )
     monkeypatch.setattr(
         "nemo_automodel.recipes.vlm.finetune.get_sync_ctx",
@@ -450,16 +494,90 @@ def test_run_train_step_supports_tensor_outputs(monkeypatch):
     assert isinstance(metrics, MetricsSample)
     assert logits_seen["value"].requires_grad
     grad_clip_mock.assert_called_once()
+    assert grad_clip_mock.call_args.kwargs["grad_norm_backend"] == (grad_norm_backend or "triton")
     assert calculate_mock.call_args.kwargs["num_label_tokens"] == 1
     assert metrics.metrics["grad_norm"] == 2.5
+    assert MoEAuxLossAutoScaler.main_loss_backward_scale.item() == pytest.approx(1.0)
     assert recipe.optimizer[0].step_called
     assert recipe.optimizer[0].zero_grad_called
+
+
+@pytest.mark.cuda(False)
+def test_forward_backward_step_routes_thd_batch_through_te(monkeypatch):
+    recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
+    recipe.dist_env = SimpleNamespace(device="cpu")
+    recipe.device_mesh = None
+    recipe.mesh_context = SimpleNamespace(cp_size=2)
+    recipe.processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=7))
+    recipe.model_parts = [_TensorModel()]
+    recipe.pp_enabled = False
+    recipe.magi = SimpleNamespace(enabled=False)
+    recipe.distributed_config = None
+    recipe.loss_fn = object()
+    recipe.step_scheduler = SimpleNamespace(is_remote_logging_step=False)
+    recipe._get_dp_group_size = lambda include_cp=True: 1
+    captured = {}
+
+    def make_thd_batch(model, device_mesh, batch, **kwargs):
+        captured.update(kwargs)
+        captured["qkv_format"] = batch.get("qkv_format")
+        return SimpleNamespace(shard=lambda actual: (nullcontext, actual))
+
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.ContextParallelSharder", make_thd_batch)
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.get_sync_ctx", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(
+        "nemo_automodel.recipes.vlm.finetune.calculate_loss",
+        lambda *args, **kwargs: torch.tensor(1.0, requires_grad=True),
+    )
+
+    recipe._forward_backward_step(
+        idx=0,
+        batch={
+            "input_ids": torch.tensor([[1, 2]]),
+            "labels": torch.tensor([[2, -100]]),
+            "qkv_format": "thd",
+        },
+        loss_buffer=[],
+        num_label_tokens=1,
+        num_batches=1,
+    )
+
+    assert captured["qkv_format"] == "thd"
+    assert "use_te" not in captured
+    assert "magi" not in captured
+    assert captured["padding_token_id"] == 7
+    assert captured["num_chunks"] == 1
+
+
+@pytest.mark.cuda(False)
+def test_forward_backward_step_rejects_mrope_thd_with_context_parallelism():
+    recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
+    recipe.dist_env = SimpleNamespace(device="cpu")
+    recipe.device_mesh = None
+    recipe.mesh_context = SimpleNamespace(cp_size=2)
+    recipe.model_parts = [_TensorModel()]
+    recipe.pp_enabled = False
+    recipe.magi = SimpleNamespace(enabled=False)
+
+    with pytest.raises(NotImplementedError, match="multi-axis mRoPE"):
+        recipe._forward_backward_step(
+            idx=0,
+            batch={
+                "input_ids": torch.tensor([[1, 2]]),
+                "labels": torch.tensor([[2, -100]]),
+                "position_ids": torch.zeros((3, 1, 2), dtype=torch.long),
+                "qkv_format": "thd",
+            },
+            loss_buffer=[],
+            num_label_tokens=1,
+            num_batches=1,
+        )
 
 
 def _build_pp_recipe_for_optim_step(num_label_tokens_in_batch: int):
     """Shared setup for _run_train_optim_step tests with pp_enabled=True."""
     recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
-    recipe.dist_env = SimpleNamespace(device="cpu", rank=0, is_main=False)
+    recipe.dist_env = SimpleNamespace(device="cpu", rank=0, is_main=False, world_size=2)
     # No "pp" in dim_names -> src_rank = mesh.reshape(-1)[-1].item(). With rank != src_rank
     # and is_main=False, neither distributed send nor recv branch fires.
     recipe.device_mesh = SimpleNamespace(mesh=torch.tensor([1]), mesh_dim_names=("dp",))
@@ -467,6 +585,7 @@ def _build_pp_recipe_for_optim_step(num_label_tokens_in_batch: int):
     recipe.loss_fn = object()
     recipe.model_parts = [_TensorModel()]
     recipe.pp_enabled = True
+    recipe.pp = SimpleNamespace(pp_batch_size=2, pp_microbatch_size=1)
     recipe.optimizer = [_DummyOptimizer()]
     recipe.step_scheduler = SimpleNamespace(step=0, epoch=0, is_remote_logging_step=False)
     recipe.checkpointer = SimpleNamespace(maybe_wait_for_staging=lambda: None)
@@ -549,6 +668,50 @@ def test_run_train_step_clears_first_microbatch_after_first_batch(monkeypatch):
     recipe._run_train_optim_step(batches, max_grad_norm=1.0)
 
     assert events == ["prepare", "forward_0", "after_first", "final", "forward_1"]
+    assert MoEAuxLossAutoScaler.main_loss_backward_scale.item() == pytest.approx(1.0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("dp_size", "cp_size", "pp_size", "tp_size", "expected_tps_per_gpu"),
+    [
+        pytest.param(1, 1, 1, 1, 2.0, id="single-rank"),
+        pytest.param(4, 2, 1, 1, 1.0, id="dp-cp"),
+        pytest.param(4, 2, 2, 1, 0.5, id="dp-cp-pp"),
+        pytest.param(4, 2, 1, 2, 0.5, id="dp-cp-tp"),
+        pytest.param(4, 2, 2, 2, 0.25, id="dp-cp-pp-tp"),
+        pytest.param(1, 32, 2, 1, 0.03125, id="cp32-pp2"),
+    ],
+)
+def test_run_train_step_tps_per_gpu_counts_all_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+    dp_size: int,
+    cp_size: int,
+    pp_size: int,
+    tp_size: int,
+    expected_tps_per_gpu: float,
+) -> None:
+    """Global throughput must account for every physical rank, including PP and TP."""
+    recipe, batches = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=4)
+    recipe.pp_enabled = pp_size > 1
+    recipe.dist_env.world_size = dp_size * cp_size * pp_size * tp_size
+    recipe._get_dp_group_size = lambda include_cp=False: dp_size * (cp_size if include_cp else 1)
+    recipe._get_cp_group_size = lambda: cp_size
+    recipe._dp_allreduce = lambda tensor, include_cp=False: tensor * dp_size
+    recipe._forward_backward_step = MagicMock(
+        side_effect=lambda *args, **kwargs: kwargs["loss_buffer"].append(torch.tensor(1.0))
+    )
+    _patch_pp_optim_step_dependencies(monkeypatch)
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.time.perf_counter", lambda: 2.0)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+
+    metrics = recipe._run_train_optim_step(batches, max_grad_norm=1.0)
+
+    # Each DP replica contributes four tokens over two seconds. CP, PP and TP
+    # cooperate on those tokens; they do not contribute additional examples.
+    assert metrics.metrics["num_tokens_per_step"] == 4 * dp_size
+    assert metrics.metrics["tps"] == pytest.approx(2.0 * dp_size)
+    assert metrics.metrics["tps_per_gpu"] == pytest.approx(expected_tps_per_gpu)
 
 
 @pytest.mark.cuda(False)
@@ -573,6 +736,7 @@ def test_run_train_step_pp_zero_label_tokens_no_nan(monkeypatch):
 
     assert isinstance(metrics, MetricsSample)
     assert metrics.metrics["num_label_tokens"] == 0
+    assert MoEAuxLossAutoScaler.main_loss_backward_scale.item() == pytest.approx(0.5)
     loss = metrics.metrics["loss"]
     assert loss == loss, f"reporting loss must not be NaN, got {loss}"
     assert loss == 0.0, f"reporting loss must be 0.0 when num_label_tokens=0, got {loss}"
@@ -593,11 +757,77 @@ def test_run_train_step_pp_nonzero_label_tokens_divides(monkeypatch):
 
     assert metrics.metrics["num_label_tokens"] == 4
     assert metrics.metrics["loss"] == pytest.approx(8.0 / 4)
+    assert MoEAuxLossAutoScaler.main_loss_backward_scale.item() == pytest.approx(2.0)
+
+
+@pytest.mark.cuda(False)
+@pytest.mark.parametrize(("pack_size", "expected"), [(8, pytest.approx((6 + 4) / (2 * 8))), (None, None)])
+def test_run_train_step_reports_pack_fill_against_pack_size(monkeypatch, pack_size, expected):
+    """Packs are collated only to the longest pack, so pack_fill divides by pack_size, not the padded width."""
+    recipe, _ = _build_pp_recipe_for_optim_step(num_label_tokens_in_batch=0)
+    recipe.pack_size = pack_size
+    # Two packs padded to the longer one's 6 tokens. Trailing -100 labels are padding; the
+    # interior -100s are masked prompt tokens, which still fill their pack.
+    batches = [
+        {
+            "labels": torch.tensor([[1, -100, 2, 3, 4, 5], [6, -100, 7, 8, -100, -100]]),
+            "input_ids": torch.ones(2, 6, dtype=torch.long),
+        }
+    ]
+
+    def fake_forward_backward_step(idx, batch, loss_buffer, num_label_tokens, num_batches):
+        loss_buffer.append(torch.tensor(1.0))
+
+    recipe._forward_backward_step = fake_forward_backward_step
+    _patch_pp_optim_step_dependencies(monkeypatch)
+
+    metrics = recipe._run_train_optim_step(batches, max_grad_norm=1.0)
+
+    assert metrics.metrics.get("pack_fill") == expected
+
+
+@pytest.mark.cuda(False)
+@pytest.mark.parametrize(
+    ("pack_fill", "expected"),
+    [(0.625, "loss 1.2500 | pack_fill 0.625 | grad_norm 0.5000"), (None, "loss 1.2500 | grad_norm 0.5000")],
+)
+def test_log_train_metrics_shows_pack_fill_next_to_loss(monkeypatch, caplog, pack_fill, expected):
+    recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
+    recipe.dist_env = SimpleNamespace(is_main=True)
+    recipe.step_scheduler = SimpleNamespace(step=7, is_remote_logging_step=False)
+    recipe.metric_logger_train = SimpleNamespace(log=lambda log_data: None)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)  # CPU-only test
+    metrics = {"loss": 1.25, "grad_norm": 0.5, "lr": 1e-4, "mem": 1.0, "tps": 10.0, "tps_per_gpu": 10.0}
+    if pack_fill is not None:
+        metrics["pack_fill"] = pack_fill
+
+    with caplog.at_level(logging.INFO):
+        recipe.log_train_metrics(MetricsSample(step=7, epoch=0, metrics=metrics | {"num_label_tokens": 8}))
+
+    assert expected in caplog.text
 
 
 # -----------------------------------------------------------------------------
 # AutoProcessor exception handling test
 # -----------------------------------------------------------------------------
+
+
+def _test_vlm_dataset(path_or_dataset=None, split=None):
+    return [{"path": path_or_dataset, "split": split}]
+
+
+def _test_vlm_collate(examples, processor=None):
+    return examples
+
+
+def _vlm_dataloader_cfg():
+    return ConfigNode(
+        {
+            "_target_": "torchdata.stateful_dataloader.StatefulDataLoader",
+            "collate_fn": {"_target_": _test_vlm_collate},
+            "num_workers": 0,
+        }
+    )
 
 
 def test_autoprocessor_success():
@@ -631,20 +861,8 @@ def test_autoprocessor_exception_handling(caplog):
         mock_from_pretrained.side_effect = Exception("Model does not have AutoProcessor")
 
         # Mock configurations - minimal setup
-        cfg_ds = MagicMock()
-        cfg_ds.instantiate.return_value = []
-        cfg_ds.path_or_dataset = "test/dataset"
-        cfg_ds.get.side_effect = lambda key, default=None: {
-            "pretokenize": False,
-            "packing": None,
-            "max_length": None,
-            "chat_template": None,
-            "preload_media": False,
-        }.get(key, default)
-
-        cfg_dl = MagicMock()
-        cfg_dl.get.return_value = None  # No custom settings
-        cfg_dl.instantiate.return_value = MagicMock()
+        cfg_ds = ConfigNode({"_target_": _test_vlm_dataset, "path_or_dataset": "test/dataset"})
+        cfg_dl = _vlm_dataloader_cfg()
 
         cfg_processor = None  # This triggers the exception path
 
@@ -682,20 +900,8 @@ def test_autoprocessor_retries_on_layer_types_mismatch():
         patch("torch.utils.data.distributed.DistributedSampler"),
         patch("nemo_automodel.components.datasets.vlm.collate_fns.COLLATE_FNS", {"MagicMock": MagicMock()}),
     ):
-        cfg_ds = MagicMock()
-        cfg_ds.instantiate.return_value = []
-        cfg_ds.path_or_dataset = "test/dataset"
-        cfg_ds.get.side_effect = lambda key, default=None: {
-            "pretokenize": False,
-            "packing": None,
-            "max_length": None,
-            "chat_template": None,
-            "preload_media": False,
-        }.get(key, default)
-
-        cfg_dl = MagicMock()
-        cfg_dl.get.return_value = None
-        cfg_dl.instantiate.return_value = MagicMock()
+        cfg_ds = ConfigNode({"_target_": _test_vlm_dataset, "path_or_dataset": "test/dataset"})
+        cfg_dl = _vlm_dataloader_cfg()
 
         dataloader, processor = build_dataloader(cfg_ds, cfg_dl, "stepfun-ai/Step-3.5-Flash", None, None, 123, 1)
 
@@ -731,13 +937,8 @@ def test_autoprocessor_loads_inside_first_rank_per_node():
         patch("torch.utils.data.distributed.DistributedSampler"),
         patch("nemo_automodel.components.datasets.vlm.collate_fns.COLLATE_FNS", {"NoneType": MagicMock()}),
     ):
-        cfg_ds = MagicMock()
-        cfg_ds.instantiate.return_value = []
-        cfg_ds.path_or_dataset = "test/dataset"
-
-        cfg_dl = MagicMock()
-        cfg_dl.get.return_value = None
-        cfg_dl.instantiate.return_value = MagicMock()
+        cfg_ds = ConfigNode({"_target_": _test_vlm_dataset, "path_or_dataset": "test/dataset"})
+        cfg_dl = _vlm_dataloader_cfg()
 
         build_dataloader(cfg_ds, cfg_dl, "test/model", None, None, 123, 1)
 
@@ -773,20 +974,8 @@ def test_autoprocessor_with_processor_kwargs(caplog):
         mock_from_pretrained.side_effect = Exception("Model does not have AutoProcessor")
 
         # Mock configurations - minimal setup
-        cfg_ds = MagicMock()
-        cfg_ds.instantiate.return_value = []
-        cfg_ds.path_or_dataset = "test/dataset"
-        cfg_ds.get.side_effect = lambda key, default=None: {
-            "pretokenize": False,
-            "packing": None,
-            "max_length": None,
-            "chat_template": None,
-            "preload_media": False,
-        }.get(key, default)
-
-        cfg_dl = MagicMock()
-        cfg_dl.get.return_value = None  # No custom settings
-        cfg_dl.instantiate.return_value = MagicMock()
+        cfg_ds = ConfigNode({"_target_": _test_vlm_dataset, "path_or_dataset": "test/dataset"})
+        cfg_dl = _vlm_dataloader_cfg()
 
         cfg_processor = ProcessorConfig()  # This has to_dict but no instantiate
 
@@ -811,7 +1000,7 @@ def test_build_dataloader_chat_template_applied():
 
     def ds_factory(path_or_dataset, split=None):
         ds_calls.append({"path_or_dataset": path_or_dataset, "split": split})
-        return []
+        return [{}]
 
     class DummyProcessor:
         def __init__(self):
@@ -822,11 +1011,10 @@ def test_build_dataloader_chat_template_applied():
     cfg_ds = ConfigNode(
         {"_target_": ds_factory, "path_or_dataset": "ds/path", "split": "train", "chat_template": "{{ custom }}"}
     )
-    cfg_dl = MagicMock()
-    cfg_dl.get.return_value = None
-    cfg_dl.instantiate.return_value = MagicMock()
+    cfg_dl = _vlm_dataloader_cfg()
 
     with (
+        pytest.warns(DeprecationWarning, match="RecipeConfig.vlm_dataloader"),
         patch("transformers.AutoProcessor.from_pretrained", return_value=processor),
         patch("torch.utils.data.distributed.DistributedSampler"),
         patch("nemo_automodel.components.datasets.vlm.collate_fns.COLLATE_FNS", {"default": MagicMock()}),
@@ -843,7 +1031,7 @@ def test_build_dataloader_no_chat_template():
     from nemo_automodel.recipes.vlm.finetune import build_dataloader
 
     def ds_factory(path_or_dataset, split=None):
-        return []
+        return [{}]
 
     class DummyProcessor:
         def __init__(self):
@@ -852,9 +1040,7 @@ def test_build_dataloader_no_chat_template():
 
     processor = DummyProcessor()
     cfg_ds = ConfigNode({"_target_": ds_factory, "path_or_dataset": "ds/path", "split": "train"})
-    cfg_dl = MagicMock()
-    cfg_dl.get.return_value = None
-    cfg_dl.instantiate.return_value = MagicMock()
+    cfg_dl = _vlm_dataloader_cfg()
 
     with (
         patch("transformers.AutoProcessor.from_pretrained", return_value=processor),
@@ -1055,7 +1241,7 @@ def test_vlm_build_model_raises_value_error_for_non_nemo_auto_model():
 
     cfg_model = InvalidModelConfig()
 
-    with pytest.raises(ValueError, match="VLM finetuning requires NeMoAutoModelForImageTextToText"):
+    with pytest.raises(ValueError, match="VLM finetuning requires a recipe-compatible model target"):
         build_model(
             cfg_model=cfg_model,
             cfg_freeze=None,
@@ -1277,12 +1463,14 @@ class TestBuildCheckpointConfig:
         assert config.model_cache_dir == "/tmp/cache"
         assert config.save_consolidated.value == "final"
         assert config.is_peft is False
+        assert config.max_recent_checkpoints is None
 
     def test_build_checkpoint_config_with_custom_config(self):
         """Test checkpoint config with custom settings."""
         cfg_ckpt = MagicMock()
         cfg_ckpt.to_dict.return_value = {
             "checkpoint_dir": "/custom/ckpt/",
+            "max_recent_checkpoints": 3,
             "save_consolidated": False,
             "restore_from": "/some/path",  # Should be removed
         }
@@ -1295,6 +1483,7 @@ class TestBuildCheckpointConfig:
         )
 
         assert config.checkpoint_dir == "/custom/ckpt/"
+        assert config.max_recent_checkpoints == 3
         assert config.save_consolidated.value == "false"
         assert config.is_peft is True
 
@@ -1306,6 +1495,7 @@ class TestBuildCheckpointConfig:
         cfg_ckpt.to_dict.return_value = {
             "model_save_format": "torch_save",
             "checkpoint_dir": "/user/ckpt/",
+            "max_recent_checkpoints": 2,
             "save_consolidated": False,
         }
 
@@ -1320,9 +1510,10 @@ class TestBuildCheckpointConfig:
         assert any("falling back" in rec.message.lower() for rec in caplog.records)
         assert config.is_peft is True
         assert config.model_save_format == SerializationFormat.SAFETENSORS
-        # checkpoint_dir is preserved from the user config
+        # The builder preserves `checkpoint_dir` and `max_recent_checkpoints` from the user configuration.
         assert config.checkpoint_dir == "/user/ckpt/"
-        # other user-provided torch_save options are discarded; save_consolidated falls back to the default "final"
+        assert config.max_recent_checkpoints == 2
+        # The builder coerces incompatible `torch_save` options and restores the default `save_consolidated="final"`.
         assert config.save_consolidated.value == "final"
         assert config.is_async is False
 
@@ -1375,12 +1566,13 @@ class TestCalculateLoss:
         from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
 
         loss_fn = FusedLinearCrossEntropy()
-        hidden_states = torch.randn(2, 10, 64, device="cuda")
+        # The cce kernel projects bf16/fp16 operands only.
+        hidden_states = torch.randn(2, 10, 64, device="cuda", dtype=torch.bfloat16)
         labels = torch.randint(0, 100, (2, 10), device="cuda")
 
         # Mock model with lm_head
         model = MagicMock()
-        lm_head = torch.nn.Linear(64, 100).cuda()
+        lm_head = torch.nn.Linear(64, 100, dtype=torch.bfloat16).cuda()
         model.get_output_embeddings.return_value = lm_head
 
         loss = calculate_loss(
@@ -1401,16 +1593,17 @@ class TestCalculateLoss:
         from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
 
         loss_fn = FusedLinearCrossEntropy()
-        hidden_states = torch.randn(2, 5, 32, device="cuda")
+        hidden_states = torch.randn(2, 5, 32, device="cuda", dtype=torch.bfloat16)
         labels = torch.randint(0, 50, (2, 5), device="cuda")
 
-        # Use a plain object that has lm_head but no get_output_embeddings
+        # Use a module that has lm_head parameters but no get_output_embeddings
         # This tests the fallback path in calculate_loss
-        class ModelWithLmHeadOnly:
-            """Non-nn.Module model without get_output_embeddings."""
+        class ModelWithLmHeadOnly(torch.nn.Module):
+            """nn.Module model without get_output_embeddings."""
 
             def __init__(self):
-                self._lm_head = torch.nn.Linear(32, 50).cuda()
+                super().__init__()
+                self._lm_head = torch.nn.Linear(32, 50, dtype=torch.bfloat16).cuda()
 
             def named_parameters(self, remove_duplicate=False):
                 return [("lm_head.weight", self._lm_head.weight), ("lm_head.bias", self._lm_head.bias)]
@@ -1488,11 +1681,33 @@ class _MockAutoPipeline:
     def __init__(self, has_first_stage=True, has_last_stage=True, n_microbatches=2, add_losses=True):
         self._info = _MockPPInfo(has_first_stage, has_last_stage, n_microbatches, add_losses)
         self.info = self._info
+        self.pp_batch_size = n_microbatches
+        self.pp_microbatch_size = 1
+        self.step_batches = []
 
     def update_seq_len(self, seq_len: int) -> None:
         # Dynamic seq-len hook is a no-op in tests; AutoPipeline exposes this for
         # variable-length VLM batches.
         return None
+
+    def step(self, model_input, *, target=None, losses=None, **kwargs):
+        """Record and forward an AutoPipeline step.
+
+        Args:
+            model_input: Tensor of shape [batch, ...] containing the first
+                pipeline stage's input.
+            target: Optional tensor of shape [batch, sequence] containing loss
+                targets.
+            losses: Optional mutable list populated with scalar loss tensors.
+            **kwargs: Keyword schedule inputs. Tensor values have arbitrary
+                model-defined layouts.
+
+        Returns:
+            The value returned by the schedule mock.
+        """
+        self.step_batches.append(dict(kwargs))
+        schedule_args = (model_input,) if self.info.has_first_stage else ()
+        return self.info.schedule.step(*schedule_args, target=target, losses=losses, **kwargs)
 
 
 def _create_pp_recipe(model=None):
@@ -1502,13 +1717,13 @@ def _create_pp_recipe(model=None):
     recipe = object.__new__(FinetuneRecipeForVLM)
     # Initialize __dict__ directly to bypass BaseRecipe.__setattr__ tracking
     recipe.__dict__["__state_tracked"] = set()
-    recipe.__dict__["_best_val_loss"] = float("inf")
     recipe.__dict__["dist_env"] = SimpleNamespace(device="cpu")
     recipe.__dict__["device_mesh"] = None
     recipe.__dict__["moe_mesh"] = None
     recipe.__dict__["pp_enabled"] = True
     recipe.__dict__["loss_fn"] = MagicMock()
     recipe.__dict__["distributed_config"] = None
+    recipe.__dict__["cp_vision_frame_sharding"] = CpVisionFrameShardingConfig(enabled=True)
     recipe.__dict__["model_parts"] = [model]
     recipe.__dict__["_get_dp_group_size"] = lambda include_cp=True: 1
     return recipe
@@ -1519,6 +1734,171 @@ def _prepare_pp_vlm_batch(batch, n_microbatches=2):
         batch,
         batch_size=batch["input_ids"].shape[0],
         n_microbatches=n_microbatches,
+    )
+
+
+class _StageWithLogitsToKeep(nn.Module):
+    def forward(self, input_ids=None, logits_to_keep=0, **kwargs):
+        return None
+
+
+class _StageNoLogitsToKeep(nn.Module):
+    def forward(self, input_ids=None, **kwargs):
+        return None
+
+
+@pytest.mark.parametrize(
+    "has_logits_to_keep, has_marker, pp_enabled, expect_fused",
+    [
+        (True, True, True, True),  # PP generic patched forward -> fused CE kept
+        (False, True, True, False),  # PP, no logits_to_keep -> fall back
+        (True, False, True, False),  # PP, logits_to_keep but no hidden-states marker (MoE/custom) -> fall back
+        (True, False, False, True),  # non-PP: the hidden-states marker gate does not apply -> fused CE kept
+    ],
+)
+def test_maybe_downgrade_loss_fn(has_logits_to_keep, has_marker, pp_enabled, expect_fused):
+    """FusedLinearCrossEntropy survives only when the probed stage module supports
+    logits_to_keep and (under PP) advertises hidden-states emission via
+    _pp_return_hidden_states_supported; otherwise it downgrades to MaskedCrossEntropy."""
+    from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
+    from nemo_automodel.recipes.vlm.finetune import _maybe_downgrade_loss_fn
+
+    probe = (_StageWithLogitsToKeep if has_logits_to_keep else _StageNoLogitsToKeep)()
+    if has_marker:
+        probe._pp_return_hidden_states_supported = True  # set by patch_hf_model_for_pp on the generic forward
+
+    result = _maybe_downgrade_loss_fn(FusedLinearCrossEntropy(ignore_index=0), probe, pp_enabled=pp_enabled)
+
+    assert isinstance(result, FusedLinearCrossEntropy) is expect_fused
+    if not expect_fused:
+        assert isinstance(result, MaskedCrossEntropy)
+        assert result.ignore_index == 0
+
+
+def test_vlm_maybe_downgrade_keeps_masked_ce_object():
+    from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+
+    loss_fn = MaskedCrossEntropy()
+    assert _maybe_downgrade_loss_fn(loss_fn, _StageNoLogitsToKeep(), pp_enabled=True) is loss_fn
+
+
+def test_vlm_maybe_downgrade_pp_fallback_preserves_reduction_and_warns(caplog):
+    from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
+    from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+
+    with caplog.at_level("WARNING"):
+        result = _maybe_downgrade_loss_fn(
+            FusedLinearCrossEntropy(ignore_index=-7, reduction="mean"), _StageWithLogitsToKeep(), pp_enabled=True
+        )
+
+    assert isinstance(result, MaskedCrossEntropy)
+    assert result.ignore_index == -7
+    assert result.reduction == "mean"
+    assert "not supported under pipeline parallelism" in caplog.text
+
+
+class _StageWithDynamicHiddenStateSupport(_StageWithLogitsToKeep):
+    def __init__(self, supported):
+        super().__init__()
+        self._supported = supported
+
+    @property
+    def _pp_return_hidden_states_supported(self):
+        return self._supported
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_vlm_maybe_downgrade_reads_class_level_marker(supported):
+    """Models declare support as a class attribute or property (e.g. Qwen3.5-MoE without MTP)."""
+    from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
+
+    result = _maybe_downgrade_loss_fn(
+        FusedLinearCrossEntropy(), _StageWithDynamicHiddenStateSupport(supported), pp_enabled=True
+    )
+
+    assert isinstance(result, FusedLinearCrossEntropy) is supported
+
+
+@pytest.mark.parametrize("pp_enabled", [False, True])
+def test_chunked_ce_never_silently_falls_back_to_full_logits(pp_enabled):
+    from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+
+    probe = _StageWithLogitsToKeep() if pp_enabled else _StageNoLogitsToKeep()
+    with pytest.raises(ValueError, match="ChunkedCrossEntropy requires"):
+        _maybe_downgrade_loss_fn(ChunkedCrossEntropy(compile=False), probe, pp_enabled)
+
+
+def test_configure_pipeline_fused_ce_requests_hidden_states():
+    from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
+
+    first_stage_model = nn.Linear(2, 2)
+    last_stage_model = nn.Linear(2, 2)
+    recipe = _create_pp_recipe(first_stage_model)
+    recipe.__dict__["model_parts"] = [first_stage_model, last_stage_model]
+    recipe.__dict__["loss_fn"] = FusedLinearCrossEntropy()
+    pipeline_loss = object()
+    build_loss = MagicMock(return_value=pipeline_loss)
+    recipe.__dict__["cfg"] = SimpleNamespace(mtp=SimpleNamespace(build=build_loss))
+    reduce_group = object()
+    recipe.__dict__["_get_dp_group"] = lambda include_cp=True: reduce_group
+    pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True)
+    pp.info.stages = [SimpleNamespace(is_last=False), SimpleNamespace(is_last=True)]
+    recipe.__dict__["pp"] = pp
+
+    recipe._configure_pipeline_loss_fn()
+
+    assert not hasattr(first_stage_model, "_pp_return_hidden_states")
+    assert last_stage_model._pp_return_hidden_states is True
+    assert pp.info.schedule._loss_fn is pipeline_loss
+    build_loss.assert_called_once_with(
+        recipe.loss_fn,
+        last_stage_model,
+        grad_reduce_group=reduce_group,
+    )
+
+
+def test_configure_pipeline_chunked_ce_requests_hidden_states():
+    from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+
+    last_stage_model = nn.Linear(2, 2)
+    recipe = _create_pp_recipe(last_stage_model)
+    recipe.__dict__["model_parts"] = [last_stage_model]
+    recipe.__dict__["loss_fn"] = ChunkedCrossEntropy(compile=False)
+    recipe.__dict__["cfg"] = SimpleNamespace(mtp=SimpleNamespace(build=MagicMock(return_value=object())))
+    recipe.__dict__["_get_dp_group"] = lambda include_cp=True: object()
+    pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True)
+    pp.info.stages = [SimpleNamespace(is_last=True)]
+    recipe.__dict__["pp"] = pp
+
+    recipe._configure_pipeline_loss_fn()
+
+    assert last_stage_model._pp_return_hidden_states is True
+
+
+def test_configure_pipeline_masked_ce_keeps_logits_output():
+    from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+
+    last_stage_model = nn.Linear(2, 2)
+    recipe = _create_pp_recipe(last_stage_model)
+    recipe.__dict__["model_parts"] = [last_stage_model]
+    recipe.__dict__["loss_fn"] = MaskedCrossEntropy()
+    pipeline_loss = object()
+    build_loss = MagicMock(return_value=pipeline_loss)
+    recipe.__dict__["cfg"] = SimpleNamespace(mtp=SimpleNamespace(build=build_loss))
+    reduce_group = object()
+    recipe.__dict__["_get_dp_group"] = lambda include_cp=True: reduce_group
+    pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True)
+    pp.info.stages = [SimpleNamespace(is_last=True)]
+    recipe.__dict__["pp"] = pp
+
+    recipe._configure_pipeline_loss_fn()
+
+    assert not hasattr(last_stage_model, "_pp_return_hidden_states")
+    assert pp.info.schedule._loss_fn is pipeline_loss
+    build_loss.assert_called_once_with(
+        recipe.loss_fn,
+        last_stage_model,
+        grad_reduce_group=reduce_group,
     )
 
 
@@ -1535,8 +1915,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch = {
@@ -1558,13 +1938,58 @@ class TestForwardBackwardStepPP:
         # Loss buffer should be empty (no forward pass)
         assert len(loss_buffer) == 0
 
+    def test_pp_thd_uses_pipeline_chunks_and_local_sequence_length(self, pp_recipe, monkeypatch):
+        """TE THD sharding runs per PP microbatch and reports its local token length."""
+        pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
+        pp_recipe.mesh_context = SimpleNamespace(cp_size=2)
+        pp_recipe.pp.update_seq_len = MagicMock()
+        captured = {}
+
+        local_input_ids = torch.tensor([[1, 2, 7, 8], [9, 10, 15, 16]])
+        local_labels = torch.tensor([[2, 3, -100, -100], [10, 11, -100, -100]])
+        local_cu_seqlens = torch.tensor([[0, 4], [0, 4]], dtype=torch.int32)
+
+        def make_thd_sharder(model, device_mesh, batch, **kwargs):
+            del model, device_mesh, batch
+            captured.update(kwargs)
+
+            def shard(actual):
+                actual["input_ids"] = local_input_ids
+                actual["labels"] = local_labels
+                actual["cu_seqlens"] = local_cu_seqlens
+                return nullcontext, actual
+
+            return SimpleNamespace(shard=shard)
+
+        monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.ContextParallelSharder", make_thd_sharder)
+
+        pp_recipe._forward_backward_step(
+            idx=0,
+            batch={
+                "input_ids": torch.arange(16).reshape(2, 8),
+                "labels": torch.arange(16).reshape(2, 8),
+                "qkv_format": "thd",
+            },
+            loss_buffer=[],
+            num_label_tokens=8,
+            num_batches=1,
+            is_train=True,
+        )
+
+        assert captured["num_chunks"] == 2
+        pp_recipe.pp.update_seq_len.assert_called_once_with(4)
+        step_call = pp_recipe.pp.info.schedule.step.call_args
+        assert torch.equal(step_call.args[0], local_input_ids)
+        assert torch.equal(step_call.kwargs["target"], local_labels)
+        assert torch.equal(step_call.kwargs["cu_seqlens"], local_cu_seqlens)
+
     def test_pp_vlm_chunking_equal_images_and_batch(self, pp_recipe, monkeypatch):
         """Test VLM pixel_values chunking when n_images == batch_size."""
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1615,17 +2040,47 @@ class TestForwardBackwardStepPP:
 
         # Verify schedule.step was called
         pp_recipe.pp.info.schedule.step.assert_called_once()
+        assert pp_recipe.pp.step_batches == [{}]
 
         # Verify loss was computed
         assert len(loss_buffer) == 1
+
+    def test_pp_step_receives_remaining_kwargs(self, pp_recipe, monkeypatch):
+        """The recipe passes remaining model kwargs through AutoPipeline.step."""
+        pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
+
+        monkeypatch.setattr(
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
+        )
+
+        position_ids = torch.zeros(3, 2, 8, dtype=torch.long)
+        batch = {
+            "labels": torch.ones(2, 8, dtype=torch.long),
+            "input_ids": torch.ones(2, 8, dtype=torch.long),
+            "position_ids": position_ids,
+        }
+
+        pp_recipe._forward_backward_step(
+            idx=0,
+            batch=batch,
+            loss_buffer=[],
+            num_label_tokens=16,
+            num_batches=1,
+            is_train=True,
+        )
+
+        assert len(pp_recipe.pp.step_batches) == 1
+        assert pp_recipe.pp.step_batches[0].keys() == {"position_ids"}
+        assert torch.equal(pp_recipe.pp.step_batches[0]["position_ids"], position_ids)
 
     def test_pp_vlm_chunking_videos_uses_video_grid_and_counts(self, pp_recipe, monkeypatch):
         """Video tensors are chunked by per-sample video counts before schedule.step."""
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1679,8 +2134,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1763,8 +2218,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1808,8 +2263,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         image_grid_thw = torch.tensor([[1, 2, 2], [1, 3, 3]])
@@ -1874,8 +2329,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1914,8 +2369,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch_size = 4
@@ -1962,8 +2417,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = pp
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch = {
@@ -1991,8 +2446,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = pp
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch = {
@@ -2028,8 +2483,8 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp = pp
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch = {
@@ -2150,12 +2605,12 @@ def _create_non_pp_recipe(model, device="cpu"):
     recipe = object.__new__(FinetuneRecipeForVLM)
     # Initialize __dict__ directly to bypass BaseRecipe.__setattr__ tracking
     recipe.__dict__["__state_tracked"] = set()
-    recipe.__dict__["_best_val_loss"] = float("inf")
     recipe.__dict__["dist_env"] = SimpleNamespace(device=device)
     recipe.__dict__["device_mesh"] = None
     recipe.__dict__["moe_mesh"] = None
     recipe.__dict__["pp_enabled"] = False
     recipe.__dict__["distributed_config"] = None
+    recipe.__dict__["cp_vision_frame_sharding"] = CpVisionFrameShardingConfig(enabled=True)
     recipe.__dict__["model_parts"] = [model]
     recipe.__dict__["_get_dp_group_size"] = lambda include_cp=True: 1
     # ``is_remote_logging_step`` is read by ``_forward_backward_step`` to
@@ -2168,9 +2623,13 @@ def _create_non_pp_recipe(model, device="cpu"):
 class _DummyCPSubMesh:
     def __init__(self, size: int):
         self._size = size
+        self._group = object()
 
     def size(self) -> int:
         return self._size
+
+    def get_group(self):
+        return self._group
 
 
 class _DummyCPDeviceMesh(dict):
@@ -2181,26 +2640,21 @@ class _DummyCPDeviceMesh(dict):
 
 
 class _CPPreEmbedModel(torch.nn.Module):
-    def __init__(self, *, return_mm_token_type_ids: bool = True):
+    """Sunk model: sharder-only CP hook (consumes nothing; the forward embeds +
+    shards per microbatch). Records that the hook was invoked."""
+
+    def __init__(self):
         super().__init__()
         self.scale = torch.nn.Parameter(torch.tensor(1.0))
-        self.return_mm_token_type_ids = return_mm_token_type_ids
+        self.supports = SimpleNamespace(mtp_enabled=False, supports_mtp_cp=False)
+        self.hook_calls = []
 
-    def prepare_model_inputs_for_cp(self, *args, **kwargs):
-        raise AssertionError("prepare_model_inputs_for_cp should be invoked through model.__call__")
+    def prepare_model_inputs_for_cp(self, batch, *, num_chunks=1):
+        self.hook_calls.append(set(batch))
+        return {}
 
-    def forward(self, *, input_ids=None, mm_token_type_ids=None, _pre_embed_only=False, **kwargs):
-        assert _pre_embed_only is True
-        batch, seq = input_ids.shape
-        inputs_embeds = self.scale * torch.ones(batch, seq, 4)
-        per_layer_inputs = self.scale * torch.ones(batch, seq, 2, 3)
-        prepared = {
-            "inputs_embeds": inputs_embeds,
-            "per_layer_inputs": per_layer_inputs,
-        }
-        if self.return_mm_token_type_ids and mm_token_type_ids is not None:
-            prepared["mm_token_type_ids"] = mm_token_type_ids
-        return prepared
+    def forward(self, **kwargs):
+        raise AssertionError("forward should not run: ContextParallelSharder.shard raises first")
 
 
 class _CPPreEmbedStop(RuntimeError):
@@ -2210,25 +2664,78 @@ class _CPPreEmbedStop(RuntimeError):
 class TestForwardBackwardStepNonPP:
     """Tests for _forward_backward_step without pipeline parallelism."""
 
-    def test_non_pp_cp_pre_embed_uses_model_returned_mm_token_type_ids_and_grad(self, monkeypatch):
+    @pytest.mark.parametrize("cp_size, expect_host_mirror", [(1, True), (2, False)])
+    def test_model_host_metadata_is_added_only_without_cp(self, monkeypatch, cp_size, expect_host_mirror):
+        model = _CPPreEmbedModel()
+        model.prepare_host_batch_metadata = lambda batch: {
+            "_host_image_grid_thw": HostTensor(batch["image_grid_thw"]),
+            "_host_packed_seq_ids": HostTensor(batch["_packed_seq_ids"]),
+        }
+        recipe = _create_non_pp_recipe(model)
+        recipe.__dict__["device_mesh"] = _DummyCPDeviceMesh(cp_size=cp_size)
+        packed_ids = torch.tensor([[1, 1, 2, 2]])
+        grid = torch.tensor([[1, 2, 2]])
+        moved = []
+
+        def record_move(batch, device):
+            moved.extend(batch.values())
+            return batch
+
+        def check_batch(sharder, batch):
+            assert batch["_packed_seq_ids"] is packed_ids
+            assert any(value is packed_ids for value in moved)
+            assert any(value is grid for value in moved)
+            assert ("_host_packed_seq_ids" in batch) is expect_host_mirror
+            if expect_host_mirror:
+                assert batch["_host_packed_seq_ids"].tensor is packed_ids
+                assert batch["_host_image_grid_thw"].tensor is grid
+            raise _CPPreEmbedStop
+
+        monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.move_batch_to_device", record_move)
+        monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.ContextParallelSharder.shard", check_batch)
+        with pytest.raises(_CPPreEmbedStop):
+            recipe._forward_backward_step(
+                idx=0,
+                batch={
+                    "input_ids": torch.ones(1, 4, dtype=torch.long),
+                    "_packed_seq_ids": packed_ids,
+                    "image_grid_thw": grid,
+                },
+                loss_buffer=[],
+                num_label_tokens=4,
+                num_batches=1,
+                is_train=False,
+            )
+
+    def test_non_pp_cp_invokes_sharder_only_hook_and_keeps_inputs(self, monkeypatch):
+        # Sunk contract: the non-PP CP path invokes the sharder-only hook, which
+        # consumes nothing, so input_ids / pixel_values / mm_token_type_ids all
+        # reach ContextParallelSharder.shard intact (the model embeds + shards them in
+        # its own forward, not here).
         model = _CPPreEmbedModel()
         non_pp_recipe = _create_non_pp_recipe(model)
         non_pp_recipe.__dict__["device_mesh"] = _DummyCPDeviceMesh(cp_size=2)
 
         mm_token_type_ids = torch.tensor([[1, 1, 0, 0]])
 
-        def _capture_cp_batch(device_mesh, batch, loss_mask=None):
-            assert "input_ids" not in batch
-            assert "pixel_values" not in batch
-            assert "image_position_ids" not in batch
+        def _capture_cp_batch(sharder, batch):
+            """Validate the global model-input mapping before CP transport.
+
+            Args:
+                sharder: Sharder configured by the VLM recipe.
+                batch: Mutable model-input mapping whose tensor values have
+                    global batch and sequence extents.
+            """
+            del sharder
+            assert "input_ids" in batch
+            assert "pixel_values" in batch
             assert "mm_token_type_ids" in batch
-            assert "per_layer_inputs" in batch
             torch.testing.assert_close(batch["mm_token_type_ids"], mm_token_type_ids)
-            assert batch["inputs_embeds"].requires_grad
+            assert "inputs_embeds" not in batch
             raise _CPPreEmbedStop
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
+            "nemo_automodel.recipes.vlm.finetune.ContextParallelSharder.shard",
             _capture_cp_batch,
         )
 
@@ -2249,43 +2756,7 @@ class TestForwardBackwardStepNonPP:
                 num_batches=1,
                 is_train=False,
             )
-
-    def test_non_pp_cp_pre_embed_drops_mm_token_type_ids_when_model_does_not_return_it(self, monkeypatch):
-        model = _CPPreEmbedModel(return_mm_token_type_ids=False)
-        non_pp_recipe = _create_non_pp_recipe(model)
-        non_pp_recipe.__dict__["device_mesh"] = _DummyCPDeviceMesh(cp_size=2)
-
-        def _capture_cp_batch(device_mesh, batch, loss_mask=None):
-            assert "input_ids" not in batch
-            assert "pixel_values" not in batch
-            assert "image_position_ids" not in batch
-            assert "mm_token_type_ids" not in batch
-            assert "per_layer_inputs" in batch
-            assert batch["inputs_embeds"].requires_grad
-            raise _CPPreEmbedStop
-
-        monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            _capture_cp_batch,
-        )
-
-        batch = {
-            "labels": torch.randint(0, 50, (1, 4)),
-            "input_ids": torch.randint(0, 100, (1, 4)),
-            "pixel_values": torch.randn(1, 3, 8, 8),
-            "image_position_ids": torch.zeros(1, 1, 2, dtype=torch.long),
-            "mm_token_type_ids": torch.tensor([[1, 1, 0, 0]]),
-        }
-
-        with pytest.raises(_CPPreEmbedStop):
-            non_pp_recipe._forward_backward_step(
-                idx=0,
-                batch=batch,
-                loss_buffer=[],
-                num_label_tokens=4,
-                num_batches=1,
-                is_train=False,
-            )
+        assert len(model.hook_calls) == 1  # the CP hook ran before sharding
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="FusedLinearCE requires CUDA")
     def test_non_pp_with_fused_linear_ce(self, monkeypatch):
@@ -2326,8 +2797,8 @@ class TestForwardBackwardStepNonPP:
         non_pp_recipe.__dict__["loss_fn"] = FusedLinearCrossEntropy()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
         monkeypatch.setattr(
             "nemo_automodel.recipes.vlm.finetune.get_sync_ctx",
@@ -2373,8 +2844,8 @@ class TestForwardBackwardStepNonPP:
         non_pp_recipe.__dict__["loss_fn"] = FusedLinearCrossEntropy()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
         monkeypatch.setattr(
             "nemo_automodel.recipes.vlm.finetune.get_sync_ctx",
@@ -2416,8 +2887,8 @@ class TestForwardBackwardStepNonPP:
         non_pp_recipe.__dict__["loss_fn"] = MaskedCrossEntropy()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
         monkeypatch.setattr(
             "nemo_automodel.recipes.vlm.finetune.get_sync_ctx",
@@ -2459,8 +2930,8 @@ class TestForwardBackwardStepNonPP:
         non_pp_recipe.__dict__["loss_fn"] = MaskedCrossEntropy()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         batch = {
@@ -2493,8 +2964,8 @@ class TestForwardBackwardStepNonPP:
         non_pp_recipe.__dict__["loss_fn"] = MaskedCrossEntropy()
 
         monkeypatch.setattr(
-            "nemo_automodel.recipes.vlm.finetune.make_cp_batch_and_ctx",
-            lambda device_mesh, batch: (lambda: nullcontext(), batch),
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
         )
 
         # Batch with nested dict (like attention_mask dict)
@@ -2617,6 +3088,96 @@ def test_vlm_build_model_accepts_multimodal_lm_entry_points(entry_point):
     assert model is not None
 
 
+_GEMMA4_COMPOSITE_MOD = "nemo_automodel.components.models.gemma4_drafter.composite"
+
+
+def _target_owner_names(targets):
+    """Class names of the objects that own each allowlisted classmethod target."""
+    names = set()
+    for t in targets:
+        owner = getattr(t, "__self__", None)
+        if owner is not None:
+            names.add(getattr(owner, "__name__", str(owner)))
+    return names
+
+
+class TestRecipeTargetAllowlist:
+    """Coverage for the recipe-side model-target allowlist that ``build_model``
+    gates on (``_accepted_targets`` / ``_is_recipe_target`` in
+    ``recipes/vlm/finetune.py``).
+
+    ``_accepted_targets`` adds the optional Gemma4 composite behind a
+    ``try/except ImportError``. Existing ``build_model`` tests only exercise
+    whichever branch matches the installed deps, so these tests force *both*
+    branches (import present and absent) deterministically, plus the
+    ``target is None`` short-circuit -- all without depending on whether the
+    optional ``transformers.models.gemma4_assistant`` dep is installed.
+    """
+
+    def test_accepted_targets_contains_all_nemo_auto_entrypoints(self):
+        from nemo_automodel._transformers import (
+            NeMoAutoModelForCausalLM,
+            NeMoAutoModelForImageTextToText,
+            NeMoAutoModelForMultimodalLM,
+        )
+        from nemo_automodel.recipes.vlm.finetune import _accepted_targets
+
+        targets = _accepted_targets()
+        assert isinstance(targets, set)
+        for cls in (
+            NeMoAutoModelForCausalLM,
+            NeMoAutoModelForImageTextToText,
+            NeMoAutoModelForMultimodalLM,
+        ):
+            assert cls.from_pretrained in targets
+            assert cls.from_config in targets
+
+    def test_accepted_targets_missing_gemma4_dep_takes_except_branch(self, monkeypatch):
+        """Force the optional composite import to fail: the ``except ImportError``
+        branch runs and the set still holds the NeMoAuto entrypoints while the
+        Gemma4 composite is absent."""
+        from nemo_automodel._transformers import NeMoAutoModelForCausalLM
+        from nemo_automodel.recipes.vlm.finetune import _accepted_targets
+
+        # A ``None`` entry in sys.modules makes ``from <mod> import X`` raise ImportError.
+        monkeypatch.setitem(sys.modules, _GEMMA4_COMPOSITE_MOD, None)
+
+        targets = _accepted_targets()
+        assert NeMoAutoModelForCausalLM.from_pretrained in targets
+        assert "Gemma4WithDrafter" not in _target_owner_names(targets)
+
+    def test_accepted_targets_present_gemma4_dep_adds_composite(self, monkeypatch):
+        """Inject a fake composite module so the ``accepted.add(...)`` branch runs
+        regardless of whether the real optional dep is installed."""
+        from nemo_automodel.recipes.vlm.finetune import _accepted_targets
+
+        class Gemma4WithDrafter:
+            @classmethod
+            def from_pretrained(cls):
+                return cls()
+
+        fake_mod = types.ModuleType(_GEMMA4_COMPOSITE_MOD)
+        fake_mod.Gemma4WithDrafter = Gemma4WithDrafter
+        monkeypatch.setitem(sys.modules, _GEMMA4_COMPOSITE_MOD, fake_mod)
+
+        targets = _accepted_targets()
+        assert Gemma4WithDrafter.from_pretrained in targets
+
+    def test_is_recipe_target_none_returns_false(self):
+        from nemo_automodel.recipes.vlm.finetune import _is_recipe_target
+
+        assert _is_recipe_target(None) is False
+
+    def test_is_recipe_target_accepts_nemo_auto_and_rejects_others(self):
+        from nemo_automodel._transformers import NeMoAutoModelForImageTextToText
+        from nemo_automodel.recipes.vlm.finetune import _is_recipe_target
+
+        assert _is_recipe_target(NeMoAutoModelForImageTextToText.from_pretrained) is True
+        assert _is_recipe_target(NeMoAutoModelForImageTextToText.from_config) is True
+        assert _is_recipe_target("some.invalid.Target") is False
+        assert _is_recipe_target(lambda: None) is False
+
+
 # -----------------------------------------------------------------------------
 # rope_fusion disabled when cp > 1
 # -----------------------------------------------------------------------------
@@ -2637,7 +3198,7 @@ def _patch_vlm_setup_minimals(monkeypatch, cp_size):
     )
 
     def _stub_build_checkpoint_config(*a, **k):
-        cfg = SimpleNamespace(checkpoint_dir="ckpts", model_state_dict_keys=None)
+        cfg = SimpleNamespace(checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False)
         cfg.build = lambda **kw: SimpleNamespace(
             config=cfg,
             load_base_model=lambda *a, **k: None,
@@ -2673,7 +3234,21 @@ def _patch_vlm_setup_minimals(monkeypatch, cp_size):
         "nemo_automodel.recipes._typed_config.RecipeConfig.optimizer",
         property(lambda self: SimpleNamespace(build=lambda *a, **k: [dummy_opt])),
     )
-    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.build_dataloader", lambda *a, **k: ("dl", "proc"))
+    loader_config = SimpleNamespace(
+        packing=None,
+        is_packed=False,
+        output_format="batched",
+        build=lambda **kwargs: SimpleNamespace(dataloader="dl", processor="proc"),
+    )
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.vlm_dataloader",
+        property(lambda self: loader_config),
+    )
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.vlm_validation_dataloader",
+        property(lambda self: None),
+    )
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.ScopedRNG", lambda **kwargs: nullcontext())
     monkeypatch.setattr(
         "nemo_automodel.components.training.step_scheduler.StepSchedulerConfig.build",
         lambda self, *a, **k: SimpleNamespace(step=0, epoch=0, epochs=[]),
@@ -2715,20 +3290,130 @@ def _patch_vlm_setup_minimals(monkeypatch, cp_size):
     monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.FinetuneRecipeForVLM._get_pp_rank", lambda self: 0)
 
 
-def _minimal_vlm_cfg(cp_size: int, rope_fusion: bool):
-    return ConfigNode(
-        {
-            "model": {"backend": {"rope_fusion": rope_fusion}},
-            "dataloader": {},
-            "dataset": {"path_or_dataset": "dummy"},
-            "validation_dataloader": {},
-            "step_scheduler": {"local_batch_size": 1, "global_batch_size": 1},
-            "optimizer": {},
-            "loss_fn": {},
-            "checkpoint": {"best_metric_key": "default"},
-            "distributed": {"cp_size": cp_size},
-        }
+def _minimal_vlm_cfg(
+    cp_size: int,
+    rope_fusion: bool,
+    prewarm: dict[str, bool] | None = None,
+    optimizer_target: str | None = None,
+) -> ConfigNode:
+    cfg = {
+        "model": {"backend": {"rope_fusion": rope_fusion}},
+        "dataloader": {},
+        "dataset": {"path_or_dataset": "dummy"},
+        "validation_dataloader": {},
+        "step_scheduler": {"local_batch_size": 1, "global_batch_size": 1},
+        "optimizer": {"_target_": optimizer_target} if optimizer_target is not None else {},
+        "loss_fn": {},
+        "checkpoint": {"best_metric_key": "default"},
+        "distributed": {"cp_size": cp_size},
+    }
+    if prewarm is not None:
+        cfg["prewarm"] = prewarm
+    return ConfigNode(cfg)
+
+
+def test_vlm_setup_configures_flash_when_only_validation_is_packed(monkeypatch):
+    """Validation collation must have a configured consumer even with unpacked training."""
+    from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
+
+    _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+
+    class Capture(DummyModel):
+        def forward(self, input_ids: torch.Tensor, **kwargs):
+            """Return decoder kwargs for token IDs [batch, sequence]."""
+            return kwargs
+
+    model = Capture()
+    model.config._attn_implementation = "flash_attention_2"
+    build_requests = []
+
+    def build_model_for_test(*args, **kwargs):
+        build_requests.append(kwargs["has_packed_sequence"])
+        return model
+
+    monkeypatch.setattr("nemo_automodel.recipes.vlm.finetune.build_model", build_model_for_test)
+
+    def build_validation(**kwargs):
+        batch = neat_packed_vlm_collater(
+            [
+                {
+                    "input_ids": [1, 2, 3, 4],
+                    "labels": [2, -100, 4, -100],
+                    "position_ids": [0, 1, 0, 1],
+                    "attention_mask": [1, 1, 2, 2],
+                }
+            ],
+            packing=kwargs["packing_contract"],
+        )
+        batch.pop("labels")
+        output = model(**batch)
+        assert output["cu_seq_lens_q"].tolist() == [0, 2, 4]
+        assert output["max_length_q"] == 2
+        return SimpleNamespace(dataloader="validation", processor="processor")
+
+    validation = SimpleNamespace(is_packed=True, output_format="batched", build=build_validation)
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.vlm_validation_dataloader",
+        property(lambda self: validation),
     )
+    trainer = FinetuneRecipeForVLM(_minimal_vlm_cfg(cp_size=1, rope_fusion=False))
+    trainer.setup()
+    assert build_requests == [True]
+    assert trainer.val_dataloader == "validation"
+
+
+def test_vlm_setup_applies_prewarm_config(monkeypatch):
+    """VLM setup should apply the typed prewarm config to its parallelized model parts."""
+    cfg = _minimal_vlm_cfg(cp_size=1, rope_fusion=False, prewarm={"comm_groups": True})
+    _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+    calls = []
+
+    def _record_apply(self, *, model_parts, device, batch_size, pp_mesh=None):
+        calls.append((self, model_parts, device, batch_size, pp_mesh))
+
+    monkeypatch.setattr("nemo_automodel.components.training.prewarm.PrewarmConfig.apply", _record_apply)
+
+    trainer = FinetuneRecipeForVLM(cfg)
+    trainer.setup()
+
+    assert len(calls) == 1
+    prewarm, model_parts, device, batch_size, pp_mesh = calls[0]
+    assert prewarm.comm_groups is True
+    assert model_parts == trainer.model_parts
+    assert device == torch.device("cpu")
+    assert batch_size == 1
+    assert pp_mesh is None
+
+
+def test_vlm_setup_threads_pp_group_to_checkpointer(monkeypatch):
+    cfg = _minimal_vlm_cfg(cp_size=1, rope_fusion=False)
+    _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+    pp_group = object()
+    build_kwargs = {}
+    checkpoint_config = SimpleNamespace(
+        checkpoint_dir="ckpts", model_state_dict_keys=None, load_metadata_with_gloo=False
+    )
+
+    def _build_checkpointer(**kwargs):
+        build_kwargs.update(kwargs)
+        return SimpleNamespace(
+            config=checkpoint_config,
+            load_base_model=lambda *args, **kwargs: None,
+            maybe_wait_for_staging=lambda: None,
+            close=lambda: None,
+        )
+
+    checkpoint_config.build = _build_checkpointer
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.checkpoint",
+        property(lambda self: checkpoint_config),
+    )
+    monkeypatch.setattr(FinetuneRecipeForVLM, "_get_pp_group", lambda self: pp_group)
+
+    trainer = FinetuneRecipeForVLM(cfg)
+    trainer.setup()
+
+    assert build_kwargs["pp_group"] is pp_group
 
 
 def test_vlm_rope_fusion_disabled_when_cp_gt_1(monkeypatch):
@@ -2751,6 +3436,23 @@ def test_vlm_rope_fusion_unchanged_when_cp_eq_1(monkeypatch):
     trainer.setup()
 
     assert cfg.model.backend.rope_fusion is True
+
+
+def test_vlm_setup_does_not_change_storage_dtype_for_non_kd_recipe(monkeypatch):
+    cfg = _minimal_vlm_cfg(cp_size=1, rope_fusion=True, optimizer_target="torch.optim.AdamW")
+    _patch_vlm_setup_minimals(monkeypatch, cp_size=1)
+    dummy_opt = SimpleNamespace(param_groups=[{"lr": 0.01}], step=lambda: None, zero_grad=lambda **k: None)
+    optimizer_config = build_optimizer_config("torch.optim.AdamW", {"lr": 0.01})
+    monkeypatch.setattr(optimizer_config, "build", lambda *a, **k: [dummy_opt])
+    monkeypatch.setattr(
+        "nemo_automodel.recipes._typed_config.RecipeConfig.optimizer",
+        property(lambda self: optimizer_config),
+    )
+
+    trainer = FinetuneRecipeForVLM(cfg)
+    trainer.setup()
+
+    assert not hasattr(cfg.model, "torch_dtype")
 
 
 def test_vlm_rope_fusion_stays_false_when_already_disabled(monkeypatch):
@@ -2977,7 +3679,7 @@ class TestChunkVlmMedia:
         assert "patch_pixel_values" not in chunks
         assert "patch_newline_mask" not in chunks
 
-        with pytest.raises(ValueError, match="one full image tensor per sample"):
+        with pytest.raises(ValueError, match="cannot align pixel_values with num_patches"):
             chunk_step3_media(pixel_values[:2], batch_size=3, n_microbatches=2)
         with pytest.raises(ValueError, match="num_patches must have length"):
             chunk_step3_media(pixel_values, batch_size=3, n_microbatches=2, num_patches=torch.tensor([1, 2]))
@@ -3014,6 +3716,115 @@ class TestChunkVlmMedia:
         assert model._vlm_patch_newline_mask_chunks is None
         assert model._vlm_chunk_idx is None
 
+    @pytest.mark.parametrize("schedule_flag", ["_stage_forward_initialized", "_stages_forward_initialized"])
+    def test_stage_media_replays_first_chunk_after_dynamic_metadata_forward(self, schedule_flag):
+        class MediaConsumer(nn.Module):
+            def forward(self):
+                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
+                self._vlm_chunk_idx += 1
+                return chunk
+
+        model = MediaConsumer()
+        schedule = SimpleNamespace(**{schedule_flag: False})
+        stage = SimpleNamespace(is_first=True)
+        pp = SimpleNamespace(
+            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
+        )
+        first_chunk = torch.tensor([1.0])
+        second_chunk = torch.tensor([2.0])
+        batch = {
+            VLM_PP_MEDIA_KEY: {
+                "pixel_values": [first_chunk, second_chunk],
+                "image_grid_hws": [torch.ones(1), torch.ones(1)],
+            }
+        }
+
+        with stage_vlm_media_for_pp(pp, [model], batch):
+            metadata_output = model()
+            first_microbatch_output = model()
+            second_microbatch_output = model()
+
+            assert torch.equal(metadata_output, first_chunk)
+            assert torch.equal(first_microbatch_output, first_chunk)
+            assert torch.equal(second_microbatch_output, second_chunk)
+            assert model._vlm_chunk_idx == 2
+
+    @pytest.mark.parametrize("analytical_metadata,forward_initialized", [(True, False), (False, True)])
+    def test_stage_media_does_not_replay_without_dynamic_metadata_forward(
+        self, analytical_metadata, forward_initialized
+    ):
+        class MediaConsumer(nn.Module):
+            def forward(self):
+                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
+                self._vlm_chunk_idx += 1
+                return chunk
+
+        model = MediaConsumer()
+        schedule = SimpleNamespace(_stage_forward_initialized=forward_initialized)
+        stage = SimpleNamespace(is_first=True)
+        if analytical_metadata:
+            stage._configure_outputs_meta = lambda *_args: None
+        pp = SimpleNamespace(
+            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
+        )
+        first_chunk = torch.tensor([1.0])
+        batch = {
+            VLM_PP_MEDIA_KEY: {
+                "pixel_values": [first_chunk],
+                "image_grid_hws": [torch.ones(1)],
+            }
+        }
+
+        with stage_vlm_media_for_pp(pp, [model], batch):
+            assert torch.equal(model(), first_chunk)
+            assert model._vlm_chunk_idx == 1
+
+    @pytest.mark.parametrize("schedule_flag", ["_stage_forward_initialized", "_stages_forward_initialized"])
+    def test_stage_media_does_not_replay_with_static_user_metadata(self, schedule_flag):
+        class MediaConsumer(nn.Module):
+            def forward(self):
+                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
+                self._vlm_chunk_idx += 1
+                return chunk
+
+        model = MediaConsumer()
+        schedule = SimpleNamespace(**{schedule_flag: False})
+        stage = SimpleNamespace(
+            is_first=True,
+            _user_meta=SimpleNamespace(inputs=(object(),), outputs=(object(),)),
+        )
+        pp = SimpleNamespace(
+            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
+        )
+        first_chunk = torch.tensor([1.0])
+        second_chunk = torch.tensor([2.0, 3.0])
+        batch = {
+            VLM_PP_MEDIA_KEY: {
+                "pixel_values": [first_chunk, second_chunk],
+                "image_grid_hws": [torch.ones(1), torch.ones(2)],
+            }
+        }
+
+        with stage_vlm_media_for_pp(pp, [model], batch):
+            assert torch.equal(model(), first_chunk)
+            assert torch.equal(model(), second_chunk)
+            assert model._vlm_chunk_idx == 2
+
+    def test_prepare_flat_patches_without_image_grid(self):
+        pixel_values = torch.arange(5 * 2 * 2 * 2 * 3).reshape(5, 2, 2, 2, 3)
+        batch = {
+            "input_ids": torch.ones(2, 4, dtype=torch.long),
+            "pixel_values": pixel_values,
+            "num_patches": torch.tensor([2, 3]),
+        }
+
+        prepared = prepare_vlm_media_for_pp(batch, batch_size=2, n_microbatches=2)
+        media = prepared[VLM_PP_MEDIA_KEY]
+
+        assert torch.equal(media["pixel_values"][0], pixel_values[:2])
+        assert torch.equal(media["pixel_values"][1], pixel_values[2:])
+        assert [chunk.tolist() for chunk in media["num_patches"]] == [[2], [3]]
+
 
 # -----------------------------------------------------------------------------
 # get_rope_index forwarding tests for build_dataloader
@@ -3025,54 +3836,64 @@ class TestChunkVlmMedia:
 
 
 def _make_packing_cfg(pack_size=128):
-    cfg = MagicMock()
-    cfg.pack_size = pack_size
-    cfg.pretokenize = True
-    cfg.max_length = pack_size
-    cfg.get.side_effect = lambda key, default=None: {
-        "pack_size": pack_size,
-        "drop_long_samples": True,
-        "max_packs": None,
-        "packing_ratio": 1.0,
-        "balance_media_tokens": True,
-        "collate_max_length": None,
-        "post_tokenize_hook_fn": None,
-    }.get(key, default)
-    return cfg
+    return ConfigNode(
+        {
+            "pack_size": pack_size,
+            "pretokenize": True,
+            "max_length": pack_size,
+            "drop_long_samples": True,
+            "max_packs": None,
+            "packing_ratio": 1.0,
+            "balance_media_tokens": True,
+            "collate_max_length": None,
+            "post_tokenize_hook_fn": None,
+        }
+    )
 
 
 def _make_dataset_cfg():
-    cfg = MagicMock(spec=["get", "instantiate", "path_or_dataset"])
-    cfg.get.side_effect = lambda key, default=None: {
-        "path_or_dataset": None,
-        "truncate": True,
-    }.get(key, default)
-    cfg.path_or_dataset = None
-    cfg.instantiate.return_value = []
-    return cfg
+    return ConfigNode({"_target_": _test_vlm_dataset, "truncate": True})
 
 
 def _patches_for_packing(neat_pack_side_effect):
     processor = MagicMock()
     processor.tokenizer.pad_token_id = 0
     processor.chat_template = "{{ x }}"
-    return processor, [
-        patch("transformers.AutoProcessor.from_pretrained", return_value=processor),
-        patch("torch.utils.data.distributed.DistributedSampler"),
-        patch(
-            "nemo_automodel.components.datasets.vlm.datasets.PreTokenizedDatasetWrapper",
-            return_value=MagicMock(),
-        ),
-        patch(
-            "nemo_automodel.components.datasets.vlm.neat_packing_vlm.neat_pack_dataset_vlm",
-            side_effect=neat_pack_side_effect,
-        ),
-        patch("nemo_automodel.components.models.common.packing.configure_packing"),
-        patch(
-            "nemo_automodel.components.models.common.packing.get_attn_implementation",
-            return_value="sdpa",
-        ),
-    ]
+    packing_contract = PackingCapabilities(
+        packed_mask_type="document_ids",
+        return_packed_sequence_metadata=True,
+    )
+    stateful_dataloader = MagicMock(return_value=MagicMock())
+    return (
+        processor,
+        packing_contract,
+        stateful_dataloader,
+        [
+            patch("transformers.AutoProcessor.from_pretrained", return_value=processor),
+            patch("torch.utils.data.distributed.DistributedSampler"),
+            patch(
+                "nemo_automodel.components.datasets.vlm.datasets.PreTokenizedDatasetWrapper",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "nemo_automodel.components.datasets.vlm.neat_packing_vlm.neat_pack_dataset_vlm",
+                side_effect=neat_pack_side_effect,
+            ),
+            patch("nemo_automodel.components.datasets.vlm.loader._VlmStatefulDataloader", stateful_dataloader),
+            patch(
+                "nemo_automodel.components.models.common.packing.configure_packing",
+                return_value=packing_contract,
+            ),
+            patch(
+                "nemo_automodel.components.models.common.packing.get_packing_capabilities",
+                return_value=packing_contract,
+            ),
+            patch(
+                "nemo_automodel.components.models.common.packing.get_model_attn_implementation",
+                return_value="sdpa",
+            ),
+        ],
+    )
 
 
 def test_build_dataloader_forwards_get_rope_index_to_packing():
@@ -3088,14 +3909,14 @@ def test_build_dataloader_forwards_get_rope_index_to_packing():
         captured.update(kwargs)
         return MagicMock()
 
-    _, ctx_managers = _patches_for_packing(fake_neat_pack)
+    _, _, _, ctx_managers = _patches_for_packing(fake_neat_pack)
 
     with ExitStack() as stack:
         for cm in ctx_managers:
             stack.enter_context(cm)
         build_dataloader(
             _make_dataset_cfg(),
-            MagicMock(get=MagicMock(return_value=None), instantiate=MagicMock(return_value=MagicMock())),
+            _vlm_dataloader_cfg(),
             "test/model",
             None,
             None,
@@ -3103,6 +3924,7 @@ def test_build_dataloader_forwards_get_rope_index_to_packing():
             1,
             cfg_ps=_make_packing_cfg(pack_size=64),
             get_rope_index=sentinel,
+            model=object(),
         )
 
     assert captured.get("get_rope_index") is sentinel, (
@@ -3122,24 +3944,75 @@ def test_build_dataloader_default_get_rope_index_is_none():
         captured.update(kwargs)
         return MagicMock()
 
-    _, ctx_managers = _patches_for_packing(fake_neat_pack)
+    _, _, _, ctx_managers = _patches_for_packing(fake_neat_pack)
 
     with ExitStack() as stack:
         for cm in ctx_managers:
             stack.enter_context(cm)
         build_dataloader(
             _make_dataset_cfg(),
-            MagicMock(get=MagicMock(return_value=None), instantiate=MagicMock(return_value=MagicMock())),
+            _vlm_dataloader_cfg(),
             "test/model",
             None,
             None,
             42,
             1,
             cfg_ps=_make_packing_cfg(pack_size=64),
+            model=object(),
         )
 
     assert "get_rope_index" in captured, "neat_pack_dataset_vlm must receive get_rope_index kwarg even when None"
     assert captured["get_rope_index"] is None
+
+
+def test_build_dataloader_forwards_structural_packing_contract_to_collator():
+    """The recipe forwards configure_packing's structural result without a backend string."""
+    from contextlib import ExitStack
+
+    from nemo_automodel.recipes.vlm.finetune import build_dataloader
+
+    _, packing_contract, stateful_dataloader, ctx_managers = _patches_for_packing(lambda *args, **kwargs: [{}])
+    with ExitStack() as stack:
+        for cm in ctx_managers:
+            stack.enter_context(cm)
+        build_dataloader(
+            _make_dataset_cfg(),
+            _vlm_dataloader_cfg(),
+            "test/model",
+            None,
+            None,
+            42,
+            1,
+            cfg_ps=_make_packing_cfg(pack_size=64),
+            model=object(),
+        )
+
+    collate_fn = stateful_dataloader.call_args.kwargs["collate_fn"]
+    assert collate_fn.keywords["packing"] is packing_contract
+    assert "attn_implementation" not in collate_fn.keywords
+
+
+def test_deprecated_build_dataloader_requires_model_for_packing():
+    """The legacy helper must not silently invent a backend-only data contract."""
+    from contextlib import ExitStack
+
+    from nemo_automodel.recipes.vlm.finetune import build_dataloader
+
+    _, _, _, ctx_managers = _patches_for_packing(lambda *args, **kwargs: [{}])
+    with ExitStack() as stack:
+        for cm in ctx_managers:
+            stack.enter_context(cm)
+        with pytest.raises(ValueError, match="require the built model"):
+            build_dataloader(
+                _make_dataset_cfg(),
+                _vlm_dataloader_cfg(),
+                "test/model",
+                None,
+                None,
+                42,
+                1,
+                cfg_ps=_make_packing_cfg(pack_size=64),
+            )
 
 
 def _run_build_dataloader_capturing_wrapper(dataset_cfg):
@@ -3149,7 +4022,7 @@ def _run_build_dataloader_capturing_wrapper(dataset_cfg):
     from nemo_automodel.recipes.vlm.finetune import build_dataloader
 
     wrapper_mock = MagicMock(return_value=MagicMock())
-    _, ctx_managers = _patches_for_packing(lambda *a, **k: MagicMock())
+    _, _, _, ctx_managers = _patches_for_packing(lambda *a, **k: MagicMock())
 
     with ExitStack() as stack:
         for cm in ctx_managers:
@@ -3163,13 +4036,14 @@ def _run_build_dataloader_capturing_wrapper(dataset_cfg):
         )
         build_dataloader(
             dataset_cfg,
-            MagicMock(get=MagicMock(return_value=None), instantiate=MagicMock(return_value=MagicMock())),
+            _vlm_dataloader_cfg(),
             "test/model",
             None,
             None,
             42,
             1,
             cfg_ps=_make_packing_cfg(pack_size=64),
+            model=object(),
         )
     return wrapper_mock
 
@@ -3182,14 +4056,19 @@ def test_build_dataloader_inject_fake_images_defaults_true():
 
 def test_build_dataloader_forwards_inject_fake_images_false():
     """inject_fake_images=False in dataset cfg must reach PreTokenizedDatasetWrapper."""
-    cfg = MagicMock(spec=["get", "instantiate", "path_or_dataset"])
-    cfg.get.side_effect = lambda key, default=None: {
-        "path_or_dataset": None,
-        "truncate": True,
-        "inject_fake_images": False,
-    }.get(key, default)
-    cfg.path_or_dataset = None
-    cfg.instantiate.return_value = []
+    cfg = ConfigNode({"_target_": _test_vlm_dataset, "truncate": True, "inject_fake_images": False})
 
     wrapper_mock = _run_build_dataloader_capturing_wrapper(cfg)
     assert wrapper_mock.call_args.kwargs["inject_fake_images"] is False
+
+
+@pytest.mark.parametrize("pixel_shape", [(2, 4, 6), (2, 3, 4, 4)])
+def test_pipeline_image_counts_override_accidental_batch_size_match(pixel_shape):
+    pixels = torch.arange(torch.tensor(pixel_shape).prod()).reshape(pixel_shape)
+    grids = torch.tensor([[1, 2, 2], [1, 2, 2]])
+    pixel_chunks, grid_chunks = chunk_vlm_media(
+        pixels, grids, batch_size=2, n_microbatches=2, n_images_per_sample=torch.tensor([2, 0])
+    )
+    torch.testing.assert_close(pixel_chunks[0], pixels)
+    torch.testing.assert_close(grid_chunks[0], grids)
+    assert pixel_chunks[1].shape[0] == grid_chunks[1].shape[0] == 0

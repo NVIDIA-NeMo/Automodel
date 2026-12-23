@@ -14,20 +14,21 @@
 
 
 import logging
-from contextlib import ContextDecorator, nullcontext
+import types
+from contextlib import AbstractContextManager, ContextDecorator, nullcontext
 from datetime import datetime, timedelta
-from typing import Any, Optional
 
 import torch
 import torch.distributed
 import torch.distributed as dist
+from torch.distributed.fsdp import FSDPModule
 
-from nemo_automodel.components.distributed.config import DDPConfig
+from nemo_automodel.components.distributed.config import DDPConfig, DistributedConfig
 
 logger = logging.getLogger(__name__)
 
 
-def _create_gloo_group():
+def _create_gloo_group() -> dist.ProcessGroup | None:
     """
     Create a Gloo process group for barrier operations.
 
@@ -41,7 +42,6 @@ def _create_gloo_group():
         return None
 
     try:
-        # Create a Gloo group for barrier operations
         gloo_group = dist.new_group(backend="gloo")
         logger.debug("Created Gloo group for barrier operations")
         return gloo_group
@@ -50,12 +50,13 @@ def _create_gloo_group():
         return None
 
 
-def _barrier_with_timeout(timeout: timedelta, group=None):
+def _barrier_with_timeout(timeout: timedelta, group: dist.ProcessGroup | None = None) -> bool:
     """
-    A timeout wrapper for torch.distributed.barrier() using Gloo backend.
+    Run a barrier using the timeout configured on its process group.
 
-    This approach creates a separate Gloo process group for barrier operations
-    while keeping the main NCCL backend for training operations.
+    Explicit model-local groups are reused directly so subset ranks do not need
+    to create another process group in a globally coordinated order. The default
+    group path uses a temporary Gloo group and ``monitored_barrier``.
 
     Args:
         timeout: Maximum time to wait for the barrier
@@ -64,7 +65,11 @@ def _barrier_with_timeout(timeout: timedelta, group=None):
     Returns:
         bool: True if barrier completed successfully, False if timeout occurred
     """
-    if not dist.is_initialized() or dist.get_world_size() == 1:
+    if not dist.is_initialized() or dist.get_world_size(group=group) == 1:
+        return True
+
+    if group is not None:
+        dist.barrier(group=group)
         return True
 
     # Use Gloo group for barrier operations
@@ -102,9 +107,27 @@ class FirstRankPerNode(ContextDecorator):
       - Works on a single GPU (no env flags, no distributed initialisation).
 
     Note: it is assumed the scoped code is not torch.distributed heavy.
+
+    Args:
+        group: Optional model-local process group. When provided, only members
+            of that group participate in serialization and temporary Gloo
+            barrier creation.
     """
 
-    def __enter__(self, timeout=timedelta(hours=10)):
+    group: dist.ProcessGroup | None
+    _created_pg: bool
+    _node0_group: dist.ProcessGroup | None
+    _first: bool
+    _timeout: timedelta
+
+    def __init__(self, group: dist.ProcessGroup | None = None) -> None:
+        self.group = group
+        self._created_pg = False
+        self._node0_group = None
+        self._first = True
+        self._timeout = timedelta(hours=10)
+
+    def __enter__(self, timeout: timedelta = timedelta(hours=10)) -> bool:
         """
         Create / bootstrap a (distributed) proc. group that rank0 enters first.
 
@@ -116,24 +139,29 @@ class FirstRankPerNode(ContextDecorator):
         self._node0_group = None
         self._first = True  # default for single-GPU / no-dist case
         self._timeout = timeout
-        if not dist.is_initialized() or dist.get_world_size() == 1:
+        if not dist.is_initialized() or dist.get_world_size(group=self.group) == 1:
             # pure single GPU
             return True
 
         # Figure out rank
-        self._first = dist.get_rank() == 0
+        self._first = dist.get_rank(group=self.group) == 0
 
         # Synchronisation logic
         if not self._first:
             # Non-rank-0 processes wait for their node-rank-0
             # Use Gloo group for monitored_barrier to avoid NCCL timeout issues
-            success = _barrier_with_timeout(timeout=self._timeout)
+            success = _barrier_with_timeout(timeout=self._timeout, group=self.group)
             if not success:
                 logger.warning("Barrier timed out, continuing anyway")
 
         return self._first
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: types.TracebackType | None,
+    ) -> bool:
         """
         Tear down the context.
 
@@ -157,16 +185,17 @@ class FirstRankPerNode(ContextDecorator):
             if self._first and dist.is_initialized():
                 # Re-sync the whole world so that non-rank-0s can proceed
                 # Use Gloo group for monitored_barrier to avoid NCCL timeout issues
-                success = _barrier_with_timeout(timeout=self._timeout)
+                success = _barrier_with_timeout(timeout=self._timeout, group=self.group)
                 if not success:
                     logger.warning("Barrier timed out during exit, continuing anyway")
                 if exc_type is not None:
                     # Log the exception and make the error visible
+                    exc_info_arg = (exc_type, exc_val, exc_tb) if exc_val is not None else True
                     logger.error(
                         "Exception inside FirstRankPerNode: %s: %s",
                         exc_type.__name__,
                         exc_val,
-                        exc_info=(exc_type, exc_val, exc_tb),
+                        exc_info=exc_info_arg,
                     )
                     raise SystemExit(1) from exc_val
         finally:
@@ -194,7 +223,7 @@ def reduce_loss(
     loss_store: list[torch.Tensor],
     total_num_tokens: torch.Tensor,
     per_token_loss: bool = True,
-    dp_group: Optional[torch.distributed.ProcessGroup] = None,
+    dp_group: torch.distributed.ProcessGroup | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Reduce loss across all ranks.
@@ -221,7 +250,11 @@ def reduce_loss(
     return loss, denominator
 
 
-def get_sync_ctx(model, is_optim_step, defer_fsdp_grad_sync: bool):
+def get_sync_ctx(
+    model: torch.nn.Module,
+    is_optim_step: bool,
+    defer_fsdp_grad_sync: bool,
+) -> AbstractContextManager[None]:
     """
     Get the synchronization context for the model.
 
@@ -238,8 +271,8 @@ def get_sync_ctx(model, is_optim_step, defer_fsdp_grad_sync: bool):
     # Use `no_sync` on DDP models when we are *not* on the final micro-batch for
     # this gradient update (i.e., when `is_grad` is False). This avoids an
     # all-reduce for every micro-batch and greatly improves throughput.
-    sync_ctx = nullcontext()
-    if isinstance(model, dist.fsdp._fully_shard._fully_shard.FSDPModule):
+    sync_ctx: AbstractContextManager[None] = nullcontext()
+    if isinstance(model, FSDPModule):
         if defer_fsdp_grad_sync:
             model.set_requires_gradient_sync(is_optim_step)
         else:
@@ -249,7 +282,11 @@ def get_sync_ctx(model, is_optim_step, defer_fsdp_grad_sync: bool):
     return sync_ctx
 
 
-def dp_eval_sample_shard(distributed_config: Any, dp_rank: int, dp_size: int) -> tuple | None:
+def dp_eval_sample_shard(
+    distributed_config: DistributedConfig | None,
+    dp_rank: int,
+    dp_size: int,
+) -> tuple[int, int] | None:
     """Return ``(dp_rank, dp_size)`` to shard eval samples across DP ranks, else ``None``.
 
     Only DDP replicates the full model on every rank, so only there can each rank

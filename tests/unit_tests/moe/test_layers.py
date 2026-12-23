@@ -31,12 +31,58 @@ from nemo_automodel.components.moe.layers import (
     FakeBalancedGate,
     Gate,
     MoE,
+    sqrt_softplus_stable,
 )
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 
 HAVE_TE = importlib.util.find_spec("transformer_engine") is not None
 HAVE_CUDA = torch.cuda.is_available()
 SKIP_TE_TESTS = not (HAVE_TE and HAVE_CUDA)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("upstream", [-1.0, 0.0, 1.0])
+def test_sqrt_softplus_stable_matches_float64_reference(dtype: torch.dtype, upstream: float) -> None:
+    values = torch.tensor(
+        [-200.0, -120.0, -110.0, -100.0, -80.0, -21.0, -20.0, -19.0, 0.0, 20.0, 100.0, 200.0],
+        dtype=dtype,
+        requires_grad=True,
+    )
+    output = sqrt_softplus_stable(values)
+    output.backward(torch.full_like(output, upstream))
+    reference = F.softplus(values.detach().double()).sqrt()
+    reference_grad = upstream * 0.5 * values.detach().double().sigmoid() / reference
+
+    assert output.dtype == torch.float32
+    assert torch.isfinite(output).all()
+    assert torch.isfinite(values.grad).all()
+    torch.testing.assert_close(output.double(), reference, rtol=2e-6, atol=1e-43)
+    torch.testing.assert_close(values.grad, reference_grad.to(dtype), rtol=2e-6, atol=1e-43)
+
+
+@pytest.mark.cpu_only
+def test_sqrt_softplus_stable_keeps_original_expression_from_threshold_up() -> None:
+    values = torch.linspace(-20.0, 40.0, 6001, dtype=torch.float32, requires_grad=True)
+    reference_values = values.detach().clone().requires_grad_()
+    output = sqrt_softplus_stable(values)
+    reference = F.softplus(reference_values).sqrt()
+    torch.testing.assert_close(output, reference, rtol=0.0, atol=0.0)
+    output_grad = torch.autograd.grad(output.sum(), values)[0]
+    reference_grad = torch.autograd.grad(reference.sum(), reference_values)[0]
+    torch.testing.assert_close(output_grad, reference_grad, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.cpu_only
+def test_sqrt_softplus_stable_large_upstream_gradient() -> None:
+    values = torch.tensor([-100.0], requires_grad=True)
+    output = sqrt_softplus_stable(values)
+    output.backward(torch.full_like(output, -1e18))
+    reference = F.softplus(values.detach().double()).sqrt()
+    reference_grad = -1e18 * 0.5 * values.detach().double().sigmoid() / reference
+
+    assert torch.isfinite(values.grad).all()
+    torch.testing.assert_close(values.grad.double(), reference_grad, rtol=2e-6, atol=0.0)
 
 
 @pytest.fixture
@@ -509,6 +555,26 @@ class TestFakeBalancedGateNoise:
 class TestGate:
     """Test Gate (router) module."""
 
+    def test_parameterless_routing_core_matches_eager_path(self, moe_config, device):
+        gate = Gate(moe_config).to(device)
+        gate.eval()
+        torch.nn.init.normal_(gate.weight)
+        gate.bias_update_factor = 0.0
+        gate.aux_loss_coeff = 0.0
+        inputs = torch.randn(4, moe_config.dim, device=device)
+        token_mask = torch.ones(4, dtype=torch.bool, device=device)
+
+        eager = gate(inputs, token_mask, None)
+        gate.use_routing_core = True
+        scoped = gate(inputs, token_mask, None)
+
+        assert not tuple(gate.routing_core.parameters())
+        for eager_value, scoped_value in zip(eager, scoped):
+            if eager_value is None:
+                assert scoped_value is None
+            else:
+                torch.testing.assert_close(eager_value, scoped_value)
+
     def test_gate_init_basic(self, moe_config):
         """Test Gate initialization with basic config."""
         gate = Gate(moe_config)
@@ -695,6 +761,43 @@ class TestGate:
 
         torch.testing.assert_close(indices, expected_indices)
         torch.testing.assert_close(weights.detach(), expected_weights, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("normalize", [False, True])
+    def test_gate_forward_sqrtsoftplus_extreme_gradients(self, moe_config: MoEConfig, normalize: bool) -> None:
+        moe_config.dim = 1
+        moe_config.n_routed_experts = 3
+        moe_config.n_activated_experts = 2 if normalize else 1
+        moe_config.score_func = "sqrtsoftplus"
+        moe_config.norm_topk_prob = normalize
+        moe_config.route_scale = 1.0
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.force_e_score_correction_bias = False
+        moe_config.dtype = torch.float32
+        gate = Gate(moe_config, gate_precision=torch.float32)
+        with torch.no_grad():
+            logits = [-100.0, -101.0, -120.0] if normalize else [-110.0, 0.0, -120.0]
+            gate.weight.copy_(torch.tensor(logits).unsqueeze(1))
+        x = torch.ones(1, 1, requires_grad=True)
+        weights, indices, _ = gate(x, torch.ones(1, dtype=torch.bool), cp_mesh=None)
+        upstream = torch.linspace(-1.0, 1.0, weights.numel()).reshape_as(weights)
+        (weights * upstream).sum().backward()
+
+        reference_x = x.detach().double().requires_grad_()
+        reference_weight = gate.weight.detach().double().requires_grad_()
+        reference_scores = F.softplus(F.linear(reference_x, reference_weight)).sqrt()
+        reference_weights = reference_scores.gather(1, indices)
+        if normalize:
+            reference_weights = reference_weights / (reference_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        (reference_weights * upstream.double()).sum().backward()
+
+        assert torch.isfinite(weights).all()
+        assert torch.isfinite(x.grad).all()
+        assert torch.isfinite(gate.weight.grad).all()
+        torch.testing.assert_close(weights.double(), reference_weights, rtol=2e-6, atol=1e-40)
+        torch.testing.assert_close(x.grad.double(), reference_x.grad, rtol=2e-6, atol=1e-40)
+        torch.testing.assert_close(gate.weight.grad.double(), reference_weight.grad, rtol=2e-6, atol=1e-40)
 
     def test_gate_forward_sqrtsoftplus_basic(self, moe_config, device):
         """``score_func='sqrtsoftplus'`` should compute weights as sqrt(softplus(logits))."""
@@ -1095,6 +1198,59 @@ class TestGate:
                     f"Expected output dtype {input_dtype} but got {weights.dtype} with gate_precision={gate_precision}"
                 )
 
+    def test_gate_router_weights_fp32_keeps_precision_output(self, moe_config, device):
+        """Test that router_weights_fp32 keeps Kimi-style routing weights in fp32."""
+        moe_config.score_func = "softmax"
+        moe_config.router_weights_fp32 = True
+        gate = Gate(moe_config, gate_precision=torch.float32).to(device)
+
+        with torch.no_grad():
+            gate.weight.normal_(0, 0.02)
+
+        x = torch.randn(8, moe_config.dim, dtype=torch.bfloat16, device=device)
+        token_mask = torch.ones(x.shape[0], dtype=torch.bool, device=device)
+
+        weights, _, _ = gate(x, token_mask, cp_mesh=None)
+
+        assert weights.dtype == torch.float32
+
+    def test_gate_router_weights_can_use_score_correction_bias(self, device):
+        """Test Kimi's HF router behavior where biased scores are also gathered as weights."""
+        config = MoEConfig(
+            n_routed_experts=2,
+            n_shared_experts=0,
+            n_activated_experts=1,
+            n_expert_groups=1,
+            n_limited_groups=1,
+            train_gate=True,
+            gate_bias_update_factor=0.0,
+            aux_loss_coeff=0.0,
+            score_func="sigmoid",
+            route_scale=1.0,
+            dim=2,
+            inter_dim=4,
+            moe_inter_dim=4,
+            norm_topk_prob=False,
+            router_bias=False,
+            expert_bias=False,
+            force_e_score_correction_bias=True,
+            router_weights_fp32=True,
+            router_weight_uses_score_correction_bias=True,
+            dtype=torch.float32,
+        )
+        gate = Gate(config, gate_precision=torch.float32).to(device)
+        with torch.no_grad():
+            gate.weight.zero_()
+            gate.e_score_correction_bias.copy_(torch.tensor([10.0, 0.0], device=device))
+
+        x = torch.zeros(3, config.dim, dtype=torch.bfloat16, device=device)
+        token_mask = torch.ones(x.shape[0], dtype=torch.bool, device=device)
+
+        weights, indices, _ = gate(x, token_mask, cp_mesh=None)
+
+        torch.testing.assert_close(indices, torch.zeros_like(indices))
+        torch.testing.assert_close(weights, torch.full_like(weights, 10.5))
+
     def test_gate_precision_with_sigmoid(self, moe_config, device):
         """Test Gate precision with sigmoid score function."""
         moe_config.score_func = "sigmoid"
@@ -1331,18 +1487,26 @@ class TestMoE:
     def test_moe_forwards_dispatcher_config_to_experts(self, moe_config, backend_config):
         """MoE should pass BackendConfig dispatcher knobs to flex dispatcher experts."""
         backend_config.experts = "torch_mm"
-        backend_config.dispatcher = "deepep"
+        backend_config.dispatcher = "hybridep"
         backend_config.dispatcher_num_sms = 12
         backend_config.dispatcher_share_token_dispatcher = False
         backend_config.dispatcher_async_dispatch = True
+        backend_config.dispatcher_hybridep_permute_fusion = True
+        backend_config.dispatcher_hybridep_num_sms_preprocessing = 132
+        backend_config.dispatcher_hybridep_num_blocks_permute = 112
+        backend_config.dispatcher_hybridep_num_blocks_unpermute = 111
         with patch("nemo_automodel.components.moe.layers.get_world_size_safe", return_value=2):
             moe = MoE(moe_config, backend_config)
 
         assert isinstance(moe.experts, GroupedExpertsDeepEP)
-        assert moe.experts.dispatcher_backend == "deepep"
+        assert moe.experts.dispatcher_backend == "hybridep"
         assert moe.experts.dispatcher_num_sms == 12
         assert moe.experts.dispatcher_share_token_dispatcher is False
         assert moe.experts.dispatcher_async_dispatch is True
+        assert moe.experts.dispatcher_hybridep_permute_fusion is True
+        assert moe.experts.dispatcher_hybridep_num_sms_preprocessing == 132
+        assert moe.experts.dispatcher_hybridep_num_blocks_permute == 112
+        assert moe.experts.dispatcher_hybridep_num_blocks_unpermute == 111
 
     def test_moe_init_with_shared_experts(self, moe_config, backend_config):
         """Test MoE initialization with shared experts."""
@@ -1803,3 +1967,67 @@ class TestApplyBiasNotCompiled:
 
         # torch.compile wraps functions in OptimizedModule or similar
         assert not hasattr(_apply_bias, "_torchdynamo_orig_callable"), "_apply_bias should not be torch.compiled"
+
+
+class TestSigmoidGateScoringPrecision:
+    """Sigmoid routing must score in fp32 by default, like the softmax path.
+
+    HF sigmoid-router references compute ``sigmoid(logits.float())``; scoring in
+    bf16 quantizes scores at ~2e-3, which flips knife-edge selections against
+    fine-grained ``e_score_correction_bias`` lattices (AMINT-286).
+    """
+
+    def _sigmoid_config(self):
+        return MoEConfig(
+            n_routed_experts=16,
+            n_shared_experts=0,
+            n_activated_experts=4,
+            n_expert_groups=0,
+            n_limited_groups=0,
+            train_gate=True,
+            gate_bias_update_factor=0.0,
+            aux_loss_coeff=0.0,
+            score_func="sigmoid",
+            route_scale=1.0,
+            dim=64,
+            inter_dim=128,
+            moe_inter_dim=128,
+            norm_topk_prob=True,
+            router_bias=False,
+            expert_bias=False,
+            expert_activation="swiglu",
+            force_e_score_correction_bias=True,
+            dtype=torch.bfloat16,
+        )
+
+    def test_sigmoid_scoring_matches_fp32_reference_on_bf16_inputs(self):
+        torch.manual_seed(0)
+        config = self._sigmoid_config()
+        gate = Gate(config)
+        with torch.no_grad():
+            gate.weight.copy_(torch.randn_like(gate.weight) * 0.05)
+            # Knife-edge lattice bias like the MiniMax-M2.7 / GLM-4.7 checkpoints:
+            # large magnitude, 1e-3 spacing.
+            gate.e_score_correction_bias.copy_(8.0 + torch.arange(config.n_routed_experts, dtype=torch.float32) * 1e-3)
+        gate.eval()
+
+        # x: Tensor of shape [tokens, hidden] in bf16, like real routed inputs.
+        x = torch.randn(512, config.dim, dtype=torch.bfloat16)
+        token_mask = torch.ones(x.shape[0], dtype=torch.bool)
+        weights, indices, _aux = gate(x, token_mask, None)
+
+        # fp32 reference: the bf16 gate matmul followed by fp32 sigmoid,
+        # bias-augmented selection, and fp32 top-k normalization.
+        scores_bf16 = F.linear(x, gate.weight.to(x.dtype))
+        ref_scores = torch.sigmoid(scores_bf16.float())
+        choice = ref_scores + gate.e_score_correction_bias
+        ref_indices = torch.topk(choice, config.n_activated_experts, dim=-1)[1]
+
+        assert torch.equal(indices.sort(dim=-1).values, ref_indices.sort(dim=-1).values)
+
+        ref_weights = ref_scores.gather(1, indices)
+        ref_weights = ref_weights / (ref_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        # The gate casts final weights back to the input dtype, mirroring the
+        # HF reference's top_k_weights.to(router_logits.dtype).
+        assert weights.dtype == x.dtype
+        assert torch.equal(weights, ref_weights.to(x.dtype))

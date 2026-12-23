@@ -29,24 +29,27 @@ Usage::
 
     python -m torch.distributed.run --nproc-per-node=8 \\
         nemo_automodel/recipes/dllm/train_ft.py \\
-        -c examples/dllm_sft/mdlm_sft.yaml
+        -c examples/dllm_sft/llada_sft.yaml
 """
 
 from __future__ import annotations
 
 import logging
-import time
 from contextlib import nullcontext
-from typing import Optional
 
-import mlflow
+from nemo_automodel.shared.import_utils import safe_import
+
+_HAS_MLFLOW, mlflow = safe_import(
+    "mlflow",
+    msg="mlflow is not installed. To enable MLflow experiment tracking, run: uv add nemo-automodel[mlflow]. For the full MLflow stack: uv add nemo-automodel[mlflow-full]",
+)
 import torch
-import wandb
 from torchao.float8 import precompute_float8_dynamic_scale_for_fsdp
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.datasets.dllm.collate import DLLMCollator
-from nemo_automodel.components.distributed.cp_utils import make_cp_batch_and_ctx
+from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
+from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import get_sync_ctx
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
 from nemo_automodel.components.loggers.mlflow_utils import to_float_metrics
@@ -59,12 +62,67 @@ from nemo_automodel.components.training.utils import (
     prepare_for_grad_accumulation,
     scale_grads_and_clip_grad_norm,
 )
-from nemo_automodel.components.utils.flops_utils import calculate_mfu
 from nemo_automodel.components.utils.model_utils import filter_forward_kwargs
 from nemo_automodel.recipes.dllm.strategy import BlockDiffusionStrategy, get_dllm_strategy
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 logger = logging.getLogger(__name__)
+
+# Corruption-seed constants. The multiplier is Knuth's multiplicative-hash
+# constant (spreads adjacent global indices into decorrelated seeds); the stream
+# offset (2<<42) decorrelates the corruption RNG from the block-selection
+# (1<<42) and self-conditioning (0) step-seeded generators.
+_CORRUPTION_SEED_MULT = 2654435761
+_CORRUPTION_STREAM_OFFSET = 2 << 42
+_SEED_MASK = (1 << 63) - 1
+
+
+def corruption_sample_seed(
+    base_seed: int,
+    step: int,
+    dp_rank: int,
+    dp_size: int,
+    local_batch_size: int,
+    grad_acc_steps: int,
+    microbatch_idx: int,
+    offset: int,
+) -> int:
+    """Topology-independent per-sample corruption seed.
+
+    ``StatefulDistributedSampler`` shards the shuffled stream strided (rank ``r``
+    owns ``shuffled[r::dp_size]``), so an example at ``(step, dp_rank, microbatch,
+    offset)`` sits at global shuffled position
+    ``step*gbs + dp_rank + (microbatch*local_batch_size + offset)*dp_size`` with
+    ``gbs = local_batch_size * dp_size * grad_acc_steps``. Seeding by that global
+    index makes the noise an example receives independent of parallel topology
+    (``dp_size`` / ``local_batch_size`` / grad-accum) and resume-safe (a pure
+    function of ``(step, sample)``, never the global RNG state).
+
+    Note:
+        Topology-independence assumes the shuffled ``StatefulDistributedSampler``
+        (``dataloader.group_by_length=false``). With ``group_by_length=true`` the
+        ``LengthGroupedSampler`` shards the length-sorted order, so the global-batch
+        composition itself depends on ``dp_size`` and cross-topology reproducibility
+        does not hold there. The two guarantees that do NOT depend on the sampler —
+        TP/CP peers (which share ``dp_rank``) drawing identical noise, and resume
+        reproducing the same noise — hold regardless.
+
+    Args:
+        base_seed: Run seed (``self._self_cond_base_seed``).
+        step: Optimizer step index.
+        dp_rank: Data-parallel rank (sampler convention; TP/CP peers share it).
+        dp_size: Number of data-parallel shards (sampler ``num_replicas``).
+        local_batch_size: Per-rank micro-batch size.
+        grad_acc_steps: Gradient-accumulation micro-batches per optimizer step.
+        microbatch_idx: Micro-batch index within the step.
+        offset: Sample offset within the micro-batch.
+
+    Returns:
+        A 63-bit non-negative seed for ``torch.Generator.manual_seed``.
+    """
+    gbs = local_batch_size * dp_size * grad_acc_steps
+    global_sample_idx = step * gbs + dp_rank + (microbatch_idx * local_batch_size + offset) * dp_size
+    return (base_seed + _CORRUPTION_STREAM_OFFSET + _CORRUPTION_SEED_MULT * global_sample_idx) & _SEED_MASK
 
 
 class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
@@ -77,11 +135,18 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
     3. Using dLLM-specific loss functions via a pluggable strategy
     """
 
+    # Its optimizer step does not run the OSFT projections, so setup() rejects an ``osft:`` section.
+    supports_osft = False
+
     # Whether the collator uses DiffusionGemma response-window EOS-fill (response-relative,
     # attended) + the single-turn guard. False here = pre-response-window behavior
     # (absolute, non-attended fill) for full-sequence dLLMs (llada / nemotron); the
     # DiffusionGemma subclass overrides it to True.
     _response_window_collation: bool = False
+
+    @property
+    def _forward_autocast_dtype(self) -> torch.dtype | None:
+        return getattr(self.distributed_config, "autocast_dtype", None)
 
     def setup(self):
         """Build all training components, then apply dLLM-specific overrides."""
@@ -173,6 +238,20 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."
             )
         self.mask_token_id = int(self.mask_token_id)
+        self.load_checkpoint(self._deferred_restore_from)
+
+    def load_checkpoint(self, restore_from: str | None = None) -> None:
+        """Resume once the strategy is set up, since ``setup_extra`` may add trainable modules to the model.
+
+        The parent ``setup`` calls this before the strategy exists; that call only records ``restore_from``.
+
+        Args:
+            restore_from: Checkpoint to restore, as accepted by the base recipe's ``load_checkpoint``.
+        """
+        if not hasattr(self, "dllm_strategy"):
+            self._deferred_restore_from = restore_from
+            return
+        super().load_checkpoint(restore_from)
 
     def _wrap_dataloader_collate(self):
         """Replace dataloader collate functions with the dLLM single-pass collater.
@@ -226,39 +305,60 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         Args:
             input_ids: Clean token IDs, shape [B, L].
             loss_mask: Supervised positions mask, shape [B, L].
-            microbatch_idx: Index of this microbatch within the step; folded into
-                the corruption seed so distinct microbatches get distinct noise.
+            microbatch_idx: Index of this microbatch within the step.
 
         Returns:
             Tuple of (noisy_input_ids, noise_mask, p_mask).
         """
-        # Step/rank/microbatch-seeded generator so the D3PM corruption noise is a
-        # deterministic function of (step, microbatch, rank) and reproduces exactly
-        # on checkpoint resume. Corruption previously drew from the GLOBAL RNG, whose
-        # state is not faithfully reinstated at the first post-resume draw, so a
-        # resumed run trained on a different noise realization (the resume loss/grad
-        # spike). Mirrors the already-resume-safe block-selection (+1<<42) and
-        # self-conditioning (+0) step-seeded generators; the distinct (+2<<42) offset
-        # decorrelates the three streams, and the rank term preserves per-DP-rank
-        # noise diversity (each rank corrupts its own microbatch independently).
+        # Seed corruption PER SAMPLE by the example's global index in the shuffled
+        # data stream, so the noise a given example receives is independent of the
+        # parallel topology (dp_size / local_batch_size / grad-accum count) and of
+        # which rank happens to process it. Two consequences we rely on:
+        #   1. Topology-independence: the same run at different node counts (e.g.
+        #      1-node vs 4-node) draws identical per-sample noise, so loss curves
+        #      overlap. Seeding by (step, microbatch, dp_rank) did NOT hold this —
+        #      changing dp_size moves a sample to a different rank/microbatch and
+        #      thus a different seed. This mirrors the reference, which draws
+        #      corruption once for the whole global batch before sharding.
+        #   2. Resume-safety: the seed is a pure function of (step, sample), never
+        #      the global RNG state (whose first post-resume draw is not faithfully
+        #      reinstated — the old resume loss/grad spike).
+        #
+        # dp_rank / dp_size use the SAME convention the dataloader sampler used
+        # (_get_dp_rank()/_get_dp_group_size()), so TP/CP peers that share a data
+        # shard also share the seed and MUST corrupt identically — otherwise the
+        # sharded forward all-reduces partial activations from different inputs.
         step = int(self.step_scheduler.step)
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        seed = (
-            int(getattr(self, "_self_cond_base_seed", 42))
-            + 7919 * step
-            + int(microbatch_idx)
-            + 104729 * rank
-            + (2 << 42)
-        )
-        gen = torch.Generator(device=input_ids.device).manual_seed(seed)
-        return self.dllm_strategy.apply_corruption(
-            input_ids,
-            loss_mask,
-            self.mask_token_id,
-            eps=self.dllm_eps,
-            block_size=self.dllm_block_size,
-            half_life_ratio=self.dllm_half_life_ratio,
-            generator=gen,
+        if torch.distributed.is_initialized():
+            dp_rank = self._get_dp_rank()
+            dp_size = self._get_dp_group_size()
+        else:
+            dp_rank, dp_size = 0, 1
+        bsz = int(input_ids.size(0))
+        # bsz == configured local_batch_size under drop_last + gbs divisibility.
+        grad_acc_steps = int(getattr(self.step_scheduler, "grad_acc_steps", 1))
+        base_seed = int(getattr(self, "_self_cond_base_seed", 42))
+
+        noisy_parts, noise_parts, pmask_parts = [], [], []
+        for j in range(bsz):
+            seed = corruption_sample_seed(base_seed, step, dp_rank, dp_size, bsz, grad_acc_steps, microbatch_idx, j)
+            gen = torch.Generator(device=input_ids.device).manual_seed(seed)
+            n_j, m_j, p_j = self.dllm_strategy.apply_corruption(
+                input_ids[j : j + 1],
+                loss_mask[j : j + 1],
+                self.mask_token_id,
+                eps=self.dllm_eps,
+                block_size=self.dllm_block_size,
+                half_life_ratio=self.dllm_half_life_ratio,
+                generator=gen,
+            )
+            noisy_parts.append(n_j)
+            noise_parts.append(m_j)
+            pmask_parts.append(p_j)
+        return (
+            torch.cat(noisy_parts, dim=0),
+            torch.cat(noise_parts, dim=0),
+            torch.cat(pmask_parts, dim=0),
         )
 
     def _augment_batch_for_model(self, batch, *, clean_input_ids, loss_mask):
@@ -309,8 +409,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         model = self.model_parts[0]
 
         # Context parallel setup (no labels to pass for dLLM)
-        train_ctx, batch = make_cp_batch_and_ctx(self.device_mesh, batch)
-        fp8_ctx = self.te_fp8.maybe_te_autocast() if self.te_fp8 is not None else nullcontext()
+        cp_sharder = ContextParallelSharder(None, self.device_mesh, batch)
+        train_ctx, batch = cp_sharder.shard(batch)
+        te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
         sync_ctx = (
             get_sync_ctx(
                 model,
@@ -321,12 +422,12 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             else nullcontext()
         )
 
-        autocast_dtype = getattr(self.distributed_config, "autocast_dtype", None)
+        autocast_dtype = self._forward_autocast_dtype
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=autocast_dtype) if autocast_dtype is not None else nullcontext()
         )
 
-        with train_ctx(), sync_ctx, fp8_ctx, autocast_ctx:
+        with train_ctx(), sync_ctx, te_ctx, autocast_ctx:
             # Hook for model families that need extra forward inputs derived from
             # the (clean) batch — e.g. block_diffusion builds the block-causal
             # attention masks + canvas position ids here. No-op by default.
@@ -353,6 +454,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 num_diffusion_tokens=num_diffusion_tokens,
                 num_ar_tokens=num_ar_tokens if has_causal else None,
                 causal_logits=causal_logits,
+                # Mixed forward kernels (scdd) score the corrupted token itself,
+                # which noise_mask alone cannot recover; absorbing losses ignore it.
+                noisy_input_ids=noisy_input_ids,
             )
             microbatch_loss = loss_result.total_loss
             dllm_loss = loss_result.dllm_loss.detach().clone()
@@ -380,7 +484,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             num_diffusion_tokens = num_supervised_tokens
         return num_diffusion_tokens, num_supervised_tokens
 
-    def _run_train_optim_step(self, batches, max_grad_norm: Optional[float] = None):
+    def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step with dLLM loss.
 
         Follows the parent pattern but uses loss_mask from the collate wrapper
@@ -461,6 +565,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 logging.warning("FLOPs measurement failed, skipping: %s", e)
                 self._step_flops_per_gpu = None
 
+        synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
             max_grad_norm,
             self.model_parts,
@@ -496,32 +601,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         ):
             precompute_float8_dynamic_scale_for_fsdp(self.model_parts[0])
 
-        t = time.perf_counter()
-        time_delta = t - self.timestamp
-        self.timestamp = t
-        tps = num_tokens_in_batch / time_delta
-
-        mfu = None
-        mfu_calculator = getattr(self, "mfu_calculator", None)
-        if batches and mfu_calculator is not None:
-            step_flops = 0.0
-            flops_supported = True
-            for batch in batches:
-                input_ids = batch.get("input_ids")
-                if input_ids is None:
-                    flops_supported = False
-                    break
-                batch_flops = mfu_calculator.get_flops(input_ids)
-                if batch_flops is None:
-                    flops_supported = False
-                    break
-                step_flops += float(batch_flops)
-
-            if flops_supported:
-                step_flops = self._dp_allreduce(
-                    torch.tensor(step_flops, dtype=torch.float64, device=self.dist_env.device), include_cp=True
-                ).item()
-                mfu = calculate_mfu(step_flops / 1e12, self.dist_env.world_size, time_delta)
+        tps, mfu = self._step_throughput(batches, num_tokens_in_batch)
 
         total_loss = torch.sum(torch.stack(loss_buffer))
         total_loss = self._dp_allreduce(total_loss, include_cp=True).cpu().item()
@@ -671,9 +751,12 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 k: sum(d[k] for d in _win) / len(_win) for k in _win[0] if k not in ("step", "epoch", "timestamp")
             }
             self._remote_log_window = []
-            if wandb.run is not None:
-                wandb.log(remote_metrics, step=self.step_scheduler.step)
-            if mlflow.active_run() is not None:
+            if self.wandb_run is not None:
+                self.wandb_run.log(remote_metrics, step=self.step_scheduler.step)
+            trackio_logger = getattr(self, "trackio_logger", None)
+            if trackio_logger is not None:
+                trackio_logger.log_metrics(remote_metrics, step=self.step_scheduler.step)
+            if _HAS_MLFLOW and mlflow.active_run() is not None:
                 mlflow.log_metrics(to_float_metrics(remote_metrics), step=log_data.step)
             if self.comet_logger is not None:
                 self.comet_logger.log_metrics(remote_metrics, step=log_data.step)
@@ -1083,8 +1166,9 @@ class DiffusionGemmaSFTRecipe(DiffusionLMSFTRecipe):
         p_mask = window["p_mask"]
 
         model = self.model_parts[0]
-        train_ctx, batch = make_cp_batch_and_ctx(self.device_mesh, batch)
-        fp8_ctx = self.te_fp8.maybe_te_autocast() if self.te_fp8 is not None else nullcontext()
+        cp_sharder = ContextParallelSharder(None, self.device_mesh, batch)
+        train_ctx, batch = cp_sharder.shard(batch)
+        te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
         sync_ctx = (
             get_sync_ctx(
                 model,
@@ -1094,12 +1178,12 @@ class DiffusionGemmaSFTRecipe(DiffusionLMSFTRecipe):
             if is_train
             else nullcontext()
         )
-        autocast_dtype = getattr(self.distributed_config, "autocast_dtype", None)
+        autocast_dtype = self._forward_autocast_dtype
         autocast_ctx = (
             torch.autocast(device_type="cuda", dtype=autocast_dtype) if autocast_dtype is not None else nullcontext()
         )
 
-        with train_ctx(), sync_ctx, fp8_ctx, autocast_ctx:
+        with train_ctx(), sync_ctx, te_ctx, autocast_ctx:
             batch = filter_forward_kwargs(model, batch)
             out = model(**batch)
             logits = getattr(out, "logits", out)
@@ -1153,7 +1237,7 @@ class DiffusionGemmaSFTRecipe(DiffusionLMSFTRecipe):
 def main(config_path=None):
     """Main entry point for dLLM SFT recipe."""
     if config_path is None:
-        config_path = "examples/dllm_sft/mdlm_sft.yaml"
+        config_path = "examples/dllm_sft/llada_sft.yaml"
     cfg = parse_args_and_load_config(config_path)
     recipe_name = cfg.get("recipe", "DiffusionLMSFTRecipe")
     recipe_cls = DiffusionGemmaSFTRecipe if recipe_name == "DiffusionGemmaSFTRecipe" else DiffusionLMSFTRecipe

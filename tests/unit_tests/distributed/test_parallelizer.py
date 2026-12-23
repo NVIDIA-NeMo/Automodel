@@ -12,13 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import sys
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 import torch
 import torch.nn as nn
+from packaging.version import Version
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor.parallel import (
     ColwiseParallel,
@@ -29,13 +31,16 @@ from torch.distributed.tensor.placement_types import Replicate, Shard
 from transformers.models.gemma3.modeling_gemma3 import Gemma3ForConditionalGeneration
 
 import nemo_automodel.components.distributed.parallelizer as parallelizer
+from nemo_automodel.components.distributed import fsdp_patches
 from nemo_automodel.components.distributed.optimized_tp_plans import _get_class_qualname
+from nemo_automodel.components.distributed.parallel_styles import ReplicatedWithGradAllReduce
 from nemo_automodel.components.distributed.parallelizer import (
     _attention_is_head_sharded,
     _extract_model_layer_groups,
     _extract_model_layers,
     _filter_layer_groups_for_activation_checkpointing,
     _get_parallel_plan,
+    _megatron_fsdp_compat_kwargs,
     _update_attention_head_counts_for_tp,
     apply_fsdp2_sharding_recursively,
     get_hf_tp_shard_plan,
@@ -62,6 +67,7 @@ def test_fsdp_accumulated_grad_guard_only_handles_missing_unsharded_param(monkey
 
     fake_module = SimpleNamespace(FSDPParam=FakeFSDPParam)
     monkeypatch.setitem(sys.modules, "torch.distributed.fsdp._fully_shard._fsdp_param", fake_module)
+    monkeypatch.setattr(fsdp_patches, "get_torch_version", lambda: Version("2.14.1"))
 
     parallelizer._patch_fsdp_accumulated_grad_guard()
 
@@ -81,6 +87,22 @@ def test_fsdp_accumulated_grad_guard_only_handles_missing_unsharded_param(monkey
     wrapped = FakeFSDPParam.to_accumulated_grad_if_needed
     parallelizer._patch_fsdp_accumulated_grad_guard()
     assert FakeFSDPParam.to_accumulated_grad_if_needed is wrapped
+
+
+@pytest.mark.parametrize("version", ["2.15.0", "2.15.0a0+git1234.nv26.10"])
+def test_fsdp_accumulated_grad_guard_skips_torch_2_15(monkeypatch, version):
+    """torch 2.15 has no to_accumulated_grad_if_needed, so the guard leaves FSDPParam alone."""
+
+    class FakeFSDPParam:
+        pass
+
+    fake_module = SimpleNamespace(FSDPParam=FakeFSDPParam)
+    monkeypatch.setitem(sys.modules, "torch.distributed.fsdp._fully_shard._fsdp_param", fake_module)
+    monkeypatch.setattr(fsdp_patches, "get_torch_version", lambda: Version(version))
+
+    parallelizer._patch_fsdp_accumulated_grad_guard()
+
+    assert not hasattr(FakeFSDPParam, "to_accumulated_grad_if_needed")
 
 
 class MockModel(nn.Module):
@@ -390,19 +412,80 @@ def mock_optimized_tp_plans(monkeypatch):
         yield mock_plans
 
 
+class FakeMegatronFSDPMixedPrecisionPolicy:
+    """Stand-in for megatron_fsdp.MixedPrecisionPolicy (megatron-fsdp==0.5.0)."""
+
+    def __init__(self, *, main_params_dtype, main_grads_dtype, grad_comm_dtype):
+        self.main_params_dtype = main_params_dtype
+        self.main_grads_dtype = main_grads_dtype
+        self.grad_comm_dtype = grad_comm_dtype
+
+
 class TestMegatronFSDPStrategyParallelize:
     """Test suite for megatron_fsdp_strategy_parallelize function."""
 
     @pytest.fixture
     def mock_megatron_fsdp_env(self, monkeypatch):
-        """Mock Megatron FSDP environment and dependencies."""
+        """Mock Megatron FSDP environment and dependencies (megatron-fsdp==0.5.0 API)."""
+
+        def fully_shard_050(
+            *,
+            module,
+            optimizer,
+            fsdp_unit_modules,
+            device_mesh,
+            dp_shard_dim,
+            tp_dim,
+            zero_dp_strategy,
+            init_model_with_meta_device,
+            mixed_precision_policy,
+            overlap_grad_reduce,
+            overlap_param_gather,
+            report_nan_in_param_grad,
+            average_in_collective,
+            disable_bucketing,
+            calculate_per_token_loss,
+            keep_fp8_transpose_cache,
+            nccl_ub,
+            fsdp_double_buffer,
+        ):
+            del (
+                module,
+                optimizer,
+                fsdp_unit_modules,
+                device_mesh,
+                dp_shard_dim,
+                tp_dim,
+                zero_dp_strategy,
+                init_model_with_meta_device,
+                mixed_precision_policy,
+                overlap_grad_reduce,
+                overlap_param_gather,
+                report_nan_in_param_grad,
+                average_in_collective,
+                disable_bucketing,
+                calculate_per_token_loss,
+                keep_fp8_transpose_cache,
+                nccl_ub,
+                fsdp_double_buffer,
+            )
+
         # Mock megatron_fsdp module
         megatron_fsdp_mock = SimpleNamespace()
-        megatron_fsdp_mock.fully_shard = MagicMock(return_value=(MagicMock(), None))
+        megatron_fsdp_mock.fully_shard = create_autospec(
+            fully_shard_050,
+            return_value=(MagicMock(), None),
+        )
 
         # Mock HAVE_MEGATRON_FSDP flag
         monkeypatch.setattr(
             "nemo_automodel.components.distributed.parallelizer.HAVE_MEGATRON_FSDP", True, raising=False
+        )
+        monkeypatch.setattr(
+            parallelizer,
+            "MegatronFSDPMixedPrecisionPolicy",
+            FakeMegatronFSDPMixedPrecisionPolicy,
+            raising=True,
         )
         monkeypatch.setattr(
             "nemo_automodel.components.distributed.parallelizer.megatron_fsdp_fully_shard",
@@ -425,7 +508,6 @@ class TestMegatronFSDPStrategyParallelize:
             import_classes_mock,
             raising=False,
         )
-
         return {
             "megatron_fsdp": megatron_fsdp_mock,
             "parallelize_module": parallelize_module_mock,
@@ -445,6 +527,7 @@ class TestMegatronFSDPStrategyParallelize:
             model=model,
             device_mesh=mesh,
             optimizer=optimizer,
+            megatron_fsdp_unit_modules=["dummy.MockLayer"],
         )
 
         # Verify megatron_fsdp_fully_shard was called with default mesh names
@@ -452,6 +535,49 @@ class TestMegatronFSDPStrategyParallelize:
         call_kwargs = mock_megatron_fsdp_env["megatron_fsdp"].fully_shard.call_args[1]
         assert call_kwargs["dp_shard_dim"] == "dp"
         assert call_kwargs["tp_dim"] == "tp"
+
+    def test_explicit_unit_modules_take_precedence_over_derivation(
+        self, mock_device_mesh_megatron_fsdp, mock_megatron_fsdp_env, monkeypatch
+    ):
+        """When the config specifies unit modules, they are imported and derivation is skipped."""
+        mesh, _dp_mesh, tp_mesh, cp_mesh = mock_device_mesh_megatron_fsdp
+        tp_mesh.size.return_value = 1
+        cp_mesh.size.return_value = 1
+
+        derive_spy = MagicMock(side_effect=AssertionError("derivation must not run when unit modules are explicit"))
+        monkeypatch.setattr(parallelizer, "_derive_megatron_fsdp_unit_modules", derive_spy, raising=True)
+
+        megatron_fsdp_strategy_parallelize(
+            model=MockModel(),
+            device_mesh=mesh,
+            optimizer=MagicMock(),
+            megatron_fsdp_unit_modules=["dummy.MockLayer"],
+        )
+
+        mock_megatron_fsdp_env["import_classes"].assert_called_once_with(["dummy.MockLayer"])
+        derive_spy.assert_not_called()
+
+    def test_unit_modules_are_derived_when_not_specified(
+        self, mock_device_mesh_megatron_fsdp, mock_megatron_fsdp_env, monkeypatch
+    ):
+        """When no unit modules are configured, they are derived and forwarded to fully_shard."""
+        mesh, _dp_mesh, tp_mesh, cp_mesh = mock_device_mesh_megatron_fsdp
+        tp_mesh.size.return_value = 1
+        cp_mesh.size.return_value = 1
+
+        derive_spy = MagicMock(return_value=[nn.Linear])
+        monkeypatch.setattr(parallelizer, "_derive_megatron_fsdp_unit_modules", derive_spy, raising=True)
+
+        megatron_fsdp_strategy_parallelize(
+            model=MockModel(),
+            device_mesh=mesh,
+            optimizer=MagicMock(),
+        )
+
+        derive_spy.assert_called_once()
+        mock_megatron_fsdp_env["import_classes"].assert_not_called()
+        call_kwargs = mock_megatron_fsdp_env["megatron_fsdp"].fully_shard.call_args[1]
+        assert call_kwargs["fsdp_unit_modules"] == [nn.Linear]
 
     def test_megatron_fsdp_with_custom_mesh_names(self, mock_megatron_fsdp_env):
         """Test Megatron FSDP with custom mesh names."""
@@ -487,6 +613,7 @@ class TestMegatronFSDPStrategyParallelize:
             optimizer=optimizer,
             dp_shard_dim="my_dp",
             tp_dim="my_tp",
+            megatron_fsdp_unit_modules=["dummy.MockLayer"],
         )
 
         # Verify megatron_fsdp_fully_shard was called with custom mesh names
@@ -533,6 +660,7 @@ class TestMegatronFSDPStrategyParallelize:
             optimizer=optimizer,
             dp_shard_dim="dp_cp",
             tp_dim="tp_mesh",
+            megatron_fsdp_unit_modules=["dummy.MockLayer"],
         )
 
         # Verify megatron_fsdp_fully_shard was called with dp_cp_mesh_name set correctly
@@ -556,6 +684,269 @@ class TestMegatronFSDPStrategyParallelize:
                 model=model,
                 device_mesh=mesh,
             )
+
+    @pytest.mark.parametrize("grad_reduce_in_fp32", [False, True])
+    @pytest.mark.parametrize("preserve_fp32_weights", [False, True])
+    @pytest.mark.parametrize("check_for_nan_in_grad", [False, True])
+    @pytest.mark.parametrize("report_nan_in_param_grad", [False, True])
+    def test_megatron_fsdp_precision_controls_translate_to_050_api(
+        self,
+        monkeypatch,
+        grad_reduce_in_fp32,
+        preserve_fp32_weights,
+        check_for_nan_in_grad,
+        report_nan_in_param_grad,
+    ):
+        def fully_shard_050(*, mixed_precision_policy, report_nan_in_param_grad):
+            del mixed_precision_policy, report_nan_in_param_grad
+
+        monkeypatch.setattr(
+            parallelizer,
+            "MegatronFSDPMixedPrecisionPolicy",
+            FakeMegatronFSDPMixedPrecisionPolicy,
+            raising=True,
+        )
+        kwargs = _megatron_fsdp_compat_kwargs(
+            fully_shard_050,
+            grad_reduce_in_fp32=grad_reduce_in_fp32,
+            preserve_fp32_weights=preserve_fp32_weights,
+            check_for_nan_in_grad=check_for_nan_in_grad,
+            report_nan_in_param_grad=report_nan_in_param_grad,
+        )
+
+        assert set(kwargs) == {
+            "mixed_precision_policy",
+            "report_nan_in_param_grad",
+        }
+        policy = kwargs["mixed_precision_policy"]
+        assert policy.main_params_dtype is (torch.float32 if preserve_fp32_weights else None)
+        assert policy.main_grads_dtype is (torch.float32 if grad_reduce_in_fp32 else None)
+        assert policy.grad_comm_dtype is None
+        assert kwargs["report_nan_in_param_grad"] is report_nan_in_param_grad
+
+    def test_megatron_fsdp_legacy_precision_api_fails_loudly(self):
+        """Pre-0.5.0 fully_shard signatures are unsupported and must not be translated."""
+
+        def legacy_fully_shard(
+            *,
+            grad_reduce_in_fp32,
+            preserve_fp32_weights,
+            check_for_nan_in_grad,
+        ):
+            del grad_reduce_in_fp32, preserve_fp32_weights, check_for_nan_in_grad
+
+        with pytest.raises(RuntimeError, match=r"requires megatron-fsdp==0\.5\.0"):
+            _megatron_fsdp_compat_kwargs(
+                legacy_fully_shard,
+                grad_reduce_in_fp32=True,
+                preserve_fp32_weights=False,
+                check_for_nan_in_grad=True,
+                report_nan_in_param_grad=False,
+            )
+
+    def test_megatron_fsdp_missing_mixed_precision_policy_fails_loudly(self, monkeypatch):
+        """When MixedPrecisionPolicy is unavailable, constructing it names the required version."""
+        from nemo_automodel.shared.import_utils import UnavailableError, UnavailableMeta
+
+        placeholder = UnavailableMeta(
+            "MixedPrecisionPolicy", (), {"_msg": parallelizer._MEGATRON_FSDP_050_REQUIRED_MSG}
+        )
+        monkeypatch.setattr(parallelizer, "MegatronFSDPMixedPrecisionPolicy", placeholder, raising=True)
+
+        def fully_shard_050(*, mixed_precision_policy, report_nan_in_param_grad):
+            del mixed_precision_policy, report_nan_in_param_grad
+
+        with pytest.raises(UnavailableError, match=r"requires megatron-fsdp==0\.5\.0"):
+            _megatron_fsdp_compat_kwargs(
+                fully_shard_050,
+                grad_reduce_in_fp32=False,
+                preserve_fp32_weights=False,
+                check_for_nan_in_grad=False,
+                report_nan_in_param_grad=False,
+            )
+
+    def test_megatron_fsdp_dp1_skips_wrapper(self, mock_megatron_fsdp_env):
+        """dp==1 (e.g. world=2, tp=2) returns the TP-only model without fully_shard."""
+        mesh = MagicMock(spec=DeviceMesh)
+        mesh.device_type = "cpu"
+        dp_mesh = MagicMock()
+        tp_mesh = MagicMock()
+        dp_mesh.size.return_value = 1
+        tp_mesh.size.return_value = 2
+        dp_mesh.ndim = 1
+        tp_mesh.ndim = 1
+        mesh.__getitem__.side_effect = lambda key: {"dp": dp_mesh, "tp": tp_mesh}[key]
+
+        model = MockModel()
+        optimizer = MagicMock()
+
+        result_model, result_optimizer = megatron_fsdp_strategy_parallelize(
+            model=model,
+            device_mesh=mesh,
+            optimizer=optimizer,
+            tp_shard_plan={},
+        )
+
+        mock_megatron_fsdp_env["megatron_fsdp"].fully_shard.assert_not_called()
+        mock_megatron_fsdp_env["parallelize_module"].assert_called_once()
+        assert result_model is model
+        assert result_optimizer is optimizer
+
+    def test_megatron_fsdp_warns_once_when_nan_check_is_dropped(self, monkeypatch, caplog):
+        """megatron-fsdp 0.5.0 has no buffer-level NaN check; dropping it warns exactly once."""
+
+        def fully_shard_050(*, mixed_precision_policy, report_nan_in_param_grad):
+            del mixed_precision_policy, report_nan_in_param_grad
+
+        monkeypatch.setattr(
+            parallelizer,
+            "MegatronFSDPMixedPrecisionPolicy",
+            FakeMegatronFSDPMixedPrecisionPolicy,
+            raising=True,
+        )
+        monkeypatch.setattr(parallelizer, "_megatron_fsdp_nan_check_noop_warned", False, raising=True)
+
+        def modern_kwargs(check_for_nan_in_grad):
+            return _megatron_fsdp_compat_kwargs(
+                fully_shard_050,
+                grad_reduce_in_fp32=False,
+                preserve_fp32_weights=False,
+                check_for_nan_in_grad=check_for_nan_in_grad,
+                report_nan_in_param_grad=False,
+            )
+
+        with caplog.at_level(logging.WARNING, logger="nemo_automodel.components.distributed.parallelizer"):
+            modern_kwargs(check_for_nan_in_grad=False)
+            assert not [record for record in caplog.records if "check_for_nan_in_grad" in record.getMessage()]
+
+            modern_kwargs(check_for_nan_in_grad=True)
+            modern_kwargs(check_for_nan_in_grad=True)
+
+        dropped_warnings = [record for record in caplog.records if "check_for_nan_in_grad" in record.getMessage()]
+        assert len(dropped_warnings) == 1
+        assert dropped_warnings[0].levelno == logging.WARNING
+        message = dropped_warnings[0].getMessage()
+        assert "report_nan_in_param_grad" in message
+        # The warning must make the breaking behavior loud: NaN checking is now off.
+        assert "no-op" in message
+        assert "DISABLED" in message
+
+    def test_megatron_fsdp_unknown_precision_api_fails_closed(self):
+        def unknown_fully_shard(**kwargs):
+            del kwargs
+
+        with pytest.raises(
+            RuntimeError,
+            match=r"unsupported Megatron-FSDP fully_shard API: NeMo Automodel requires megatron-fsdp==0\.5\.0",
+        ):
+            _megatron_fsdp_compat_kwargs(
+                unknown_fully_shard,
+                grad_reduce_in_fp32=False,
+                preserve_fp32_weights=False,
+                check_for_nan_in_grad=False,
+                report_nan_in_param_grad=False,
+            )
+
+    @pytest.mark.parametrize("with_optimizer", [False, True])
+    def test_megatron_fsdp_current_strict_signature_for_model_and_optimizer_paths(
+        self,
+        monkeypatch,
+        mock_device_mesh_megatron_fsdp,
+        mock_megatron_fsdp_env,
+        with_optimizer,
+    ):
+        calls = []
+
+        class ShardedModel:
+            def __init__(self):
+                self.replaced = False
+
+            def _replace_param_with_distributed_if_needed(self):
+                self.replaced = True
+
+        def record_modern_call(
+            *,
+            module,
+            fsdp_unit_modules,
+            device_mesh,
+            dp_shard_dim,
+            tp_dim,
+            zero_dp_strategy,
+            init_model_with_meta_device,
+            mixed_precision_policy,
+            overlap_grad_reduce,
+            overlap_param_gather,
+            report_nan_in_param_grad,
+            average_in_collective,
+            disable_bucketing,
+            calculate_per_token_loss,
+            keep_fp8_transpose_cache,
+            nccl_ub,
+            fsdp_double_buffer,
+        ):
+            calls.append(locals())
+            return ShardedModel()
+
+        def record_modern_call_with_optimizer(
+            *,
+            module,
+            optimizer,
+            fsdp_unit_modules,
+            device_mesh,
+            dp_shard_dim,
+            tp_dim,
+            zero_dp_strategy,
+            init_model_with_meta_device,
+            mixed_precision_policy,
+            overlap_grad_reduce,
+            overlap_param_gather,
+            report_nan_in_param_grad,
+            average_in_collective,
+            disable_bucketing,
+            calculate_per_token_loss,
+            keep_fp8_transpose_cache,
+            nccl_ub,
+            fsdp_double_buffer,
+        ):
+            calls.append(locals())
+            return ShardedModel(), optimizer
+
+        monkeypatch.setattr(
+            parallelizer,
+            "megatron_fsdp_fully_shard_model",
+            record_modern_call,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            parallelizer,
+            "megatron_fsdp_fully_shard",
+            record_modern_call_with_optimizer,
+            raising=False,
+        )
+
+        mesh, *_ = mock_device_mesh_megatron_fsdp
+        optimizer = object() if with_optimizer else None
+        result_model, result_optimizer = megatron_fsdp_strategy_parallelize(
+            model=MockModel(),
+            device_mesh=mesh,
+            optimizer=optimizer,
+            megatron_fsdp_unit_modules=["dummy.MockLayer"],
+            grad_reduce_in_fp32=True,
+            preserve_fp32_weights=False,
+            check_for_nan_in_grad=True,
+            report_nan_in_param_grad=False,
+        )
+
+        assert len(calls) == 1
+        assert calls[0]["mixed_precision_policy"].main_params_dtype is None
+        assert calls[0]["mixed_precision_policy"].main_grads_dtype is torch.float32
+        assert calls[0]["mixed_precision_policy"].grad_comm_dtype is None
+        assert calls[0]["report_nan_in_param_grad"] is False
+        assert result_optimizer is optimizer
+        if with_optimizer:
+            assert calls[0]["optimizer"] is optimizer
+        else:
+            assert result_model.replaced is True
 
 
 class TestUtilityFunctions:
@@ -730,6 +1121,7 @@ class TestGetHfTpShardPlan:
             "layer3": "colwise_rep",
             "layer4": "rowwise_rep",
             "layer5": "sequence_parallel",
+            "layer6": "replicated_with_grad_allreduce",
         }
         model.config.tie_word_embeddings = True
 
@@ -740,13 +1132,14 @@ class TestGetHfTpShardPlan:
         assert isinstance(result["layer3"], ColwiseParallel)
         assert isinstance(result["layer4"], RowwiseParallel)
         assert isinstance(result["layer5"], SequenceParallel)
+        assert isinstance(result["layer6"], ReplicatedWithGradAllReduce)
 
     def test_no_tp_plan_error(self):
         """Test error when no TP plan is found."""
         model = MockModel()
         model.config.tie_word_embeddings = True
 
-        with pytest.raises(AssertionError, match="Hugging Face tp plan is not supported"):
+        with pytest.raises(ValueError, match="Hugging Face TP plan is not supported"):
             get_hf_tp_shard_plan(model)
 
     def test_invalid_parallel_style_error(self):
@@ -758,6 +1151,42 @@ class TestGetHfTpShardPlan:
 
         with pytest.raises(ValueError, match="Unknown parallel style"):
             get_hf_tp_shard_plan(model)
+
+    @staticmethod
+    def _bare_gemma3():
+        """Gemma3 instance with exact class identity but no HF ``__init__``."""
+        model = Gemma3ForConditionalGeneration.__new__(Gemma3ForConditionalGeneration)
+        nn.Module.__init__(model)
+        return model
+
+    def test_gemma3_pre_standardization_tree_uses_language_model_prefix(self):
+        """Old Gemma3 (transformers <= 4.51) hangs the text tower off a top-level
+        ``language_model``; the prefix must follow the registered child module,
+        not a transformers version gate.
+        """
+        model = self._bare_gemma3()
+        language_model = nn.Module()
+        language_model._tp_plan = {"model.layers.0.self_attn.q_proj": "colwise"}
+        model.language_model = language_model
+
+        result = get_hf_tp_shard_plan(model)
+
+        assert isinstance(result["language_model.model.layers.0.self_attn.q_proj"], ColwiseParallel)
+        assert "language_model.embed_tokens" in result
+
+    def test_gemma3_standardized_tree_uses_model_prefix(self):
+        """Standardized Gemma3 (transformers >= 4.52, incl. v5) nests everything
+        under ``model``; the prefix must resolve structurally to ``model``.
+        """
+        model = self._bare_gemma3()
+        inner = nn.Module()
+        inner._tp_plan = {"language_model.layers.0.self_attn.q_proj": "colwise"}
+        model.model = inner
+
+        result = get_hf_tp_shard_plan(model)
+
+        assert isinstance(result["model.language_model.layers.0.self_attn.q_proj"], ColwiseParallel)
+        assert "model.embed_tokens" in result
 
 
 class TestApplyFsdpShardingRecursively:
@@ -786,6 +1215,7 @@ class TestApplyFsdpShardingRecursively:
     def mock_mesh(self):
         """Create a mock device mesh."""
         mesh = MagicMock(spec=DeviceMesh)
+        mesh.mesh_dim_names = ("dp", "tp")
         return mesh
 
     @pytest.fixture
@@ -907,6 +1337,99 @@ class TestApplyFsdpShardingRecursively:
         assert mock_fully_shard.call_count == 1  # Just the nested ModuleList's single layer
 
     @patch("nemo_automodel.components.distributed.parallelizer.fully_shard")
+    def test_apply_fsdp_sharding_replicates_frozen_multimodal_module(
+        self, mock_fully_shard, mock_mesh, mock_mp_policy, mock_offload_policy
+    ):
+        """Frozen multimodal modules are skipped and collected when replication is requested."""
+        mock_mesh.mesh_dim_names = ("dp",)
+
+        class VisionTower(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(10, 10)])
+
+        class TestModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.vision_tower = VisionTower()
+                self.text_layers = nn.ModuleList([nn.Linear(10, 10)])
+
+        model = TestModule()
+        for param in model.vision_tower.parameters():
+            param.requires_grad = False
+
+        mock_fully_shard.side_effect = lambda x, **kwargs: x
+        ignored_params = set()
+
+        apply_fsdp2_sharding_recursively(
+            module=model,
+            mesh=mock_mesh,
+            mp_policy=mock_mp_policy,
+            offload_policy=mock_offload_policy,
+            frozen_multimodal_sharding="replicate",
+            ignored_multimodal_params=ignored_params,
+        )
+
+        assert ignored_params == set(model.vision_tower.parameters())
+        sharded_modules = [call.args[0] for call in mock_fully_shard.call_args_list]
+        assert model.vision_tower.layers[0] not in sharded_modules
+        assert model.text_layers[0] in sharded_modules
+
+    @pytest.mark.parametrize(
+        "frozen_multimodal_sharding, expected_towers_sharded",
+        [("root", False), ("per_layer", True)],
+    )
+    @patch("nemo_automodel.components.distributed.parallelizer.fully_shard")
+    def test_apply_fsdp_sharding_applies_frozen_multimodal_policy(
+        self,
+        mock_fully_shard,
+        mock_mesh,
+        mock_mp_policy,
+        mock_offload_policy,
+        frozen_multimodal_sharding,
+        expected_towers_sharded,
+    ):
+        """Root owns frozen towers while per-layer shards both modalities uniformly."""
+        mock_mesh.mesh_dim_names = ("dp",)
+
+        class AudioTower(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(10, 10)])
+
+        class VisionTower(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = nn.ModuleList([nn.Linear(10, 10)])
+
+        class TestModule(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.audio_tower = AudioTower()
+                self.vision_tower = VisionTower()
+                self.text_layers = nn.ModuleList([nn.Linear(10, 10)])
+
+        model = TestModule()
+        for tower in (model.audio_tower, model.vision_tower):
+            for param in tower.parameters():
+                param.requires_grad = False
+
+        mock_fully_shard.side_effect = lambda x, **kwargs: x
+
+        apply_fsdp2_sharding_recursively(
+            module=model,
+            mesh=mock_mesh,
+            mp_policy=mock_mp_policy,
+            offload_policy=mock_offload_policy,
+            frozen_multimodal_sharding=frozen_multimodal_sharding,
+        )
+
+        sharded_modules = [call.args[0] for call in mock_fully_shard.call_args_list]
+        assert (model.audio_tower.layers[0] in sharded_modules) is expected_towers_sharded
+        assert (model.vision_tower.layers[0] in sharded_modules) is expected_towers_sharded
+        assert model.text_layers[0] in sharded_modules
+
+    @patch("nemo_automodel.components.distributed.parallelizer.fully_shard")
     def test_apply_fsdp_sharding_empty_module_list(
         self, mock_fully_shard, mock_mesh, mock_mp_policy, mock_offload_policy
     ):
@@ -950,7 +1473,106 @@ class TestApplyFsdpShardingRecursively:
             module=leaf_module, mesh=mock_mesh, mp_policy=mock_mp_policy, offload_policy=mock_offload_policy
         )
 
-        # Just verify it doesn't crash - leaf modules have no children to process
+
+def test_model_parallelizer_replicated_frozen_multimodal_params_are_ignored_by_root(monkeypatch):
+    """The dense root FSDP unit must ignore frozen multimodal params when replication is requested."""
+    from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+
+    class InnerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(10, 10)])
+            self.vision_tower = nn.Module()
+            self.vision_tower.layers = nn.ModuleList([nn.Linear(10, 10)])
+
+    class TestModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = InnerModel()
+            self.config = SimpleNamespace(num_attention_heads=8, num_key_value_heads=8)
+
+    model = TestModel()
+    for param in model.model.vision_tower.parameters():
+        param.requires_grad = False
+
+    tp_mesh = MagicMock()
+    tp_mesh.size.return_value = 1
+    device_mesh = MagicMock(spec=DeviceMesh)
+    device_mesh.__getitem__.side_effect = lambda key: tp_mesh
+
+    dp_mesh = MagicMock()
+    dp_mesh.mesh_dim_names = ("dp",)
+    monkeypatch.setattr(parallelizer, "get_fsdp_dp_mesh", lambda *args, **kwargs: dp_mesh)
+    monkeypatch.setattr(parallelizer, "_patch_fsdp_accumulated_grad_guard", lambda: None)
+
+    calls = []
+
+    def fake_fully_shard(module, **kwargs):
+        calls.append((module, kwargs))
+        module.set_modules_to_forward_prefetch = MagicMock()
+        module.set_modules_to_backward_prefetch = MagicMock()
+        return module
+
+    model_parallelizer = ModelParallelizer()
+    monkeypatch.setattr(model_parallelizer, "_fully_shard_module", fake_fully_shard)
+    result = model_parallelizer._apply(
+        model=model,
+        device_mesh=device_mesh,
+        activation_checkpointing=False,
+        frozen_multimodal_sharding="replicate",
+    )
+
+    assert result is model
+    root_kwargs = next(kwargs for module, kwargs in calls if module is model)
+    assert root_kwargs["ignored_params"] == set(model.model.vision_tower.parameters())
+
+
+def test_model_parallelizer_warns_for_per_layer_frozen_multimodal_policy(monkeypatch, caplog):
+    """The expert per-layer policy makes its rank-uniform collective contract visible."""
+    from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+
+    class InnerModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(10, 10)])
+            self.vision_tower = nn.Module()
+            self.vision_tower.layers = nn.ModuleList([nn.Linear(10, 10)])
+
+    class TestModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = InnerModel()
+            self.config = SimpleNamespace(num_attention_heads=8, num_key_value_heads=8)
+
+    model = TestModel()
+    for param in model.model.vision_tower.parameters():
+        param.requires_grad = False
+
+    tp_mesh = MagicMock()
+    tp_mesh.size.return_value = 1
+    device_mesh = MagicMock(spec=DeviceMesh)
+    device_mesh.__getitem__.side_effect = lambda key: tp_mesh
+    dp_mesh = MagicMock()
+    dp_mesh.mesh_dim_names = ("dp",)
+    monkeypatch.setattr(parallelizer, "get_fsdp_dp_mesh", lambda *args, **kwargs: dp_mesh)
+    monkeypatch.setattr(parallelizer, "_patch_fsdp_accumulated_grad_guard", lambda: None)
+
+    def fake_fully_shard(module, **kwargs):
+        module.set_modules_to_forward_prefetch = MagicMock()
+        module.set_modules_to_backward_prefetch = MagicMock()
+        return module
+
+    model_parallelizer = ModelParallelizer()
+    monkeypatch.setattr(model_parallelizer, "_fully_shard_module", fake_fully_shard)
+    with caplog.at_level("WARNING"):
+        model_parallelizer._apply(
+            model=model,
+            device_mesh=device_mesh,
+            activation_checkpointing=False,
+            frozen_multimodal_sharding="per_layer",
+        )
+
+    assert "rank-asymmetric modality execution can hang" in caplog.text
 
 
 class TestUnshardFsdp2Model:
@@ -1351,7 +1973,7 @@ def _make_model_for_ac(
 
 class TestActivationCheckpointingKVSharing:
     """Tests for the KV-sharing–aware activation-checkpointing guards
-    in ``DefaultParallelizationStrategy.parallelize``.
+    in ``ModelParallelizer._apply``.
     """
 
     @pytest.fixture(autouse=True)
@@ -1368,9 +1990,10 @@ class TestActivationCheckpointingKVSharing:
             rejects non-Module values when replacing a registered child module.
             """
 
-            def __init__(self, inner):
+            def __init__(self, inner, **kwargs):
                 super().__init__()
                 self._inner = inner
+                self.kwargs = kwargs
 
             @property
             def _checkpoint_wrapped_module(self):
@@ -1383,7 +2006,7 @@ class TestActivationCheckpointingKVSharing:
 
         monkeypatch.setattr(
             "nemo_automodel.components.distributed.parallelizer.checkpoint_wrapper",
-            lambda module, **kwargs: _Wrapped(module),
+            lambda module, **kwargs: _Wrapped(module, **kwargs),
         )
         monkeypatch.setattr(
             "nemo_automodel.components.distributed.activation_checkpointing.checkpoint_wrapper",
@@ -1402,20 +2025,28 @@ class TestActivationCheckpointingKVSharing:
             lambda mesh, *a, **kw: MagicMock(),
         )
 
-    def _run_parallelize(self, model, activation_checkpointing=True, activation_checkpointing_scope="all"):
+    def _run_parallelize(
+        self,
+        model,
+        activation_checkpointing=True,
+        activation_checkpointing_scope="all",
+        enable_compile=False,
+        model_parallelizer=None,
+    ):
         """Invoke the strategy under test and return the model."""
-        from nemo_automodel.components.distributed.parallelizer import DefaultParallelizationStrategy
+        from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 
-        strategy = DefaultParallelizationStrategy()
+        model_parallelizer = model_parallelizer or ModelParallelizer()
         mesh = MagicMock(spec=DeviceMesh)
         tp_mesh = MagicMock()
         tp_mesh.size.return_value = 1  # no TP
         mesh.__getitem__ = lambda self_, key: tp_mesh
-        return strategy.parallelize(
+        return model_parallelizer._apply(
             model=model,
             device_mesh=mesh,
             activation_checkpointing=activation_checkpointing,
             activation_checkpointing_scope=activation_checkpointing_scope,
+            enable_compile=enable_compile,
         )
 
     # ------------------------------------------------------------------ #
@@ -1484,6 +2115,24 @@ class TestActivationCheckpointingKVSharing:
             assert isinstance(layer.self_attn, self._Wrapped), (
                 "self_attn should be checkpoint-wrapped for standard models"
             )
+
+    def test_linear_attn_wrapped_with_compile(self):
+        """Compile-compatible checkpointing wraps hybrid blocks' ``linear_attn`` mixers."""
+
+        class _LinearAttentionLayer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear_attn = nn.Linear(16, 16)
+                self.mlp = nn.Linear(16, 16)
+
+        model = _make_model_for_ac(num_kv_shared_layers=0)
+        model.model.layers = nn.ModuleList([_LinearAttentionLayer() for _ in range(2)])
+
+        self._run_parallelize(model, enable_compile=True)
+
+        for layer in model.model.layers:
+            assert isinstance(layer.linear_attn, self._Wrapped)
+            assert isinstance(layer.mlp, self._Wrapped)
 
     def test_mlp_always_wrapped(self):
         """MLP is checkpoint-wrapped regardless of KV sharing."""
@@ -1712,25 +2361,6 @@ class TestActivationCheckpointingKVSharing:
             assert isinstance(layer.input_layernorm, self._Wrapped)
             assert isinstance(layer.post_attention_layernorm, self._Wrapped)
 
-    def test_bagel_parallelize_uses_full_layer_checkpointing(self):
-        """BAGEL wraps whole Qwen/SigLIP layers through the special AC path."""
-        model = _make_bagel_model(num_language_layers=2, num_vision_layers=2)
-
-        self._run_parallelize(model, activation_checkpointing=True)
-
-        language_layers = model.model.language_model.model.layers
-        vision_layers = model.model.vit_model.vision_model.encoder.layers
-        assert all(isinstance(layer, self._Wrapped) for layer in language_layers)
-        assert all(isinstance(layer, self._Wrapped) for layer in vision_layers)
-
-    # ------------------------------------------------------------------ #
-    # HF native gradient-checkpointing path
-    # ------------------------------------------------------------------ #
-
-    # ------------------------------------------------------------------ #
-    # Exception / edge-case branches
-    # ------------------------------------------------------------------ #
-
     def test_frozen_config_use_cache_except_branch(self):
         """When ``model.config.use_cache = False`` raises, the except branch runs."""
         model = _make_model_for_ac(use_cache=True, num_kv_shared_layers=0)
@@ -1803,18 +2433,32 @@ class TestActivationCheckpointingKVSharing:
             assert not hasattr(layer, "mlp")
 
     # ------------------------------------------------------------------ #
-    # HF native gradient-checkpointing path
+    # HF-native gradient-checkpointing candidates
     # ------------------------------------------------------------------ #
 
     @staticmethod
-    def _setup_hf_native_model(monkeypatch, num_kv_shared_layers):
-        """Helper: configure a model + fake transformers module for the HF native path."""
+    def _setup_hf_native_model(
+        monkeypatch,
+        num_kv_shared_layers,
+        replay_safe_kv_sharing=False,
+        layer_module="transformers.models.gemma4.modeling_gemma4",
+    ):
+        """Helper: configure a model + fake transformers module for the HF native path.
+
+        Args:
+            monkeypatch: pytest monkeypatch fixture.
+            num_kv_shared_layers: Value placed on the text config; > 0 marks the
+                model as KV-shared.
+            replay_safe_kv_sharing: Whether the model declares its shared-K/V store
+                safe under whole-block checkpoint replay, as Gemma4 E2B/E4B do.
+            layer_module: Module that defines the decoder layer class.
+        """
         import types
 
         class _FakeGradLayer(_FakeLayer):
             pass
 
-        _FakeGradLayer.__module__ = "transformers.models.gemma4.modeling_gemma4"
+        _FakeGradLayer.__module__ = layer_module
 
         fake_module = types.ModuleType("transformers.modeling_layers")
         fake_module.GradientCheckpointingLayer = _FakeGradLayer  # type: ignore[attr-defined]
@@ -1825,25 +2469,88 @@ class TestActivationCheckpointingKVSharing:
             model.model.layers[i] = _FakeGradLayer()
         model.supports_gradient_checkpointing = True  # type: ignore[attr-defined]
         model.gradient_checkpointing_enable = MagicMock()  # type: ignore[attr-defined]
+        if replay_safe_kv_sharing:
+            model.kv_sharing_survives_checkpoint_replay = True  # type: ignore[attr-defined]
         return model
 
-    def test_hf_native_grad_ckpt_preserves_use_cache_with_kv_sharing(self, monkeypatch):
-        """Even when the HF native path is taken, use_cache stays True for KV-shared models."""
+    def test_hf_native_candidate_with_replay_safe_kv_sharing_uses_full_layer_checkpointing(self, monkeypatch):
+        """A model that declares its shared-K/V store replay-safe keeps whole-block wrapping.
+
+        ``apply_submodule_checkpointing`` leaves ``self_attn`` unwrapped for
+        KV-shared models, so routing Gemma4 E2B/E4B there drops attention
+        activations from checkpointing and inflates peak memory. The cache
+        contract is unchanged: ``use_cache`` still stays on.
+        """
+        model = self._setup_hf_native_model(monkeypatch, num_kv_shared_layers=20, replay_safe_kv_sharing=True)
+        self._run_parallelize(model)
+
+        assert model.config.use_cache is True
+        model.gradient_checkpointing_enable.assert_not_called()
+        assert all(isinstance(layer, self._Wrapped) for layer in model.model.layers)
+        # Whole-block wrapping, not the sub-module fallback that skips self_attn.
+        inner_layers = [layer._checkpoint_wrapped_module for layer in model.model.layers]
+        assert all(not isinstance(inner.mlp, self._Wrapped) for inner in inner_layers)
+        assert all(not isinstance(inner.self_attn, self._Wrapped) for inner in inner_layers)
+
+    def test_model_sidecar_can_opt_into_full_layer_checkpointing(self):
+        """A protected sidecar hook owns model-specific whole-layer checkpointing."""
+        from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
+
+        class FullLayerParallelizer(ModelParallelizer):
+            def _use_full_layer_activation_checkpointing(self, model):
+                return True
+
+        model = _make_model_for_ac(num_kv_shared_layers=20)
+        self._run_parallelize(model, model_parallelizer=FullLayerParallelizer())
+
+        assert all(isinstance(layer, self._Wrapped) for layer in model.model.layers)
+
+    def test_hf_native_candidate_with_plain_kv_sharing_uses_submodule_checkpointing(self, monkeypatch):
+        """A KV-shared model that does not opt in stays off whole-block checkpointing.
+
+        Native HF KV-shared models (e.g. ``Gemma3nForCausalLM``) keep an
+        accumulating ``DynamicCache`` while ``use_cache=True``. Replaying a whole
+        block calls ``Cache.update()`` a second time and backward dies with a
+        ``CheckpointError`` about changed K/V metadata, so they must stay on the
+        sub-module path that leaves ``self_attn`` unwrapped.
+        """
         model = self._setup_hf_native_model(monkeypatch, num_kv_shared_layers=20)
         self._run_parallelize(model)
 
         assert model.config.use_cache is True
-        model.gradient_checkpointing_enable.assert_called_once()
+        model.gradient_checkpointing_enable.assert_not_called()
+        assert all(not isinstance(layer, self._Wrapped) for layer in model.model.layers)
+        assert all(isinstance(layer.mlp, self._Wrapped) for layer in model.model.layers)
+        assert all(not isinstance(layer.self_attn, self._Wrapped) for layer in model.model.layers)
 
-    def test_hf_native_grad_ckpt_disables_use_cache_without_kv_sharing(self, monkeypatch):
-        """HF native path + no KV sharing: use_cache is set to False."""
+    def test_automodel_gradient_checkpointing_layer_uses_full_layer_checkpointing(self, monkeypatch):
+        """A layer defined outside Transformers that subclasses its ``GradientCheckpointingLayer`` is replayed whole.
+
+        AutoModel's own decoders (Llama, Qwen2, Qwen3, ...) subclass the marker class, so they get
+        AutoModel's whole-layer wrapper; Hugging Face's own checkpointing API is never called for them.
+        """
+        model = self._setup_hf_native_model(
+            monkeypatch, num_kv_shared_layers=0, layer_module="nemo_automodel.components.models.llama.model"
+        )
+        self._run_parallelize(model)
+
+        model.gradient_checkpointing_enable.assert_not_called()
+        assert all(isinstance(layer, self._Wrapped) for layer in model.model.layers)
+        inner_layers = [layer._checkpoint_wrapped_module for layer in model.model.layers]
+        assert all(not isinstance(inner.mlp, self._Wrapped) for inner in inner_layers)
+
+    def test_hf_native_candidate_uses_non_reentrant_full_layer_checkpointing(self, monkeypatch):
+        """HF-native candidates use full-layer checkpoint wrappers instead of the HF API."""
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl
+
         model = self._setup_hf_native_model(monkeypatch, num_kv_shared_layers=0)
         self._run_parallelize(model)
 
         assert model.config.use_cache is False
-        model.gradient_checkpointing_enable.assert_called_once_with(
-            gradient_checkpointing_kwargs={"use_reentrant": True}
-        )
+        model.gradient_checkpointing_enable.assert_not_called()
+        assert all(isinstance(layer, self._Wrapped) for layer in model.model.layers)
+        assert all(layer.kwargs["checkpoint_impl"] is CheckpointImpl.NO_REENTRANT for layer in model.model.layers)
+        assert all(layer.kwargs["preserve_rng_state"] is True for layer in model.model.layers)
 
     def test_hf_native_grad_ckpt_skips_frozen_layers(self, monkeypatch):
         """Frozen layers force scoped submodule wrapping instead of whole-model HF native GC."""
@@ -1999,15 +2706,23 @@ class TestSelectiveCheckpointCompile:
 
 
 class TestSingleGpuActivationCheckpointing:
-    """FSDP2Manager single-GPU (world_size==1) activation-checkpointing behavior."""
+    """ModelParallelizer single-GPU activation-checkpointing behavior."""
 
-    def _make_manager(self, monkeypatch, activation_checkpointing):
+    def _make_parallelizer_and_context(self, monkeypatch, activation_checkpointing):
         import nemo_automodel.components.distributed.fsdp2 as fsdp2_mod
-        from nemo_automodel.components.distributed.config import FSDP2Config
+        from nemo_automodel.components.distributed import FSDP2Config, ModelParallelizer
 
         monkeypatch.setattr(fsdp2_mod, "get_world_size_safe", lambda: 1)
         config = FSDP2Config(activation_checkpointing=activation_checkpointing)
-        return fsdp2_mod.FSDP2Manager(config, device_mesh=MagicMock())
+        context = SimpleNamespace(
+            device_mesh=MagicMock(device_type="cpu"),
+            cp_size=1,
+            ep_size=1,
+            strategy_config=config,
+            activation_checkpointing=activation_checkpointing,
+            reapply_trainability=None,
+        )
+        return ModelParallelizer(), context
 
     def test_selective_wraps_layers_on_single_gpu(self, monkeypatch):
         """Selective AC is honored on a single GPU (not silently full-checkpointed)."""
@@ -2015,9 +2730,9 @@ class TestSingleGpuActivationCheckpointing:
 
         from nemo_automodel.components.distributed.activation_checkpointing import SELECTIVE_AC_WRAPPER_FLAG
 
-        manager = self._make_manager(monkeypatch, "selective")
+        model_parallelizer, context = self._make_parallelizer_and_context(monkeypatch, "selective")
         model = _make_model_for_ac(num_kv_shared_layers=0)
-        manager.parallelize(model)
+        model_parallelizer.parallelize(model, context)
 
         for layer in model.model.layers:
             assert isinstance(layer, CheckpointWrapper)
@@ -2028,9 +2743,9 @@ class TestSingleGpuActivationCheckpointing:
         """KV-shared models fall back to sub-module checkpointing, not whole-block."""
         from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 
-        manager = self._make_manager(monkeypatch, "selective")
+        model_parallelizer, context = self._make_parallelizer_and_context(monkeypatch, "selective")
         model = _make_model_for_ac(num_kv_shared_layers=20)
-        manager.parallelize(model)
+        model_parallelizer.parallelize(model, context)
 
         for layer in model.model.layers:
             assert not isinstance(layer, CheckpointWrapper)
@@ -2041,16 +2756,57 @@ class TestSingleGpuActivationCheckpointing:
         """Non-selective AC wraps layers on single GPU when the model is not an HF native GC candidate."""
         from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 
-        manager = self._make_manager(monkeypatch, True)
+        model_parallelizer, context = self._make_parallelizer_and_context(monkeypatch, True)
         model = _make_model_for_ac(num_kv_shared_layers=0)
         model.gradient_checkpointing_enable = MagicMock()
-        manager.parallelize(model)
+        model_parallelizer.parallelize(model, context)
 
         model.gradient_checkpointing_enable.assert_not_called()
         for layer in model.model.layers:
             assert not isinstance(layer, CheckpointWrapper)
             assert isinstance(layer.mlp, CheckpointWrapper)
             assert isinstance(layer.self_attn, CheckpointWrapper)
+
+    def test_model_sidecar_can_opt_into_full_layer_checkpointing_on_single_gpu(self, monkeypatch):
+        from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
+
+        from nemo_automodel.components.distributed import ModelParallelizer
+
+        class FullLayerParallelizer(ModelParallelizer):
+            def _use_full_layer_activation_checkpointing(self, model):
+                return True
+
+        _, context = self._make_parallelizer_and_context(monkeypatch, True)
+        model = _make_model_for_ac(num_kv_shared_layers=20)
+        FullLayerParallelizer().parallelize(model, context)
+
+        assert all(isinstance(layer, CheckpointWrapper) for layer in model.model.layers)
+
+
+class TestFsdp2ShardingEnabled:
+    """`fsdp2_sharding_enabled` reports whether fully_shard — and its mixed-precision casts — apply."""
+
+    def test_disabled_on_single_rank_world(self, monkeypatch):
+        import nemo_automodel.components.distributed.fsdp2 as fsdp2_mod
+
+        monkeypatch.setattr(fsdp2_mod, "get_world_size_safe", lambda: 1)
+
+        # The mesh is never inspected once the world is single-rank.
+        assert fsdp2_mod.fsdp2_sharding_enabled(MagicMock()) is False
+
+    def test_disabled_on_single_element_mesh(self, monkeypatch):
+        import nemo_automodel.components.distributed.fsdp2 as fsdp2_mod
+
+        monkeypatch.setattr(fsdp2_mod, "get_world_size_safe", lambda: 4)
+
+        assert fsdp2_mod.fsdp2_sharding_enabled(SimpleNamespace(size=lambda: 1)) is False
+
+    def test_enabled_on_multi_rank_mesh(self, monkeypatch):
+        import nemo_automodel.components.distributed.fsdp2 as fsdp2_mod
+
+        monkeypatch.setattr(fsdp2_mod, "get_world_size_safe", lambda: 4)
+
+        assert fsdp2_mod.fsdp2_sharding_enabled(SimpleNamespace(size=lambda: 4)) is True
 
 
 class TestSelectiveCheckpointSaveOps:
@@ -2221,11 +2977,70 @@ class TestExtractModelLayers:
         assert len(result) == 4
         assert all(r is layers[i] for i, r in enumerate(result))
 
-    def test_multi_fqn_flattens_each_modulelist(self):
-        """Qwen2.5-VL entry ``["language_model.layers", "visual.blocks"]``.
+    def _attach_qwen_vl_towers(self, model, lang, vis, *, nested):
+        """Attach Qwen2-VL-style towers for one historical tree shape.
 
-        Both FQNs resolve to ModuleLists; both must be flattened so all decoder
-        and vision blocks appear as individual elements in the final list.
+        ``nested=True`` builds the standardized tree (transformers >= 4.52,
+        incl. v5): ``model.language_model.layers`` + ``model.visual.blocks``.
+        ``nested=False`` builds the pre-standardization tree (<= 4.51):
+        ``model.layers`` + top-level ``visual.blocks``.
+        """
+        visual = nn.Module()
+        visual.blocks = vis
+        if nested:
+            language_model = nn.Module()
+            language_model.layers = lang
+            inner = nn.Module()
+            inner.language_model = language_model
+            inner.visual = visual
+            model.model = inner
+        else:
+            text_model = nn.Module()
+            text_model.layers = lang
+            model.model = text_model
+            model.visual = visual
+
+    @staticmethod
+    def _attach_language_vision_towers(model, lang, vis, *, shape):
+        """Attach Gemma3/Llava-style towers for one historical tree ``shape``.
+
+        ``"pre_standardization"`` (<= 4.51): ``language_model.model.layers`` +
+        ``vision_tower.vision_model.encoder.layers``.
+        ``"standardized_v4"`` (4.52-4.x): ``model.language_model.layers`` +
+        ``model.vision_tower.vision_model.encoder.layers``.
+        ``"v5"`` (>= 5.0): ``model.language_model.layers`` +
+        ``model.vision_tower.encoder.layers`` (flattened tower).
+        """
+        if shape == "pre_standardization":
+            language_model = nn.Module()
+            language_model.model = nn.Module()
+            language_model.model.layers = lang
+            vision_tower = nn.Module()
+            vision_tower.vision_model = nn.Module()
+            vision_tower.vision_model.encoder = nn.Module()
+            vision_tower.vision_model.encoder.layers = vis
+            model.language_model = language_model
+            model.vision_tower = vision_tower
+            return
+        inner = nn.Module()
+        inner.language_model = nn.Module()
+        inner.language_model.layers = lang
+        inner.vision_tower = nn.Module()
+        if shape == "standardized_v4":
+            inner.vision_tower.vision_model = nn.Module()
+            inner.vision_tower.vision_model.encoder = nn.Module()
+            inner.vision_tower.vision_model.encoder.layers = vis
+        else:  # v5: flattened tower, no inner `vision_model`.
+            inner.vision_tower.encoder = nn.Module()
+            inner.vision_tower.encoder.layers = vis
+        model.model = inner
+
+    def test_multi_fqn_flattens_each_modulelist(self):
+        """Qwen2.5-VL pre-standardization tree (``model.layers`` + ``visual.blocks``).
+
+        Both groups resolve to ModuleLists; both must be flattened so all
+        decoder and vision blocks appear as individual elements in the final
+        list.
         """
         from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
             Qwen2_5_VLForConditionalGeneration,
@@ -2234,12 +3049,7 @@ class TestExtractModelLayers:
         model = self._bare_instance(Qwen2_5_VLForConditionalGeneration)
         lang = self._make_layers(5)
         vis = self._make_layers(2)
-        language_model = nn.Module()
-        language_model.layers = lang
-        model.language_model = language_model
-        visual = nn.Module()
-        visual.blocks = vis
-        model.visual = visual
+        self._attach_qwen_vl_towers(model, lang, vis, nested=False)
 
         result = _extract_model_layers(model)
 
@@ -2247,6 +3057,131 @@ class TestExtractModelLayers:
         assert [id(r) for r in result[:5]] == [id(item) for item in lang]
         assert [id(r) for r in result[5:]] == [id(item) for item in vis]
         assert not any(isinstance(r, nn.ModuleList) for r in result)
+
+    @pytest.mark.parametrize("nested", [False, True], ids=["pre_standardization", "standardized"])
+    def test_qwen2_vl_tree_shapes_extract_language_and_vision_groups(self, nested):
+        """Every historical Qwen2-VL tree must resolve structurally, no version gate.
+
+        Pre-standardization (verified transformers 4.51.3): ``model.layers`` +
+        ``visual.blocks``. Standardized (verified 4.57.1/5.8.1/5.12.1):
+        ``model.language_model.layers`` + ``model.visual.blocks``. Version-gated
+        FQNs picked the wrong tree for parts of the 4.x line and silently
+        disabled activation checkpointing.
+        """
+        from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
+            Qwen2_5_VLForConditionalGeneration,
+        )
+        from transformers.models.qwen2_vl.modeling_qwen2_vl import (
+            Qwen2VLForConditionalGeneration,
+        )
+
+        for cls in (Qwen2VLForConditionalGeneration, Qwen2_5_VLForConditionalGeneration):
+            model = self._bare_instance(cls)
+            lang = self._make_layers(3)
+            vis = self._make_layers(2)
+            self._attach_qwen_vl_towers(model, lang, vis, nested=nested)
+
+            groups = _extract_model_layer_groups(model)
+
+            assert set(groups) == {"language", "vision"}, cls.__name__
+            assert [id(m) for m in groups["language"]] == [id(item) for item in lang]
+            assert [id(m) for m in groups["vision"]] == [id(item) for item in vis]
+
+    def test_qwen2_vl_deprecation_aliases_do_not_double_count_layers(self):
+        """Standardized 4.x keeps deprecated top-level ``visual``/``language_model``
+        aliases for the nested towers; first-match resolution must count each
+        layer exactly once even when the historical FQN also resolves.
+        """
+        from transformers.models.qwen2_vl.modeling_qwen2_vl import (
+            Qwen2VLForConditionalGeneration,
+        )
+
+        model = self._bare_instance(Qwen2VLForConditionalGeneration)
+        lang = self._make_layers(3)
+        vis = self._make_layers(2)
+        self._attach_qwen_vl_towers(model, lang, vis, nested=True)
+        # Simulate the transformers 4.52-4.x deprecation aliases: the same
+        # towers are reachable at the historical top-level paths too.
+        model.visual = model.model.visual
+        model.language_model = model.model.language_model
+
+        groups = _extract_model_layer_groups(model)
+
+        assert [id(m) for m in groups["language"]] == [id(item) for item in lang]
+        assert [id(m) for m in groups["vision"]] == [id(item) for item in vis]
+
+    @pytest.mark.parametrize("shape", ["pre_standardization", "standardized_v4", "v5"])
+    def test_gemma3_tree_shapes_extract_language_and_vision_groups(self, shape):
+        """Every historical Gemma3 tree must resolve structurally, no version gate.
+
+        Shapes verified by meta-instantiation: ``language_model.model.layers`` +
+        ``vision_tower.vision_model.encoder.layers`` on 4.51.3,
+        ``model.language_model.layers`` +
+        ``model.vision_tower.vision_model.encoder.layers`` on 4.57.1, and
+        ``model.language_model.layers`` + ``model.vision_tower.encoder.layers``
+        on 5.8.1/5.12.1.
+        """
+        model = self._bare_instance(Gemma3ForConditionalGeneration)
+        lang = self._make_layers(3)
+        vis = self._make_layers(2)
+        self._attach_language_vision_towers(model, lang, vis, shape=shape)
+
+        groups = _extract_model_layer_groups(model)
+
+        assert set(groups) == {"language", "vision"}
+        assert [id(m) for m in groups["language"]] == [id(item) for item in lang]
+        assert [id(m) for m in groups["vision"]] == [id(item) for item in vis]
+
+    @pytest.mark.parametrize("shape", ["pre_standardization", "standardized_v4", "v5"])
+    def test_llava_tree_shapes_extract_language_and_vision_groups(self, shape):
+        """Llava-family trees share the Gemma3 lineage (CLIP instead of SigLIP);
+        each historical shape must resolve structurally for every Llava class.
+        """
+        from transformers.models.llava.modeling_llava import LlavaForConditionalGeneration
+        from transformers.models.llava_next.modeling_llava_next import (
+            LlavaNextForConditionalGeneration,
+        )
+        from transformers.models.llava_next_video.modeling_llava_next_video import (
+            LlavaNextVideoForConditionalGeneration,
+        )
+        from transformers.models.llava_onevision.modeling_llava_onevision import (
+            LlavaOnevisionForConditionalGeneration,
+        )
+
+        for cls in (
+            LlavaForConditionalGeneration,
+            LlavaNextForConditionalGeneration,
+            LlavaNextVideoForConditionalGeneration,
+            LlavaOnevisionForConditionalGeneration,
+        ):
+            model = self._bare_instance(cls)
+            lang = self._make_layers(3)
+            vis = self._make_layers(2)
+            self._attach_language_vision_towers(model, lang, vis, shape=shape)
+
+            groups = _extract_model_layer_groups(model)
+
+            assert set(groups) == {"language", "vision"}, cls.__name__
+            assert [id(m) for m in groups["language"]] == [id(item) for item in lang], cls.__name__
+            assert [id(m) for m in groups["vision"]] == [id(item) for item in vis], cls.__name__
+
+    def test_version_drift_uses_structural_layer_discovery(self):
+        """An unrecognized version-specific tree still exposes its language layers."""
+        from transformers.models.qwen2_vl.modeling_qwen2_vl import (
+            Qwen2VLForConditionalGeneration,
+        )
+
+        # A tree that matches no known Qwen2-VL shape: top-level
+        # `language_model.layers` (never a registered module path for this
+        # class; it only ever existed as a deprecation alias).
+        model = self._bare_instance(Qwen2VLForConditionalGeneration)
+        language_model = nn.Module()
+        language_model.layers = self._make_layers(2)
+        model.language_model = language_model
+
+        groups = _extract_model_layer_groups(model)
+
+        assert groups == {"language": list(language_model.layers)}
 
     def test_moduledict_layer_container_flattens(self):
         """PP post-split: ``_reduce_attrs`` returns a ModuleDict.
@@ -2350,8 +3285,8 @@ class TestExtractModelLayers:
         assert len(result) == 5
         assert not any(isinstance(r, nn.ModuleList) for r in result)
 
-    def test_retrieval_wrapper_unwraps_llama_nemotron_vl_groups(self):
-        """Retrieval wrappers should not fall back to the largest-layer heuristic."""
+    def test_retrieval_wrapper_discovers_llama_nemotron_vl_groups(self):
+        """Structural discovery finds both towers through a retrieval wrapper."""
 
         class LlamaNemotronVLModel(nn.Module):
             def __init__(self):
@@ -2382,7 +3317,7 @@ class TestExtractModelLayers:
         assert len(groups["vision"]) == 2
         assert result == groups["language"] + groups["vision"]
 
-    def test_retrieval_wrapper_unwraps_ministral_bidirectional_language_layers(self):
+    def test_retrieval_wrapper_discovers_ministral_bidirectional_language_layers(self):
         """The mainline Ministral bidirectional text encoder remains language-only."""
 
         class Ministral3BidirectionalModel(nn.Module):
@@ -2403,6 +3338,64 @@ class TestExtractModelLayers:
         assert set(groups) == {"language"}
         assert len(groups["language"]) == 3
         assert result == groups["language"]
+
+    def test_retrieval_wrapper_discovers_mistral3_vl_layers(self):
+        """Structural discovery finds Mistral3 language and vision layers through a wrapper."""
+
+        class Mistral3BidirectionalModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = nn.Module()
+                self.language_model.layers = nn.ModuleList([_FakeLayer() for _ in range(4)])
+                self.vision_tower = nn.Module()
+                self.vision_tower.transformer = nn.Module()
+                self.vision_tower.transformer.layers = nn.ModuleList([_FakeLayer() for _ in range(2)])
+
+        class BiEncoderModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Mistral3BidirectionalModel()
+
+        model = BiEncoderModel()
+
+        groups = _extract_model_layer_groups(model)
+        result = _extract_model_layers(model)
+
+        assert set(groups) == {"language", "vision"}
+        assert len(groups["language"]) == 4
+        assert len(groups["vision"]) == 2
+        assert result == groups["language"] + groups["vision"]
+
+    def test_retrieval_wrapper_discovers_mistral3_reranker_layers(self):
+        """Structural discovery finds both towers through the extra reranker model nesting."""
+
+        class Mistral3BidirectionalModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = nn.Module()
+                self.language_model.layers = nn.ModuleList([_FakeLayer() for _ in range(4)])
+                self.vision_tower = nn.Module()
+                self.vision_tower.transformer = nn.Module()
+                self.vision_tower.transformer.layers = nn.ModuleList([_FakeLayer() for _ in range(2)])
+
+        class Mistral3VLBidirectionalForSequenceClassification(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Mistral3BidirectionalModel()
+
+        class CrossEncoderModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Mistral3VLBidirectionalForSequenceClassification()
+
+        wrapper = CrossEncoderModel()
+        groups = _extract_model_layer_groups(wrapper)
+        body_groups = _extract_model_layer_groups(wrapper.model.model)
+
+        assert set(groups) == {"language", "vision"}
+        assert len(groups["language"]) == 4
+        assert len(groups["vision"]) == 2
+        assert groups == body_groups
 
     def test_activation_checkpointing_scope_filtering(self):
         language = [_FakeLayer(), _FakeLayer()]
@@ -2528,43 +3521,3 @@ class TestExtractModelLayers:
         assert len(result) == 5
         assert [id(r) for r in result[:2]] == [id(layer) for layer in language_layers]
         assert [id(r) for r in result[2:]] == [id(layer) for layer in vision_layers]
-
-
-class TestBagelFullLayerActivationCheckpointing:
-    """Tests for native BAGEL-style whole-layer activation checkpointing."""
-
-    def test_get_module_by_fqn_resolves_nested_module_and_missing_path(self):
-        """Nested FQN lookup returns the module or None for missing paths."""
-        model = _make_bagel_model()
-
-        result = parallelizer._get_module_by_fqn(model, "model.vit_model.vision_model.encoder.layers")
-
-        assert result is model.model.vit_model.vision_model.encoder.layers
-        assert parallelizer._get_module_by_fqn(model, "model.missing.layers") is None
-
-    def test_apply_bagel_full_layer_activation_checkpointing_wraps_each_layer(self, monkeypatch):
-        """BAGEL wraps Qwen and SigLIP layers once and skips already wrapped layers."""
-        model = _make_bagel_model(num_language_layers=2, num_vision_layers=3)
-        wrap_calls = []
-
-        def _fake_checkpoint_wrapper(module, **kwargs):
-            wrap_calls.append((module, kwargs))
-            return _CheckpointWrapped(module, **kwargs)
-
-        monkeypatch.setattr(parallelizer, "checkpoint_wrapper", _fake_checkpoint_wrapper)
-
-        assert parallelizer._apply_bagel_full_layer_activation_checkpointing(model) is True
-
-        language_layers = model.model.language_model.model.layers
-        vision_layers = model.model.vit_model.vision_model.encoder.layers
-        wrapped_layers = list(language_layers) + list(vision_layers)
-        assert len(wrap_calls) == 5
-        assert all(isinstance(layer, _CheckpointWrapped) for layer in wrapped_layers)
-        assert all(call_kwargs["checkpoint_impl"].name == "NO_REENTRANT" for _, call_kwargs in wrap_calls)
-
-        assert parallelizer._apply_bagel_full_layer_activation_checkpointing(model) is False
-        assert len(wrap_calls) == 5
-
-    def test_apply_bagel_full_layer_activation_checkpointing_ignores_other_models(self):
-        """Non-BAGEL models continue through the generic checkpointing path."""
-        assert parallelizer._apply_bagel_full_layer_activation_checkpointing(nn.Module()) is False

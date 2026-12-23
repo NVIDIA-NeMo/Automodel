@@ -14,7 +14,7 @@
 
 """Infrastructure instantiation and application.
 
-Distributed manager instantiation, sharding, PEFT/quantization application,
+Model-parallelization setup, sharding, PEFT/quantization application,
 and checkpoint loading utilities.  These free functions operate on an
 already-instantiated ``nn.Module`` and have no coupling to the
 ``_BaseNeMoAutoModelClass`` hierarchy.
@@ -24,10 +24,12 @@ for device meshes, parallelism sizes, and axis names.
 """
 
 import logging
+import os
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import is_dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, Union
 
 import torch
 
@@ -38,12 +40,20 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+from nemo_automodel.components._peft.osft import (
+    OSFT_KEY_MARKER,
+    OSFTConfig,
+    apply_osft,
+    freeze_osft_frozen_factors,
+    initialize_osft,
+    osft_parameters,
+)
 from nemo_automodel.components.checkpoint.checkpointing import (
     Checkpointer,
     CheckpointingConfig,
     _maybe_adapt_state_dict_to_hf,
 )
-from nemo_automodel.components.checkpoint.utils import ensure_tied_lm_head
+from nemo_automodel.components.checkpoint.stateful_wrappers import validate_peft_trainable_modules
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
     DistributedStrategyConfig,
@@ -51,19 +61,42 @@ from nemo_automodel.components.distributed.config import (
     MegatronFSDPConfig,
     MoEParallelizerConfig,
 )
-from nemo_automodel.components.distributed.ddp import DDPManager
-from nemo_automodel.components.distributed.fsdp2 import FSDP2Manager
+from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
-from nemo_automodel.components.distributed.megatron_fsdp import MegatronFSDPManager
+from nemo_automodel.components.distributed.megatron_fsdp import (
+    restore_distributed_param_attrs,
+    snapshot_distributed_param_attrs,
+)
 from nemo_automodel.components.distributed.mesh import MeshContext
+from nemo_automodel.components.distributed.model_parallelizer import (
+    compile_parallelized_model,
+    parallelize_model,
+)
 from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
 from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
+from nemo_automodel.components.distributed.tp_replicas import broadcast_tp_replicas
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
-from nemo_automodel.components.models.common.utils import cast_frozen_modules_to_compute_dtype
+from nemo_automodel.components.models.common.utils import (
+    cast_frozen_modules_to_compute_dtype,
+    prepare_frozen_parameters_for_sharding,
+)
+from nemo_automodel.components.models.kimi_k3.model import freeze_kimi_k3_indexer_params
+from nemo_automodel.components.moe.experts import GroupedExpertsTE
+from nemo_automodel.components.moe.quantized_experts import (
+    MixedNVFP4Checkpoint,
+    apply_mxfp4_to_moe_experts,
+    apply_nvfp4_to_moe_experts,
+    packed_expert_parameters,
+    select_nvfp4_expert_storage_format,
+    validate_nvfp4_checkpoint_config,
+    validate_nvfp4_resident_experts,
+    validate_packed_expert_topology,
+)
 from nemo_automodel.components.quantization.fp8 import apply_fp8_to_model
 from nemo_automodel.components.quantization.qat import QATConfig
 from nemo_automodel.components.utils.compile_utils import compile_model
 from nemo_automodel.components.utils.model_utils import (
+    FreezeConfig,
     _supports_logits_to_keep,
     apply_parameter_freezing,
     count_model_parameters,
@@ -72,11 +105,19 @@ from nemo_automodel.components.utils.model_utils import (
     freeze_minimax_m3_indexer_params,
     freeze_unused_kv_sharing_params,
     init_empty_weights,
+    parse_freeze_config,
     print_trainable_parameters,
 )
+from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.tied_weights import ensure_tied_lm_head
+from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from torchao.quantization.qat.linear import Int4WeightOnlyQATQuantizer, Int8DynActInt4WeightQATQuantizer
+    from transformers import BitsAndBytesConfig
+
+    from nemo_automodel.components._peft.config import PeftConfig
+    from nemo_automodel.components.quantization.fp8 import FP8Config
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +129,104 @@ def _ensure_tied_lm_heads(model) -> None:
         ensure_tied_lm_head(model_part)
 
 
+def _safe_moe_tp_parts(model) -> list[torch.nn.Module]:
+    """Return model parts using the conservative custom-MoE TP plan."""
+    model_parts = model.parts if hasattr(model, "parts") else [model]
+    return [
+        model_part
+        for model_part in model_parts
+        if getattr(model_part, "_nemo_moe_tp_requires_pretrained_weights", False)
+    ]
+
+
+def _validate_safe_moe_tp_weight_source(
+    model,
+    *,
+    checkpoint_source_available: bool,
+    peft_config,
+) -> None:
+    """Fail closed when replicated MoE-TP paths cannot start from identical weights.
+
+    The supported custom-MoE TP contract is pretrained, full-parameter training
+    without PEFT. Replica synchronization keeps the dense token path consistent,
+    but does not define adapter or initialization ownership across combined TP/EP,
+    so those unsupported sources must fail before model surgery.
+    """
+    parts = _safe_moe_tp_parts(model)
+    if not parts:
+        return
+    if peft_config is not None:
+        raise ValueError(
+            "Safe custom-MoE tensor parallelism does not support PEFT: "
+            "adapter ownership is undefined across the combined TP/EP mesh."
+        )
+    if not checkpoint_source_available:
+        raise ValueError(
+            "Safe custom-MoE tensor parallelism requires pretrained weights on every TP rank. "
+            "from_config/random initialization and load_base_model=False are unsupported; "
+            "use from_pretrained (or an explicitly preloaded shared checkpoint)."
+        )
+
+
+def _verify_safe_moe_tp_weights_loaded(model, *, checkpoint_loaded: bool) -> None:
+    """Fail closed when the safe custom-MoE TP path skipped the checkpoint load."""
+    if not _safe_moe_tp_parts(model):
+        return
+    if not checkpoint_loaded:
+        raise RuntimeError(
+            "Safe custom-MoE tensor parallelism reached post-load setup without a completed checkpoint load."
+        )
+
+
 #  PEFT / quantization helpers
+def _validate_nvfp4_checkpoint(
+    pretrained_model_name_or_path: str, cache_dir: str | None, *, mixed_experts: set[str] | None = None
+) -> None:
+    """Check a pretrained checkpoint's quantization metadata before its NVFP4 experts are loaded packed.
+
+    A local directory is read in place; a Hub repository contributes only its ``hf_quant_config.json`` /
+    ``config.json`` (the base load fetches the weights later).
+    """
+    if os.path.isdir(pretrained_model_name_or_path):
+        checkpoint_dir = pretrained_model_name_or_path
+    else:
+        from huggingface_hub import snapshot_download
+
+        checkpoint_dir = snapshot_download(
+            pretrained_model_name_or_path, cache_dir=cache_dir, allow_patterns=["hf_quant_config.json", "config.json"]
+        )
+    validate_nvfp4_checkpoint_config(checkpoint_dir, mixed_experts=mixed_experts)
+
+
+def _validate_osft_support(
+    peft_config: "PeftConfig | None",
+    quantization_config: "BitsAndBytesConfig | None",
+    fp8_config: "FP8Config | None",
+    qat_quantizer: "Int4WeightOnlyQATQuantizer | Int8DynActInt4WeightQATQuantizer | None",
+    mesh: MeshContext,
+    autopipeline: AutoPipeline | None,
+) -> None:
+    """Reject configurations OSFT does not support yet, before any model surgery or checkpoint load.
+
+    OSFT's factors and projections assume FSDP2 (or single-device) data parallelism over a 1-D mesh, so every
+    other parallelism and every module-replacing or precision-changing feature is rejected here instead of
+    failing later or training incorrectly. A disabled ``fp8`` section (``enabled: false``) is accepted.
+    """
+    unsupported = {
+        "peft": peft_config is not None,
+        "quantization": quantization_config is not None,
+        "fp8": fp8_config is not None and fp8_config.enabled,
+        "qat": qat_quantizer is not None,
+        "tensor parallelism": mesh.tp_size > 1,
+        "pipeline parallelism": autopipeline is not None,
+        "expert parallelism": mesh.ep_size > 1,
+        "hybrid sharding (HSDP)": (mesh.dp_replicate_size or 1) > 1,
+    }
+    enabled = [name for name, on in unsupported.items() if on]
+    if enabled:
+        raise NotImplementedError(f"OSFT does not support {', '.join(enabled)} yet")
+
+
 def _apply_peft_and_lower_precision(
     model, tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
 ):
@@ -102,6 +240,10 @@ def _apply_peft_and_lower_precision(
             peft_config.use_triton = False
         # Skip freeze here - will do global freeze after checkpoint loading
         apply_lora_to_linear_modules(model, peft_config, quantization_config=quantization_config, skip_freeze=True)
+        if peft_config.expert_weight_format == "mxfp4":
+            model = apply_mxfp4_to_moe_experts(model)
+        elif peft_config.expert_weight_format == "nvfp4":
+            model = apply_nvfp4_to_moe_experts(model)
 
     # FP8
     if fp8_config is not None:
@@ -136,7 +278,7 @@ def _apply_runtime_compatibility_fixes(model):
 
 
 #  Sharding helpers
-def _shard_pp(autopipeline, model, loss_fn, parallelize_fn):
+def _shard_pp(autopipeline, model, loss_fn, parallelize_fn, reapply_trainability):
     trainable_params, total_params = count_model_parameters(model)
     # Store param info on autopipeline before splitting so it can be accessed later
     # This captures the full model's param counts before PP shards it across ranks
@@ -145,22 +287,27 @@ def _shard_pp(autopipeline, model, loss_fn, parallelize_fn):
     if get_world_size_safe() == 1:
         logger.info("World size is 1, skipping autopipeline.")
     else:
+        if parallelize_fn is not None:
+            parallelize_fn = partial(parallelize_fn, reapply_trainability=reapply_trainability)
         autopipeline.build(model, loss_fn=loss_fn, parallelize_fn=parallelize_fn)
         model = autopipeline
     return model
 
 
-def _shard_ep_fsdp(model, model_wrapper, parallelize_fn, mesh: MeshContext):
+def _shard_ep_fsdp(model, model_wrapper, parallelize_fn, mesh: MeshContext, reapply_trainability):
     """Apply EP + FSDP sharding (non-PP path)."""
     if parallelize_fn is not None and get_world_size_safe() > 1:
         parallelize_fn(
             model,
             world_mesh=mesh.device_mesh,
             moe_mesh=mesh.moe_mesh,
+            reapply_trainability=reapply_trainability,
             **mesh.parallelize_axis_kwargs(),
         )
+    elif isinstance(model_wrapper, MeshContext):
+        model = parallelize_model(model, replace(model_wrapper, reapply_trainability=reapply_trainability))
     elif callable(getattr(model_wrapper, "parallelize", None)):
-        model = model_wrapper.parallelize(model)
+        model = model_wrapper.parallelize(model, reapply_trainability=reapply_trainability)
         model = (
             model[0] if isinstance(model, tuple) else model
         )  # MegatronFSDP will return (model, None) since we don't pass optimizer here
@@ -168,43 +315,48 @@ def _shard_ep_fsdp(model, model_wrapper, parallelize_fn, mesh: MeshContext):
 
 
 #  Infrastructure instantiation (config -> runtime objects)
-def _instantiate_distributed(
+def _with_parallelization_policy(
     config: DistributedStrategyConfig | None,
     mesh: MeshContext,
-) -> Union[FSDP2Manager, MegatronFSDPManager, DDPManager, None]:
-    """Instantiate the appropriate distributed manager from config.
+    moe_config: MoEParallelizerConfig | None = None,
+) -> MeshContext | None:
+    """Return the mesh context with its resolved execution policy attached.
 
     Args:
         config: Distributed config (FSDP2Config, MegatronFSDPConfig, or DDPConfig).
         mesh: MeshContext holding device_mesh and moe_mesh references.
 
     Returns:
-        The instantiated manager, or None if config is None.
+        The resolved mesh context, or None when no strategy or expert
+        parallelism is configured.
 
     Raises:
         ValueError: If device_mesh is required but not provided.
     """
-    if config is None:
+    if config is None and mesh.ep_size <= 1:
         return None
 
     if isinstance(config, FSDP2Config):
         if mesh.device_mesh is None:
             raise ValueError("device_mesh is required for FSDP2Config")
-        return FSDP2Manager(config, device_mesh=mesh.device_mesh, moe_mesh=mesh.moe_mesh)
     elif isinstance(config, MegatronFSDPConfig):
         if mesh.device_mesh is None:
             raise ValueError("device_mesh is required for MegatronFSDPConfig")
-        return MegatronFSDPManager(config, device_mesh=mesh.device_mesh)
-    elif isinstance(config, DDPConfig):
-        return DDPManager(config)
-    else:
+    elif config is not None and not isinstance(config, DDPConfig):
         raise ValueError(f"Unknown distributed config type: {type(config)}")
+
+    return replace(
+        mesh,
+        strategy_config=config,
+        moe_parallel_config=moe_config,
+        activation_checkpointing=getattr(config, "activation_checkpointing", False),
+    )
 
 
 def _with_activation_checkpointing(
-    config: Optional[DistributedStrategyConfig],
+    config: DistributedStrategyConfig | None,
     activation_checkpointing: bool,
-) -> Optional[DistributedStrategyConfig]:
+) -> DistributedStrategyConfig | None:
     """Return a strategy config whose AC flag matches the resolved setup."""
     if config is None or not hasattr(config, "activation_checkpointing"):
         return config
@@ -216,11 +368,11 @@ def _with_activation_checkpointing(
 
 
 def _instantiate_pipeline(
-    config: Optional[PipelineConfig],
+    config: PipelineConfig | None,
     mesh: MeshContext,
-    device: Optional[torch.device] = None,
-    strategy_config: Optional[Union[FSDP2Config, MegatronFSDPConfig, DDPConfig]] = None,
-) -> Optional[AutoPipeline]:
+    device: torch.device | None = None,
+    strategy_config: Union[FSDP2Config, MegatronFSDPConfig, DDPConfig] | None = None,
+) -> AutoPipeline | None:
     """Instantiate AutoPipeline from config.
 
     Args:
@@ -248,14 +400,15 @@ def _instantiate_pipeline(
         world_mesh=mesh.device_mesh,
         moe_mesh=mesh.moe_mesh,
         device=device,
+        pp_p2p_per_edge=config.pp_p2p_per_edge,
         **mesh.pipeline_axis_kwargs(),
         **config_dict,
     )
 
 
 def _instantiate_qat(
-    config: Optional[QATConfig],
-) -> Optional[Union["Int4WeightOnlyQATQuantizer", "Int8DynActInt4WeightQATQuantizer"]]:
+    config: QATConfig | None,
+) -> Union["Int4WeightOnlyQATQuantizer", "Int8DynActInt4WeightQATQuantizer"] | None:
     if config is None:
         return None
     return config.create_quantizer()
@@ -264,38 +417,39 @@ def _instantiate_qat(
 def parallelize_for_pp(
     model: torch.nn.Module,
     *,
-    model_wrapper: Optional[Union[FSDP2Manager, MegatronFSDPManager, DDPManager]] = None,
+    mesh_context: MeshContext | None = None,
+    reapply_trainability: Callable[[torch.nn.Module], None] | None = None,
     **kwargs,
 ) -> torch.nn.Module:
-    """Parallelize model for pipeline parallelism (non-MoE case).
+    """Adapt pipeline/EP call sites to the model parallelizer contract.
 
-    This function adapts the pipeline parallelism interface to use model_wrapper.parallelize().
-    For MoE models, use parallelize_model from nemo_automodel.components.moe.parallelizer directly.
+    FSDP2 performs dense or MoE dispatch from one typed context.
 
     Args:
         model: The model to parallelize.
-        model_wrapper: Distributed manager instance.
+        mesh_context: Runtime topology and distributed strategy.
+        reapply_trainability: Callback that re-resolves the trainability policy
+            after pipeline-stage surgery and immediately before wrapping.
         **kwargs: Additional arguments (world_mesh, moe_mesh, axis names) passed by
             AutoPipeline but unused for non-MoE parallelization.
 
     Returns:
         The parallelized model.
     """
-    if model_wrapper is not None:
-        if callable(getattr(model_wrapper, "parallelize", None)):
-            model = model_wrapper.parallelize(model)
-    return model
+    if mesh_context is None:
+        return model
+    return parallelize_model(model, replace(mesh_context, reapply_trainability=reapply_trainability))
 
 
 def instantiate_infrastructure(
     *,
-    distributed_config: Optional[DistributedStrategyConfig] = None,
-    pipeline_config: Optional[PipelineConfig] = None,
-    qat_config: Optional[QATConfig] = None,
-    moe_parallel_config: Optional[MoEParallelizerConfig] = None,
+    distributed_config: DistributedStrategyConfig | None = None,
+    pipeline_config: PipelineConfig | None = None,
+    qat_config: QATConfig | None = None,
+    moe_parallel_config: MoEParallelizerConfig | None = None,
     activation_checkpointing: bool | str | None = None,
-    device: Optional[torch.device] = None,
-    mesh: Optional[MeshContext] = None,
+    device: torch.device | None = None,
+    mesh: MeshContext | None = None,
 ) -> tuple:
     """Instantiate infrastructure objects from config classes.
 
@@ -315,11 +469,11 @@ def instantiate_infrastructure(
         mesh: MeshContext holding device meshes, sizes, and axis names.
 
     Returns:
-        tuple: (model_wrapper, autopipeline, parallelize_fn, qat_quantizer)
-            - model_wrapper: Distributed manager instance (or None)
+        tuple: (mesh_context, autopipeline, parallelize_fn, qat_quantizer)
+            - mesh_context: Resolved model parallelization context (or None)
             - autopipeline: AutoPipeline instance (or None)
-            - parallelize_fn: Parallelization function (or None) - built for EP
-                (MoE-specific parallelizer when ep_size > 1) or PP (via model_wrapper)
+            - parallelize_fn: Parallelization function (or None), built for EP
+                or PP through the model parallelizer when available.
             - qat_quantizer: QAT quantizer instance (or None)
     """
     if mesh is None:
@@ -329,32 +483,19 @@ def instantiate_infrastructure(
         activation_checkpointing = bool(getattr(distributed_config, "activation_checkpointing", False))
     distributed_config = _with_activation_checkpointing(distributed_config, activation_checkpointing)
 
-    model_wrapper = _instantiate_distributed(distributed_config, mesh)
+    if mesh.ep_size > 1 and moe_parallel_config is None:
+        moe_parallel_config = MoEParallelizerConfig()
+
+    resolved_mesh_context = _with_parallelization_policy(distributed_config, mesh, moe_parallel_config)
     autopipeline = _instantiate_pipeline(pipeline_config, mesh, device, distributed_config)
 
     parallelize_fn = None
-    if mesh.ep_size > 1:
-        from nemo_automodel.components.moe.parallelizer import parallelize_model
-
-        if moe_parallel_config is None:
-            moe_parallel_config = MoEParallelizerConfig()
-        # Forward the model wrapper's mp_policy (from FSDP2Config) to expert
-        # sharding when the MoE config doesn't set its own, so a custom precision
-        # policy isn't silently dropped for EP models.
-        moe_kwargs = moe_parallel_config.to_dict()
-        if moe_kwargs.get("mp_policy") is None and model_wrapper is not None:
-            moe_kwargs["mp_policy"] = getattr(model_wrapper, "mp_policy", None)
-        parallelize_fn = partial(
-            parallelize_model,
-            activation_checkpointing=activation_checkpointing,
-            **moe_kwargs,
-        )
-    elif autopipeline is not None and model_wrapper is not None:
-        parallelize_fn = partial(parallelize_for_pp, model_wrapper=model_wrapper)
+    if resolved_mesh_context is not None and (mesh.ep_size > 1 or autopipeline is not None):
+        parallelize_fn = partial(parallelize_for_pp, mesh_context=resolved_mesh_context)
 
     qat_quantizer = _instantiate_qat(qat_config)
 
-    return model_wrapper, autopipeline, parallelize_fn, qat_quantizer
+    return resolved_mesh_context, autopipeline, parallelize_fn, qat_quantizer
 
 
 def _uses_te_attention(model) -> bool:
@@ -372,6 +513,132 @@ def _uses_te_attention(model) -> bool:
                 if isinstance(attn_module, DotProductAttention):
                     return True
     return False
+
+
+def _uses_thd_only_te_attention(model) -> bool:
+    """Return whether TE is restricted to packed THD attention on this model."""
+    model_parts = model.parts if hasattr(model, "parts") else [model]
+    return any(
+        getattr(module, "_te_thd_only", False)
+        for part in model_parts
+        for name, module in part.named_modules()
+        if name.endswith("self_attn")
+    )
+
+
+def _apply_trainability_policy(
+    model: torch.nn.Module,
+    *,
+    peft_enabled: bool,
+    freeze_config: FreezeConfig | None,
+    strict: bool,
+) -> None:
+    """Resolve the complete trainability policy on the current module hierarchy.
+
+    Parallelization and checkpoint loading can replace modules and parameters.
+    Re-running this policy after each such surgery selects the current objects by
+    module path instead of transferring stale parameter-name state.
+
+    Args:
+        model: Model or pipeline stage whose trainability is being resolved.
+        peft_enabled: Whether the PEFT baseline should freeze non-LoRA parameters.
+        freeze_config: Optional user freeze/unfreeze policy.
+        strict: Whether every generic selector must match this model. Full-model
+            validation is strict; pipeline stages use non-strict rebinding because
+            each rank owns only part of the hierarchy.
+    """
+    if peft_enabled:
+        for name, param in model.named_parameters(remove_duplicate=False):
+            param.requires_grad_("lora_" in name)
+    if freeze_config is not None:
+        apply_parameter_freezing(model, freeze_config, strict=strict)
+
+    # These are framework invariants, so they are always applied last and cannot
+    # be overridden by a user unfreeze selector.
+    freeze_unused_kv_sharing_params(model)
+    freeze_deepseek_v4_indexer_params(model)
+    freeze_minimax_m3_indexer_params(model)
+    freeze_kimi_k3_indexer_params(model)
+    # OSFT's frozen subspace stays frozen whatever freeze_config unfreezes (no-op without OSFT layers).
+    freeze_osft_frozen_factors(model)
+
+
+def _prepare_trainability_before_sharding(
+    model: torch.nn.Module,
+    *,
+    peft_enabled: bool,
+    freeze_config: FreezeConfig | None,
+    frozen_compute_dtype: torch.dtype | None,
+    strict: bool,
+) -> None:
+    """Resolve trainability and prepare parameter-freezing storage before FSDP capture."""
+    _apply_trainability_policy(model, peft_enabled=peft_enabled, freeze_config=freeze_config, strict=strict)
+    if (
+        freeze_config is not None
+        and (freeze_config.freeze_parameters or freeze_config.unfreeze_parameters)
+        and frozen_compute_dtype is not None
+    ):
+        prepare_frozen_parameters_for_sharding(
+            model, frozen_compute_dtype, keep_storage=packed_expert_parameters(model) | osft_parameters(model)
+        )
+
+
+def _validate_parameter_freezing_backend(
+    model: torch.nn.Module, mesh: MeshContext, freeze_config: FreezeConfig | None
+) -> None:
+    """Reject exact parameter exclusions across unsupported TE expert renumbering."""
+    if freeze_config is None:
+        return
+    selected_names = set(freeze_config.freeze_parameters or ()) | set(freeze_config.unfreeze_parameters or ())
+    if not selected_names:
+        return
+    if mesh.ep_size <= 1:
+        return
+    frozen_ids = {
+        id(parameter)
+        for name, parameter in model.named_parameters(remove_duplicate=False)
+        if canonical_parameter_fqn(name).replace("_orig_mod.", "") in selected_names
+    }
+    for module in model.modules():
+        if isinstance(module, GroupedExpertsTE) and any(
+            id(parameter) in frozen_ids for parameter in module.parameters()
+        ):
+            raise ValueError(
+                "freeze_config exact parameter selectors cannot name TE expert parameters with expert parallelism; "
+                "select their owning module instead"
+            )
+
+
+def _get_strategy_config(model_wrapper) -> DistributedStrategyConfig | None:
+    """Return the typed strategy from a context or legacy compatibility wrapper."""
+    if isinstance(model_wrapper, MeshContext):
+        return model_wrapper.strategy_config
+    return getattr(model_wrapper, "config", None)
+
+
+def _get_frozen_storage_compute_dtype(
+    strategy_config: DistributedStrategyConfig | None, mesh: MeshContext | None
+) -> torch.dtype | None:
+    """Resolve a safe model-wide compute dtype for frozen storage preparation.
+
+    MoE can override the FSDP2 parameter compute dtype for transformer blocks.
+    Since storage preparation currently accepts one dtype for the whole model,
+    skip it when that override differs from the root policy.
+    """
+    compute_dtype = getattr(getattr(strategy_config, "mp_policy", None), "param_dtype", None)
+    moe_config = getattr(mesh, "moe_parallel_config", None)
+    moe_policy = getattr(moe_config, "mp_policy", None)
+    if moe_policy is not None and getattr(moe_policy, "param_dtype", None) != compute_dtype:
+        return None
+    lm_head_precision = getattr(moe_config, "lm_head_precision", None)
+    if isinstance(lm_head_precision, str):
+        lm_head_precision = dtype_from_str(lm_head_precision, default=None)
+    if lm_head_precision == torch.float32:
+        # The head is sharded in FP32 independently of the root/MoE policy.
+        # This helper currently prepares one model-wide storage dtype, so keep
+        # source precision for all frozen params in this configuration.
+        return None
+    return compute_dtype
 
 
 #  apply_model_infrastructure  --  the main post-init orchestration function
@@ -395,6 +662,8 @@ def apply_model_infrastructure(
     pretrained_model_name_or_path="",
     weights_already_loaded=False,
     inject_te_attention: bool = False,
+    load_metadata_with_gloo: bool = False,
+    osft_config: OSFTConfig | None = None,
     **_kwargs,
 ):
     """Apply sharding, PEFT, quantization, and checkpoint loading to a model.
@@ -412,7 +681,7 @@ def apply_model_infrastructure(
         model: The model to apply infrastructure to
         is_meta_device: Whether model was initialized on meta device
         device: Target device for model
-        model_wrapper: Model wrapper (FSDP2Manager, DDPManager, etc.). Default: None
+        model_wrapper: MeshContext or deprecated manager compatibility wrapper. Default: None
         mesh: MeshContext with parallelism sizes (tp_size, cp_size, etc.) and mesh
             references. Default: None (treated as single-GPU defaults).
         peft_config: PEFT/LoRA configuration dict. Default: None
@@ -433,6 +702,9 @@ def apply_model_infrastructure(
         inject_te_attention: When True, inject TransformerEngine DotProductAttention
             into all ``self_attn`` modules of HF models (has no effect on custom
             models that already use TE via BackendConfig). Default: False.
+        load_metadata_with_gloo: Use a CPU group for base-weight load planning. Default: False.
+        osft_config: OSFTConfig enabling Orthogonal Subspace Fine-Tuning. Targets are replaced on the
+            meta model before sharding and decomposed after the base checkpoint loads. Default: None
         **_kwargs: Additional keyword arguments (ignored, allows passing extra kwargs)
 
     Returns:
@@ -440,6 +712,16 @@ def apply_model_infrastructure(
     """
     if mesh is None:
         mesh = MeshContext()
+    strategy_config = _get_strategy_config(model_wrapper)
+
+    freeze_config = parse_freeze_config(_kwargs.get("freeze_config"))
+    _validate_parameter_freezing_backend(model, mesh, freeze_config)
+    fsdp2_active = (
+        isinstance(strategy_config, FSDP2Config)
+        and mesh.device_mesh is not None
+        and fsdp2_sharding_enabled(mesh.device_mesh)
+    )
+    frozen_compute_dtype = _get_frozen_storage_compute_dtype(strategy_config, mesh) if fsdp2_active else None
 
     # Create a checkpointer for loading base weights only. Keep consolidation disabled
     # so load-only infrastructure does not emit save/export warnings.
@@ -451,30 +733,60 @@ def apply_model_infrastructure(
         model_repo_id=pretrained_model_name_or_path,
         save_consolidated=False,
         is_peft=peft_config is not None,
+        load_metadata_with_gloo=load_metadata_with_gloo,
     )
     checkpointer = Checkpointer(
         ckpt_config,
         0,
         0,
         0,
-        getattr(model_wrapper, "moe_mesh", None),
+        model_wrapper.moe_mesh if isinstance(model_wrapper, MeshContext) else getattr(model_wrapper, "moe_mesh", None),
+        process_group=getattr(mesh, "process_group", None),
     )
-
-    # Handle checkpointer config updates if checkpointer is provided
-    if checkpointer is not None:
-        if checkpointer.config.dequantize_base_checkpoint is None:
-            checkpointer.config.dequantize_base_checkpoint = hasattr(
-                getattr(model, "config", None), "quantization_config"
-            )
 
     # Apply PEFT and lower precision if configured
     # When on meta device, wrap in init_empty_weights() so new LoRA modules are also on meta device
     # This allows copy operations between meta tensors to succeed (they're no-ops)
+    mixed_experts = model.mixed_nvfp4_experts if isinstance(model, MixedNVFP4Checkpoint) else None
+    if mixed_experts is not None and (
+        peft_config is None
+        or peft_config.expert_weight_format != "nvfp4"
+        or not (pretrained_model_name_or_path and load_base_model)
+    ):
+        raise ValueError("The mixed NVFP4 checkpoint requires pretrained loading with peft.expert_weight_format=nvfp4")
+    if peft_config is not None:
+        # Packed-expert storage (mxfp4 / nvfp4) is sharded along the expert axis only: refuse the layouts
+        # FSDP would otherwise apply to the packed tensors before any module is replaced.
+        expert_weight_format = getattr(peft_config, "expert_weight_format", "unquantized")
+        validate_packed_expert_topology(
+            expert_weight_format,
+            world_size=get_world_size_safe(),
+            ep_size=mesh.ep_size,
+            pp_size=mesh.pp_size,
+        )
+        if expert_weight_format == "nvfp4" and pretrained_model_name_or_path and load_base_model:
+            # The packed experts are filled by the base load through the state-dict adapter; only a ModelOpt
+            # NVFP4 (16-column block) export has the layout the adapter maps onto them.
+            _validate_nvfp4_checkpoint(pretrained_model_name_or_path, cache_dir, mixed_experts=mixed_experts)
+    if osft_config is not None:
+        _validate_osft_support(peft_config, quantization_config, fp8_config, qat_quantizer, mesh, autopipeline)
     peft_ctx = init_empty_weights() if is_meta_device else nullcontext()
     with peft_ctx:
         model = _apply_peft_and_lower_precision(
             model, mesh.tp_size, autopipeline, peft_config, quantization_config, fp8_config, qat_quantizer
         )
+        if osft_config is not None:
+            apply_osft(model, osft_config)
+    validate_nvfp4_resident_experts(
+        model,
+        device_mesh=mesh.device_mesh,
+        ep_size=mesh.ep_size,
+        pp_size=mesh.pp_size,
+        loads_base_checkpoint=bool(pretrained_model_name_or_path and load_base_model),
+    )
+    # Experts that hold packed NVFP4 placeholders (te_nvfp4.resident_weights, or the PEFT conversion
+    # above) are filled by the base load with the checkpoint packed expert tensors, unchanged.
+    select_nvfp4_expert_storage_format(model)
 
     # Inject TE attention into HF models when requested.
     # Done after PEFT (so projection shapes are final) and before sharding
@@ -483,6 +795,16 @@ def apply_model_infrastructure(
         from nemo_automodel._transformers.te_attention import inject_te_attention as _inject_te
 
         _inject_te(model)
+
+    # Resolve exact parameter names while the complete, unwrapped model is still present.
+    # Storage must be prepared before either loading branch can copy checkpoint values.
+    _prepare_trainability_before_sharding(
+        model,
+        peft_enabled=peft_config is not None,
+        freeze_config=freeze_config,
+        frozen_compute_dtype=frozen_compute_dtype,
+        strict=True,
+    )
 
     # When no PP and no TP, load checkpoint first (unwrapped model) so weights and dtypes come from
     # the checkpoint; then apply FSDP. With TP>1 we must shard first and load after so all ranks
@@ -496,7 +818,8 @@ def apply_model_infrastructure(
         autopipeline=autopipeline,
         tp_size=mesh.tp_size,
         ep_size=mesh.ep_size,
-        dp_shard_size=mesh.dp_shard_size,
+        # FSDP shards across the combined DP-shard and CP mesh.
+        dp_shard_size=mesh.dp_shard_size * mesh.cp_size,
         pretrained_model_name_or_path=pretrained_model_name_or_path,
         load_base_model=load_base_model,
         peft_config=peft_config,
@@ -504,38 +827,60 @@ def apply_model_infrastructure(
 
     checkpoint_already_loaded = False
     if load_before_shard:
-        if is_meta_device:
-            lora_a_init = getattr(peft_config, "lora_A_init", None)
-            checkpointer.initialize_model_weights(model, device, peft_init_method=lora_a_init)
-            checkpointer.load_base_model(
-                model,
-                device,
-                cache_dir,
-                pretrained_model_name_or_path,
-                load_base_model=load_base_model,
-            )
-        else:
-            # Non-meta models already have weights from from_pretrained.
-            # Still call load_base_model with load_base_model=False to
-            # handle weight tying
-            checkpointer.load_base_model(model, device, cache_dir, pretrained_model_name_or_path, load_base_model=False)
-        checkpoint_already_loaded = True
+        try:
+            if weights_already_loaded:
+                # HF's from_pretrained already populated the weights during model init.
+                # Still call load_base_model with load_base_model=False to
+                # handle weight tying
+                checkpointer.load_base_model(
+                    model, device, cache_dir, pretrained_model_name_or_path, load_base_model=False
+                )
+            else:
+                # Only meta-device models need their parameter shells materialized first.
+                if is_meta_device:
+                    lora_a_init = getattr(peft_config, "lora_A_init", None)
+                    checkpointer.initialize_model_weights(model, device, peft_init_method=lora_a_init)
+                checkpointer.load_base_model(
+                    model,
+                    device,
+                    cache_dir,
+                    pretrained_model_name_or_path,
+                    load_base_model=load_base_model,
+                )
+            checkpoint_already_loaded = True
+        finally:
+            checkpointer.close()
 
     # hold a list copy of the model state dict keys before any parallelization. To be used during checkpoint saving in safetensors format.
-    pre_shard_hf_state_dict_keys = list(
-        _maybe_adapt_state_dict_to_hf(model, model.state_dict(), quantization=False).keys()
+    state_dict_adapter = getattr(model, "state_dict_adapter", None)
+    get_hf_state_dict_keys = getattr(state_dict_adapter, "get_hf_state_dict_keys", None)
+    if get_hf_state_dict_keys is not None:
+        pre_shard_hf_state_dict_keys = get_hf_state_dict_keys(model.state_dict())
+    else:
+        pre_shard_hf_state_dict_keys = [
+            key
+            for key in _maybe_adapt_state_dict_to_hf(model, model.state_dict(), quantization=False)
+            if not key.endswith("_extra_state")
+        ]
+
+    # Rebind trainability after model surgery and before DDP/FSDP capture.
+    if osft_config is not None:
+        # HF exports carry the merged dense ``weight`` of each OSFT layer, never its factors.
+        pre_shard_hf_state_dict_keys = [k for k in pre_shard_hf_state_dict_keys if OSFT_KEY_MARKER not in k]
+
+    if isinstance(strategy_config, FSDP2Config) and peft_config is not None and quantization_config is None:
+        prepare_frozen_parameters_for_sharding(
+            model,
+            _get_frozen_storage_compute_dtype(strategy_config, mesh),
+            keep_storage=packed_expert_parameters(model),
+        )
+    reapply_trainability = partial(
+        _prepare_trainability_before_sharding,
+        peft_enabled=peft_config is not None,
+        freeze_config=freeze_config,
+        frozen_compute_dtype=frozen_compute_dtype,
+        strict=False,
     )
-
-    # Apply freezing before sharding
-    freeze_config = _kwargs.get("freeze_config")
-    if freeze_config is not None:
-        apply_parameter_freezing(model, freeze_config)
-
-    # Freeze dead K/V parameters in KV-shared layers (e.g. Gemma4 E2B/E4B)
-    # so the optimizer never tracks them and checkpoint save/resume stay consistent.
-    freeze_unused_kv_sharing_params(model)
-    freeze_deepseek_v4_indexer_params(model)
-    freeze_minimax_m3_indexer_params(model)
 
     # NemotronOmni RADIO: opt into the fused SDPA path on ViT attention blocks.
     enable_radio_vit_fused_attn(model)
@@ -546,24 +891,40 @@ def apply_model_infrastructure(
 
     # Apply pipeline parallelism if configured. This is the outermost parallelization.
     # Note: AutoPipeline takes care of applying PP + EP + FSDP. _shard_ep_fsdp will take care of applying EP + FSDP if no PP.
+    mfsdp_param_attrs = None
     if autopipeline is not None:
-        model = _shard_pp(autopipeline, model, loss_fn, parallelize_fn)
+        model = _shard_pp(autopipeline, model, loss_fn, parallelize_fn, reapply_trainability)
         for part in model.parts:
             setattr(part, "_pre_shard_hf_state_dict_keys", pre_shard_hf_state_dict_keys)
     else:
-        model = _shard_ep_fsdp(model, model_wrapper, parallelize_fn, mesh)
+        model = _shard_ep_fsdp(model, model_wrapper, parallelize_fn, mesh, reapply_trainability)
+        # Megatron-FSDP stamps load-bearing per-parameter state (owning-model back-ref,
+        # tied-weight ``_is_shared`` marker, ``orig_param`` and friends) during wrapping.
+        # The lm-head re-tie and post-wrap checkpoint reload below rebuild Parameter
+        # objects and drop that state; snapshot it now and re-apply it afterwards.
+        mfsdp_param_attrs = snapshot_distributed_param_attrs(model)
         _ensure_tied_lm_heads(model)
-        if compile_config is not None and not isinstance(model_wrapper, FSDP2Manager):
+        if compile_config is not None and not isinstance(strategy_config, FSDP2Config):
             model = compile_model(model, compile_config)
-        if isinstance(model_wrapper, FSDP2Manager):
+        if isinstance(strategy_config, FSDP2Config) and isinstance(model_wrapper, MeshContext):
+            model_parts = model.parts if hasattr(model, "parts") else [model]
+            for mp in model_parts:
+                compile_parallelized_model(mp, model_wrapper)
+        elif isinstance(strategy_config, FSDP2Config) and hasattr(model_wrapper, "maybe_compile"):
             model_parts = model.parts if hasattr(model, "parts") else [model]
             for mp in model_parts:
                 model_wrapper.maybe_compile(mp)
-        if isinstance(model_wrapper, DDPManager):
+        if isinstance(strategy_config, DDPConfig):
             ddp_model = getattr(model, "module", model)
             setattr(ddp_model, "_pre_shard_hf_state_dict_keys", pre_shard_hf_state_dict_keys)
         else:
             setattr(model, "_pre_shard_hf_state_dict_keys", pre_shard_hf_state_dict_keys)
+
+    _validate_safe_moe_tp_weight_source(
+        model,
+        checkpoint_source_available=bool(need_checkpoint_load or checkpoint_already_loaded or weights_already_loaded),
+        peft_config=peft_config,
+    )
 
     # Materialize meta-device parameters and initialize weights after sharding.
     # This is needed for both from_pretrained (before checkpoint loading overwrites)
@@ -576,18 +937,23 @@ def apply_model_infrastructure(
             [
                 get_world_size_safe() == 1,
                 parallelize_fn is not None and get_world_size_safe() > 1,
-                callable(getattr(model_wrapper, "parallelize", None)),
+                isinstance(model_wrapper, MeshContext) or callable(getattr(model_wrapper, "parallelize", None)),
             ]
         )
     )
     # When FSDP2 CPU offload is enabled, params must be materialized on CPU —
     # FSDP2 manages GPU placement itself during forward/backward.
-    _has_cpu_offload = model_wrapper is not None and getattr(model_wrapper, "offload_policy", None) is not None
+    _has_cpu_offload = isinstance(strategy_config, FSDP2Config) and strategy_config.offload_policy is not None
     if need_materialize:
         init_device = torch.device("cpu") if _has_cpu_offload else device
         model_parts = model.parts if hasattr(model, "parts") else [model]
         lora_a_init = getattr(peft_config, "lora_A_init", None)
         for mp in model_parts:
+            if autopipeline is not None and load_base_model:
+                # PP stages own different modules, so HF random initialization can issue
+                # a different number of DTensor RNG collectives on each stage. Every
+                # parameter is about to be populated from the pretrained checkpoint.
+                mp._skip_init_weights_on_load = True
             checkpointer.initialize_model_weights(mp, init_device, peft_init_method=lora_a_init)
 
     # Load the checkpoint if pretrained weights are needed and weren't already loaded
@@ -596,24 +962,50 @@ def apply_model_infrastructure(
     # decision so that changes to the meta-device policy cannot silently skip loading.
     should_load_checkpoint = need_checkpoint_load and not checkpoint_already_loaded and not weights_already_loaded
     if should_load_checkpoint:
-        model_parts = model.parts if hasattr(model, "parts") else [model]
-        for mp in model_parts:
-            checkpointer.load_base_model(
-                mp,
-                device,
-                cache_dir,
-                pretrained_model_name_or_path,
-                load_base_model=load_base_model,
-            )
+        try:
+            model_parts = model.parts if hasattr(model, "parts") else [model]
+            for mp in model_parts:
+                checkpointer.load_base_model(
+                    mp,
+                    device,
+                    cache_dir,
+                    pretrained_model_name_or_path,
+                    load_base_model=load_base_model,
+                )
+        finally:
+            checkpointer.close()
 
-    # Freeze parameters after checkpoint loading and parallelization
-    # This catches params created during parallelization (e.g., GroupedExpertsTE in init_token_dispatcher)
+    _verify_safe_moe_tp_weights_loaded(
+        model,
+        checkpoint_loaded=bool(checkpoint_already_loaded or weights_already_loaded or should_load_checkpoint),
+    )
+
+    if osft_config is not None:
+        # Pipeline parallelism is rejected above, so there is a single model part (DDP-wrapped or not).
+        initialize_osft(getattr(model, "module", model))
+
+    # Checkpoint loading can perform another round of parameter replacement, so
+    # re-resolve once more on the final model parts before optimizer construction.
+    trainability_models: list[torch.nn.Module]
+    if hasattr(model, "parts"):
+        trainability_models = list(model.parts)
+    elif isinstance(strategy_config, (DDPConfig, MegatronFSDPConfig)):
+        trainability_models = [getattr(model, "module", model)]
+    else:
+        trainability_models = [model]
+    for mp in trainability_models:
+        _apply_trainability_policy(mp, peft_enabled=peft_config is not None, freeze_config=freeze_config, strict=False)
+    if peft_config is not None or freeze_config is not None:
+        if not any(param.requires_grad for mp in trainability_models for param in mp.parameters()):
+            logger.warning(
+                "The configured trainability policy left no trainable parameters; "
+                "check freeze_config and the PEFT configuration."
+            )
     if peft_config is not None:
-        models_to_freeze = model.parts if hasattr(model, "parts") else [model]
-        for mp in models_to_freeze:
-            for name, param in mp.named_parameters():
-                if "lora_" not in name and param.requires_grad:
-                    param.requires_grad_(False)
+        # Modules freeze_config unfreezes next to LoRA are saved whole with the adapter;
+        # reject layouts the adapter checkpoint cannot restore before training starts.
+        for mp in trainability_models:
+            validate_peft_trainable_modules(mp)
 
     if autopipeline is None:
         print_trainable_parameters(model)  # Once model's been sharded
@@ -645,7 +1037,9 @@ def apply_model_infrastructure(
                 else:
                     raise
 
-    # Attach CP attention-mask hooks for dense (non-TE) context parallelism.
+    # Configure dense attention parallelism. Transformer Engine must know its
+    # TP head partition even without CP; for CP, TE owns THD communication while
+    # SDPA uses DTensor context-parallel hooks.
     # These hooks strip attention_mask and set is_causal=True on self_attn modules
     # so that SDPA handles causal masking internally (compatible with DTensor sharding).
     #
@@ -656,20 +1050,32 @@ def apply_model_infrastructure(
     # and clobber the model-owned ring (the original double-apply bug). Non-TE MoE
     # is not excluded by the _uses_te_attention check, so gate on ep_size: only
     # dense (non-MoE) models need this pass.
-    if mesh.cp_size > 1 and mesh.ep_size <= 1 and not _uses_te_attention(model):
-        from nemo_automodel.components.distributed.cp_utils import (
+    uses_te_attention = _uses_te_attention(model) if mesh.cp_size > 1 or mesh.tp_size > 1 else False
+    uses_thd_only_te_attention = _uses_thd_only_te_attention(model) if uses_te_attention else False
+    if mesh.ep_size <= 1 and (mesh.cp_size > 1 or (mesh.tp_size > 1 and uses_thd_only_te_attention)):
+        from nemo_automodel.components.distributed.context_parallel.utils import (
             attach_context_parallel_hooks,
             attach_cp_sdpa_hooks,
+            attach_te_context_parallel,
         )
 
-        is_compile_enabled = isinstance(model_wrapper, FSDP2Manager) and model_wrapper.enable_compile
-        cp_mesh = mesh.device_mesh["cp"] if is_compile_enabled else None
-
         model_parts = model.parts if hasattr(model, "parts") else [model]
-        for mp in model_parts:
-            attach_context_parallel_hooks(mp)
-            if is_compile_enabled:
-                attach_cp_sdpa_hooks(mp, cp_mesh)
+        if uses_te_attention:
+            cp_mesh = mesh.device_mesh["cp"] if mesh.cp_size > 1 else None
+            tp_mesh = mesh.device_mesh["tp"] if mesh.tp_size > 1 else None
+            configured = sum(attach_te_context_parallel(mp, cp_mesh, tp_mesh) for mp in model_parts)
+            if configured == 0:
+                raise ValueError(
+                    "Tensor or context parallelism selected Transformer Engine attention, but no "
+                    "DotProductAttention modules were found on the model."
+                )
+        if mesh.cp_size > 1 and (not uses_te_attention or uses_thd_only_te_attention):
+            is_compile_enabled = isinstance(strategy_config, FSDP2Config) and strategy_config.enable_compile
+            cp_mesh = mesh.device_mesh["cp"] if is_compile_enabled else None
+            for mp in model_parts:
+                attach_context_parallel_hooks(mp)
+                if is_compile_enabled:
+                    attach_cp_sdpa_hooks(mp, cp_mesh)
 
     # Frozen submodules (e.g. a frozen vision tower) either land in the root FSDP unit
     # (sharded) or are excluded from wrapping, depending on the model/parallelizer. In
@@ -677,12 +1083,39 @@ def apply_model_infrastructure(
     # module also keeps its storage-dtype params. Under fp32 master weights + bf16 compute
     # that leaves frozen fp32 tensors feeding bf16 trainable modules -> dtype-mismatch
     # matmul at the seam. Cast frozen params/buffers to the compute dtype so the whole
-    # forward runs uniformly. No-op for pure-fp32 / pure-bf16 runs and when no mp_policy
-    # is available (DDP/PP).
-    compute_dtype = getattr(getattr(model_wrapper, "mp_policy", None), "param_dtype", None)
+    # forward runs uniformly. Freeze configuration only controls requires_grad; trainable
+    # parameters keep their storage dtype (compute dtype is owned by autocast or the
+    # distributed mixed-precision policy). No-op for pure-fp32 / pure-bf16 runs and when
+    # no mp_policy is available (DDP/PP).
+    mp_policy = getattr(strategy_config, "mp_policy", None)
+    if mp_policy is None:
+        mp_policy = getattr(model_wrapper, "mp_policy", None)
+    compute_dtype = getattr(mp_policy, "param_dtype", None)
+    # One-rank FSDP2 has no mixed-precision wrappers: retain uniform storage for
+    # explicit parameter freezes instead of introducing a plain-tensor dtype seam.
+    if (
+        freeze_config is not None
+        and (freeze_config.freeze_parameters or freeze_config.unfreeze_parameters)
+        and not fsdp2_active
+    ):
+        compute_dtype = None
     if compute_dtype is not None:
         for mp in model.parts if hasattr(model, "parts") else [model]:
-            cast_frozen_modules_to_compute_dtype(mp, compute_dtype)
+            # OSFT layers own frozen and trainable factors; keep all of them in the master dtype.
+            cast_frozen_modules_to_compute_dtype(
+                mp, compute_dtype, keep_storage=packed_expert_parameters(mp) | osft_parameters(mp)
+            )
+
+    # Re-apply the Megatron-FSDP per-parameter state dropped by the lm-head re-tie and
+    # post-wrap checkpoint reload, so the deferred optimizer registration and first
+    # backward see the same distributed-parameter attributes the combined entry point does.
+    restore_distributed_param_attrs(model, mfsdp_param_attrs)
 
     model = _apply_runtime_compatibility_fixes(model)
+    synchronized_tp_replicas = broadcast_tp_replicas(
+        model.parts if hasattr(model, "parts") else [model],
+        mesh.device_mesh,
+    )
+    if synchronized_tp_replicas:
+        logger.info("Synchronized %d replicated tensors across TP ranks", synchronized_tp_replicas)
     return model

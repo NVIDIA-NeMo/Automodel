@@ -576,8 +576,7 @@ def test_vlm_dcp_checkpoint():
         "step_scheduler.pt",
         "dataloader/dataloader_dp_rank_0.pt",
         "dataloader/dataloader_dp_rank_1.pt",
-        "rng/rng_dp_rank_0.pt",
-        "rng/rng_dp_rank_1.pt",
+        *[f"rng/rng_global_rank_{global_rank}.pt" for global_rank in range(torch.distributed.get_world_size())],
         "model/__0_0.distcp",
         "model/__1_0.distcp",
         "model/.metadata",
@@ -646,7 +645,7 @@ def test_vlm_dcp_checkpoint():
     # compare the recipe configs
     with open(Path(trainer.checkpointer.config.checkpoint_dir) / "epoch_0_step_9" / "config.yaml", "r") as f:
         restored_config = yaml.safe_load(f)
-    compare_configs(trainer.cfg.raw_config, restored_config)
+    compare_configs(trainer.cfg.to_yaml_dict(use_orig_values=True), restored_config)
 
     # similarly, the optimizer states are saved in a dictionary formatted as:
     # {

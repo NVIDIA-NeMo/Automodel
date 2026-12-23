@@ -12,24 +12,98 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
-from typing import Any, Optional
+from collections import deque
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 import torch
-from transformers import AutoConfig
+import torch.nn as nn
+from transformers import AutoConfig, PretrainedConfig
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
+    from nemo_automodel.shared.peft_config import PeftConfig
 
 logger = logging.getLogger(__name__)
 
 
+def resolve_get_rope_index(model: nn.Module) -> Callable | None:
+    """Locate a model's mRoPE position-id builder.
+
+    Transformers does not keep ``get_rope_index`` at a fixed depth, and a plain
+    ``getattr`` on the top-level module therefore finds nothing for most
+    layouts, which silently degrades packed multimodal training to 1D positions.
+    Three layouts exist as of transformers 5.8, so the search widens gradually:
+
+    1. The model itself, after unwrapping the ``module`` that DDP and
+       MegatronFSDP add without proxying attribute reads. Qwen2.5-Omni defines
+       ``get_rope_index`` on its top-level ``*ForConditionalGeneration``.
+    2. HuggingFace's ``base_model`` property, which resolves to
+       ``getattr(model, model.base_model_prefix, model)``. Qwen2-VL, Qwen2.5-VL,
+       Qwen3-VL, Qwen3-VL-MoE and GLM-4V put it on that inner ``*Model``.
+    3. Any remaining submodule, breadth-first so the shallowest match wins.
+       Qwen3-Omni reaches neither of the above: it owns no ``get_rope_index``,
+       and its ``base_model_prefix`` of ``model`` resolves back to itself
+       because the builder lives on the ``thinker`` submodule.
+
+    Breadth-first order matters because a model may hold several distinct
+    builders. Qwen3-Omni carries one on ``thinker`` and a different one on
+    ``talker``; both sit one level down, so the traversal must be deterministic
+    rather than depend on how a search happens to recurse. The sweep tracks
+    visited modules like ``nn.Module.named_modules`` does, since a module graph
+    may share a submodule across paths or contain an outright cycle.
+
+    Args:
+        model: The (possibly wrapped) model to search. Accepts any object; no
+            tensor inputs. Objects without the ``nn.Module`` child API, such as
+            the stage wrappers a pipeline-parallel run holds, are searched by
+            attribute only and never swept.
+
+    Returns:
+        The ``get_rope_index`` callable, or ``None`` when the model does not
+        expose one (i.e. it is not an mRoPE model).
+    """
+    model = getattr(model, "module", model)
+    get_rope_index = getattr(model, "get_rope_index", None)
+    if get_rope_index is not None:
+        return get_rope_index
+
+    get_rope_index = getattr(getattr(model, "base_model", None), "get_rope_index", None)
+    if get_rope_index is not None:
+        return get_rope_index
+
+    # Pipeline stages reach this as bare wrappers rather than nn.Modules, so the
+    # sweep is only available when the object actually carries the module API.
+    named_children = getattr(model, "named_children", None)
+    if named_children is None:
+        return None
+
+    seen = {id(model)}
+    queue = deque(named_children())
+    while queue:
+        name, submodule = queue.popleft()
+        if id(submodule) in seen:
+            continue
+        seen.add(id(submodule))
+        get_rope_index = getattr(submodule, "get_rope_index", None)
+        if get_rope_index is not None:
+            logger.debug("Resolved get_rope_index from submodule %r of %s", name, type(model).__name__)
+            return get_rope_index
+        queue.extend((f"{name}.{child_name}", child) for child_name, child in submodule.named_children())
+    return None
+
+
 def _should_load_before_shard(
     *,
-    autopipeline: Optional[object],
+    autopipeline: "AutoPipeline | None",
     tp_size: int,
     ep_size: int,
     dp_shard_size: int = 1,
     pretrained_model_name_or_path: str,
     load_base_model: bool,
-    peft_config: Optional[object],
+    peft_config: "PeftConfig | None",
 ) -> bool:
     """Decide whether to load the checkpoint before FSDP/TP/EP sharding.
 
@@ -146,6 +220,46 @@ def _patch_special_tokens_pattern():
         PreTrainedTokenizer.__init__._nemo_stp_patched = True  # type: ignore[attr-defined]
 
 
+class _LegacyRopeInitFunctions(dict[str, Callable]):
+    """Supply v4's default on lookup without overriding native v5 initializers.
+
+    Native models merge the registry into their model-owned initializers. A
+    missing-key fallback supports remote code's direct lookup but is not copied
+    by that merge. Unknown types still fail instead of silently using default RoPE.
+    """
+
+    def __missing__(self, key: str) -> Callable:
+        if key != "default":
+            raise KeyError(key)
+        return _default_rope_parameters
+
+
+def _default_rope_parameters(
+    config: PretrainedConfig, device: torch.device | None = None, seq_len: int | None = None
+) -> tuple[torch.Tensor, float]:
+    """Compute the legacy default frequencies for direct registry lookups.
+
+    Args:
+        config: Rotary settings and attention head dimensions.
+        device: Device for the frequency tensor.
+        seq_len: Unused by default RoPE; accepted for the upstream registry API.
+
+    Returns:
+        Float32 inverse frequencies of shape [rotary_dim / 2] and attention scale.
+    """
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    rope_parameters = getattr(config, "rope_parameters", None)
+    if rope_parameters is not None:
+        base = rope_parameters["rope_theta"]
+        partial_rotary_factor = rope_parameters.get("partial_rotary_factor", 1.0)
+    else:
+        base = config.rope_theta
+        partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
+    dim = int(head_dim * partial_rotary_factor)
+    indices = torch.arange(0, dim, 2, dtype=torch.int64).to(device=device, dtype=torch.float32)
+    return 1.0 / (base ** (indices / dim)), 1.0
+
+
 def apply_cache_compatibility_patches():
     """Apply compatibility patches for transformers cache utilities.
 
@@ -156,6 +270,21 @@ def apply_cache_compatibility_patches():
     _patch_special_tokens_pattern()
 
     import transformers.cache_utils as cache_utils
+    import transformers.utils.import_utils as import_utils
+
+    # Remote v4 checkpoints still import this predicate; v4 defined it as
+    # is_torch_available(), so retain those semantics on v5.
+    if not hasattr(import_utils, "is_torch_fx_available"):
+        import_utils.is_torch_fx_available = import_utils.is_torch_available
+
+    # v5 moved default RoPE initialization into individual model classes.
+    # Remote v4 models still look it up in this registry using their v4 config.
+    import transformers.modeling_rope_utils as rope_utils
+
+    if "default" not in rope_utils.ROPE_INIT_FUNCTIONS and not isinstance(
+        rope_utils.ROPE_INIT_FUNCTIONS, _LegacyRopeInitFunctions
+    ):
+        rope_utils.ROPE_INIT_FUNCTIONS = _LegacyRopeInitFunctions(rope_utils.ROPE_INIT_FUNCTIONS)
 
     # SlidingWindowCache was removed in transformers v5.x
     if not hasattr(cache_utils, "SlidingWindowCache"):
@@ -191,9 +320,22 @@ def apply_cache_compatibility_patches():
 
         DynamicCache.to_legacy_cache = _to_legacy_cache
 
+    # OutputRecorder moved from transformers.utils.generic to
+    # transformers.utils.output_capturing in transformers v5.x. Pre-v5
+    # remote-code models (e.g. Kimi-Linear and MiniMax-M2 checkpoints) import
+    # it from the old location for their auxiliary router-logit recorders and
+    # otherwise fail at module import. Alias the relocated class back; v5.x
+    # re-exports it from transformers.modeling_utils.
+    import transformers.modeling_utils as mu
+    import transformers.utils.generic as generic_utils
+
+    if not hasattr(generic_utils, "OutputRecorder"):
+        _output_recorder = getattr(mu, "OutputRecorder", None)
+        if _output_recorder is not None:
+            generic_utils.OutputRecorder = _output_recorder
+
     # _tied_weights_keys changed from list to dict in transformers v5.x.
     # Patch post_init to auto-convert list -> dict for remote-code models.
-    import transformers.modeling_utils as mu
 
     if not getattr(mu.PreTrainedModel.post_init, "_nemo_tied_keys_patched", False):
         _orig_post_init = mu.PreTrainedModel.post_init
@@ -201,10 +343,35 @@ def apply_cache_compatibility_patches():
         def _find_embedding_source(model):
             """Resolve the weight name of the input embedding layer.
 
-            Prefer get_input_embeddings() (explicit HF contract), fall back
-            to scanning for the first nn.Embedding in the module tree.
+            Try the no-argument get_input_embeddings() HF contract, then scan
+            for the first nn.Embedding in the module tree.
             """
-            embed = model.get_input_embeddings()
+            get_input_embeddings = model.get_input_embeddings
+            call_get_input_embeddings = True
+            try:
+                parameters = inspect.signature(get_input_embeddings).parameters.values()
+            except (TypeError, ValueError):
+                pass
+            else:
+                has_required_argument = any(
+                    parameter.default is inspect.Parameter.empty
+                    and parameter.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                    for parameter in parameters
+                )
+                call_get_input_embeddings = not has_required_argument
+            embed = None
+            if call_get_input_embeddings:
+                try:
+                    embed = get_input_embeddings()
+                except TypeError:
+                    # Some remote-code wrappers expose the standard zero-argument
+                    # signature but delegate to an input-dependent inner accessor.
+                    pass
             if embed is not None:
                 for name, module in model.named_modules():
                     if module is embed:
@@ -340,7 +507,9 @@ def _patch_peft_prepare_inputs():
         from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 
         if not getattr(Qwen3ForCausalLM.forward, "__nemo_dtensor_logits_to_keep_patched__", False):
-            from transformers.modeling_outputs import CausalLMOutputWithPast  # noqa: WPS433
+            from transformers.modeling_outputs import CausalLMOutputWithPast
+
+            from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 
             _orig_forward = Qwen3ForCausalLM.forward
 
@@ -369,12 +538,7 @@ def _patch_peft_prepare_inputs():
                     **kwargs,
                 )
 
-                hidden_states = outputs.last_hidden_state
-                if isinstance(logits_to_keep, int) and logits_to_keep == 0:
-                    logits = self.lm_head(hidden_states)
-                else:
-                    slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-                    logits = self.lm_head(hidden_states[:, slice_indices, :])
+                logits = self.lm_head(slice_logits_to_keep(outputs.last_hidden_state, logits_to_keep))
 
                 loss = None
                 if labels is not None:

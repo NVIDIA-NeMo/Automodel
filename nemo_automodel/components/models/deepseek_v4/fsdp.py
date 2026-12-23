@@ -14,14 +14,21 @@
 
 from __future__ import annotations
 
+from typing import TypedDict, Unpack
+
 import torch
 from torch import nn
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPolicy, fully_shard
+
+from nemo_automodel.components.models.common.lm_head import LMHead
 
 _DSV4_CLASS_NAMES = {
     "DeepseekV4ForCausalLM",
     "DeepseekV4Model",
     "DeepseekV4Block",
+    "DeepseekV4VisionBlock",
+    "DeepseekV4VisionTransformer",
 }
 
 _DSV4_FP32_MODULE_SUFFIXES = (
@@ -36,7 +43,23 @@ _DSV4_FP32_MODULE_SUFFIXES = (
     "self_attn.compressor.indexer.wkv",
     "self_attn.compressor.indexer.wgate",
     "self_attn.compressor.indexer.ape_param",
+    "norm1",
+    "norm2",
+    "vision.norm",
 )
+
+_DSV4_RETURNED_FP32_PARAMETER_CLASS_NAMES = {
+    "DeepseekV4FP32Parameter",
+}
+
+# These modules own fp32 parameters but explicitly upcast their arithmetic and
+# cast the result back to the incoming activation dtype.  Their nested FSDP
+# unit must therefore be transparent at the module boundary: casting the input
+# and forcing an fp32 output would leak fp32 activations into the following
+# bf16 projection.
+_DSV4_SELF_CASTING_FP32_MODULE_CLASS_NAMES = {
+    "DeepseekV4VisionRMSNorm",
+}
 
 
 def _hca_param_sync_group_from_1d_mesh(mesh):
@@ -111,15 +134,15 @@ def _floating_param_dtypes(module: nn.Module) -> set[torch.dtype]:
     return {param.dtype for param in module.parameters() if torch.is_floating_point(param)}
 
 
-def _fp32_mp_policy(mp_policy):
+def _fp32_mp_policy(mp_policy, *, preserve_activation_dtype: bool = False):
     if not isinstance(mp_policy, MixedPrecisionPolicy):
         return mp_policy
 
     return MixedPrecisionPolicy(
         param_dtype=torch.float32,
         reduce_dtype=torch.float32,
-        output_dtype=torch.float32,
-        cast_forward_inputs=mp_policy.cast_forward_inputs,
+        output_dtype=None if preserve_activation_dtype else torch.float32,
+        cast_forward_inputs=False if preserve_activation_dtype else mp_policy.cast_forward_inputs,
     )
 
 
@@ -145,10 +168,22 @@ def _fully_shard_once(module: nn.Module, *, mesh, mp_policy, offload_policy, fp3
     if module is None or _has_fsdp_state(module):
         return module
 
+    # An activation-checkpoint wrapper can own an fp32 island's FSDP unit; the
+    # wrapped module still decides whether the unit keeps the activation dtype.
+    wrapped = getattr(module, "_checkpoint_wrapped_module", module)
     return fully_shard(
         module,
         mesh=mesh,
-        mp_policy=_fp32_mp_policy(mp_policy) if fp32_policy else mp_policy,
+        mp_policy=(
+            _fp32_mp_policy(
+                mp_policy,
+                # An LMHead casts its own input and returns its logits_dtype, so FSDP casts neither.
+                preserve_activation_dtype=isinstance(wrapped, LMHead)
+                or wrapped.__class__.__name__ in _DSV4_SELF_CASTING_FP32_MODULE_CLASS_NAMES,
+            )
+            if fp32_policy
+            else mp_policy
+        ),
         offload_policy=offload_policy,
         **_fsdp_kwargs_for_module(module, fsdp_kwargs),
     )
@@ -156,15 +191,41 @@ def _fully_shard_once(module: nn.Module, *, mesh, mp_policy, offload_policy, fp3
 
 def _iter_dsv4_fp32_modules(module: nn.Module):
     seen: set[int] = set()
+    selected_prefixes: list[str] = []
     for name, submodule in module.named_modules():
         if not name or id(submodule) in seen:
             continue
-        if not any(_matches_suffix(name, suffix) for suffix in _DSV4_FP32_MODULE_SUFFIXES):
+        # Activation checkpointing replaces an fp32 island with a wrapper that
+        # recursively contains the original module.  Once the wrapper is an
+        # FSDP unit, selecting its child as another unit would shard the same
+        # parameter twice on the same mesh.
+        if any(name.startswith(f"{prefix}.") for prefix in selected_prefixes):
+            continue
+        # A standalone vision tower names its final norm simply "norm".
+        # Match the shared vision norm type as well as paths relative to a model.
+        if submodule.__class__.__name__ not in _DSV4_SELF_CASTING_FP32_MODULE_CLASS_NAMES and not any(
+            _matches_suffix(name, suffix) for suffix in _DSV4_FP32_MODULE_SUFFIXES
+        ):
             continue
         if _floating_param_dtypes(submodule) != {torch.float32}:
             continue
         seen.add(id(submodule))
+        selected_prefixes.append(name)
         yield submodule
+
+
+def _fp32_module_fsdp_kwargs(module: nn.Module, fsdp_kwargs: dict) -> dict:
+    if module.__class__.__name__ not in _DSV4_RETURNED_FP32_PARAMETER_CLASS_NAMES:
+        return fsdp_kwargs
+
+    # These holders return their raw parameter tensor to the parent module. If
+    # FSDP2 reshards immediately after the holder's tiny forward, the parent can
+    # observe a zero-storage tensor while still inside its own forward/autograd.
+    if fsdp_kwargs.get("reshard_after_forward") is False:
+        return fsdp_kwargs
+    holder_kwargs = dict(fsdp_kwargs)
+    holder_kwargs["reshard_after_forward"] = False
+    return holder_kwargs
 
 
 def _attach_hca_param_sync_group(module: nn.Module, mesh) -> None:
@@ -178,18 +239,66 @@ def _attach_hca_param_sync_group(module: nn.Module, mesh) -> None:
             setter(process_group)
 
 
-def fully_shard_deepseek_v4(module: nn.Module, mesh, mp_policy, offload_policy=None, **fsdp_kwargs):
+class DeepseekV4FSDPKwargs(TypedDict, total=False):
+    """Optional ``fully_shard`` arguments forwarded by :func:`fully_shard_deepseek_v4`."""
+
+    reshard_after_forward: bool | int | None
+    ignored_params: set[nn.Parameter] | None
+
+
+def fully_shard_deepseek_v4(
+    module: nn.Module | list[nn.Module],
+    mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy,
+    offload_policy: OffloadPolicy | None = None,
+    **fsdp_kwargs: Unpack[DeepseekV4FSDPKwargs],
+) -> FSDPModule | list[FSDPModule]:
     """Apply FSDP2 to DeepSeek-V4 without mixing fp32 and bf16 params in one unit.
 
     This is intentionally model-specific.  DeepSeek-V4 keeps a small set of
     reference-sensitive tensors in fp32, while the existing DeepEP path expects
     the transformer block itself to remain the main FSDP unit.
+
+    Uniform fp32 storage does not necessarily mean fp32 compute: full-parameter
+    training commonly keeps fp32 master weights while the FSDP mixed-precision
+    policy requests bf16 compute.  In that case, preserve fp32 compute only for
+    the explicitly listed reference-sensitive islands and let the parent block
+    use the caller's bf16 policy.
+
+    Args:
+        module: One module, or a list of modules sharded together as one
+            cross-block FSDP unit under the caller's explicit policy.
+        mesh: Data-parallel shard mesh.
+        mp_policy: Caller's mixed-precision policy for the parent unit.
+        offload_policy: Optional CPU offload policy.
+        **fsdp_kwargs: Remaining ``fully_shard`` options, forwarded unchanged
+            except that ``ignored_params`` is filtered per FP32 island.
+
+    Returns:
+        The sharded module, or the list of sharded modules for a group input.
     """
+    if isinstance(module, list):
+        # Cross-block groups arrive with the helper's explicit FP32 policy.
+        # All members must preserve their natural output dtype, including the
+        # raw sink parameters that are consumed after their holder returns.
+        return fully_shard(
+            module,
+            mesh=mesh,
+            mp_policy=mp_policy,
+            offload_policy=offload_policy,
+            **fsdp_kwargs,
+        )
+
     is_dsv4 = _is_deepseek_v4_module(module)
     if is_dsv4:
         _attach_hca_param_sync_group(module, mesh)
 
-    if _floating_param_dtypes(module) == {torch.float32}:
+    policy_param_dtype = getattr(mp_policy, "param_dtype", None)
+    use_all_fp32_fast_path = _floating_param_dtypes(module) == {torch.float32} and (
+        not is_dsv4 or policy_param_dtype in (None, torch.float32)
+    )
+    if use_all_fp32_fast_path:
+        fsdp_kwargs = _fp32_module_fsdp_kwargs(module, fsdp_kwargs)
         return _fully_shard_once(
             module,
             mesh=mesh,
@@ -216,7 +325,7 @@ def fully_shard_deepseek_v4(module: nn.Module, mesh, mp_policy, offload_policy=N
             mp_policy=mp_policy,
             offload_policy=offload_policy,
             fp32_policy=True,
-            **fsdp_kwargs,
+            **_fp32_module_fsdp_kwargs(fp32_module, fsdp_kwargs),
         )
 
     ignored_params = set(fsdp_kwargs.get("ignored_params") or ())

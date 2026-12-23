@@ -12,12 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict
 
 import torch
 
 from .base_dataset import BaseMultiresolutionDataset
+
+PROMPT_IDS_KEY = "prompt_input_ids"
+UNCOND_PROMPT_IDS_KEY = "uncond_prompt_input_ids"
+PROMPT_SUFFIX_IDS_KEY = "prompt_suffix_ids"
+PROMPT_TOKEN_ID_KEYS = (PROMPT_IDS_KEY, UNCOND_PROMPT_IDS_KEY, PROMPT_SUFFIX_IDS_KEY)
+"""Optional per-sample 1D token-id tensors of models that embed the prompt themselves (no text encoder)."""
+
+
+@dataclass
+class TextToImageDatasetConfig:
+    """Construction-time configuration for :class:`TextToImageDataset`."""
+
+    cache_dir: str
+    """Directory containing preprocessed cache."""
+    train_text_encoder: bool = False
+    """If True, returns tokens instead of embeddings."""
+
+    def build(self) -> "TextToImageDataset":
+        """Build a :class:`TextToImageDataset` from this :class:`TextToImageDatasetConfig`."""
+        return TextToImageDataset(
+            cache_dir=self.cache_dir,
+            train_text_encoder=self.train_text_encoder,
+        )
 
 
 class TextToImageDataset(BaseMultiresolutionDataset):
@@ -74,5 +100,9 @@ class TextToImageDataset(BaseMultiresolutionDataset):
                 output["pooled_prompt_embeds"] = data["pooled_prompt_embeds"].squeeze(0)
             if "prompt_embeds" in data:
                 output["prompt_embeds"] = data["prompt_embeds"].squeeze(0)
+        # Models that read the prompt as their own token ids (no external text encoder).
+        for key in PROMPT_TOKEN_ID_KEYS:
+            if key in data:
+                output[key] = data[key]
 
         return output

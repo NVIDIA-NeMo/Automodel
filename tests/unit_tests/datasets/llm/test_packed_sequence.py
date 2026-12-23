@@ -12,10 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+
 import pytest
 from datasets import Dataset
 
-from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset
+from nemo_automodel.components.datasets.llm.packed_sequence import pack_dataset, tokenize_dataset_parallel
+
+pytestmark = pytest.mark.cpu_only
+
+
+class _FakeTokenizingDataset:
+    """Minimal map-style dataset that "tokenizes" lazily in ``__getitem__``.
+
+    Each row is a deterministic function of the index so that both order and
+    per-index content can be asserted after parallel materialization.
+    """
+
+    def __init__(self, n: int, with_loss_mask: bool = True):
+        self.n = n
+        self.with_loss_mask = with_loss_mask
+
+    def __len__(self) -> int:
+        return self.n
+
+    def __getitem__(self, idx: int) -> dict:
+        # Sequence protocol: raise IndexError so ``for row in ds`` terminates.
+        if idx >= self.n:
+            raise IndexError(idx)
+        row = {"input_ids": [idx, idx + 1, idx + 2], "labels": [-100, idx + 1, idx + 2]}
+        if self.with_loss_mask:
+            row["loss_mask"] = [0, 1, 1]
+        return row
+
+
+class _RemappingDataset(_FakeTokenizingDataset):
+    """``__getitem__`` returns a different index's content (skip-advance style).
+
+    Mirrors ``ColumnMappedTextInstructionDataset``'s fallback where ``ds[i]`` may
+    return a neighbouring row, so ``__getitem__`` is not the identity on ``idx``.
+    Parallel materialization must still reproduce ``ds[i]`` exactly.
+    """
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx >= self.n:
+            raise IndexError(idx)
+        return super().__getitem__((idx + 1) % self.n)
 
 
 @pytest.fixture
@@ -539,3 +585,242 @@ def test_cp_aware_packing_multiple_sequences():
     # All should be divisible by 2*cp_size = 4
     for length in seq_lens_padded:
         assert length % 4 == 0
+
+
+def _materialize_serial(ds):
+    """Reference: exactly what the serial packing loop consumes."""
+    return [ds[i] for i in range(len(ds))]
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize("n", [13, 2500])
+def test_tokenize_dataset_parallel_matches_serial(num_proc, n):
+    """Parallel materialization is row-for-row identical to serial iteration, across several chunks too."""
+    ds = _FakeTokenizingDataset(n=n)
+    serial = _materialize_serial(ds)
+
+    materialized = tokenize_dataset_parallel(ds, num_proc=num_proc)
+
+    assert len(materialized) == len(serial)
+    for i in range(len(serial)):
+        row = materialized[i]
+        assert set(row.keys()) == set(serial[i].keys())
+        for key in serial[i]:
+            assert list(row[key]) == list(serial[i][key]), (i, key)
+
+
+def test_tokenize_dataset_parallel_preserves_getitem_semantics():
+    """A dataset whose __getitem__ remaps the index is reproduced faithfully."""
+    ds = _RemappingDataset(n=7)
+    serial = _materialize_serial(ds)
+
+    materialized = tokenize_dataset_parallel(ds, num_proc=2)
+
+    assert [row["input_ids"] for row in materialized] == [row["input_ids"] for row in serial]
+    # Row i must carry row (i+1)'s content, not row i's raw index.
+    assert materialized[0]["input_ids"] == [1, 2, 3]
+
+
+def test_tokenize_dataset_parallel_no_loss_mask():
+    """Datasets without a loss_mask column materialize without inventing keys."""
+    ds = _FakeTokenizingDataset(n=5, with_loss_mask=False)
+
+    materialized = tokenize_dataset_parallel(ds, num_proc=2)
+
+    assert set(materialized.column_names) == {"input_ids", "labels"}
+    assert len(materialized) == 5
+
+
+@pytest.mark.parametrize("with_loss_mask", [False, True])
+def test_pack_over_pretokenized_matches_lazy(with_loss_mask):
+    """thd packing the pre-tokenized dataset yields identical packs to packing the lazy one.
+
+    Covers the ``loss_mask`` branch (``sample.pop("loss_mask")``) once rows come
+    from a materialized HF ``Dataset`` column instead of the lazy dict.
+    """
+    ds = _FakeTokenizingDataset(n=20, with_loss_mask=with_loss_mask)
+
+    packs_lazy = pack_dataset(ds, split="train", packed_sequence_size=8)
+    packs_pre = pack_dataset(tokenize_dataset_parallel(ds, num_proc=2), split="train", packed_sequence_size=8)
+
+    assert len(packs_lazy) == len(packs_pre)
+    for i in range(len(packs_lazy)):
+        for key in ("input_ids", "labels", "position_ids", "seq_lens"):
+            assert list(packs_lazy[i][key]) == list(packs_pre[i][key]), (i, key)
+
+
+def test_neat_pack_over_pretokenized_matches_lazy():
+    """neat (greedy-knapsack) packing is identical whether tokenized lazily or in parallel."""
+    from nemo_automodel.components.datasets.llm.neat_packing import neat_pack_dataset
+
+    ds = _FakeTokenizingDataset(n=20, with_loss_mask=True)
+
+    packs_lazy = neat_pack_dataset(ds, split="train", pack_size=8)
+    packs_pre = neat_pack_dataset(tokenize_dataset_parallel(ds, num_proc=2), split="train", pack_size=8)
+
+    assert len(packs_lazy) == len(packs_pre)
+    assert packs_lazy.column_names == packs_pre.column_names
+    for i in range(len(packs_lazy)):
+        for key in packs_lazy.column_names:
+            assert list(packs_lazy[i][key]) == list(packs_pre[i][key]), (i, key)
+
+
+class _FailingDataset(_FakeTokenizingDataset):
+    """Raises for one index, like a malformed sample in a lazily tokenizing dataset."""
+
+    def __getitem__(self, idx: int) -> dict:
+        if idx == 5:
+            raise RuntimeError("malformed sample 5")
+        return super().__getitem__(idx)
+
+
+class _ProcessRecordingDataset(_FakeTokenizingDataset):
+    """Records which process tokenized each row."""
+
+    def __getitem__(self, idx: int) -> dict:
+        row = super().__getitem__(idx)
+        row["input_ids"] = [os.getpid()] * len(row["input_ids"])
+        return row
+
+
+@pytest.mark.parametrize(("n", "in_this_process"), [(1000, True), (2500, False)], ids=["one-chunk", "three-chunks"])
+def test_tokenize_dataset_parallel_starts_no_more_workers_than_chunks(n, in_this_process):
+    """A dataset of a single 1,024-row chunk is tokenized here instead of forking a pool."""
+    rows = tokenize_dataset_parallel(_ProcessRecordingDataset(n), num_proc=8)
+
+    assert len(rows) == n
+    assert ({row["input_ids"][0] for row in rows} == {os.getpid()}) is in_this_process
+
+
+def test_tokenize_dataset_parallel_propagates_worker_errors() -> None:
+    """A worker's exception reaches the caller instead of being dropped or hanging the pool."""
+    with pytest.raises(RuntimeError, match="malformed sample 5"):
+        tokenize_dataset_parallel(_FailingDataset(n=2050), num_proc=2)
+
+
+def test_neat_pack_num_proc_matches_serial():
+    """neat packing gives the same packs whether its num_proc workers or this process tokenize."""
+    from nemo_automodel.components.datasets.llm.neat_packing import neat_pack_dataset
+
+    ds = _FakeTokenizingDataset(n=2500, with_loss_mask=True)
+
+    serial = neat_pack_dataset(ds, split="train", pack_size=8)
+    parallel = neat_pack_dataset(ds, split="train", pack_size=8, num_proc=3)
+
+    assert parallel.to_list() == serial.to_list()
+
+
+class _WorkerIdentityDataset(_FakeTokenizingDataset):
+    def __getitem__(self, idx: int) -> dict:
+        return {**super().__getitem__(idx), "worker_pid": os.getpid()}
+
+
+def test_parallel_tokenization_runs_in_children() -> None:
+    materialized = tokenize_dataset_parallel(_WorkerIdentityDataset(n=2050), num_proc=2)
+
+    assert len(materialized) == 2050
+    assert all(pid != os.getpid() for pid in materialized["worker_pid"])
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize("case", ["nullable_metadata", "empty_lists", "integer_width"])
+def test_materialization_reconciles_chunk_schemas(num_proc: int, case: str) -> None:
+    rows = [{"input_ids": [7], "labels": [11]} for _ in range(1025)]
+    if case == "nullable_metadata":
+        dataset = Dataset.from_dict(
+            {"input_ids": [[7]] * 1025, "labels": [[11]] * 1025, "meta": [None] * 1024 + [{"source": "x"}]}
+        )
+        rows = dataset.to_list()
+    elif case == "empty_lists":
+        rows[:1024] = [{"input_ids": [], "labels": []} for _ in range(1024)]
+        dataset = rows
+    else:
+        rows[-1]["input_ids"] = [2**31]
+        dataset = rows
+
+    materialized = tokenize_dataset_parallel(dataset, num_proc=num_proc)
+
+    assert materialized.to_list() == rows
+
+
+def _run_tokenization_subprocess(script: str) -> None:
+    """Bound hangs and kill the entire worker group if a regression prevents shutdown."""
+    with subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent(script)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=45)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            output, _ = process.communicate()
+            pytest.fail(f"Tokenization subprocess hung:\n{output}")
+        assert process.returncode == 0, output
+
+
+def test_tokenization_reports_dead_worker() -> None:
+    _run_tokenization_subprocess(
+        """
+        import os
+        import signal
+        from concurrent.futures.process import BrokenProcessPool
+        from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
+        class Rows:
+            def __len__(self):
+                return 2050
+
+            def __getitem__(self, index):
+                if index == 5:
+                    os.kill(os.getpid(), signal.SIGKILL)
+                return {"input_ids": [index], "labels": [index]}
+
+        try:
+            tokenize_dataset_parallel(Rows(), num_proc=2)
+        except BrokenProcessPool:
+            pass
+        else:
+            raise AssertionError("A killed worker must fail materialization")
+        """
+    )
+
+
+@pytest.mark.parametrize("parallelism", [None, "false", "true"])
+def test_forked_tokenizer_is_safe_after_parent_encoding(
+    monkeypatch: pytest.MonkeyPatch, parallelism: str | None
+) -> None:
+    monkeypatch.setenv("RAYON_NUM_THREADS", "2")
+    if parallelism is None:
+        monkeypatch.delenv("TOKENIZERS_PARALLELISM", raising=False)
+    else:
+        monkeypatch.setenv("TOKENIZERS_PARALLELISM", parallelism)
+    _run_tokenization_subprocess(
+        """
+        import os
+        from tokenizers import Tokenizer
+        from tokenizers.models import WordLevel
+        from tokenizers.pre_tokenizers import Whitespace
+        from nemo_automodel.components.datasets.llm.packed_sequence import tokenize_dataset_parallel
+
+        tokenizer = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1, "world": 2}, unk_token="[UNK]"))
+        tokenizer.pre_tokenizer = Whitespace()
+        tokenizer.encode_batch(["hello world"] * 64)
+        parent_setting = os.environ.get("TOKENIZERS_PARALLELISM")
+
+        class Rows:
+            def __len__(self):
+                return 2050
+
+            def __getitem__(self, index):
+                ids = tokenizer.encode_batch(["hello world", "hello world"])[0].ids
+                return {"input_ids": ids, "labels": ids}
+
+        result = tokenize_dataset_parallel(Rows(), num_proc=2)
+        assert len(result) == 2050
+        assert result[0] == result[-1] == {"input_ids": [1, 2], "labels": [1, 2]}
+        assert os.environ.get("TOKENIZERS_PARALLELISM") == parent_setting
+        """
+    )

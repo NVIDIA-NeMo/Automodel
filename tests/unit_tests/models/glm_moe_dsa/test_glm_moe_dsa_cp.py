@@ -25,15 +25,19 @@ from nemo_automodel.components.models.glm_moe_dsa import cp as glm_cp
 
 
 class _FakeMesh:
-    def __init__(self, size=2, group="cp-group"):
+    def __init__(self, size=2, group="cp-group", rank=0):
         self._size = size
         self._group = group
+        self._rank = rank
 
     def size(self):
         return self._size
 
     def get_group(self):
         return self._group
+
+    def get_local_rank(self):
+        return self._rank
 
 
 def _thd_chunk(num_tokens=6):
@@ -44,6 +48,8 @@ def _thd_chunk(num_tokens=6):
         "cu_seqlens": torch.tensor([0, num_tokens // 2, num_tokens], dtype=torch.int64),
         "max_seqlen": torch.tensor(num_tokens // 2, dtype=torch.int64),
         "cu_seqlens_padded": torch.tensor([0, num_tokens // 2 + 1, num_tokens + 2], dtype=torch.int64),
+        # Pack-derived, as process_input_for_thd emits it.
+        "padding_mask": torch.tensor([i == 3 for i in range(num_tokens)]),
     }
 
 
@@ -62,33 +68,85 @@ def test_glm_dsa_cp_all_gather_noops_when_cp_disabled():
     assert glm_cp.glm_dsa_cp_all_gather(tensor, dim=0, cp_group=None) is tensor
 
 
-def test_glm_dsa_cp_all_gather_concatenates_autograd_gather(monkeypatch):
+def test_glm_dsa_cp_all_gather_uses_one_autograd_collective(monkeypatch):
     tensor = torch.arange(4).view(2, 2)
     monkeypatch.setattr(glm_cp, "glm_dsa_cp_enabled", lambda cp_group: True)
+    calls = []
 
-    import torch.distributed.nn.functional as dist_nn_f
+    def fake_all_gather_tensor_autograd(received, gather_dim, group):
+        calls.append((gather_dim, group))
+        return torch.cat([received, received + 10], dim=gather_dim)
 
-    def fake_all_gather(received, group):
-        assert group == "cp-group"
-        return (received, received + 10)
-
-    monkeypatch.setattr(dist_nn_f, "all_gather", fake_all_gather)
+    monkeypatch.setattr(glm_cp.funcol, "all_gather_tensor_autograd", fake_all_gather_tensor_autograd)
 
     out = glm_cp.glm_dsa_cp_all_gather(tensor, dim=0, cp_group="cp-group")
 
     assert out.tolist() == [[0, 1], [2, 3], [10, 11], [12, 13]]
+    assert calls == [(0, "cp-group")]
 
 
-def test_contiguous_cp_indices_requires_even_divisibility():
-    with pytest.raises(ValueError, match="total tokens divisible"):
-        glm_cp._contiguous_cp_indices(total_tokens=5, cp_size=2, cp_rank=0, device=torch.device("cpu"))
+def test_glm_dsa_cp_all_gather_replays_recorded_gather_and_reduce_scatters_its_gradient(monkeypatch):
+    from nemo_automodel.shared.recompute_replay import RecomputeReplay, RecomputeReplayRecorder
 
-    assert glm_cp._contiguous_cp_indices(6, 3, 1, torch.device("cpu")).tolist() == [2, 3]
+    monkeypatch.setattr(glm_cp, "glm_dsa_cp_enabled", lambda cp_group: True)
+    gathers = []
+
+    def fake_all_gather_tensor_autograd(received, gather_dim, group):
+        gathers.append(group)
+        return torch.cat([received, received + 10], dim=gather_dim)
+
+    reduce_scatters = []
+
+    def fake_reduce_scatter_tensor(grad, op, scatter_dim, group):
+        reduce_scatters.append((op, scatter_dim, group))
+        head, tail = grad.chunk(2, dim=scatter_dim)
+        return head + tail  # rank 0's shard receives both ranks' contributions
+
+    monkeypatch.setattr(glm_cp.funcol, "all_gather_tensor_autograd", fake_all_gather_tensor_autograd)
+    monkeypatch.setattr(glm_cp.funcol, "reduce_scatter_tensor", fake_reduce_scatter_tensor)
+    replay = RecomputeReplay("test gather")
+    recorder = RecomputeReplayRecorder()
+
+    local = torch.arange(4.0).view(2, 2).requires_grad_()
+    with replay.scope(recorder, "record"):
+        recorded = glm_cp.glm_dsa_cp_all_gather(local, dim=0, cp_group="cp-group", replay=replay)
+    assert gathers == ["cp-group"] and len(recorder) == 1
+
+    recorder.rewind()
+    replayed_local = torch.arange(4.0).view(2, 2).requires_grad_()
+    with replay.scope(recorder, "replay"):
+        out = glm_cp.glm_dsa_cp_all_gather(replayed_local, dim=0, cp_group="cp-group", replay=replay)
+    assert gathers == ["cp-group"], "the replay must not communicate"
+    torch.testing.assert_close(out, recorded.detach())
+
+    weights = torch.arange(1.0, 9.0).view(4, 2)
+    (out * weights).sum().backward()
+    assert reduce_scatters == [("sum", 0, "cp-group")]
+    torch.testing.assert_close(replayed_local.grad, weights[:2] + weights[2:])
+
+    # Outside a replay scope the gather communicates as usual.
+    glm_cp.glm_dsa_cp_all_gather(local, dim=0, cp_group="cp-group", replay=replay)
+    assert gathers == ["cp-group", "cp-group"]
+
+
+def test_slice_thd_chunk_requires_even_divisibility():
+    # The shared contiguous index map owns the divisibility contract; GLM no
+    # longer carries its own copy of the arithmetic.
+    with pytest.raises(ValueError, match="divisible by cp_size"):
+        glm_cp._slice_thd_chunk_for_cp(
+            _thd_chunk(num_tokens=5),
+            cp_mesh=_FakeMesh(size=2, rank=0),
+            cp_group="cp-group",
+            cp_size=2,
+            cp_rank=0,
+            padding_token_id=3,
+        )
 
 
 def test_slice_thd_chunk_for_cp_preserves_global_metadata_and_padding_mask():
     out = glm_cp._slice_thd_chunk_for_cp(
         _thd_chunk(),
+        cp_mesh=_FakeMesh(size=3, rank=1),
         cp_group="cp-group",
         cp_size=3,
         cp_rank=1,
@@ -138,6 +196,25 @@ def test_make_glm_dsa_packed_cp_batch_single_chunk(monkeypatch):
     assert out["cp_rank"] == 0
 
 
+def test_shard_glm_dsa_packed_cp_batch_reports_single_chunk_layout(monkeypatch):
+    monkeypatch.setattr(glm_cp, "split_batch_into_thd_chunks", lambda *args, **kwargs: _thd_chunk())
+    monkeypatch.setattr(glm_cp.dist, "is_available", lambda: False)
+    monkeypatch.setattr(glm_cp.dist, "is_initialized", lambda: False)
+
+    ctx, out, layout = glm_cp.shard_glm_dsa_packed_cp_batch(
+        _FakeMesh(size=3),
+        None,
+        {"input_ids": torch.arange(6).view(1, 6)},
+        padding_token_id=3,
+        num_chunks=1,
+    )
+
+    assert ctx is contextlib.nullcontext
+    assert out["input_ids"].tolist() == [0, 1]
+    assert layout.padded_seq_len == 6
+    assert layout.input_row_shape == (1, 6)
+
+
 def test_make_glm_dsa_packed_cp_batch_stacks_pipeline_chunks(monkeypatch):
     thd_batch = {
         "input_ids": torch.tensor([[0, 1, 2, 3], [10, 11, 12, 13]]),
@@ -146,6 +223,7 @@ def test_make_glm_dsa_packed_cp_batch_stacks_pipeline_chunks(monkeypatch):
         "cu_seqlens": torch.tensor([[0, 4], [0, 4]], dtype=torch.int64),
         "max_seqlen": torch.tensor([4, 4], dtype=torch.int64),
         "cu_seqlens_padded": torch.tensor([[0, 4], [0, 4]], dtype=torch.int64),
+        "padding_mask": torch.tensor([[False, False, False, False], [False, False, True, False]]),
     }
     monkeypatch.setattr(glm_cp, "split_batch_into_thd_chunks", lambda *args, **kwargs: thd_batch)
     monkeypatch.setattr(glm_cp.dist, "is_available", lambda: True)

@@ -38,7 +38,7 @@ import torch.nn.functional as F
 from _prefix_tree_reference import build_reference_mask
 
 from nemo_automodel.components.datasets.llm.prefix_tree import fold_shared_prefix_rollouts
-from nemo_automodel.components.distributed.magi_attn_utils import (
+from nemo_automodel.components.distributed.context_parallel.magi import (
     AttnMaskSpec,
     is_magi_available,
     make_magi_attn_func,
@@ -60,11 +60,9 @@ def main() -> int:
         return 0
 
     if not dist.is_initialized():
-        os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-        os.environ.setdefault("MASTER_PORT", "29555")
         os.environ.setdefault("RANK", "0")
         os.environ.setdefault("WORLD_SIZE", "1")
-        dist.init_process_group(backend="nccl")
+        dist.init_process_group(backend="nccl", store=dist.HashStore(), rank=0, world_size=1)
     torch.cuda.set_device(0)
     device = torch.device("cuda")
 

@@ -29,6 +29,7 @@ from nemo_automodel.components.models.gemma4_moe.model import (
     _build_packed_gemma4_causal_mask_mapping,
     _derive_padding_mask,
 )
+from nemo_automodel.components.models.gemma4_moe.parallelization import _get_attention_head_counts
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
 
@@ -359,8 +360,8 @@ class TestGemma4MoEDecoderLayer:
         batch, seq = 2, 4
         x = torch.randn(batch, seq, text_config.hidden_size, device=device, dtype=torch.bfloat16)
         pos_emb = (
-            torch.randn(batch, seq, text_config.head_dim // 2, device=device, dtype=torch.bfloat16),
-            torch.randn(batch, seq, text_config.head_dim // 2, device=device, dtype=torch.bfloat16),
+            torch.randn(batch, seq, text_config.per_layer_config[0].head_dim // 2, device=device, dtype=torch.bfloat16),
+            torch.randn(batch, seq, text_config.per_layer_config[0].head_dim // 2, device=device, dtype=torch.bfloat16),
         )
 
         with (
@@ -383,8 +384,8 @@ class TestGemma4MoEDecoderLayer:
         batch, seq = 2, 4
         x = torch.randn(batch, seq, text_config.hidden_size, device=device, dtype=torch.bfloat16)
         pos_emb = (
-            torch.randn(batch, seq, text_config.head_dim // 2, device=device, dtype=torch.bfloat16),
-            torch.randn(batch, seq, text_config.head_dim // 2, device=device, dtype=torch.bfloat16),
+            torch.randn(batch, seq, text_config.per_layer_config[0].head_dim // 2, device=device, dtype=torch.bfloat16),
+            torch.randn(batch, seq, text_config.per_layer_config[0].head_dim // 2, device=device, dtype=torch.bfloat16),
         )
         # Sentinel distinguishable by value — what pre_feedforward_layernorm_2 returns.
         sentinel = torch.full_like(x, 7.0)
@@ -630,7 +631,10 @@ class TestGemma4ForConditionalGeneration:
             torch.arange(seq, device=device),
         )
 
-    def test_prepare_model_inputs_for_cp_merges_image_features(self, gemma4_config, backend_config, device):
+    def test_cp_sunk_prepare_inputs_merges_image_features(self, gemma4_config, backend_config, device):
+        # Sunk CP: the forward (not the hook) embeds + splices vision per microbatch.
+        # cp_mesh is None here, so the contiguous slice is the identity and the full
+        # spliced sequence is returned -- the splice math is unchanged.
         gemma4_config.image_token_id = 42
         model = Gemma4ForConditionalGeneration(gemma4_config, backend=backend_config)
         model = model.to(device).to(torch.bfloat16)
@@ -646,11 +650,17 @@ class TestGemma4ForConditionalGeneration:
             "get_image_features",
             return_value=MagicMock(pooler_output=image_features),
         ):
-            prepared = model.prepare_model_inputs_for_cp(input_ids=input_ids, pixel_values=pixel_values)
+            prepared = model._cp_sunk_prepare_inputs(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_position_ids=None,
+                mm_token_type_ids=None,
+            )
 
         torch.testing.assert_close(prepared["inputs_embeds"][:, 0, :], base_embeds[:, 0, :])
         torch.testing.assert_close(prepared["inputs_embeds"][:, 1, :], image_features)
         torch.testing.assert_close(prepared["inputs_embeds"][:, 2:, :], base_embeds[:, 2:, :])
+        assert prepared["_gemma4_has_vision_tokens"] is True
 
     def test_dense_cp_forward_calls_text_model_with_inputs_embeds(self, dense_config, backend_config, device):
         model = Gemma4ForConditionalGeneration(dense_config, backend=backend_config)
@@ -775,3 +785,18 @@ class TestGemma4MoEModel:
     def test_norm_property(self, gemma4_config, backend_config):
         model = Gemma4ForConditionalGeneration(gemma4_config, backend=backend_config)
         assert model.model.norm is model.model.language_model.norm
+
+
+def test_attention_head_counts_use_per_layer_config():
+    """Gemma4 TP validation must account for heterogeneous KV-head counts."""
+    config = _make_text_config(
+        enable_moe_block=False,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        num_global_key_value_heads=2,
+        attention_k_eq_v=True,
+        layer_types=["sliding_attention", "full_attention"],
+        num_hidden_layers=2,
+    )
+
+    assert _get_attention_head_counts(config) == {(8, 4), (8, 2)}

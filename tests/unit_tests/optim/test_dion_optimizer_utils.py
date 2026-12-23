@@ -15,7 +15,10 @@
 import math
 
 import pytest
+import torch
 import torch.nn as nn
+
+from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -82,6 +85,16 @@ class TestIsDionOptimizer:
             optimizer_factory = type(name, (), {"__module__": "some.module"})
             assert is_dion_optimizer(optimizer_factory) is True, f"Expected True for {name}"
 
+    def test_returns_false_for_torch_muon(self):
+        # torch.optim.Muon matches dion.Muon by name but is PyTorch's native optimizer.
+        import torch
+
+        from nemo_automodel.components.optim.dion import is_dion_optimizer
+
+        if not hasattr(torch.optim, "Muon"):
+            pytest.skip("torch.optim.Muon needs PyTorch 2.9+")
+        assert is_dion_optimizer(torch.optim.Muon) is False
+
     def test_returns_false_for_non_dion(self):
         from nemo_automodel.components.optim.dion import is_dion_optimizer
 
@@ -121,6 +134,135 @@ class TestSeparateParamGroups:
         # lm_head group
         assert groups[3]["algorithm"] == "adamw"
         assert groups[3]["weight_decay"] == 0.0
+
+    @pytest.mark.parametrize("use_matrix_layout", [False, True])
+    def test_transposed_matrix_modules_get_their_own_group(self, use_matrix_layout):
+        from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+
+        class Experts(TransposedMatrixModule, nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate_and_up_projs = nn.Parameter(torch.randn(2, 4, 8))
+                self.lora_down_A = nn.Parameter(torch.randn(2, 4, 2))
+                self.gate_up_proj_bias = nn.Parameter(torch.randn(2, 8))
+
+        class PlainBatched(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(2, 8, 4))
+
+        model = TinyModel(with_bias=True)
+        model.experts = Experts()
+        model.plain = PlainBatched()
+        groups = self._call(
+            model=model,
+            base_lr=1e-3,
+            scalar_opt="adamw",
+            weight_decay=0.0,
+            supports_batched_matrices=True,
+            use_matrix_layout=use_matrix_layout,
+        )
+        transposed = [g for g in groups if g.get("matrix_transposed")]
+        matrix_ids = {id(p) for p in groups[0]["params"]}
+        expert_matrices = {id(model.experts.gate_and_up_projs), id(model.experts.lora_down_A)}
+        if use_matrix_layout:
+            (group,) = transposed
+            assert {id(p) for p in group["params"]} == expert_matrices, "every expert matrix, LoRA factors included"
+            assert not expert_matrices & matrix_ids
+        else:
+            assert not transposed
+            assert expert_matrices <= matrix_ids
+        # Only the marker class selects the transposed group; shape alone does not.
+        assert id(model.plain.weight) in matrix_ids
+        # Expert biases are not matrices.
+        assert id(model.experts.gate_up_proj_bias) in {id(p) for p in groups[1]["params"]}
+
+    def test_grouped_expert_classes_declare_transposed_storage(self):
+        from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA, GroupedExpertsLoRA
+        from nemo_automodel.components.moe.config import MoEConfig
+        from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
+        from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPMXFP4, GroupedExpertsMXFP4
+        from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
+
+        for cls in (
+            GroupedExperts,
+            GroupedExpertsDeepEP,
+            GroupedExpertsLoRA,
+            GroupedExpertsDeepEPLoRA,
+            GroupedExpertsMXFP4,
+            GroupedExpertsDeepEPMXFP4,
+        ):
+            assert issubclass(cls, TransposedMatrixModule), cls.__name__
+        # TE GroupedLinear keeps nn.Linear's [output, input] per-expert weights.
+        assert not issubclass(GroupedExpertsTE, TransposedMatrixModule)
+
+        config = MoEConfig(
+            n_routed_experts=4,
+            n_shared_experts=0,
+            n_activated_experts=2,
+            n_expert_groups=1,
+            n_limited_groups=1,
+            train_gate=True,
+            gate_bias_update_factor=0.0,
+            aux_loss_coeff=0.0,
+            score_func="softmax",
+            route_scale=1.0,
+            dim=16,
+            inter_dim=32,
+            moe_inter_dim=32,
+            norm_topk_prob=False,
+            expert_activation="swiglu",
+            dtype=torch.float32,
+        )
+        # The contract is [experts, input, output] for every trainable matrix, so the input
+        # dimension of each projection chain must equal the previous output dimension.
+        experts = GroupedExpertsLoRA(GroupedExperts(config), lora_dim=4, alpha=8)
+        chains = (
+            ("gate_and_up_projs", "lora_gate_and_up_A", "lora_gate_and_up_B"),
+            ("down_projs", "lora_down_A", "lora_down_B"),
+        )
+        for base, lora_a, lora_b in chains:
+            weight, a, b = (getattr(experts, name) for name in (base, lora_a, lora_b))
+            assert weight.ndim == a.ndim == b.ndim == 3
+            assert a.shape[1] == weight.shape[1], "LoRA A consumes the projection input"
+            assert b.shape[2] == weight.shape[2], "LoRA B produces the projection output"
+            assert a.shape[2] == b.shape[1] == 4
+
+    @pytest.mark.parametrize("supports_batched_matrices", [False, True])
+    def test_2d_bias_routing_follows_optimizer_capability(self, supports_batched_matrices):
+        model = TinyModel(with_bias=True)
+        model.score_bias = nn.Parameter(torch.randn(4, 8))
+        groups = self._call(
+            model=model,
+            base_lr=1e-3,
+            scalar_opt="adamw",
+            weight_decay=0.0,
+            supports_batched_matrices=supports_batched_matrices,
+        )
+        matrix_ids = {id(p) for p in groups[0]["params"]}
+        scalar_ids = {id(p) for p in groups[1]["params"]}
+        # Without batched-matrix support the grouping is the plain ndim == 2 rule, so a 2D bias stays a matrix.
+        assert (id(model.score_bias) in matrix_ids) != supports_batched_matrices
+        assert (id(model.score_bias) in scalar_ids) == supports_batched_matrices
+
+    @pytest.mark.parametrize("supports_batched_matrices", [False, True])
+    def test_grouped_experts_follow_optimizer_capability(self, supports_batched_matrices):
+        model = TinyModel(with_bias=True)
+        model.experts = nn.Parameter(torch.randn(4, 8, 16))
+        groups = self._call(
+            model=model,
+            base_lr=1e-3,
+            scalar_opt="adamw",
+            weight_decay=0.0,
+            supports_batched_matrices=supports_batched_matrices,
+        )
+        matrix_ids = {id(p) for p in groups[0]["params"]}
+        scalar_ids = {id(p) for p in groups[1]["params"]}
+        assert (id(model.experts) in matrix_ids) == supports_batched_matrices
+        assert (id(model.experts) in scalar_ids) != supports_batched_matrices
+        assert id(model.linear.bias) in scalar_ids
+        assert id(model.embed_tokens.weight) not in matrix_ids
+        assert id(model.lm_head.weight) not in matrix_ids
 
     def test_no_lm_head(self):
         model = TinyModel(with_lm_head=False)
@@ -200,17 +342,47 @@ class TestSeparateParamGroups:
         vector_shapes = [p.shape for p in groups[1]["params"]]
         assert any(len(s) == 1 for s in vector_shapes)
 
+    def test_group_lrs_and_weight_decay_survive_lr_scheduler(self):
+        groups = self._call(
+            model=TinyModel(with_bias=True),
+            base_lr=1e-3,
+            scalar_opt="adamw",
+            weight_decay=0.1,
+            scalar_lr=5e-4,
+            embed_lr=2e-4,
+            lm_head_lr=1e-4,
+        )
+        # torch AdamW holds the groups in place of the optional dion optimizers.
+        optimizer = torch.optim.AdamW(groups, lr=1e-3, weight_decay=0.1)
+        OptimizerParamScheduler(
+            optimizer=optimizer,
+            init_lr=1e-3,
+            max_lr=1e-3,
+            min_lr=1e-3,
+            lr_warmup_steps=0,
+            lr_decay_steps=10,
+            lr_decay_style="constant",
+            start_wd=0.1,
+            end_wd=0.1,
+            wd_incr_steps=10,
+            wd_incr_style="constant",
+        )
+
+        # matrix, vector (scalar_lr), embedding (embed_lr), lm_head (lm_head_lr)
+        assert [g["lr"] for g in optimizer.param_groups] == pytest.approx([1e-3, 5e-4, 2e-4, 1e-4])
+        assert [g["weight_decay"] for g in optimizer.param_groups] == pytest.approx([0.1, 0.1, 0.0, 0.0])
+
 
 # ---------------------------------------------------------------------------
-# Tests for _get_dion_mesh()
+# Tests for get_dion_mesh()
 # ---------------------------------------------------------------------------
 
 
 class TestGetDionMesh:
     def _call(self, mesh):
-        from nemo_automodel.components.optim.dion import _get_dion_mesh
+        from nemo_automodel.components.optim.dion import get_dion_mesh
 
-        return _get_dion_mesh(mesh)
+        return get_dion_mesh(mesh)
 
     def test_none_returns_none(self):
         assert self._call(None) is None
@@ -282,6 +454,9 @@ class FakeDionConfig:
     so any object exposing the same attributes works.
     """
 
+    supports_batched_matrices = False
+    use_matrix_layout = False
+
     def __init__(
         self,
         *,
@@ -308,41 +483,28 @@ class FakeDionConfig:
 
 class TestBuildDionOptimizer:
     """``build_dion_optimizer`` reads its settings off the passed config and returns
-    ``(param_groups, mesh_kwargs)``; it does not instantiate the optimizer (the
-    typed config assembles its own kwargs, splatting ``mesh_kwargs``, and
-    instantiates)."""
+    ``(param_groups, mesh)``; it does not instantiate the optimizer (the typed
+    config passes ``mesh`` to its constructor by name and instantiates)."""
 
-    def _build(self, monkeypatch, config, model=None, mesh=None, mesh_kwarg="distributed_mesh"):
+    def _build(self, monkeypatch, config, model=None, mesh=None):
         from nemo_automodel.components.optim import dion as optim_dion
 
         monkeypatch.setattr(optim_dion, "_import_error", None, raising=False)
         if model is None:
             model = TinyModel()
-        return optim_dion.build_dion_optimizer(config, model, device_mesh=mesh, mesh_kwarg=mesh_kwarg)
+        return optim_dion.build_dion_optimizer(config, model, device_mesh=mesh)
 
-    def test_returns_param_groups_and_mesh_kwargs(self, monkeypatch):
-        param_groups, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(lr=1e-3, weight_decay=0.05))
+    def test_returns_param_groups_and_mesh(self, monkeypatch):
+        param_groups, resolved = self._build(monkeypatch, FakeDionConfig(lr=1e-3, weight_decay=0.05))
         assert isinstance(param_groups, list)
         assert len(param_groups) >= 2
-        assert mesh_kwargs == {}
+        assert resolved is None
 
     def test_resolves_1d_mesh(self, monkeypatch):
-        """A 1-D device mesh is returned as-is, keyed under ``mesh_kwarg``."""
+        """A 1-D device mesh is returned as-is."""
         mesh = FakeMesh({"dp_replicate": object(), "dp_shard_cp": object()}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
-        assert mesh_kwargs == {"distributed_mesh": mesh}
-
-    def test_mesh_kwarg_arg_controls_key(self, monkeypatch):
-        """The ``mesh_kwarg`` argument controls the key the mesh is returned under."""
-        mesh = FakeMesh({}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh, mesh_kwarg="outer_shard_mesh")
-        assert mesh_kwargs == {"outer_shard_mesh": mesh}
-
-    def test_mesh_kwarg_none_omits_mesh(self, monkeypatch):
-        """``mesh_kwarg=None`` never includes the mesh, even when one is provided."""
-        mesh = FakeMesh({}, ndim=1)
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh, mesh_kwarg=None)
-        assert mesh_kwargs == {}
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
+        assert resolved is mesh
 
     def test_resolves_native_dp_shard_from_cp1_multidim(self, monkeypatch):
         """A cp=1 multi-dim mesh is reduced to its native 1-D dp_shard submesh."""
@@ -356,13 +518,13 @@ class TestBuildDionOptimizer:
             ndim=5,
             mesh_dim_names=("dp_replicate", "dp_shard", "cp"),
         )
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
-        assert mesh_kwargs == {"distributed_mesh": dp_shard}
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=mesh)
+        assert resolved is dp_shard
 
-    def test_none_mesh_returns_empty(self, monkeypatch):
-        """device_mesh=None yields no mesh kwargs."""
-        _, mesh_kwargs = self._build(monkeypatch, FakeDionConfig(), mesh=None)
-        assert mesh_kwargs == {}
+    def test_none_mesh_returns_none(self, monkeypatch):
+        """device_mesh=None resolves to no mesh."""
+        _, resolved = self._build(monkeypatch, FakeDionConfig(), mesh=None)
+        assert resolved is None
 
     def test_import_error_raises(self, monkeypatch):
         from nemo_automodel.components.optim import dion as optim_dion

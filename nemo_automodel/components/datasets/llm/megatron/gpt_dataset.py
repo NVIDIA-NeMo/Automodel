@@ -22,7 +22,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import numpy
 import torch
@@ -30,6 +30,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.llm.formatting_utils import _get_right_trailing_pad_mask
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import IndexedDataset, ObjectStorageConfig
+from nemo_automodel.components.datasets.mockable import MockableDataset
 
 # taken and modified from https://github.com/NVIDIA/Megatron-LM/blob/5e798111e60f45e82c336ef7b89d8d793c93208f/megatron/core/datasets/gpt_dataset.py
 logger = logging.getLogger(__name__)
@@ -55,24 +56,24 @@ class BlendedMegatronDatasetConfig:
     sequence_length: int
     """The sequence length."""
 
-    blend: Optional[Tuple[List[str], Optional[List[float]]]] = None
+    blend: Tuple[List[str], List[float] | None] | None = None
     """The blend, consisting of a list of dataset prefixes and optionally a list of dataset
        weights. For example, [["dataset-path1", "dataset-path2"], [0.3, 0.7]]. When the weights are
        None, they are inferred from the lengths of the contributing datasets. Not to be used with
        'blend_per_split'. Defaults to None.
     """
 
-    blend_per_split: Optional[List[Optional[Tuple[List[str], Optional[List[float]]]]]] = None
+    blend_per_split: List[Tuple[List[str], List[float] | None] | None] | None = None
     """A set of blends, as defined above, one for each split distribution. Not to be used with
        'blend'. Defauls to None.
     """
 
-    split: Optional[str] = None
+    split: str | None = None
     """The split string, a comma separated weighting for the dataset splits when drawing samples
        from a single distribution. Not to be used with 'blend_per_split'.  Defaults to None.
     """
 
-    split_matrix: Optional[List[Tuple[float, float]]] = field(init=False, default=None)
+    split_matrix: List[Tuple[float, float]] | None = field(init=False, default=None)
     """The split matrix consisting of non-overlapping book-ends of each split in order. For more
        information, refer to 'convert_split_vector_to_split_matrix'. Created automatically from
        'split'. Not to be passed in to the constructor.
@@ -81,7 +82,7 @@ class BlendedMegatronDatasetConfig:
     num_dataset_builder_threads: int = 1
     """The number of threads to use for dataset building."""
 
-    path_to_cache: Optional[str] = None
+    path_to_cache: str | None = None
     """Where all re-useable dataset indices are to be cached."""
 
     mmap_bin_files: bool = True
@@ -93,7 +94,7 @@ class BlendedMegatronDatasetConfig:
        constructor.
     """
 
-    tokenizer: Optional[PreTrainedTokenizerBase] = None
+    tokenizer: PreTrainedTokenizerBase | None = None
     """The PreTrainedTokenizerBase instance. Required for datasets that do online tokenization."""
 
     mid_level_dataset_surplus: float = 0.005
@@ -104,7 +105,7 @@ class BlendedMegatronDatasetConfig:
        datasets(s).
     """
 
-    object_storage_config: Optional[ObjectStorageConfig] = None
+    object_storage_config: ObjectStorageConfig | None = None
     """When set, the .idx files are downloaded to path_to_idx_cache and .bin files are streamed
        from S3/MSC via chunked GETs. mmap_bin_files is automatically overridden to False.
     """
@@ -144,13 +145,13 @@ class BlendedMegatronDatasetConfig:
 class GPTDatasetConfig(BlendedMegatronDatasetConfig):
     """Configuration object for Megatron Core GPT datasets"""
 
-    reset_position_ids: Optional[bool] = None
+    reset_position_ids: bool | None = None
     """Option to reset the position IDs in the dataset at an interval"""
 
-    reset_attention_mask: Optional[bool] = None
+    reset_attention_mask: bool | None = None
     """Option to reset the attention mask from the dataset"""
 
-    eod_mask_loss: Optional[bool] = None
+    eod_mask_loss: bool | None = None
     """Option to enable the EOD mask loss"""
 
     create_attention_mask: bool = True
@@ -198,8 +199,8 @@ def parse_and_normalize_split(split: str) -> List[float]:
 
 
 def convert_split_vector_to_split_matrix(
-    vector_a: List[float], vector_b: Optional[List[float]] = None
-) -> List[Optional[Tuple[float, float]]]:
+    vector_a: List[float], vector_b: List[float] | None = None
+) -> List[Tuple[float, float] | None]:
     """Build the split matrix from one or optionally two contributing split vectors.
 
     Ex. a standard conversion:
@@ -243,8 +244,10 @@ def convert_split_vector_to_split_matrix(
     return matrix
 
 
-class GPTDataset(torch.utils.data.Dataset):
+class GPTDataset(MockableDataset[dict[str, torch.Tensor]]):
     """The base GPT dataset
+
+    Built with :meth:`mocked`, it reads no documents and serves :meth:`mock_getitem` samples (see MockableDataset).
 
     Args:
         indexed_dataset (IndexedDataset): The IndexedDataset around which to build the GPTDataset
@@ -264,9 +267,9 @@ class GPTDataset(torch.utils.data.Dataset):
     def __init__(
         self,
         indexed_dataset: IndexedDataset,
-        dataset_path: Optional[str],
+        dataset_path: str | None,
         indexed_indices: numpy.ndarray,
-        num_samples: Optional[int],
+        num_samples: int | None,
         index_split: Split,
         config: GPTDatasetConfig,
     ) -> None:
@@ -379,12 +382,14 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             int: The effective length of the dataset, capped by num_samples when provided
         """
+        if self.is_mock:
+            return len(self.mock_samples)
         total = self.sample_index.shape[0] - 1
         if self.num_samples is None:
             return total
         return min(self.num_samples, total)
 
-    def __getitem__(self, idx: Optional[int]) -> dict[str, torch.Tensor]:
+    def __getitem__(self, idx: int | None) -> dict[str, torch.Tensor]:
         """Abstract method implementation
 
         Args:
@@ -393,6 +398,8 @@ class GPTDataset(torch.utils.data.Dataset):
         Returns:
             dict[str, torch.Tensor]: The sample information wrapped in a dictionary
         """
+        if self.is_mock:
+            return self.mock_getitem(idx)
         if idx is None:
             # Batch padding sequence so the index does not matter
             text, _ = self._query_document_sample_shuffle_indices(0)
@@ -431,7 +438,8 @@ class GPTDataset(torch.utils.data.Dataset):
         tokens_pad_mask = _get_right_trailing_pad_mask(tokens, self._pad_token_id, self._eos_token_id)
         labels_pad_mask = _get_right_trailing_pad_mask(labels, self._pad_token_id, self._eos_token_id)
 
-        loss_mask[labels_pad_mask] = 0.0
+        # Apply sample-specific padding without modifying the cached loss mask.
+        loss_mask = loss_mask.masked_fill(labels_pad_mask, 0.0)
         tokens[tokens_pad_mask] = 0
         labels[labels_pad_mask] = 0
 
@@ -454,6 +462,21 @@ class GPTDataset(torch.utils.data.Dataset):
                 "loss_mask": loss_mask,
                 # "position_ids": position_ids,
             }
+
+    def mock_getitem(self, idx: int | None) -> dict[str, torch.Tensor]:
+        """Return mock sample ``idx``: the fields of a sample without attention mask, of mock token ids
+
+        Args:
+            idx (Optional[int]): The index into the dataset, or None for a batch padding sequence
+
+        Returns:
+            dict[str, torch.Tensor]: The sample information wrapped in a dictionary
+        """
+        # A writable copy of the mock token ids, sequence_length + 1 of them.
+        text = torch.from_numpy(self.mock_samples[0 if idx is None else idx].copy())
+        # Batch padding sequence so we mask the loss
+        loss_mask = torch.full((len(text) - 1,), 0.0 if idx is None else 1.0)
+        return {"input_ids": text[:-1], "labels": text[1:], "loss_mask": loss_mask}
 
     def _query_document_sample_shuffle_indices(self, idx: int) -> Tuple[numpy.ndarray, numpy.ndarray]:
         """Get the text (token ids) and document ids for a given index
@@ -656,9 +679,9 @@ class GPTDataset(torch.utils.data.Dataset):
                 # Write the description
                 with open(path_to_description, "wt") as writer:
                     writer.write(self.unique_description)
-                numpy.save(path_to_document_index, document_index, allow_pickle=True)
-                numpy.save(path_to_sample_index, sample_index, allow_pickle=True)
-                numpy.save(path_to_shuffle_index, shuffle_index, allow_pickle=True)
+                numpy.save(path_to_document_index, document_index, allow_pickle=False)
+                numpy.save(path_to_sample_index, sample_index, allow_pickle=False)
+                numpy.save(path_to_shuffle_index, shuffle_index, allow_pickle=False)
             else:
                 logger.warning(f"Unable to save {type(self).__name__} indexes because path_to_cache is None")
 
@@ -674,19 +697,19 @@ class GPTDataset(torch.utils.data.Dataset):
 
         logger.info(f"\tLoad the document index from {os.path.basename(path_to_document_index)}")
         t_beg = time.time()
-        document_index = numpy.load(path_to_document_index, allow_pickle=True, mmap_mode="r")
+        document_index = numpy.load(path_to_document_index, allow_pickle=False, mmap_mode="r")
         t_end = time.time()
         logger.debug(f"\t> time elapsed: {t_end - t_beg:4f} seconds")
 
         logger.info(f"\tLoad the sample index from {os.path.basename(path_to_sample_index)}")
         t_beg = time.time()
-        sample_index = numpy.load(path_to_sample_index, allow_pickle=True, mmap_mode="r")
+        sample_index = numpy.load(path_to_sample_index, allow_pickle=False, mmap_mode="r")
         t_end = time.time()
         logger.debug(f"\t> time elapsed: {t_end - t_beg:4f} seconds")
 
         logger.info(f"\tLoad the shuffle index from {os.path.basename(path_to_shuffle_index)}")
         t_beg = time.time()
-        shuffle_index = numpy.load(path_to_shuffle_index, allow_pickle=True, mmap_mode="r")
+        shuffle_index = numpy.load(path_to_shuffle_index, allow_pickle=False, mmap_mode="r")
         t_end = time.time()
         logger.debug(f"\t> time elapsed: {t_end - t_beg:4f} seconds")
 

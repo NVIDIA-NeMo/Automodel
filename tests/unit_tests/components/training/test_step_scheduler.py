@@ -12,10 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import signal as _signal
+
 import pytest
 
 from nemo_automodel.components.training.step_scheduler import (
     StepScheduler,
+    StepSchedulerConfig,
     _calculate_max_steps,
 )
 
@@ -70,6 +74,32 @@ def test_iteration_groups_and_epoch_increment_sized():
     # One epoch completed and 3 steps performed
     assert scheduler.step == 3
     assert scheduler.epoch == 1
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_batches, steps_per_epoch", [(4, 2), (5, 3)])
+def test_checkpoint_between_epochs(num_batches: int, steps_per_epoch: int) -> None:
+    """Saving after iteration must leave a full epoch of updates on resume."""
+    loader = SizedDataLoader(num_batches=num_batches)
+    scheduler = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+    for step, _ in enumerate(scheduler, start=1):
+        assert scheduler.state_dict()["step"] == step
+
+    state = scheduler.state_dict()
+    assert state == {"step": steps_per_epoch, "epoch": 1}
+    resumed = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+    resumed.load_state_dict(state)
+    assert len(list(resumed)) == steps_per_epoch
+
+
+@pytest.mark.cpu_only
+def test_checkpoint_without_iteration() -> None:
+    """Loading and re-saving a checkpoint must not consume an update."""
+    scheduler = StepScheduler(1, 1, 1, SizedDataLoader(4), num_epochs=2, preemption_signal=None)
+    assert scheduler.state_dict() == {"step": 0, "epoch": 0}
+    state = {"step": 4, "epoch": 1}
+    scheduler.load_state_dict(state)
+    assert scheduler.state_dict() == state
 
 
 @pytest.mark.parametrize(
@@ -406,6 +436,68 @@ def test_gc_every_steps_must_be_positive():
         )
 
 
+def test_validation_still_runs_on_checkpoint_steps_by_default():
+    dataloader = SizedDataLoader(num_batches=3)
+    scheduler = StepScheduler(
+        global_batch_size=1,
+        local_batch_size=1,
+        dp_size=1,
+        dataloader=dataloader,
+        num_epochs=1,
+        max_steps=3,
+        ckpt_every_steps=2,
+        val_every_steps=None,
+    )
+
+    observed = []
+    for _ in scheduler:
+        observed.append((scheduler.step, scheduler.is_ckpt_step, scheduler.is_val_step))
+
+    assert observed == [(0, False, False), (1, True, True), (2, True, True)]
+
+
+def test_validate_on_checkpoint_can_be_disabled_without_disabling_checkpointing():
+    dataloader = SizedDataLoader(num_batches=3)
+    scheduler = StepScheduler(
+        global_batch_size=1,
+        local_batch_size=1,
+        dp_size=1,
+        dataloader=dataloader,
+        num_epochs=1,
+        max_steps=3,
+        ckpt_every_steps=2,
+        val_every_steps=None,
+        validate_on_checkpoint=False,
+    )
+
+    observed = []
+    for _ in scheduler:
+        observed.append((scheduler.step, scheduler.is_ckpt_step, scheduler.is_val_step))
+
+    assert observed == [(0, False, False), (1, True, False), (2, True, False)]
+
+
+def test_validate_on_checkpoint_false_preserves_periodic_validation():
+    dataloader = SizedDataLoader(num_batches=4)
+    scheduler = StepScheduler(
+        global_batch_size=1,
+        local_batch_size=1,
+        dp_size=1,
+        dataloader=dataloader,
+        num_epochs=1,
+        max_steps=4,
+        ckpt_every_steps=3,
+        val_every_steps=2,
+        validate_on_checkpoint=False,
+    )
+
+    observed = []
+    for _ in scheduler:
+        observed.append((scheduler.step, scheduler.is_ckpt_step, scheduler.is_val_step))
+
+    assert observed == [(0, False, False), (1, False, True), (2, True, False), (3, True, True)]
+
+
 def test_set_epoch():
     dataloader = SizedDataLoader(num_batches=10)
     scheduler = StepScheduler(
@@ -514,3 +606,205 @@ def test_save_checkpoint_every_epoch_false_preserves_periodic_checkpoints():
     # Periodic at step 4 (step%5==4), last step at 9
     # Epoch boundaries at 3 and 7 should NOT trigger
     assert ckpt_trigger_steps == [4, 9]
+
+
+# ---------------------------------------------------------------------------
+# Preemption checkpointing
+# ---------------------------------------------------------------------------
+
+
+def _make_scheduler(**overrides):
+    kwargs = dict(
+        global_batch_size=2,
+        local_batch_size=1,
+        dp_size=2,
+        dataloader=SizedDataLoader(num_batches=8),
+        ckpt_every_steps=1000,
+        num_epochs=1,
+    )
+    kwargs.update(overrides)
+    return StepScheduler(**kwargs)
+
+
+def test_preemption_disable_installs_no_handler():
+    """preemption_signal=None must not touch signal handlers and never report sigterm."""
+    original = _signal.getsignal(_signal.SIGTERM)
+    scheduler = _make_scheduler(preemption_signal=None)
+    assert scheduler.sig_handler is None
+    assert _signal.getsignal(_signal.SIGTERM) is original
+    assert scheduler.sigterm_received is False
+    assert scheduler.is_ckpt_step is False
+
+
+def test_preemption_invalid_signal_name_raises():
+    with pytest.raises(ValueError):
+        _make_scheduler(preemption_signal="SIGTYPO")
+
+
+def test_preemption_signal_triggers_checkpoint_and_stops_iteration():
+    """
+    Delivering the configured signal mid-training must make is_ckpt_step
+    True at the next step boundary, stop iteration, and leave a resumable state_dict.
+    """
+    scheduler = _make_scheduler(preemption_signal="SIGUSR1")
+    try:
+        steps_run = 0
+        for _batches in scheduler:
+            steps_run += 1
+            if steps_run == 2:
+                os.kill(os.getpid(), _signal.SIGUSR1)
+                # Recipes consult is_ckpt_step once per step; mirrors train loop.
+            if scheduler.is_ckpt_step:
+                break_step = scheduler.step
+                assert scheduler.sigterm_flag is True
+                break
+        else:
+            pytest.fail("is_ckpt_step never becomes True after signal delivery")
+        assert steps_run == 2
+        # state_dict stores step + 1 so the resumed run continues after the
+        # preemption checkpoint instead of repeating the step.
+        assert scheduler.state_dict()["step"] == break_step + 1
+    finally:
+        scheduler.sig_handler.release()
+
+
+def test_preemption_iteration_stops_without_explicit_break():
+    """__iter__ must terminate on its own once the flag is observed."""
+    scheduler = _make_scheduler(preemption_signal="SIGUSR1")
+    try:
+        seen = []
+        for _batches in scheduler:
+            seen.append(scheduler.step)
+            os.kill(os.getpid(), _signal.SIGUSR1)
+            assert scheduler.is_ckpt_step is True
+        assert seen == [0]
+    finally:
+        scheduler.sig_handler.release()
+
+
+def test_preemption_poll_is_cached_once_per_step():
+    """
+    sigterm_received must issue at most one cross-rank poll per step, no matter
+    how many properties consult it within the step.
+    """
+    scheduler = _make_scheduler(preemption_signal="SIGUSR1")
+    try:
+        calls = {"n": 0}
+        real = scheduler.sig_handler.signals_received
+
+        def counting():
+            calls["n"] += 1
+            return real()
+
+        scheduler.sig_handler.signals_received = counting
+
+        # Multiple accesses at the same step -> exactly one poll.
+        _ = scheduler.is_val_step
+        _ = scheduler.is_ckpt_step
+        _ = scheduler.sigterm_received
+        assert calls["n"] == 1
+    finally:
+        scheduler.sig_handler.release()
+
+
+def test_preemption_flag_is_sticky_and_stops_polling():
+    """once set, the flag stays True with no further collective calls."""
+    scheduler = _make_scheduler(preemption_signal="SIGUSR1")
+    try:
+        os.kill(os.getpid(), _signal.SIGUSR1)
+        assert scheduler.sigterm_received is True
+
+        calls = {"n": 0}
+
+        def counting():
+            calls["n"] += 1
+            return [True]
+
+        scheduler.sig_handler.signals_received = counting
+        scheduler.step += 1
+        assert scheduler.sigterm_received is True
+        assert calls["n"] == 0
+    finally:
+        scheduler.sig_handler.release()
+
+
+def test_step_scheduler_config_exposes_preemption_signal():
+    """The typed config must plumb preemption_signal through build()."""
+    cfg = StepSchedulerConfig(
+        global_batch_size=2,
+        num_epochs=1,
+        preemption_signal=None,
+    )
+    scheduler = cfg.build(SizedDataLoader(num_batches=4), dp_group_size=2, local_batch_size=1)
+    assert scheduler.sig_handler is None
+
+    cfg = StepSchedulerConfig(
+        global_batch_size=2,
+        num_epochs=1,
+        preemption_signal="SIGUSR2",
+    )
+    scheduler = cfg.build(SizedDataLoader(num_batches=4), dp_group_size=2, local_batch_size=1)
+    try:
+        assert scheduler.sig_handler is not None
+        assert scheduler.sig_handler.sigs == [_signal.SIGUSR2]
+    finally:
+        scheduler.sig_handler.release()
+
+
+class _RecordingCollator:
+    """Collate function that records the epochs forwarded to it."""
+
+    def __init__(self):
+        self.epochs = []
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epochs.append(epoch)
+
+    def __call__(self, batch):
+        return batch
+
+
+def _scheduler_with(dataloader):
+    return StepScheduler(
+        global_batch_size=1,
+        local_batch_size=1,
+        dp_size=1,
+        ckpt_every_steps=1000,
+        dataloader=dataloader,
+        num_epochs=1,
+        max_steps=10,
+    )
+
+
+def test_set_epoch_forwards_to_collate_fn():
+    """A collator that derives per-epoch augmentation must be told the epoch."""
+    dataloader = SizedDataLoader(num_batches=10)
+    collator = _RecordingCollator()
+    dataloader.collate_fn = collator
+    scheduler = _scheduler_with(dataloader)
+
+    scheduler.set_epoch(0)
+    scheduler.set_epoch(1)
+    scheduler.set_epoch(2)
+
+    assert collator.epochs == [0, 1, 2]
+    assert scheduler.epoch == 2
+
+
+def test_set_epoch_tolerates_collate_fn_without_set_epoch():
+    """Most collators have no epoch hook; they must not break the epoch loop."""
+    dataloader = SizedDataLoader(num_batches=10)
+    dataloader.collate_fn = lambda batch: batch
+    scheduler = _scheduler_with(dataloader)
+
+    scheduler.set_epoch(3)
+
+    assert scheduler.epoch == 3
+
+
+def test_set_epoch_tolerates_dataloader_without_collate_fn():
+    scheduler = _scheduler_with(SizedDataLoader(num_batches=10))
+
+    scheduler.set_epoch(4)
+
+    assert scheduler.epoch == 4

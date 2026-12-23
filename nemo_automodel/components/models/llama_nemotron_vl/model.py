@@ -4,7 +4,7 @@
 import inspect
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -38,15 +38,30 @@ class LlamaBidirectionalConfig(LlamaConfig):
 
     model_type = "llama_bidirec"
 
+    # Declared as dataclass fields so Transformers 5.22 keeps these model-owned
+    # values out of the generation-parameter rejection during save_pretrained.
+    pooling: str = "avg"
+    temperature: float = 1.0
+
     def __init__(
         self,
-        pooling="avg",
-        temperature=1.0,
-        **kwargs,
-    ):
+        pooling: str = "avg",
+        temperature: float = 1.0,
+        is_causal: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        """Configure legacy retrieval pooling, temperature, and attention mode.
+
+        Args:
+            pooling: Strategy used to pool token embeddings.
+            temperature: Divisor for retrieval scores.
+            is_causal: Whether to use causal rather than bidirectional attention.
+            **kwargs: Additional Hugging Face Llama configuration fields.
+        """
         self.pooling = pooling
         self.temperature = temperature
         super().__init__(
+            is_causal=is_causal,
             **kwargs,
         )
 
@@ -89,8 +104,8 @@ class LlamaNemotronVLConfig(PretrainedConfig):
         pre_feature_reduction=False,
         keep_aspect_ratio=False,
         vocab_size=-1,
-        q_max_length: Optional[int] = 512,
-        p_max_length: Optional[int] = 10240,
+        q_max_length: int | None = 512,
+        p_max_length: int | None = 10240,
         query_prefix: str = "query:",
         passage_prefix: str = "passage:",
         pooling: str = "last",
@@ -99,6 +114,11 @@ class LlamaNemotronVLConfig(PretrainedConfig):
         img_context_token_id: int = 128258,  # tokenizer.convert_tokens_to_ids("<IMG_CONTEXT>")
         **kwargs,
     ):
+        # Retain the legacy argument position for compatibility, but do not serialize it.
+        if bidirectional_attention is True:
+            logger.warning(
+                "Ignoring legacy bidirectional_attention; configure text attention with llm_config.is_causal."
+            )
         if vision_config is not None:
             if vision_config["model_type"] == "siglip_vision_model":
                 self.vision_config = SiglipVisionConfig(**vision_config)
@@ -133,10 +153,28 @@ class LlamaNemotronVLConfig(PretrainedConfig):
         self.query_prefix = query_prefix
         self.passage_prefix = passage_prefix
         self.pooling = pooling
-        self.bidirectional_attention = bidirectional_attention
         self.img_context_token_id = img_context_token_id
         self.max_input_tiles = max_input_tiles
         super().__init__(**kwargs)
+
+    def get_text_config(
+        self,
+        decoder: bool | None = None,
+        encoder: bool | None = None,
+    ) -> PretrainedConfig:
+        """Resolve the language config through the Transformers composite contract.
+
+        Args:
+            decoder: Select the text-output configuration when true.
+            encoder: Select the text-input configuration when true.
+
+        Returns:
+            The language decoder config for decoder or unrestricted requests;
+            the inherited config resolution for encoder-only requests.
+        """
+        if decoder or decoder == encoder:
+            return self.llm_config
+        return super().get_text_config(decoder=decoder, encoder=encoder)
 
 
 # Check if native create_bidirectional_mask exists (transformers >= 5.0)
@@ -242,7 +280,7 @@ def _replace_image_token_embeddings(
 
 def _filter_vision_embeddings_by_image_flags(
     vit_embeds: torch.Tensor,
-    image_flags: Optional[torch.Tensor],
+    image_flags: torch.Tensor | None,
 ) -> torch.Tensor:
     """Keep only vision embeddings marked as real images."""
     if image_flags is None or isinstance(image_flags, list):
@@ -259,17 +297,18 @@ def _filter_vision_embeddings_by_image_flags(
 
 class LlamaBidirectionalModel(LlamaModel):
     """
-    LlamaModel modified to use bidirectional (non-causal) attention.
-    Supports transformers 4.44+ through 5.x with a unified forward() implementation.
-    See https://huggingface.co/nvidia/llama-nemotron-embed-1b-v2 for version notes.
+    Legacy Llama retrieval model supporting causal and bidirectional attention.
+
+    Supports Transformers 4.44 through 5.x with a compatibility forward path.
     """
 
     config_class = LlamaBidirectionalConfig
 
-    def __init__(self, config: LlamaBidirectionalConfig):
+    def __init__(self, config: LlamaBidirectionalConfig) -> None:
         super().__init__(config)
+        is_causal = getattr(config, "is_causal", False)
         for layer in self.layers:
-            layer.self_attn.is_causal = False
+            layer.self_attn.is_causal = is_causal
 
     def _create_bidirectional_mask(
         self,
@@ -303,8 +342,40 @@ class LlamaBidirectionalModel(LlamaModel):
         cache_position: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         output_hidden_states: bool | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> BaseModelOutputWithPast:
+        """Encode tokens using the selected attention mode.
+
+        Args:
+            input_ids: Integer tensor of shape [batch, sequence], mutually exclusive with inputs_embeds.
+            attention_mask: Optional padding mask of shape [batch, key_sequence], including cached tokens.
+            position_ids: Optional integer tensor of shape [batch, sequence] or [1, sequence].
+            past_key_values: Optional cache of key/value tensors of shape [batch, kv_heads, cached_sequence, head_dim].
+            inputs_embeds: Optional tensor of shape [batch, sequence, hidden], mutually exclusive with input_ids.
+            cache_position: Optional integer tensor of shape [sequence].
+            use_cache: Whether to retain attention keys and values.
+            output_hidden_states: Whether to return each layer's hidden states.
+            **kwargs: Additional arguments forwarded to the stock causal decoder.
+
+        Returns:
+            Output with last_hidden_state of shape [batch, sequence, hidden], optional
+            hidden_states containing tensors of that shape, and optional past_key_values
+            storing keys/values of shape [batch, kv_heads, key_sequence, head_dim]. The
+            causal path can also return attentions of shape [batch, heads, sequence, key_sequence].
+        """
+        if getattr(self.config, "is_causal", False):
+            return super().forward(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                cache_position=cache_position,
+                use_cache=use_cache,
+                output_hidden_states=output_hidden_states,
+                **kwargs,
+            )
+
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -404,8 +475,8 @@ class LlamaNemotronVLModel(PreTrainedModel):
     def __init__(
         self,
         config: LlamaNemotronVLConfig,
-        vision_model: Optional[PreTrainedModel] = None,
-        language_model: Optional[PreTrainedModel] = None,
+        vision_model: PreTrainedModel | None = None,
+        language_model: PreTrainedModel | None = None,
     ):
         super().__init__(config)
 
@@ -488,7 +559,11 @@ class LlamaNemotronVLModel(PreTrainedModel):
                 f"Please use transformers <=4.53.x or >=4.56.0."
             )
 
-    def _embed_batch(self, inputs: Dict[str, Any], pool_type: Optional[str] = None):
+    def get_decoder(self) -> PreTrainedModel:
+        """Return the language model used as the retrieval text tower."""
+        return self.language_model
+
+    def _embed_batch(self, inputs: Dict[str, Any], pool_type: str | None = None):
         """
         Encodes the inputs into a tensor of embeddings.
         Args:
@@ -519,7 +594,7 @@ class LlamaNemotronVLModel(PreTrainedModel):
         queries_embeddings = self._embed_batch(inputs=queries_dict, **kwargs)
         return queries_embeddings
 
-    def encode_documents(self, images: Optional[List[Any]] = None, texts: Optional[List[str]] = None, **kwargs):
+    def encode_documents(self, images: List[Any] | None = None, texts: List[str] | None = None, **kwargs):
         """
         Encodes the input document images and texts into a tensor of embeddings.
         Args:
@@ -547,17 +622,17 @@ class LlamaNemotronVLModel(PreTrainedModel):
         self,
         pixel_values: torch.FloatTensor = None,
         input_ids: torch.LongTensor = None,
-        attention_mask: Optional[torch.Tensor] = None,
-        position_ids: Optional[torch.LongTensor] = None,
-        image_flags: Optional[torch.LongTensor] = None,
-        past_key_values: Optional[List[torch.FloatTensor]] = None,
-        labels: Optional[torch.LongTensor] = None,
-        use_cache: Optional[bool] = None,
-        output_attentions: Optional[bool] = None,
-        output_hidden_states: Optional[bool] = None,
-        return_dict: Optional[bool] = None,
-        num_patches_list: Optional[List[torch.Tensor]] = None,
-        run_dummy_vision: Optional[bool] = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        image_flags: torch.LongTensor | None = None,
+        past_key_values: List[torch.FloatTensor] | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        output_attentions: bool | None = None,
+        output_hidden_states: bool | None = None,
+        return_dict: bool | None = None,
+        num_patches_list: List[torch.Tensor] | None = None,
+        run_dummy_vision: bool | None = None,
     ) -> Union[Tuple, CausalLMOutputWithPast]:
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
@@ -666,6 +741,10 @@ class LlamaNemotronVLModel(PreTrainedModel):
         vit_embeds = self.mlp1(vit_embeds)
 
         return vit_embeds
+
+    def get_decoder(self) -> PreTrainedModel:
+        """Return the language tower used as the retrieval text decoder."""
+        return self.language_model
 
     def get_input_embeddings(self):
         return self.language_model.get_input_embeddings()

@@ -12,23 +12,146 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import glob
 import json
 import logging
 import os
-from importlib.util import find_spec
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Union
+from typing import ClassVar, Dict, List, Union
 
-import torch.distributed as dist
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_automodel.components.datasets.llm.megatron.builder import BlendedMegatronDatasetBuilder
-from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDatasetConfig
+from nemo_automodel.components.datasets.llm.megatron.builder import BlendedDataset, BlendedMegatronDatasetBuilder
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import ObjectStorageConfig, _is_object_storage_path
 from nemo_automodel.components.datasets.llm.megatron.megatron_utils import compile_helper, get_blend_from_list
+from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
+from nemo_automodel.components.datasets.mockable import MockableDatasetConfig
 
 logger = logging.getLogger(__name__)
+
+# The setting that gives a mock split its number of samples: without files there is no epoch to fall back on.
+_MOCK_SAMPLE_COUNTS = {
+    "train": "step_scheduler.max_steps or num_train_samples",
+    "validation": "num_val_samples",
+    "test": "num_test_samples",
+}
+
+
+@dataclass
+class MegatronPretrainingConfig(MockableDatasetConfig):
+    """Construction-time configuration for :class:`MegatronPretraining` (tokenizer is a build arg).
+
+    With ``mock: true`` the requested split is a mock :class:`GPTDataset`, which reads no files.
+    """
+
+    # The Megatron ``BlendedMegatronDatasetBuilder`` synchronizes index-cache construction across *all* ranks
+    # via ``torch.distributed.barrier()``. It must therefore run with every rank participating, not behind the
+    # ``FirstRankPerNode`` rank-0-first gate the loader applies by default (which would deadlock the builder's
+    # internal collectives). Recipes check this typed capability and do not apply their rank-0-first context.
+    builds_on_all_ranks: ClassVar[bool] = True
+    accepts_tokenizer: ClassVar[bool] = True
+    requires_training_schedule: ClassVar[bool] = True
+
+    paths: Path | list[str] | dict[str, list[str]]
+    """Paths of the data distributions (single path, list, dict, or path to a JSON blend file)."""
+    seq_length: int = 2048
+    """Sequence length."""
+    create_attention_mask: bool = False
+    """Whether to generate attention masks (not supported with fused/flash attention)."""
+    seed: int = 1234
+    """Seed for generating the GPT dataset."""
+    split: str = "900,50,50"
+    """Comma-separated train/validation/test ratios (unused if ``paths`` is a dict)."""
+    index_mapping_dir: str | None = None
+    """Directory to write index mapping files."""
+    num_dataset_builder_threads: int = 1
+    """Number of threads to use for dataset building."""
+    num_train_samples: int | None = None
+    """Number of training samples (defaults to total train steps x global batch size)."""
+    num_val_samples: int | None = None
+    """Number of validation samples."""
+    num_test_samples: int | None = None
+    """Number of test samples."""
+    trainer_limit_val_batches: int | float = 1
+    """Limit for validation batches."""
+    trainer_limit_test_batches: int | float = 1
+    """Limit for test batches."""
+    mmap_bin_files: bool = True
+    """Whether to memory-map .bin files."""
+    splits_to_build: str | list[str] | None = None
+    """Splits to build (None builds all splits)."""
+    object_storage_config: dict[str, str | int] | ObjectStorageConfig | None = None
+    """Configuration for reading .bin/.idx files from S3/MSC."""
+
+    def build(
+        self,
+        *,
+        tokenizer: PreTrainedTokenizerBase | None,
+        training_schedule: DatasetBuildSchedule,
+    ) -> GPTDataset | BlendedDataset:
+        """Build the Megatron pretraining torch ``Dataset`` (for ``DataloaderConfig.dataset_config``).
+
+        Constructs the :class:`MegatronPretraining` builder, runs its ``build()``, and returns the requested
+        split via ``get_dataset``. Batch sizes and scheduler limits are runtime values owned by the recipe's
+        step scheduler, so they arrive through ``training_schedule`` rather than being duplicated in YAML.
+
+        Args:
+            tokenizer: Runtime tokenizer used by the Megatron GPT dataset.
+            training_schedule: Local/global batch sizes and train/validation cadence from the recipe.
+
+        Returns:
+            Requested Megatron dataset split, of mock token ids when ``mock`` is set.
+        """
+        if self.mock:
+            return GPTDataset.mocked(
+                self.mock_samples(tokenizer, self.seq_length + 1, self._mock_num_samples(training_schedule))
+            )
+        mp = MegatronPretraining(
+            paths=self.paths,
+            seq_length=self.seq_length,
+            tokenizer=tokenizer,
+            micro_batch_size=training_schedule.local_batch_size,
+            global_batch_size=training_schedule.global_batch_size,
+            create_attention_mask=self.create_attention_mask,
+            seed=self.seed,
+            split=self.split,
+            index_mapping_dir=self.index_mapping_dir,
+            num_dataset_builder_threads=self.num_dataset_builder_threads,
+            num_train_samples=self.num_train_samples,
+            num_val_samples=self.num_val_samples,
+            num_test_samples=self.num_test_samples,
+            trainer_max_steps=training_schedule.max_steps,
+            trainer_val_check_interval=(
+                training_schedule.val_check_interval if training_schedule.val_check_interval is not None else 1000
+            ),
+            trainer_limit_val_batches=self.trainer_limit_val_batches,
+            trainer_limit_test_batches=self.trainer_limit_test_batches,
+            mmap_bin_files=self.mmap_bin_files,
+            splits_to_build=self.splits_to_build,
+            object_storage_config=self.object_storage_config,
+        )
+        mp.build()
+        return mp.get_dataset(split=self.splits_to_build)
+
+    def _mock_num_samples(self, training_schedule: DatasetBuildSchedule) -> int:
+        """Return the number of samples of the requested mock split: as many as the run draws from it."""
+        split = self.splits_to_build
+        if not isinstance(split, str) or split not in _MOCK_SAMPLE_COUNTS:
+            raise ValueError(
+                f"mock data builds one split: set splits_to_build to train, validation or test, got {split!r}"
+            )
+        max_steps = training_schedule.max_steps
+        train_samples = self.num_train_samples
+        if train_samples is None and max_steps is not None and max_steps > 0:
+            train_samples = max_steps * training_schedule.global_batch_size
+        num_samples = {"train": train_samples, "validation": self.num_val_samples, "test": self.num_test_samples}[split]
+        if num_samples is None:
+            raise ValueError(f"mock {split} data has no files to make one pass over: set {_MOCK_SAMPLE_COUNTS[split]}")
+        return num_samples
 
 
 class MegatronPretraining:
@@ -38,24 +161,24 @@ class MegatronPretraining:
         self,
         paths: Path | List | Dict[str, List],
         seq_length: int = 2048,
-        tokenizer: Optional[PreTrainedTokenizerBase] = None,
+        tokenizer: PreTrainedTokenizerBase | None = None,
         micro_batch_size: int = 4,
         global_batch_size: int = 8,
         create_attention_mask: bool = False,
         seed: int = 1234,
         split: str = "900,50,50",
-        index_mapping_dir: Optional[str] = None,
+        index_mapping_dir: str | None = None,
         num_dataset_builder_threads: int = 1,
-        num_train_samples: Optional[int] = None,
-        num_val_samples: Optional[int] = None,
-        num_test_samples: Optional[int] = None,
-        trainer_max_steps: Optional[int] = None,
+        num_train_samples: int | None = None,
+        num_val_samples: int | None = None,
+        num_test_samples: int | None = None,
+        trainer_max_steps: int | None = None,
         trainer_val_check_interval: int = 1000,
         trainer_limit_val_batches: Union[int, float] = 1,
         trainer_limit_test_batches: Union[int, float] = 1,
         mmap_bin_files: bool = True,
-        splits_to_build: Optional[Union[str, List[str]]] = None,
-        object_storage_config: Optional[Union[Dict, "ObjectStorageConfig"]] = None,
+        splits_to_build: Union[str, List[str]] | None = None,
+        object_storage_config: Union[Dict, "ObjectStorageConfig"] | None = None,
     ) -> None:
         """Pretraining dataset class for Megatron-LM datasets.
         Args:
@@ -116,19 +239,7 @@ class MegatronPretraining:
                 reading .bin/.idx files from S3/MSC. A dict with ``path_to_idx_cache`` (required)
                 and ``bin_chunk_nbytes`` (optional, default 256 MiB) is also accepted.
         """
-        if find_spec("nemo_automodel.components.datasets.llm.megatron.helpers_cpp") is None:
-            try:
-                if dist.is_available() and dist.is_initialized():
-                    if int(os.environ.get("LOCAL_RANK", "0")) == 0:
-                        compile_helper()
-                    dist.barrier()
-                else:
-                    compile_helper()
-                assert find_spec("nemo_automodel.components.datasets.llm.megatron.helpers_cpp") is not None
-            except AssertionError:
-                raise ImportError(
-                    "Could not compile megatron dataset C++ helper functions and therefore cannot import helpers python file."
-                )
+        compile_helper()
 
         # Normalise object_storage_config: accept plain dict from YAML
         if isinstance(object_storage_config, dict):
@@ -380,7 +491,7 @@ def get_list_of_files(path: str):
 
 def try_load_blend_from_json(
     path: Union[str, Path],
-) -> Optional[Union[Dict[str, List], List]]:
+) -> Union[Dict[str, List], List] | None:
     """
     Load a data blend configuration from a JSON file.
 

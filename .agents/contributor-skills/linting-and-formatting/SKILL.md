@@ -1,7 +1,6 @@
 ---
 name: linting-and-formatting
-description: Code style and quality rules for NeMo AutoModel — ruff configuration, naming conventions, type hints, docstrings, copyright headers, and the code review checklist.
-when_to_use: Writing or reviewing code for style compliance, fixing ruff errors, understanding type hint or docstring conventions, copyright header questions, or pre-commit failures.
+description: "NeMo AutoModel code style: ruff config, naming, type hints, docstrings, copyright headers, and the review checklist. Use for style questions, ruff errors, or pre-commit failures."
 ---
 
 # Linting and Formatting
@@ -26,6 +25,10 @@ To check without modifying files:
 ```bash
 ruff format --check .   # exits non-zero if any file would change
 ruff check .            # exits non-zero on lint violations
+bandit -r app.py nemo_automodel examples scripts tools tutorials -t B614
+python tools/lint_numpy_pickle.py # requires explicit allow_pickle=False on NumPy load/save, including tests
+python tools/lint_no_globals.py   # exits non-zero on globals() / module-namespace mutation
+python tools/lint_transformers_pin.py # exits non-zero on a transformers reference the pinned release lacks, including tests
 ```
 
 To lint a single file or directory:
@@ -35,7 +38,7 @@ ruff format nemo_automodel/components/models/llama/model.py
 ruff check --fix nemo_automodel/components/models/llama/
 ```
 
-### What ruff enforces (from `pyproject.toml`)
+### What linting enforces (from `pyproject.toml`)
 
 | Rule | ID | Description |
 |---|---|---|
@@ -48,10 +51,12 @@ ruff check --fix nemo_automodel/components/models/llama/
 | Import sorting | I | isort-compatible ordering, auto-fixed |
 | Docstring convention | D101/D103 | Google style (currently ignored — selected then suppressed) |
 | No pickle | S301/S403 | Security: forbids `pickle.load` |
+| Restricted PyTorch load | B614 | Requires explicit `weights_only=True` for `torch.load` |
+| No module-namespace mutation | `tools/lint_no_globals.py` | Bans `globals()`, module-scope `vars()`, `sys.modules[__name__].__dict__` and `setattr(sys.modules[__name__], ...)`; only the PEP 562 cache `globals()[name] = ...` inside a module-level `__getattr__(name)` is exempt |
 | Ambiguous variable names | E741 | Error (e.g., `l`, `O`, `I`) |
 
-Tests (`tests/`) are excluded from lint checks. Docstring rules (`D`) are
-also relaxed in test files.
+Tests (`tests/`) are excluded from Ruff, Bandit and the module-namespace
+check. Docstring rules (`D`) are also relaxed in test files.
 
 ## Type Hints
 
@@ -98,17 +103,11 @@ modify it. Use the current year (2026).
 # limitations under the License.
 ```
 
-## Additional Style Conventions
+## Repository-wide conventions
 
-- **Explicit over implicit.** Inline logic where possible; avoid hiding behavior
-  behind unnecessary layers of indirection.
-- **No speculative abstractions.** Do not add features, parameters, or
-  generalization beyond what is explicitly asked for.
-- **Optional dependencies** must be guarded with `safe_import()` from
-  `nemo_automodel.shared.import_utils`. Never let an optional import crash
-  module loading.
-- **Components must not import each other** — enforced by `import-linter`
-  (see `pyproject.toml`).
+Explicit over implicit, no speculative abstractions, `safe_import()` for optional
+dependencies, and no cross-component imports (`import-linter`) are
+repository-wide rules in `AGENTS.md`.
 
 ## Code Review Checklist
 
@@ -120,3 +119,10 @@ modify it. Use the current year (2026).
 6. **No commented-out code** without explanation
 7. **Optional imports** guarded with `safe_import()`
 8. **No cross-component imports** between `components/` subdirectories
+
+## Automated Review
+
+The review-only maintainability heuristics and thresholds live in
+`skills/pr-review/SKILL.md`. Keep repository-wide coding rules here
+and automated-review prompt policy there so the detailed checklist has one
+source of truth.

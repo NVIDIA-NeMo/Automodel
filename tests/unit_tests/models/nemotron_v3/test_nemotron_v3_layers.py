@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+import math
+
 import pytest
 import torch
 
@@ -20,6 +22,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemotron_v3.layers import (
     NemotronV3Attention,
     NemotronV3Block,
+    NemotronV3Mamba2Mixer,
 )
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -189,6 +192,30 @@ class TestNemotronV3Attention:
         # Check biases are zeroed
         assert torch.allclose(attn.q_proj.bias, torch.zeros_like(attn.q_proj.bias))
         assert torch.allclose(attn.k_proj.bias, torch.zeros_like(attn.k_proj.bias))
+
+    @pytest.mark.parametrize("rescale", [False, True])
+    def test_attention_initializes_materialized_projection_weights(self, config, rescale: bool) -> None:
+        """Meta construction must not leave attention projections as allocator contents."""
+        config.torch_dtype = "float32"
+        config.attention_bias = True
+        with torch.device("meta"):
+            attn = NemotronV3Attention(config, backend=BackendConfig(linear="torch", attn="sdpa"))
+        attn.to_empty(device=torch.device("cpu"))
+        with torch.no_grad():
+            for parameter in attn.parameters():
+                parameter.fill_(float("nan"))
+        attn.init_weights(
+            num_hidden_layers=config.num_hidden_layers,
+            rescale_prenorm_residual=rescale,
+            buffer_device=torch.device("cpu"),
+        )
+        for projection in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+            assert torch.isfinite(projection.weight).all()
+            assert torch.count_nonzero(projection.bias) == 0
+            expected_std = config.initializer_range
+            if projection is attn.o_proj and rescale:
+                expected_std /= config.num_hidden_layers**0.5
+            assert projection.weight.std().item() == pytest.approx(expected_std, rel=0.05)
 
     @skip_if_no_gpu
     def test_attention_forward_single_token(self, config):
@@ -618,6 +645,91 @@ class TestBackwardCompatibility:
         assert out.shape == (2, 8, config.hidden_size)
 
 
+def _mamba_init_config() -> MockNemotronV3Config:
+    """A small mixer: 8 heads of 16 channels in 2 groups."""
+    return MockNemotronV3Config(hidden_size=64, mamba_num_heads=8, mamba_head_dim=16, ssm_state_size=8, n_groups=2)
+
+
+def _zeroed_mamba_mixer() -> NemotronV3Mamba2Mixer:
+    """A mixer whose parameters hold what a fresh uninitialized allocation hands out: zeros."""
+    mixer = NemotronV3Mamba2Mixer(_mamba_init_config(), layer_idx=0)
+    with torch.no_grad():
+        for parameter in mixer.parameters():
+            parameter.zero_()
+    return mixer
+
+
+@pytest.mark.cpu_only
+def test_mamba_mixer_init_weights_initializes_every_parameter_of_an_uninitialized_mixer():
+    """init_weights must not rely on the constructors' default init: a mixer built without it starts at zero."""
+    num_hidden_layers = 4
+    mixer = _zeroed_mamba_mixer()
+
+    with torch.no_grad():
+        mixer.init_weights(num_hidden_layers=num_hidden_layers, buffer_device=torch.device("cpu"))
+
+    config = _mamba_init_config()
+    intermediate = config.mamba_num_heads * config.mamba_head_dim
+    in_bound = 1.0 / math.sqrt(config.hidden_size)
+    out_bound = 1.0 / math.sqrt(intermediate) / math.sqrt(num_hidden_layers)
+    conv_bound = 1.0 / math.sqrt(config.conv_kernel)
+    for name, weight, bound in (
+        ("in_proj.weight", mixer.in_proj.weight, in_bound),
+        ("out_proj.weight", mixer.out_proj.weight, out_bound),
+        ("conv1d.weight", mixer.conv1d.weight, conv_bound),
+        ("conv1d.bias", mixer.conv1d.bias, conv_bound),
+    ):
+        # A uniform(-bound, bound) sample: inside the bound, with standard deviation bound / sqrt(3).
+        assert float(weight.detach().abs().max()) <= bound, name
+        assert float(weight.detach().std()) == pytest.approx(bound / math.sqrt(3), rel=0.2), name
+    torch.testing.assert_close(mixer.norm.weight.detach(), torch.ones(intermediate))
+    torch.testing.assert_close(mixer.D.detach(), torch.ones(config.mamba_num_heads))
+    torch.testing.assert_close(mixer.A_log.detach(), torch.log(torch.arange(1, config.mamba_num_heads + 1).float()))
+    step_size = torch.nn.functional.softplus(mixer.dt_bias.detach())
+    assert float(step_size.min()) >= config.time_step_floor
+    assert float(step_size.max()) <= config.time_step_max * 1.001
+
+
+def _sharded_ssm_parameters_worker(rank: int, rendezvous: str) -> None:
+    """One of two Gloo ranks: initialize a mixer whose A_log and dt_bias are sharded over the ranks."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Shard, distribute_tensor
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        # What one process draws from this random state.
+        reference = _zeroed_mamba_mixer()
+        torch.manual_seed(20261123)
+        with torch.no_grad():
+            reference.init_weights(num_hidden_layers=4, buffer_device=torch.device("cpu"))
+
+        mixer = _zeroed_mamba_mixer()
+        holder = mixer._fp32_params
+        holder.A_log = torch.nn.Parameter(distribute_tensor(holder.A_log.detach(), mesh, [Shard(0)]))
+        holder.dt_bias = torch.nn.Parameter(distribute_tensor(holder.dt_bias.detach(), mesh, [Shard(0)]))
+        # Both ranks start from one random state, as they do in training once a sharded tensor has been drawn.
+        torch.manual_seed(20261123)
+        with torch.no_grad():
+            mixer.init_weights(num_hidden_layers=4, buffer_device=torch.device("cpu"))
+        expected = torch.log(torch.arange(1, _mamba_init_config().mamba_num_heads + 1).float())
+        torch.testing.assert_close(mixer.A_log.detach().full_tensor(), expected)
+        torch.testing.assert_close(mixer.A_log.detach().to_local(), expected.chunk(2)[rank])
+        # dt_bias is random per head: each rank holds its half of the single-process draw, not the same half.
+        torch.testing.assert_close(mixer.dt_bias.detach().to_local(), reference.dt_bias.detach().chunk(2)[rank])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_mamba_mixer_init_weights_gives_each_rank_its_slice_of_sharded_ssm_parameters(tmp_path):
+    """Per-head parameters follow the global head index: a sharded one must not restart at head 0 on every rank."""
+    import torch.multiprocessing as mp
+
+    mp.spawn(_sharded_ssm_parameters_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2, join=True)
+
+
 class TestMambaMixerSeqIdxConstruction:
     """Regression tests for the seq_idx construction in NemotronV3Mamba2Mixer.
 
@@ -708,6 +820,81 @@ class TestMambaMixerSeqIdxConstruction:
         # right=True so boundary positions map to the new sub-seq.
         assert seq_idx[0, :8].tolist() == [0] * 8
         assert seq_idx[0, 8:].tolist() == [1] * 8
+
+    def test_cp_bshd_uses_sequence_transport_while_preserving_packed_seq_idx(self, monkeypatch, config):
+        """BSHD packing metadata must not select the CP helper's 2D THD path."""
+        import sys
+        import types
+
+        from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Mamba2Mixer
+
+        mixer = NemotronV3Mamba2Mixer(config, layer_idx=0)
+        calls: dict[str, object] = {}
+
+        class FakeCP:
+            cp_size = 2
+            n_groups_local = mixer.n_groups
+
+            def pre_conv_ssm(self, tensor, *, cu_seqlens=None):
+                calls["pre_cu_seqlens"] = cu_seqlens
+                calls["pre_shape"] = tensor.shape
+                return tensor
+
+            def post_conv_ssm(self, tensor, *, cu_seqlens=None):
+                calls["post_cu_seqlens"] = cu_seqlens
+                return tensor
+
+            @staticmethod
+            def get_A_log(tensor):
+                return tensor
+
+            @staticmethod
+            def get_dt_bias(tensor):
+                return tensor
+
+            @staticmethod
+            def get_D(tensor):
+                return tensor
+
+            def get_conv1d_weight(self):
+                return mixer.conv1d.weight.squeeze(1)
+
+            def get_conv1d_bias(self):
+                return mixer.conv1d.bias
+
+        def fake_kernel(projected_states, *args, **kwargs):
+            del args
+            calls["seq_idx"] = kwargs["seq_idx"]
+            return projected_states[..., : mixer.intermediate_size]
+
+        for name in ("mamba_ssm", "mamba_ssm.ops", "mamba_ssm.ops.triton"):
+            if name not in sys.modules:
+                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+        fake_ssd = types.ModuleType("mamba_ssm.ops.triton.ssd_combined")
+        fake_ssd.mamba_split_conv1d_scan_combined = fake_kernel
+        monkeypatch.setitem(sys.modules, "mamba_ssm.ops.triton.ssd_combined", fake_ssd)
+
+        class GateIdentity(torch.nn.Module):
+            def forward(self, tensor, gate=None):
+                del gate
+                return tensor
+
+        mixer.norm = GateIdentity()
+        mixer.cp = FakeCP()
+        hidden_states = torch.randn(1, 8, config.hidden_size)
+        cu_seqlens = torch.tensor([0, 4, 8], dtype=torch.int32)
+
+        output = mixer(hidden_states, cu_seqlens=cu_seqlens)
+
+        assert output.shape == hidden_states.shape
+        assert calls["pre_shape"] == mixer.in_proj(hidden_states).shape
+        assert calls["pre_cu_seqlens"] is None
+        assert calls["post_cu_seqlens"] is None
+        # The local BSHD shard has 8 positions, while CP=2 transport presents
+        # 16 positions to the kernel. cu_seqlens describes 8 real packed tokens;
+        # searchsorted assigns the trailing 8 CP-padding positions the sentinel
+        # sequence ID immediately after the two real documents.
+        assert calls["seq_idx"].tolist() == [[0] * 4 + [1] * 4 + [2] * 8]
 
     def test_bshd_b_gt_1_passes_through_upstream_seq_idx(self, monkeypatch, config):
         """If seq_idx is supplied upstream (e.g. via _packed_seq_ids), the

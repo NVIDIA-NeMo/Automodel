@@ -158,7 +158,18 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Optional dtype for floating-point tensors in the consolidated checkpoint. "
             "Supported aliases include bf16, bfloat16, fp16, float16, fp32, and float32. "
-            "Integer tensors keep their original dtype."
+            "Tensors marked as intrinsically fp32 by model export metadata remain fp32; "
+            "FP8 and non-floating tensors keep their original dtype."
+        ),
+    )
+    parser.add_argument(
+        "--timeout-minutes",
+        type=int,
+        default=30,
+        help=(
+            "Distributed process-group timeout in minutes (default: 30). The rank-completion "
+            "barriers tolerate ranks finishing at very different times when output shards are "
+            "imbalanced; the timeout must comfortably exceed the slowest rank's runtime."
         ),
     )
     return parser.parse_args()
@@ -174,7 +185,7 @@ def main() -> None:
     backend = args.backend
     if backend == "auto":
         backend = "nccl" if torch.cuda.device_count() > 0 else "gloo"
-    initialize_distributed(backend)
+    initialize_distributed(backend, timeout_minutes=args.timeout_minutes)
 
     os.makedirs(args.output_dir, exist_ok=True)
 

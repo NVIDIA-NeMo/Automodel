@@ -20,7 +20,7 @@ independent of specific model implementations through the ModelAdapter abstracti
 
 Features:
 - Model-agnostic design via ModelAdapter protocol
-- Various timestep sampling strategies (uniform, logit_normal, mode, lognorm)
+- Various timestep sampling strategies (uniform, logit_normal, mode, lognorm, beta)
 - Flow shift transformation
 - Sigma clamping for finetuning
 - Loss weighting
@@ -31,7 +31,7 @@ import logging
 import math
 import os
 import random
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Tuple
 
 import torch
 import torch.nn as nn
@@ -40,9 +40,12 @@ import torch.nn as nn
 from .adapters import (
     FlowMatchingContext,
     Flux2Adapter,
+    Flux3Adapter,
     FluxAdapter,
     HunyuanAdapter,
+    LTX2Adapter,
     ModelAdapter,
+    QwenImage21Adapter,
     QwenImageAdapter,
     SimpleAdapter,
 )
@@ -123,6 +126,9 @@ class FlowMatchingPipeline:
         logit_std: float = 1.0,
         # Mix sampling parameters
         mix_uniform_ratio: float = 0.1,
+        # Beta distribution parameters
+        beta_alpha: float = 2.5,
+        beta_beta: float = 1.5,
         # Sigma sampling mode
         use_sigma_noise: bool = True,
         # Sigma clamping for finetuning (pretrain uses [0.0, 1.0])
@@ -134,8 +140,8 @@ class FlowMatchingPipeline:
         # Logging
         log_interval: int = 100,
         summary_log_interval: int = 10,
-        device: Optional[torch.device] = None,
-    ):
+        device: torch.device | None = None,
+    ) -> None:
         """
         Initialize the FlowMatching pipeline.
 
@@ -148,12 +154,15 @@ class FlowMatchingPipeline:
                 - "mode": Mode-based sampling
                 - "lognorm": Log-normal based sampling
                 - "mix": Mix of lognorm and uniform
+                - "beta": Beta-distributed sigma without flow shifting
             flow_shift: Shift parameter for timestep transformation
             i2v_prob: Probability of using image-to-video conditioning
             cfg_dropout_prob: Probability of dropping text embeddings for CFG training
             logit_mean: Mean for logit-normal distribution
             logit_std: Std for logit-normal distribution
             mix_uniform_ratio: Ratio of uniform samples when using mix
+            beta_alpha: Positive alpha shape parameter for beta sampling
+            beta_beta: Positive beta shape parameter for beta sampling
             use_sigma_noise: Whether to use shifted sigma-noise sampling. If False,
                 sample sigma uniformly without flow shift ("uniform_no_shift")
             sigma_min: Minimum sigma (0.0 for pretrain)
@@ -176,6 +185,10 @@ class FlowMatchingPipeline:
         self.logit_mean = logit_mean
         self.logit_std = logit_std
         self.mix_uniform_ratio = mix_uniform_ratio
+        self.beta_alpha = float(beta_alpha)
+        self.beta_beta = float(beta_beta)
+        if self.beta_alpha <= 0 or self.beta_beta <= 0:
+            raise ValueError("beta_alpha and beta_beta must both be positive")
         self.use_sigma_noise = use_sigma_noise
         self.sigma_min = sigma_min
         self.sigma_max = sigma_max
@@ -215,7 +228,7 @@ class FlowMatchingPipeline:
     def sample_timesteps(
         self,
         batch_size: int,
-        device: Optional[torch.device] = None,
+        device: torch.device | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, str]:
         """
         Sample timesteps and compute sigma values with flow shift.
@@ -242,6 +255,14 @@ class FlowMatchingPipeline:
             sigma = torch.clamp(sigma, self.sigma_min, self.sigma_max)
             timesteps = sigma * self.num_train_timesteps
             return sigma, timesteps, "uniform_no_shift"
+
+        if self.timestep_sampling == "beta":
+            alpha = torch.full((batch_size,), self.beta_alpha, dtype=torch.float32, device=device)
+            beta = torch.full((batch_size,), self.beta_beta, dtype=torch.float32, device=device)
+            sigma = torch.distributions.Beta(alpha, beta).sample()
+            sigma = torch.clamp(sigma, self.sigma_min, self.sigma_max)
+            timesteps = sigma * self.num_train_timesteps
+            return sigma, timesteps, "beta"
 
         # Determine if we should use uniform (for mix strategy)
         use_uniform = self.timestep_sampling == "uniform" or (
@@ -311,8 +332,8 @@ class FlowMatchingPipeline:
         model_pred: torch.Tensor,
         target: torch.Tensor,
         sigma: torch.Tensor,
-        batch: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        batch: Dict[str, Any] | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Compute flow matching loss with optional weighting.
 
@@ -332,7 +353,7 @@ class FlowMatchingPipeline:
             loss_weight: Applied weights
             loss_mask: Loss mask from batch (or None if not present)
         """
-        loss = nn.functional.mse_loss(model_pred.float(), target.float(), reduction="none")
+        loss = self.model_adapter.compute_loss(model_pred, target)
         loss_mask = batch.get("loss_mask") if batch is not None else None
 
         if self.use_loss_weighting:
@@ -343,6 +364,8 @@ class FlowMatchingPipeline:
             elif self.loss_weighting_scheme == "linear":
                 loss_weight = 1.0 + self.flow_shift * sigma
                 loss_weight = loss_weight.view(-1, *([1] * (loss.ndim - 1)))
+            else:
+                raise ValueError(f"Unknown loss_weighting_scheme: {self.loss_weighting_scheme!r}")
         else:
             loss_weight = torch.ones_like(sigma).view(-1, *([1] * (loss.ndim - 1)))
 
@@ -364,7 +387,7 @@ class FlowMatchingPipeline:
         global_step: int = 0,
         collect_metrics: bool = True,
         check_loss: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, Dict[str, Any]]:
         """
         Execute a single training step with flow matching.
 
@@ -477,6 +500,12 @@ class FlowMatchingPipeline:
             self.compute_loss(model_pred, target, sigma, batch)
         )
 
+        # Adapter-owned extra losses (e.g. a second modality stream); added
+        # before the safety check so anomalies in those streams are caught too.
+        aux_losses = self.model_adapter.auxiliary_losses(inputs)
+        if aux_losses:
+            average_weighted_loss = average_weighted_loss + sum(aux_losses.values())
+
         # Safety check
         if check_loss and (torch.isnan(average_weighted_loss) or average_weighted_loss > 100):
             logger.error(f"[ERROR] Loss explosion! Loss={average_weighted_loss.item():.3f}")
@@ -511,6 +540,8 @@ class FlowMatchingPipeline:
                 "task_type": task_type,
                 "data_type": data_type,
             }
+            if aux_losses:
+                metrics.update({name: value.item() for name, value in aux_losses.items()})
 
         return weighted_loss, average_weighted_loss, loss_mask, metrics
 
@@ -524,7 +555,7 @@ class FlowMatchingPipeline:
         latents: torch.Tensor,
         noise: torch.Tensor,
         noisy_latents: torch.Tensor,
-    ):
+    ) -> None:
         """Log detailed training information."""
         logger.info("\n" + "=" * 80)
         logger.info(f"[STEP {global_step}] FLOW MATCHING")
@@ -571,7 +602,7 @@ class FlowMatchingPipeline:
         loss_weight: torch.Tensor,
         unweighted_loss: torch.Tensor,
         weighted_loss: torch.Tensor,
-    ):
+    ) -> None:
         """Log detailed loss information."""
         logger.info("=" * 80)
         logger.info(f"[STEP {global_step}] LOSS DEBUG")
@@ -598,23 +629,39 @@ class FlowMatchingPipeline:
 # =============================================================================
 
 
-def create_adapter(adapter_type: str, **kwargs) -> ModelAdapter:
+def create_adapter(adapter_type: str, **kwargs: Any) -> ModelAdapter:
     """
     Factory function to create a model adapter by name.
 
     Args:
-        adapter_type: Type of adapter ("hunyuan", "simple", "flux", "flux2", "qwen_image")
+        adapter_type: Type of adapter ("hunyuan", "simple", "flux", "flux2", "flux3", "qwen_image",
+            "qwen_image_21", "qwen_image_edit", "ltx2", "hunyuan_image3")
         **kwargs: Additional arguments passed to the adapter constructor
 
     Returns:
         ModelAdapter instance
     """
+
+    # Adapters owned by a model package are imported only when selected, so other recipes never load that
+    # model's code.
+    def hunyuan_image3_adapter(**adapter_kwargs: Any) -> ModelAdapter:
+        from nemo_automodel.components.models.hunyuan_image3.flow_adapter import HunyuanImage3Adapter
+
+        return HunyuanImage3Adapter(**adapter_kwargs)
+
+    from nemo_automodel.components.models.qwen_image_edit.adapter import QwenImageEditAdapter
+
     adapters = {
         "hunyuan": HunyuanAdapter,
         "simple": SimpleAdapter,
         "flux": FluxAdapter,
         "flux2": Flux2Adapter,
+        "flux3": Flux3Adapter,
         "qwen_image": QwenImageAdapter,
+        "qwen_image_21": QwenImage21Adapter,
+        "qwen_image_edit": QwenImageEditAdapter,
+        "ltx2": LTX2Adapter,
+        "hunyuan_image3": hunyuan_image3_adapter,
     }
 
     if adapter_type not in adapters:
@@ -625,8 +672,8 @@ def create_adapter(adapter_type: str, **kwargs) -> ModelAdapter:
 
 def create_pipeline(
     adapter_type: str,
-    adapter_kwargs: Optional[Dict[str, Any]] = None,
-    **pipeline_kwargs,
+    adapter_kwargs: Dict[str, Any] | None = None,
+    **pipeline_kwargs: Any,
 ) -> FlowMatchingPipeline:
     """
     Factory function to create a pipeline with a specific adapter.

@@ -37,6 +37,7 @@ from nemo_automodel.components.models.qwen3_5_moe.model import (
     Fp32SafeQwen3_5MoeVisionRotaryEmbedding,
     ModelClass,
     Qwen3_5MoeBlock,
+    Qwen3_5MoeForCausalLM,
     Qwen3_5MoeForConditionalGeneration,
     Qwen3_5MoeModel,
     Qwen3_5MoeTextModelBackend,
@@ -166,7 +167,9 @@ class TestFp32SafeRotaryEmbeddings:
         torch.testing.assert_close(rotary.inv_freq.float(), original.float())
 
     def test_vision_rotary_inv_freq_remains_fp32(self):
-        rotary = Fp32SafeQwen3_5MoeVisionRotaryEmbedding(dim=16)
+        from transformers import Qwen3_5MoeVisionConfig
+
+        rotary = Fp32SafeQwen3_5MoeVisionRotaryEmbedding(Qwen3_5MoeVisionConfig(hidden_size=64, num_heads=2))
         original = rotary.inv_freq.clone()
 
         rotary = rotary.to(torch.float16)
@@ -217,19 +220,19 @@ class TestQwen3_5MoeBlock:
         self, text_config_with_linear, moe_config, backend_config
     ):
         block = Qwen3_5MoeBlock(1, text_config_with_linear, moe_config, backend_config)
+        block.linear_attn.norm.weight.data.zero_()
 
         with (
             patch.object(block.input_layernorm, "reset_parameters"),
             patch.object(block.post_attention_layernorm, "reset_parameters"),
             patch.object(block.mlp, "init_weights"),
             patch("torch.nn.init.trunc_normal_") as mock_trunc,
-            patch.object(block.linear_attn.norm, "reset_parameters") as mock_norm_reset,
         ):
             block.init_weights(torch.device("cpu"))
 
         # 5 linear projections should be initialized: in_proj_qkv, in_proj_z, in_proj_b, in_proj_a, out_proj
         assert mock_trunc.call_count == 5
-        mock_norm_reset.assert_called_once()
+        torch.testing.assert_close(block.linear_attn.norm.weight, torch.ones_like(block.linear_attn.norm.weight))
 
     def test_init_weights_linear_attention_norm_without_reset_parameters(
         self, text_config_with_linear, moe_config, backend_config
@@ -485,6 +488,42 @@ class TestQwen3_5MoeModel:
         with pytest.raises(ValueError, match="Either input_ids or inputs_embeds"):
             core.forward()
 
+    def test_forward_with_image_builds_mrope_position_ids(self, vl_config, backend_config, moe_config, device):
+        """With media, the HF VL forward is called with input_ids=None and cannot build
+        M-RoPE positions itself, so they must be computed before the hand-off; otherwise
+        image tokens get 1-D sequential positions instead of their 2-D layout."""
+        vl_config.image_token_id, vl_config.video_token_id = 5, 6
+        vl_config.vision_start_token_id, vl_config.vision_end_token_id = 7, 8
+        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
+        core = model.model
+        dtype = next(model.parameters()).dtype
+
+        grid_h, grid_w = 3, 4  # spatial_merge_size=1: one image token per patch
+        input_ids = torch.tensor([[1, 7] + [5] * (grid_h * grid_w) + [8, 2, 3]], device=device)
+        vision = vl_config.vision_config
+        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+        pixel_values = torch.randn(grid_h * grid_w, patch_dim, device=device, dtype=dtype)
+        image_grid_thw = torch.tensor([[1, grid_h, grid_w]], device=device)
+
+        with patch.object(core.language_model, "forward") as mock_lang_forward:
+            mock_lang_forward.return_value = MagicMock(
+                last_hidden_state=torch.zeros(
+                    1, input_ids.shape[1], vl_config.text_config.hidden_size, device=device, dtype=dtype
+                )
+            )
+            core.forward(
+                input_ids=input_ids,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                mm_token_type_ids=(input_ids == 5).long(),
+            )
+
+        position_ids = mock_lang_forward.call_args.kwargs["position_ids"]
+        assert position_ids is not None, "no M-RoPE positions: image tokens fall back to 1-D positions"
+        image = input_ids[0] == 5
+        assert position_ids[1][0][image].unique().numel() == grid_h
+        assert position_ids[2][0][image].unique().numel() == grid_w
+
 
 # ---------------------------------------------------------------------------
 # Top-level conditional generation model tests
@@ -630,6 +669,7 @@ class TestQwen3_5MoeForConditionalGeneration:
         assert squeeze_args[1] is position_ids
         assert squeeze_args[2] is padding_mask
         assert squeeze_args[3]["qkv_format"] == "thd"
+        assert mock_model_forward.call_args.kwargs["padding_mask"] is squeezed_padding_mask
 
     def test_initialize_weights_invokes_language_model(self, vl_config, backend_config, moe_config):
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config)
@@ -707,7 +747,10 @@ class TestQwen3_5MoeModelVLPath:
             batch, seq_len, vl_config.text_config.hidden_size, device=device, dtype=model_dtype
         )
 
-        with patch.object(HFQwen3_5MoeModel, "forward", return_value=mock_output) as mock_hf_forward:
+        with (
+            patch.object(HFQwen3_5MoeModel, "forward", return_value=mock_output) as mock_hf_forward,
+            patch.object(core.language_model, "forward") as mock_language_forward,
+        ):
             result = core.forward(
                 input_ids=input_ids,
                 pixel_values=pixel_values,
@@ -715,6 +758,7 @@ class TestQwen3_5MoeModelVLPath:
             )
 
         mock_hf_forward.assert_called_once()
+        mock_language_forward.assert_not_called()
         kw = mock_hf_forward.call_args.kwargs
         assert kw["pixel_values"] is pixel_values
         assert kw["input_ids"] is None
@@ -801,15 +845,15 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
         torch.testing.assert_close(captured["pixel_values"], pixel_chunk)
         assert captured["image_grid_thw"] is None
 
-    def test_forward_no_media_tokens_skips_chunk_retrieval(self, vl_config, backend_config, moe_config, device):
-        """Input without image/vision_start tokens should not retrieve chunks."""
+    def test_forward_empty_chunk_advances_without_media_tokens(self, vl_config, backend_config, moe_config, device):
+        """Explicit empty media owns a text-only microbatch and advances its cursor."""
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
 
         pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
 
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [torch.tensor([[2, 2]], device=device)]
+        model._vlm_pixel_values_chunks = [pixel_chunk[:0]]
+        model._vlm_image_grid_hws_chunks = [torch.empty((0, 2), dtype=torch.long, device=device)]
         model._vlm_chunk_idx = 0
 
         # Token ID 0 should not match the special token IDs (typically > 150000)
@@ -818,11 +862,11 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
 
         captured = self._run_forward_capturing_kwargs(model, input_ids, device)
 
-        assert model._vlm_chunk_idx == 0  # Not incremented
-        assert "pixel_values" not in captured
+        assert model._vlm_chunk_idx == 1
+        assert captured["pixel_values"] is None
 
-    def test_forward_exhausted_chunks_skips_retrieval(self, vl_config, backend_config, moe_config, device):
-        """When chunk_idx >= len(chunks), no pixel_values should be injected."""
+    def test_forward_exhausted_chunks_raises(self, vl_config, backend_config, moe_config, device):
+        """Exhausted explicit media must fail instead of silently dropping an image."""
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
 
@@ -833,10 +877,9 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
         model._vlm_chunk_idx = 1  # Already past the single chunk
 
         input_ids = torch.tensor([[vl_config.image_token_id, 1, 2, 3]], device=device)
-        captured = self._run_forward_capturing_kwargs(model, input_ids, device)
-
-        assert model._vlm_chunk_idx == 1  # Not incremented
-        assert "pixel_values" not in captured
+        with pytest.raises(ValueError, match="chunks exhausted at microbatch 1"):
+            self._run_forward_capturing_kwargs(model, input_ids, device)
+        assert model._vlm_chunk_idx == 1
 
     def test_forward_vision_start_token_triggers_chunk_retrieval(self, vl_config, backend_config, moe_config, device):
         """vision_start_token_id (not just image_token_id) should trigger chunk retrieval."""
@@ -884,6 +927,71 @@ class TestTextModelBackendInputsEmbedsPath:
 
         assert isinstance(output, Qwen3_5MoeModelOutputWithPast)
         assert output.last_hidden_state.shape == (batch, seq_len, text_config.hidden_size)
+
+    def test_forward_requires_inputs_embeds_when_embed_tokens_absent(
+        self, text_config, backend_config, moe_config, device
+    ):
+        """The shared backend stays strict; wrappers route PP hidden states explicitly."""
+        model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)
+        model.embed_tokens = None
+
+        batch, seq_len = 2, 3
+        hidden_states = torch.randn(batch, seq_len, text_config.hidden_size, device=device)
+
+        with pytest.raises(ValueError, match="inputs_embeds must be provided"):
+            model(input_ids=hidden_states)
+
+    def test_forward_does_not_reinterpret_float_input_ids_when_embed_tokens_present(
+        self, text_config, backend_config, moe_config, device
+    ):
+        """Full/first stages still pass input_ids through embed_tokens regardless of dtype."""
+        model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)
+
+        class RecordingEmbedding(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.seen_input = None
+
+            def forward(self, input_ids):
+                self.seen_input = input_ids
+                raise RuntimeError("embed_tokens called")
+
+        embed_tokens = RecordingEmbedding()
+        model.embed_tokens = embed_tokens
+        float_input = torch.randn(2, 3, text_config.hidden_size, device=device)
+
+        with pytest.raises(RuntimeError, match="embed_tokens called"):
+            model(input_ids=float_input)
+
+        assert embed_tokens.seen_input is float_input
+
+
+class TestQwen3_5MoeForCausalLMPipelineRouting:
+    def test_forward_routes_positional_hidden_states_when_embed_tokens_absent(
+        self, text_config, backend_config, moe_config, device
+    ):
+        """Text-only CausalLM handles non-first PP stage routing before the shared backend."""
+        model = Qwen3_5MoeForCausalLM(text_config, backend=backend_config, moe_config=moe_config).to(device)
+        model.eval()
+        model.model.embed_tokens = None
+
+        batch, seq_len = 2, 3
+        hidden_states = torch.randn(
+            batch, seq_len, text_config.hidden_size, device=device, dtype=model.lm_head.weight.dtype
+        )
+
+        with patch.object(model.model, "forward") as mock_model_forward:
+            mock_model_forward.return_value = Qwen3_5MoeModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                past_key_values=None,
+                rope_deltas=None,
+            )
+
+            model(input_ids=hidden_states)
+
+        call_kwargs = mock_model_forward.call_args.kwargs
+        assert call_kwargs["input_ids"] is None
+        assert call_kwargs["inputs_embeds"] is hidden_states
 
 
 # ---------------------------------------------------------------------------

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Any
 
 import torch
@@ -60,6 +61,28 @@ class Step3p5RMSNorm(nn.Module):
         return normed.to(dtype)
 
 
+def _llama3_inv_freq(inv_freq: torch.Tensor, rope_scaling: dict, max_position_embeddings: int) -> torch.Tensor:
+    """Apply Llama-3 RoPE scaling to ``inv_freq``.
+
+    Same formula as ``llama.rope_utils._compute_llama3_inv_freq``, which matches Hugging Face's
+    ``_compute_llama3_parameters``; Step needs it per layer, on that layer's theta and rotary dimension.
+    """
+    factor = rope_scaling["factor"]
+    low_freq_factor = rope_scaling.get("low_freq_factor", 1.0)
+    high_freq_factor = rope_scaling.get("high_freq_factor", 4.0)
+    old_context_len = rope_scaling.get("original_max_position_embeddings", max_position_embeddings)
+
+    low_freq_wavelen = old_context_len / low_freq_factor
+    high_freq_wavelen = old_context_len / high_freq_factor
+    wavelen = 2 * math.pi / inv_freq
+    # Long wavelengths are divided by the factor, short ones kept, the band between interpolated.
+    inv_freq_llama = torch.where(wavelen > low_freq_wavelen, inv_freq / factor, inv_freq)
+    smooth_factor = (old_context_len / wavelen - low_freq_factor) / (high_freq_factor - low_freq_factor)
+    smoothed_inv_freq = (1 - smooth_factor) * inv_freq_llama / factor + smooth_factor * inv_freq_llama
+    is_medium_freq = ~(wavelen < high_freq_wavelen) & ~(wavelen > low_freq_wavelen)
+    return torch.where(is_medium_freq, smoothed_inv_freq, inv_freq_llama)
+
+
 class Step3p5RotaryEmbedding(nn.Module):
     """Rotary embedding for Step3p5 with per-layer theta and partial rotary factor support."""
 
@@ -94,6 +117,13 @@ class Step3p5RotaryEmbedding(nn.Module):
         self.rotary_dim = int(self.head_dim * self.partial_rotary_factor)
         self.max_position_embeddings = config.max_position_embeddings
 
+        # Long-context scaling. The released Step-3.5/3.7-Flash configs set llama3 scaling for the layer types in
+        # ``yarn_only_types`` (full attention), where Hugging Face's Step3p7 applies it.
+        layer_type = layer_types[layer_idx] if layer_types else "full_attention"
+        scaled_types = getattr(config, "yarn_only_types", None) or ["full_attention"]
+        rope_scaling = getattr(config, "rope_scaling", None) or {}
+        self.rope_scaling = dict(rope_scaling) if layer_type in scaled_types else {}
+
         # Register the inverse frequency buffer
         inv_freq = self._compute_inv_freq()
         self.register_buffer("inv_freq", inv_freq, persistent=False)
@@ -108,6 +138,8 @@ class Step3p5RotaryEmbedding(nn.Module):
         """Compute inverse frequencies for rotary embeddings."""
         positions = torch.arange(0, self.rotary_dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (self.base ** (positions / self.rotary_dim))
+        if self.rope_scaling.get("rope_type", self.rope_scaling.get("type")) == "llama3":
+            inv_freq = _llama3_inv_freq(inv_freq, self.rope_scaling, self.max_position_embeddings)
         return inv_freq
 
     @torch.no_grad()
@@ -120,11 +152,16 @@ class Step3p5RotaryEmbedding(nn.Module):
 
         Args:
             x: Input tensor (used for dtype and device).
-            position_ids: Position indices [batch_size, seq_len].
+            position_ids: Position indices [batch_size, seq_len] or [tokens]
+                for packed THD inputs, with positions reset at document boundaries.
 
         Returns:
-            Tuple of (cos, sin) tensors.
+            Tuple of (cos, sin) tensors with the position dimensions followed
+            by the rotary dimension.
         """
+        is_thd = position_ids.ndim == 1
+        if is_thd:
+            position_ids = position_ids.unsqueeze(0)
         inv_freq_expanded = self.inv_freq[None, :, None].float().expand(position_ids.shape[0], -1, 1).to(x.device)
         position_ids_expanded = position_ids[:, None, :].float().to(x.device)
 
@@ -135,6 +172,8 @@ class Step3p5RotaryEmbedding(nn.Module):
             cos = emb.cos()
             sin = emb.sin()
 
+        if is_thd:
+            cos, sin = cos.squeeze(0), sin.squeeze(0)
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
@@ -320,7 +359,13 @@ class Step3p5Attention(nn.Module):
             gate_states = self.g_proj(x)
 
         # Backend-specific attention
-        window_size = (-1, 0) if self.sliding_window is None else (self.sliding_window, 0)
+        if self.sliding_window is None:
+            window_size = (-1, 0)
+        elif self.backend.attn == "te":
+            # TE takes a left distance: sliding_window visible keys including the query is sliding_window - 1.
+            window_size = (self.sliding_window - 1, 0)
+        else:
+            window_size = (self.sliding_window, 0)
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, window_size=window_size, **attn_kwargs
         )

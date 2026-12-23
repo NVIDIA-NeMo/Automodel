@@ -21,7 +21,7 @@ import torch
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from nemo_automodel.components.loss.kd_loss import KDLoss
-from nemo_automodel.components.speculative.dflash import jetspec_core
+from nemo_automodel.components.speculative.dflash import core as dflash_core
 from nemo_automodel.components.speculative.dflash.core import NoValidAnchorsError
 from nemo_automodel.components.speculative.dflash.draft_qwen3 import Qwen3DFlashDraftModel
 from nemo_automodel.components.speculative.dflash.jetspec_core import JetSpecStepMetrics, JetSpecTrainerModule
@@ -77,6 +77,26 @@ def _inputs(bsz=2, seq_len=24):
     return input_ids, hidden, loss_mask, target_logits
 
 
+def test_forward_routes_student_logits_through_compute_logits(monkeypatch):
+    """A target with ``output_multiplier`` / ``final_logit_softcapping`` (Muse Glimmer)
+    must have its transform applied here too: ``spec_generate`` reads both fields off
+    the saved draft config regardless of trainer type, so decoding always transforms
+    the logits. Calling ``self.lm_head`` directly (bypassing ``compute_logits``) would
+    silently train on the untransformed distribution while serving the transformed one."""
+    trainer = _build_trainer()
+    calls = []
+    original = type(trainer.draft_model).compute_logits
+
+    def spy(self, hidden, output_head):
+        calls.append(output_head)
+        return original(self, hidden, output_head)
+
+    monkeypatch.setattr(type(trainer.draft_model), "compute_logits", spy)
+    input_ids, hidden, loss_mask, target_logits = _inputs()
+    trainer(input_ids=input_ids, hidden_states=hidden, loss_mask=loss_mask, target_logits=target_logits)
+    assert calls == [trainer.lm_head]
+
+
 def test_init_builds_kd_loss():
     trainer = _build_trainer(kd_temperature=2.0, kd_chunk_size=128)
     assert isinstance(trainer.kd_loss_fn, KDLoss)
@@ -96,8 +116,11 @@ def test_forward_returns_finite_loss_and_grads_flow_to_draft():
     assert torch.isfinite(out.loss) and out.loss.item() > 0
     assert 0.0 <= out.accuracy.item() <= 1.0
     assert out.valid_tokens.item() > 0
+    assert out.loss_weight.item() == out.valid_tokens.item()
     # accept_len includes the always-accepted anchor (+1) and is capped at block_size.
     assert 1.0 <= out.accept_len.item() <= BLOCK_SIZE
+    torch.testing.assert_close(out.accuracy, out.correct_tokens / out.valid_tokens)
+    torch.testing.assert_close(out.accept_len, out.accept_len_sum / out.valid_blocks)
     out.loss.backward()
     grad = sum(p.grad.abs().sum().item() for p in trainer.draft_model.parameters() if p.grad is not None)
     assert grad > 0
@@ -210,13 +233,13 @@ def test_gather_teacher_logits_alignment():
 def test_forward_passes_causal_mask(monkeypatch):
     """JetSpec must build the block mask with causal=True (its defining change)."""
     seen = {}
-    real = jetspec_core.create_dflash_sdpa_mask
+    real = dflash_core.create_dflash_sdpa_mask
 
     def _spy(*args, **kwargs):
         seen["causal"] = kwargs.get("causal")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(jetspec_core, "create_dflash_sdpa_mask", _spy)
+    monkeypatch.setattr(dflash_core, "create_dflash_sdpa_mask", _spy)
     trainer = _build_trainer(attention_backend="sdpa")
     input_ids, hidden, loss_mask, target_logits = _inputs()
     trainer(input_ids=input_ids, hidden_states=hidden, loss_mask=loss_mask, target_logits=target_logits)
@@ -237,7 +260,7 @@ def test_forward_flex_backend_builds_causal_block_mask(monkeypatch):
         seen["causal"] = kwargs.get("causal")
         return "sentinel-block-mask"
 
-    monkeypatch.setattr(jetspec_core, "create_dflash_block_mask", _spy_block_mask)
+    monkeypatch.setattr(dflash_core, "create_dflash_block_mask", _spy_block_mask)
     trainer = _build_trainer(attention_backend="flex_attention")
     # Bypass the (CUDA-only) flex attention kernel: the draft just echoes a
     # zero hidden of the noise-block shape so lm_head / loss still run on CPU.

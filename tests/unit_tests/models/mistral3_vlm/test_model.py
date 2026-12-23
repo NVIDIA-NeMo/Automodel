@@ -23,27 +23,34 @@ These tests avoid instantiating the full 128B model. They validate:
     class's own __init__
 """
 
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn as nn
+import yaml
+from transformers import Mistral3Config
 
+from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport, reject_tie_word_embeddings_flip
+from nemo_automodel.components.models.mistral3.state_dict_adapter import (
+    Mistral3FP8StateDictAdapter,
+)
 from nemo_automodel.components.models.mistral3_vlm.model import (
     Mistral3FP8VLMForConditionalGeneration,
     _rotary_reinit_self_hook,
 )
-from nemo_automodel.components.models.mistral3_vlm.state_dict_adapter import (
-    Mistral3FP8StateDictAdapter,
-)
+from nemo_automodel.components.optim.optimizer import AdamConfig
+from nemo_automodel.components.utils.model_utils import apply_parameter_freezing, parse_freeze_config
 
 
 # --------------------------------------------------------------------------- #
 # supports_config                                                             #
 # --------------------------------------------------------------------------- #
 class TestSupportsConfig:
-    """Claim only FP8-native Mistral3 VLM configs."""
+    """Claim FP8-native and dequantized Mistral3 VLM configs."""
 
     def test_fp8_mistral3_vlm_config_supported_via_dict(self):
         cfg = SimpleNamespace(
@@ -71,9 +78,9 @@ class TestSupportsConfig:
         )
         assert Mistral3FP8VLMForConditionalGeneration.supports_config(cfg) is False
 
-    def test_no_quantization_config_rejected(self):
+    def test_no_quantization_config_supported_for_dequantized_checkpoint(self):
         cfg = SimpleNamespace(text_config=SimpleNamespace(model_type="ministral3"))
-        assert Mistral3FP8VLMForConditionalGeneration.supports_config(cfg) is False
+        assert Mistral3FP8VLMForConditionalGeneration.supports_config(cfg) is True
 
     def test_non_fp8_quantization_method_rejected(self):
         cfg = SimpleNamespace(
@@ -97,6 +104,21 @@ class TestSkipInitWeightsOnLoad:
 # --------------------------------------------------------------------------- #
 # __init__ side effects                                                       #
 # --------------------------------------------------------------------------- #
+def test_set_output_embeddings_keeps_the_logits_dtype():
+    """A plain nn.Linear, as a vocabulary resize builds, is wrapped in an LMHead with the current logits dtype."""
+    from nemo_automodel.components.models.common.lm_head import LMHead
+
+    model = Mistral3FP8VLMForConditionalGeneration.__new__(Mistral3FP8VLMForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.lm_head = LMHead(4, 8, logits_dtype=torch.float32)
+    resized = nn.Linear(4, 10, bias=False)
+
+    model.set_output_embeddings(resized)
+
+    assert type(model.lm_head) is LMHead and model.lm_head.logits_dtype == torch.float32
+    assert model.lm_head.weight is resized.weight
+
+
 def _make_dummy_init_super():
     """Returns a no-op replacement for HF's heavy __init__ that records the call."""
     captured = {}
@@ -105,6 +127,9 @@ def _make_dummy_init_super():
         captured["config"] = config
         # Minimal nn.Module bookkeeping so subsequent attribute access doesn't fail.
         nn.Module.__init__(self)
+        self.model = nn.Module()
+        self.model.vision_tower = nn.Module()
+        self.lm_head = nn.Linear(4, 8, bias=False)
 
     return _init, captured
 
@@ -175,6 +200,9 @@ class TestInitRegistersRotaryHooks:
         # with inv_freq buffers — that's what our hook iterates over.
         def _init_with_rotaries(self, config):
             nn.Module.__init__(self)
+            self.model = nn.Module()
+            self.model.vision_tower = nn.Module()
+            self.lm_head = nn.Linear(4, 8, bias=False)
             self.text_rotary = nn.Module()
             self.text_rotary.register_buffer("inv_freq", torch.zeros(4), persistent=False)
             self.vision_rotary = nn.Module()
@@ -249,3 +277,105 @@ class TestRotaryReinitSelfHook:
         # Should not raise.
         _rotary_reinit_self_hook(rot, args=(), kwargs={})
         assert rot._mistral3_fp8_rotary_reinit_done is True
+
+
+# --------------------------------------------------------------------------- #
+# tie_word_embeddings (BOTH: serves tied Ministral-3 + untied Mistral-Medium)  #
+# --------------------------------------------------------------------------- #
+def _tiny_vlm_config(tie_word_embeddings: bool) -> Mistral3Config:
+    """Tiny Mistral3 VLM config (2 text + 2 vision layers) for CPU construction."""
+    return Mistral3Config(
+        text_config=dict(
+            model_type="mistral",
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=256,
+            max_position_embeddings=128,
+            tie_word_embeddings=tie_word_embeddings,
+        ),
+        vision_config=dict(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            image_size=32,
+            patch_size=16,
+            head_dim=8,
+        ),
+        tie_word_embeddings=tie_word_embeddings,
+        image_token_index=1,
+    )
+
+
+@pytest.mark.parametrize("recipe_name", ["ministral3_3b_squad.yaml", "ministral3_3b_squad_peft.yaml"])
+def test_squad_recipe_excludes_visual_parameters_from_optimizer(recipe_name: str) -> None:
+    """Text-only recipes exclude both the vision tower and its sibling projector."""
+    recipe_path = Path(__file__).resolve().parents[4] / "examples/llm_finetune/mistral" / recipe_name
+    config = yaml.safe_load(recipe_path.read_text())
+    model = Mistral3FP8VLMForConditionalGeneration(_tiny_vlm_config(tie_word_embeddings=True))
+    peft_config = config.get("peft")
+    if peft_config is not None:
+        apply_lora_to_linear_modules(model, PeftConfig(**{k: v for k, v in peft_config.items() if k != "_target_"}))
+    apply_parameter_freezing(model, parse_freeze_config(config["freeze_config"]))
+
+    optimizer = AdamConfig().build(model, is_peft=peft_config is not None)[0]
+    optimizer_param_ids = {id(param) for group in optimizer.param_groups for param in group["params"]}
+    for module in (model.model.vision_tower, model.model.multi_modal_projector):
+        assert list(module.parameters())
+        assert all(not param.requires_grad for param in module.parameters())
+        assert all(id(param) not in optimizer_param_ids for param in module.parameters())
+
+    language_params = {
+        name: param for name, param in model.model.language_model.named_parameters() if param.requires_grad
+    }
+    assert language_params
+    assert all(id(param) in optimizer_param_ids for param in language_params.values())
+    if peft_config is not None:
+        assert all("lora_" in name for name in language_params)
+
+
+class TestTieWordEmbeddings:
+    """One class loads both tied (Ministral-3, lm_head not serialized) and untied
+    (Mistral-Medium-3.5-128B, Devstral-24B) checkpoints, so it declares BOTH and
+    construction must honor the config flag either way — no construction-time
+    rejection. Per-checkpoint enforcement (rejecting a flag flipped away from the
+    checkpoint's value) is the from_pretrained flip guard's job, covered by
+    test_from_pretrained_flip_guard_rejects_tie_mismatch below.
+    """
+
+    def test_declares_both(self):
+        assert Mistral3FP8VLMForConditionalGeneration.tie_word_embeddings_support is TieSupport.BOTH
+
+    def test_tied_config_shares_lm_head_storage(self):
+        model = Mistral3FP8VLMForConditionalGeneration(_tiny_vlm_config(tie_word_embeddings=True))
+        assert model.get_input_embeddings().weight is model.get_output_embeddings().weight
+
+    def test_tie_weights_restores_tied_alias(self):
+        model = Mistral3FP8VLMForConditionalGeneration(_tiny_vlm_config(tie_word_embeddings=True))
+        model.lm_head.weight = nn.Parameter(model.lm_head.weight.detach().clone())
+        assert model.get_input_embeddings().weight is not model.get_output_embeddings().weight
+
+        model.tie_weights()
+
+        assert model.get_input_embeddings().weight is model.get_output_embeddings().weight
+
+    def test_untied_config_has_separate_lm_head(self):
+        model = Mistral3FP8VLMForConditionalGeneration(_tiny_vlm_config(tie_word_embeddings=False))
+        assert model.get_input_embeddings().weight is not model.get_output_embeddings().weight
+
+    def test_from_pretrained_flip_guard_rejects_tie_mismatch(self):
+        # Layer 2: as a BOTH class it relies on the from_pretrained flip guard to enforce
+        # each checkpoint's own tie value. The resolver reads the top-level flag for this
+        # class, so a top-level mismatch must be rejected in either direction.
+        cls_name = "Mistral3FP8VLMForConditionalGeneration"
+        untied = SimpleNamespace(tie_word_embeddings=False)
+        tied = SimpleNamespace(tie_word_embeddings=True)
+        with pytest.raises(NotImplementedError, match="flipping the flag is not supported"):
+            reject_tie_word_embeddings_flip(untied, tied, cls_name)
+        with pytest.raises(NotImplementedError, match="flipping the flag is not supported"):
+            reject_tie_word_embeddings_flip(tied, untied, cls_name)
+        reject_tie_word_embeddings_flip(untied, untied, cls_name)  # matching value -> no raise
