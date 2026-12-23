@@ -26,7 +26,6 @@ Kernels come from ``BackendConfig``.
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
@@ -35,26 +34,21 @@ from torch import nn
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.squared_relu import squared_relu
 from nemo_automodel.components.models.common.utils import wait_for_collective
+from nemo_automodel.components.models.dory.model import _fp8_enabled
 from nemo_automodel.components.models.dory2 import gdp
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.components.models.dory2.streams import _Generation, _Stream
 from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
 
-if TYPE_CHECKING:
-    from transformer_engine.common.recipe import Recipe
-
-
 # Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used.
 HAVE_TE, _ = safe_import_te()
 _TE_MISSING = "Transformer Engine is required for backend.attn='te' and backend.te_fp8 in Dory2."
 if HAVE_TE:
-    _, FP8GlobalStateManager = safe_import_from("transformer_engine.pytorch.quantization", "FP8GlobalStateManager")
     _, te_autocast = safe_import_from("transformer_engine.pytorch.quantization", "autocast")
     _, DotProductAttention = safe_import_from("transformer_engine.pytorch.attention", "DotProductAttention")
 else:
-    FP8GlobalStateManager, te_autocast, DotProductAttention = (
-        UnavailableMeta(name, (), {"_msg": _TE_MISSING})
-        for name in ("FP8GlobalStateManager", "autocast", "DotProductAttention")
+    te_autocast, DotProductAttention = (
+        UnavailableMeta(name, (), {"_msg": _TE_MISSING}) for name in ("autocast", "DotProductAttention")
     )
 
 
@@ -479,6 +473,14 @@ class Dory2LoopConditioner(nn.Module):
         return self.mlp(embedding.to(weight.dtype))
 
 
+class ZeroInitLinear(nn.Linear):
+    """An ``nn.Linear`` that ``Dory2PreTrainedModel._init_weights`` initializes to zero.
+
+    The loop-conditioning heads, the loop seam and the adapter gate use it, so that a model built without a
+    checkpoint starts with every modulation the identity and the exit gates of the loops after the first closed.
+    """
+
+
 class Dory2LoopConditioning(nn.Module):
     """AdaLN scale and shift, gated low-rank adapter and output gate of one conditioned layer."""
 
@@ -490,13 +492,14 @@ class Dory2LoopConditioning(nn.Module):
         """
         super().__init__()
         hidden, cond, rank = config.hidden_size, config.loop_conditioning_hidden_size, config.loop_adapter_rank
-        self.gamma_head = nn.Linear(cond, hidden)
-        self.beta_head = nn.Linear(cond, hidden)
-        self.gate_head = nn.Linear(cond, hidden)
-        self.adapter_gate = nn.Linear(cond, rank) if rank else None
+        self.gamma_head = ZeroInitLinear(cond, hidden)
+        self.beta_head = ZeroInitLinear(cond, hidden)
+        self.gate_head = ZeroInitLinear(cond, hidden)
+        # The zero gate keeps the adapter's output at zero while both projections start random, so the gate gets a
+        # gradient on the first backward pass.
+        self.adapter_gate = ZeroInitLinear(cond, rank) if rank else None
         self.down_proj = nn.Linear(hidden, rank, bias=False) if rank else None
         self.up_proj = nn.Linear(rank, hidden, bias=False) if rank else None
-        _mark_zero_init(self)
 
     def modulate(self, normed: torch.Tensor, cond: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Condition a layer's normalized input and return its output gate.
@@ -527,11 +530,10 @@ class Dory2LoopSeam(nn.Module):
         super().__init__()
         hidden, cond = config.hidden_size, config.loop_conditioning_hidden_size
         self.entry_norm = Dory2RMSNorm(hidden, config.rms_norm_eps)
-        self.entry_gamma = nn.Linear(cond, hidden)
-        self.entry_beta = nn.Linear(cond, hidden)
-        self.exit_gate = nn.Linear(cond, hidden)
-        self.input_mix = nn.Linear(cond, hidden) if config.loop_input_mixing else None
-        _mark_zero_init(self)
+        self.entry_gamma = ZeroInitLinear(cond, hidden)
+        self.entry_beta = ZeroInitLinear(cond, hidden)
+        self.exit_gate = ZeroInitLinear(cond, hidden)
+        self.input_mix = ZeroInitLinear(cond, hidden) if config.loop_input_mixing else None
 
     def entry(self, loop_input: torch.Tensor, input_h: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         """Input of a recurrent loop after the first.
@@ -698,20 +700,6 @@ def _sinusoidal(value: torch.Tensor, dim: int) -> torch.Tensor:
     return torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
 
-def _mark_zero_init(module: nn.Module) -> None:
-    """Mark the linear children of ``module`` for zero initialization in ``Dory2PreTrainedModel._init_weights``.
-
-    The mark sits on the linears themselves: Transformers does not visit modules without parameters of their own
-    (such as :class:`Dory2LoopConditioning`) when it initializes custom-code models.
-
-    Args:
-        module: A loop-conditioning or loop-seam module.
-    """
-    for child in module.children():
-        if isinstance(child, nn.Linear):
-            child._dory2_zero_init = True
-
-
 @torch.compiler.disable
 def _te_project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """A Transformer Engine projection of ``x``, opaque to torch.compile.
@@ -749,26 +737,6 @@ def _project(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if isinstance(linear, nn.Linear):
         return wait_for_collective(linear(x))
     return _te_project(linear, x)
-
-
-def _fp8_enabled() -> bool:
-    """Whether a Transformer Engine FP8 autocast is active.
-
-    Returns:
-        ``True`` inside an enabled TE FP8 autocast; always ``False`` without Transformer Engine.
-    """
-    return HAVE_TE and FP8GlobalStateManager.is_fp8_enabled()
-
-
-def _fp8_recipe() -> Recipe | None:
-    """The active Transformer Engine FP8 recipe.
-
-    Returns:
-        The recipe of the enclosing TE FP8 autocast, or None outside one.
-    """
-    if not _fp8_enabled():
-        return None
-    return FP8GlobalStateManager.get_fp8_recipe()
 
 
 def _make_linear(backend: BackendConfig, in_features: int, out_features: int) -> nn.Module:

@@ -34,13 +34,15 @@ Kernels (``BackendConfig.gated_delta_product``):
 from __future__ import annotations
 
 import functools
+import importlib.metadata
 import logging
 import os
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 
 from nemo_automodel.shared.import_utils import safe_import_from
 
@@ -48,6 +50,48 @@ if TYPE_CHECKING:
     from fla.ops.cp import FLACPContext
 
 logger = logging.getLogger(__name__)
+
+
+class ChunkGatedDeltaRule(Protocol):
+    """The call signature of fla's ``chunk_gated_delta_rule`` that Dory2 uses."""
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        scale: float,
+        initial_state: torch.Tensor | None,
+        output_final_state: bool,
+        use_qk_l2norm_in_kernel: bool,
+        cu_seqlens: torch.Tensor | None = None,
+        cp_context: FLACPContext | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run the chunked gated delta rule; returns the output and the final state (None unless requested)."""
+        ...
+
+
+class CausalConv1d(Protocol):
+    """The call signature of fla's packed ``causal_conv1d`` that Dory2 uses."""
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        *,
+        weight: torch.Tensor,
+        activation: str,
+        cu_seqlens: torch.Tensor | None = None,
+        cp_context: FLACPContext | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run the convolution; returns the output and the final convolution state (None unless requested)."""
+        ...
+
+
+GdpGates = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+GatedGroupRmsNorm = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, int, float], torch.Tensor]
 
 __all__ = [
     "causal_conv1d",
@@ -381,21 +425,38 @@ def _gdp_fla(
 _KERNELS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor | None]]] = {"torch": _gdp_loop, "fla": _gdp_fla}
 
 
+# Oldest flash-linear-attention release checked with Dory2's grouped keys (the version pinned in pyproject.toml).
+_FLA_MIN_VERSION = Version("0.5.2")
+
+
+def _fla_version() -> Version | None:
+    """The installed flash-linear-attention version, read from the ``fla-core`` distribution metadata.
+
+    Returns:
+        The version, or None if ``fla-core`` is not installed.
+    """
+    try:
+        return Version(importlib.metadata.version("fla-core"))
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
 @functools.cache
-def _fla_gated_delta_rule() -> Callable:
-    """fla's chunked gated delta rule, checked for grouped keys (GVA, fla >= 0.5).
+def _fla_gated_delta_rule() -> ChunkGatedDeltaRule:
+    """fla's chunked gated delta rule, which supports grouped keys (GVA) from 0.5 on.
 
     Returns:
         ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``.
 
     Raises:
-        ImportError: If flash-linear-attention is missing or predates GVA.
+        ImportError: If flash-linear-attention is missing or older than 0.5.2.
     """
+    version = _fla_version()
     available, fn = safe_import_from("fla.ops.gated_delta_rule", "chunk_gated_delta_rule")
-    if not available or "GVA" not in (fn.__doc__ or ""):
+    if not available or version is None or version < _FLA_MIN_VERSION:
         raise ImportError(
-            "gated_delta_product='fla' requires flash-linear-attention >= 0.5 (grouped-key chunked gated delta rule); "
-            "install nemo-automodel[fla]"
+            f"gated_delta_product='fla' requires flash-linear-attention >= {_FLA_MIN_VERSION} (grouped-key chunked "
+            f"gated delta rule), found {version or 'none'}; install nemo-automodel[fla]"
         )
     _prefer_fla_triton_backward()
     return fn
@@ -427,7 +488,7 @@ def _prefer_fla_triton_backward() -> None:
 
 
 @functools.cache
-def _fla_causal_conv1d() -> Callable:
+def _fla_causal_conv1d() -> CausalConv1d:
     """fla's packed causal convolution.
 
     Returns:
@@ -461,12 +522,12 @@ def _gated_group_rms_norm_eager(
 
 
 @functools.cache
-def _gdp_gates_compiled() -> Callable:
+def _gdp_gates_compiled() -> GdpGates:
     """Compiled :func:`_gdp_gates_eager`, built at the first use."""
     return torch.compile(_gdp_gates_eager, dynamic=True)
 
 
 @functools.cache
-def _gated_group_rms_norm_compiled() -> Callable:
+def _gated_group_rms_norm_compiled() -> GatedGroupRmsNorm:
     """Compiled :func:`_gated_group_rms_norm_eager`, built at the first use."""
     return torch.compile(_gated_group_rms_norm_eager, dynamic=True)

@@ -25,10 +25,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from packaging.version import Version
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.dory2 import gdp
 from nemo_automodel.components.models.dory2.config import Dory2Config
+from nemo_automodel.components.models.dory2.layers import Dory2LoopConditioning, ZeroInitLinear
 from nemo_automodel.components.models.dory2.model import Dory2ForCausalLM, LoopSchedule
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -146,6 +148,40 @@ def test_config_rejects_invalid_architectures(overrides, match):
         tiny_config(**overrides)
 
 
+@pytest.mark.parametrize(
+    "field,value,match",
+    [
+        ("hidden_act", "gelu", "squared-ReLU"),
+        ("layer_types", ["linear_attention", "full_attention", "conv"] * 3, "layer types"),
+        ("n_output_layers", 2, "n_input_layers"),
+        ("layer_types", ["mlp"] * 4, "num_hidden_layers entries"),
+    ],
+)
+def test_model_rechecks_a_config_changed_after_its_own_checks(field, value, match):
+    """Overrides set after the config was built (e.g. through a recipe's model target) are rejected by the model."""
+    config = tiny_config()
+    setattr(config, field, value)
+    with pytest.raises(ValueError, match=match):
+        Dory2ForCausalLM(config, backend=reference_backend())
+
+
+@pytest.mark.parametrize("version,ok", [(None, False), ("0.4.1", False), ("0.5.2", True)])
+def test_fla_kernel_requires_a_grouped_key_release(monkeypatch, version, ok):
+    """The fla kernel is checked against the installed fla-core version, not its docstring (stripped by -OO)."""
+    pytest.importorskip("fla.ops.gated_delta_rule")
+    monkeypatch.setattr(gdp, "_fla_version", lambda: None if version is None else Version(version))
+    monkeypatch.setattr(gdp, "_prefer_fla_triton_backward", lambda: None)
+    gdp._fla_gated_delta_rule.cache_clear()
+    try:
+        if ok:
+            assert callable(gdp._fla_gated_delta_rule())
+        else:
+            with pytest.raises(ImportError, match="0.5.2"):
+                gdp._fla_gated_delta_rule()
+    finally:
+        gdp._fla_gated_delta_rule.cache_clear()
+
+
 def test_dory2_is_registered_and_a_checkpoint_config_resolves(tmp_path):
     from transformers import AutoConfig
 
@@ -165,19 +201,23 @@ def test_dory2_is_registered_and_a_checkpoint_config_resolves(tmp_path):
 
 
 def test_random_init_is_finite_and_starts_with_identity_loop_modules():
-    """Checkpoint-free init: finite weights, and the zero-initialized loop modules make every extra loop a no-op."""
+    """Checkpoint-free init: finite weights, the zero-initialized loop modules make every extra loop a no-op, and
+    the conditioning adapters can still start learning."""
     torch.manual_seed(0)
     model = Dory2ForCausalLM(tiny_config(), backend=reference_backend())
     model.initialize_weights()  # as Automodel's loader does for models built without a checkpoint
     assert all(torch.isfinite(p).all() for p in model.parameters())
-    for name, param in model.named_parameters():
-        if "loop_conditioning" in name or ("loop_seam." in name and "entry_norm" not in name):
-            assert not param.any(), name
+    zero_init = [m for m in model.modules() if isinstance(m, ZeroInitLinear)]
+    assert zero_init and not any(p.any() for m in zero_init for p in m.parameters())
+    adapters = [m for m in model.modules() if isinstance(m, Dory2LoopConditioning) and m.adapter_gate is not None]
+    assert adapters and all(m.down_proj.weight.any() and m.up_proj.weight.any() for m in adapters)
     ids = torch.randint(0, 64, (2, 7))
     out = model(ids, labels=ids, num_loops=3)
     assert torch.isfinite(out.loss)
     out.loss.backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
+    # The zero gate blocks the projections' gradients at first, but not its own.
+    assert any(m.adapter_gate.weight.grad.any() for m in adapters)
     # Closed exit gates after the first loop: the loop count does not change the output yet.
     with torch.no_grad():
         torch.testing.assert_close(model(ids, num_loops=1).logits, model(ids, num_loops=3).logits)
@@ -596,6 +636,7 @@ def test_dory2_imports_and_runs_on_cpu_without_fla_and_transformer_engine():
     code = """
 import sys
 import torch
+from packaging.version import Version
 import transformers.modeling_utils
 for name in ("fla", "transformer_engine"):
     sys.modules[name] = None

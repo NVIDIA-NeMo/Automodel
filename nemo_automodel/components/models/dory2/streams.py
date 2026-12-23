@@ -27,8 +27,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
-from transformers.cache_utils import DynamicCache, DynamicLayer
 
+from nemo_automodel.components.models.dory.model import DoryCache
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.shared.import_utils import safe_import_from
 
@@ -108,7 +108,7 @@ class _Stream:
 # ---------------------------------------------------------------------------------------------------
 
 
-class Dory2Cache(DynamicCache):
+class Dory2Cache(DoryCache):
     """Generation cache with one slot per layer execution: recurrent layers have one slot per loop.
 
     Slot ``layer_idx + loop * num_hidden_layers`` holds the keys and values of an attention layer (in the
@@ -122,25 +122,6 @@ class Dory2Cache(DynamicCache):
         self.conv_states: dict[int, torch.Tensor] = {}
         self.recurrent_states: dict[int, torch.Tensor] = {}
         self.tokens = 0
-
-    def update(
-        self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, *args: Any, **kwargs: Any
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Append keys and values to slot ``layer_idx``, creating the missing slots.
-
-        Args:
-            key_states: New keys of shape [rows, kv_heads, new_tokens, head_dim].
-            value_states: New values of the same shape.
-            layer_idx: Slot index.
-            *args: Forwarded unchanged to ``DynamicCache.update`` (untyped there).
-            **kwargs: Forwarded unchanged to ``DynamicCache.update``.
-
-        Returns:
-            All cached keys and values of the slot, each of shape [rows, kv_heads, cached_tokens, head_dim].
-        """
-        while len(self.layers) <= layer_idx:
-            self.layers.append(DynamicLayer())
-        return super().update(key_states, value_states, layer_idx, *args, **kwargs)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """Return the number of cached tokens per row (including left padding).
@@ -223,12 +204,17 @@ def _current_context_parallel(config: Dory2Config) -> _ContextParallel | None:
     return _ContextParallel(conv=conv, recurrence=recurrence)
 
 
-def _thd_stream(kwargs: dict[str, Any], tokens: int, fp8_recipe: Recipe | None) -> _Stream:
+def _thd_stream(
+    cu_seqlens: torch.Tensor | None,
+    max_seqlen: int | torch.Tensor | None,
+    tokens: int,
+    fp8_recipe: Recipe | None,
+) -> _Stream:
     """Layout of a packed THD batch.
 
     Args:
-        kwargs: Batch keys; ``cu_seqlens`` (int32, possibly ``[1, documents + 1]`` padded with ``-1000``) and
-            optionally ``max_seqlen`` (int or one-element tensor) are read.
+        cu_seqlens: The batch's int32 sequence boundaries, possibly ``[1, documents + 1]`` padded with ``-1000``.
+        max_seqlen: The longest sequence (int or one-element tensor), or None to compute it.
         tokens: Number of tokens.
         fp8_recipe: FP8 recipe of the forward.
 
@@ -238,11 +224,10 @@ def _thd_stream(kwargs: dict[str, Any], tokens: int, fp8_recipe: Recipe | None) 
     Raises:
         ValueError: Without ``cu_seqlens``, or if they do not end at ``tokens``.
     """
-    if kwargs.get("cu_seqlens") is None:
+    if cu_seqlens is None:
         raise ValueError("Packed THD input requires cu_seqlens")
-    flat = kwargs["cu_seqlens"].reshape(-1)
+    flat = cu_seqlens.reshape(-1)
     cu_seqlens = flat[flat != -1000].to(torch.int32).contiguous()
-    max_seqlen = kwargs.get("max_seqlen")
     if max_seqlen is None:
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
     if int(cu_seqlens[-1]) != tokens:

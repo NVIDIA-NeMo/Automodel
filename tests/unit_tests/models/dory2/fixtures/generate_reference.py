@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Provenance: the reference model below is adapted from the Dory2.0 model of vLLM, vllm-project/vllm#69214:
+#   source: https://github.com/shan18/vllm at revision 46aa641c55ba7f2462039409f367bfa9d524805c
+#   files: vllm/model_executor/models/dory2.py, vllm/model_executor/layers/mamba/gdn/gated_delta_product.py
+#   license: Apache License 2.0 (SPDX-License-Identifier: Apache-2.0)
+#   notices: SPDX-FileCopyrightText: Copyright contributors to the vLLM project;
+#            Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+
 """Generate the Dory2 goldens with a plain float64 reference of the released model.
 
 Transformers has no Dory2 model, so this script carries its own reference: a direct, token-by-token transcription

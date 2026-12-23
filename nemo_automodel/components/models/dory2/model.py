@@ -56,7 +56,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
 from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
-from nemo_automodel.components.models.common import BackendConfig, slice_logits_to_keep
+from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.packing import PackedMaskType
 from nemo_automodel.components.models.common.tie_word_embeddings import (
@@ -64,7 +64,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     reject_unsupported_tie_word_embeddings,
 )
 from nemo_automodel.components.models.common.utils import wait_for_collective
-from nemo_automodel.components.models.dory.model import LoopSchedule, parse_layer_ids
+from nemo_automodel.components.models.dory.model import LoopSchedule, _fp8_recipe, parse_layer_ids
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.components.models.dory2.layers import (
     Dory2DecoderLayer,
@@ -73,7 +73,7 @@ from nemo_automodel.components.models.dory2.layers import (
     Dory2LoopSeam,
     Dory2RMSNorm,
     Dory2StateUpdate,
-    _fp8_recipe,
+    ZeroInitLinear,
 )
 from nemo_automodel.components.models.dory2.parallelization import PARALLELIZER
 from nemo_automodel.components.models.dory2.streams import (
@@ -281,8 +281,9 @@ class Dory2PreTrainedModel(PreTrainedModel):
         """Initialize the parameters ``module`` owns directly, skipping those loaded from a checkpoint.
 
         Projections and embeddings are drawn from ``N(0, initializer_range)``. The loop-conditioning heads, the seam
-        and the conditioning adapters start at zero, which makes every modulation the identity and closes the exit
-        gates of the loops after the first; ``softplus(0) * sigmoid(0)`` is the initial state-update step.
+        and the adapter gates (:class:`ZeroInitLinear`) start at zero, which makes every modulation the identity and
+        closes the exit gates of the loops after the first; ``softplus(0) * sigmoid(0)`` is the initial state-update
+        step.
 
         Args:
             module: A submodule visited by ``post_init``.
@@ -290,7 +291,7 @@ class Dory2PreTrainedModel(PreTrainedModel):
         from transformers import initialization as init
 
         std = self.config.initializer_range
-        if getattr(module, "_dory2_zero_init", False):
+        if isinstance(module, ZeroInitLinear):
             init.zeros_(module.weight)
             if module.bias is not None:
                 init.zeros_(module.bias)
@@ -302,9 +303,11 @@ class Dory2PreTrainedModel(PreTrainedModel):
             init.ones_(module.norm.weight)
         elif isinstance(module, Dory2RMSNorm):
             init.ones_(module.weight)
-        elif isinstance(module, (nn.Linear, nn.Embedding, nn.Conv1d)):
+        elif isinstance(module, nn.Embedding):
             init.normal_(module.weight, 0.0, std)
-            if getattr(module, "bias", None) is not None:
+        elif isinstance(module, (nn.Linear, nn.Conv1d)):
+            init.normal_(module.weight, 0.0, std)
+            if module.bias is not None:
                 init.zeros_(module.bias)
 
 
@@ -325,6 +328,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         fsdp_root_layers: Layers (``"14-37"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run with a ``loop_schedule``:
             ranks may draw different loop counts, and per-layer units would then issue mismatched collectives.
+        logits_dtype: Dtype of the logits (see :class:`~nemo_automodel.components.models.common.lm_head.LMHead`).
+            ``None`` keeps the weight dtype.
     """
 
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
@@ -357,15 +362,18 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
+        logits_dtype: torch.dtype | None = None,
     ) -> None:
         """Build the model; the arguments are documented on the class.
 
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
-            ValueError: For negative ``checkpoint_group_size`` / ``checkpoint_free_layers`` or unparsable
-                ``fsdp_root_layers``.
+            ValueError: For an invalid ``config`` (checked again here, since overrides can follow its own checks),
+                negative ``checkpoint_group_size`` / ``checkpoint_free_layers`` or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
+        config.validate_layer_type()
+        config.validate_architecture()
         super().__init__(config)
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
@@ -382,7 +390,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
         )
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Module:
@@ -507,7 +515,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         logits_to_keep: int | torch.Tensor = 0,
         num_loops: int | None = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast | dict[str, Any]:
+    ) -> CausalLMOutputWithPast | dict[str, torch.Tensor | tuple[torch.Tensor, ...] | None]:
         """Run the looped decoder and the LM head.
 
         Args:
@@ -558,7 +566,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if cp is not None:
                 stream = _Stream(cp.conv.cu_seqlens.to(torch.int32), 0, cp=cp, fp8_recipe=fp8_recipe)
             else:
-                stream = _thd_stream(kwargs, flat.shape[0], fp8_recipe)
+                stream = _thd_stream(kwargs.get("cu_seqlens"), kwargs.get("max_seqlen"), flat.shape[0], fp8_recipe)
             hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states))
             hidden = hidden.view(*inputs_embeds.shape[:-1], -1)
             if all_hidden is not None:
