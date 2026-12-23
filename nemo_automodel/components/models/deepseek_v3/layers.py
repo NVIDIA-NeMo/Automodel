@@ -152,7 +152,8 @@ class MLA(nn.Module):
         # Optionally fuse the MLA forward's many small ops (lora down/up projections,
         # RoPE, latent reshapes, SDPA) with torch.compile(fullgraph=True). Only valid
         # with a compilable attention backend — TE's fused attention is a custom-autograd
-        # black box that fullgraph can't trace. seq_len is fixed here so dynamic=False.
+        # black box that fullgraph can't trace. Dynamo's default shape policy (dynamic=None)
+        # compiles a static graph for the first sequence length and generalizes once if it varies.
         # Driven by the generic backend.compile_attn flag (the MLA is one attention module).
         self._compiled_forward = None
         if backend.compile_attn:
@@ -164,7 +165,7 @@ class MLA(nn.Module):
                 )
             else:  # pragma: no cover - torch.compile path exercised on GPU benchmark runs only
                 logger.warning("compile MLA forward: torch.compile(fullgraph=True) the MLA forward (attn=sdpa).")
-                self._compiled_forward = torch.compile(self._forward_impl, fullgraph=True, dynamic=False)
+                self._compiled_forward = torch.compile(self._forward_impl, fullgraph=True, dynamic=None)
 
     def forward(
         self,
