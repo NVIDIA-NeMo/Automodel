@@ -16,6 +16,7 @@ import json
 import logging
 
 import pytest
+from datasets import Dataset
 
 from nemo_automodel.components.datasets.llm import agent_chat
 
@@ -492,50 +493,58 @@ def test_make_agent_chat_dataset_loads_hub_split_with_limit(monkeypatch):
     assert [ds[i] for i in range(len(ds))] == [{"formatted": 0}]
 
 
+def _word_level_chat_tokenizer():
+    """In-memory tokenizer whose template renders every message as ``<role> : <content> <eos>``."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    words = ["<pad>", "<eos>", "<unk>", "user", "assistant", ":", "hi", "yes"]
+    backend = Tokenizer(models.WordLevel(vocab={w: i for i, w in enumerate(words)}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", eos_token="<eos>", unk_token="<unk>")
+    tok.chat_template = "{% for m in messages %}{{ m.role }} : {{ m.content }} <eos> {% endfor %}"
+    return tok
+
+
+def _exchange(answer_tokens):
+    """One user/assistant exchange that renders to ``7 + answer_tokens`` tokens."""
+    return [{"role": "user", "content": "hi"}, {"role": "assistant", "content": " ".join(["yes"] * answer_tokens)}]
+
+
 def test_make_agent_chat_dataset_filters_overlong_examples(monkeypatch):
-    rows = [
-        {"id": 0, "messages": [{"role": "assistant", "content": "short"}], "tools": []},
-        {"id": 1, "messages": [{"role": "assistant", "content": "long"}], "tools": []},
-        {"id": 2, "messages": [{"role": "assistant", "content": "exact"}], "tools": []},
-    ]
-
-    class DummyDataset:
-        def __init__(self, items):
-            self.items = items
-
-        def __getitem__(self, idx):
-            return self.items[idx]
-
-        def __len__(self):
-            return len(self.items)
-
-        def filter(self, predicate):
-            return DummyDataset([item for item in self.items if predicate(item)])
-
-    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: DummyDataset(rows))
-    monkeypatch.setattr(agent_chat, "_add_pad_token", lambda tokenizer: 0)
-
-    def fake_format(example, *args, seq_length=None, truncation=False, **kwargs):
-        length = {0: 2, 1: 6, 2: 4}[example["id"]]
-        if truncation and seq_length is not None:
-            length = min(length, seq_length)
-        return {"input_ids": list(range(length)), "labels": list(range(length))}
-
-    monkeypatch.setattr(agent_chat, "_format_example", fake_format)
+    # Rendered lengths 8, 10, 11 and 57: the second one is exactly ``seq_length``, the third one token over.
+    rows = [{"id": i, "messages": _exchange(n)} for i, n in enumerate([1, 3, 4, 50])]
+    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: Dataset.from_list(rows))
+    tokenizer = _word_level_chat_tokenizer()
 
     ds = agent_chat.make_agent_chat_dataset(
-        tokenizer=object(),
+        tokenizer=tokenizer,
         dataset_name="dummy/agent",
-        seq_length=4,
+        seq_length=10,
         truncation=True,
         filter_overlong=True,
     )
 
-    # id=1 renders to seq_length + 1 tokens under the probe budget and is dropped;
-    # id=2 lands on exactly seq_length, which fits, so it is kept.
-    assert len(ds) == 2
-    assert ds[0]["input_ids"] == [0, 1]
-    assert ds[1]["input_ids"] == [0, 1, 2, 3]
+    # Every kept trace is complete: its last label is the final assistant turn's EOS.
+    assert [len(ds[i]["input_ids"]) for i in range(len(ds))] == [7, 9]
+    assert all(ds[i]["labels"][-1] == tokenizer.eos_token_id for i in range(len(ds)))
+
+
+def test_make_agent_chat_dataset_filter_overlong_keeps_history_truncated_to_fit(monkeypatch):
+    # Both exchanges render to seq_length + 1 tokens. History truncation drops the first one, so the trace fits.
+    rows = [{"id": 0, "messages": _exchange(1) + _exchange(1)}]
+    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: Dataset.from_list(rows))
+
+    ds = agent_chat.make_agent_chat_dataset(
+        tokenizer=_word_level_chat_tokenizer(),
+        dataset_name="dummy/agent",
+        seq_length=15,
+        truncation=True,
+        truncate_history=True,
+        filter_overlong=True,
+    )
+
+    assert [len(ds[i]["input_ids"]) for i in range(len(ds))] == [7]
 
 
 def test_make_agent_chat_dataset_filter_overlong_requires_seq_length():
