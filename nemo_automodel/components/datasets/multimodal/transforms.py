@@ -23,10 +23,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from types import ModuleType
-from typing import TYPE_CHECKING, overload
+from typing import TYPE_CHECKING, Protocol, overload
 
 import torch
 from PIL import Image
@@ -35,8 +35,22 @@ if TYPE_CHECKING:
     from torchvision.transforms import InterpolationMode
 
 
+class _TorchvisionTransforms(Protocol):
+    """The part of ``torchvision.transforms`` used by ``ImageTransform``."""
+
+    def ToTensor(self) -> Callable[[Image.Image], torch.Tensor]:
+        """Build a transform from a PIL image to a float tensor of shape ``[channels, height, width]``."""
+        ...
+
+    def Normalize(
+        self, *, mean: list[float], std: list[float], inplace: bool
+    ) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Build a transform that normalizes a ``[channels, height, width]`` tensor, keeping its shape."""
+        ...
+
+
 @lru_cache(maxsize=1)
-def _require_torchvision() -> tuple[ModuleType, type[InterpolationMode], ModuleType]:
+def _require_torchvision() -> tuple[_TorchvisionTransforms, type[InterpolationMode], ModuleType]:
     try:
         from torchvision import transforms
         from torchvision.transforms import InterpolationMode
