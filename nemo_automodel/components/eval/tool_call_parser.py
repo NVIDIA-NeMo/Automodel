@@ -82,16 +82,17 @@ _HARMONY_ANCHOR_RE = re.compile(
 # is a strong anchor so non-greedy capture is safe here.
 _QWEN_RE = re.compile(r"<tool_call>\s*(.+?)\s*</tool_call>", re.DOTALL)
 # Tagged bodies of a ``<tool_call>``: the call, one argument, and what must follow the last argument.
-# Templates put one newline on each side of a ``<parameter>`` value; any other newline belongs to the value.
+# Qwen and Nemotron templates put one newline on each side of a ``<parameter>`` value, MiMo templates none, so
+# the closing newline is only layout after an opening one (``wrap``). Any other newline belongs to the value.
 _TAGGED_CALL_FORMATS = (
     (
         re.compile(r"<function=(?P<name>[^>\s]+)>\s*(?P<body>.*)", re.DOTALL),
-        re.compile(r"<parameter=(?P<key>[^>]+)>\n?(?P<value>.*?)\n?</parameter>\s*", re.DOTALL),
+        re.compile(r"<parameter=(?P<key>[^>]+)>(?P<wrap>\n?)(?P<value>.*?)</parameter>\s*", re.DOTALL),
         "</function>",
     ),
     (
         re.compile(r"(?P<name>[\w\-.]+)\s*(?P<body>(?:<arg_key>.*)?)", re.DOTALL),
-        re.compile(r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>\s*", re.DOTALL),
+        re.compile(r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<wrap>)(?P<value>.*?)</arg_value>\s*", re.DOTALL),
         "",
     ),
 )
@@ -223,10 +224,26 @@ def _parameter_schemas(tools: Sequence[Mapping[str, JsonValue]] | None, name: st
     return {}
 
 
+def _is_string_schema(schema: JsonValue) -> bool:
+    """Whether a parameter holds a string, or a string or null, by its type, its alternatives or its allowed values."""
+    if not isinstance(schema, dict):
+        return False
+    declared = schema.get("type")
+    if declared is not None:
+        return declared == "string" or (isinstance(declared, list) and "string" in declared)
+    for key in ("anyOf", "oneOf"):
+        options = schema.get(key)
+        if isinstance(options, list):
+            options = [option for option in options if option != {"type": "null"}]
+            return bool(options) and all(_is_string_schema(option) for option in options)
+    allowed = schema.get("enum", [schema.get("const")])
+    values = [value for value in allowed if value is not None] if isinstance(allowed, list) else []
+    return bool(values) and all(isinstance(value, str) for value in values)
+
+
 def _tagged_value(text: str, schema: JsonValue) -> JsonValue:
     """Read an argument written as plain text: verbatim for a string parameter, otherwise as JSON if it parses."""
-    declared = schema.get("type") if isinstance(schema, dict) else None
-    if declared == "string" or (isinstance(declared, list) and "string" in declared):
+    if _is_string_schema(schema):
         return text
     if text in _PYTHON_LITERALS:
         return _PYTHON_LITERALS[text]
@@ -252,7 +269,8 @@ def _parse_tagged_call(inner: str, raw: str, tools: Sequence[Mapping[str, JsonVa
         arguments: dict[str, JsonValue] = {}
         end = 0
         while argument := argument_re.match(body, end):
-            arguments[argument["key"]] = _tagged_value(argument["value"], schemas.get(argument["key"]))
+            value = argument["value"].removesuffix(argument["wrap"])
+            arguments[argument["key"]] = _tagged_value(value, schemas.get(argument["key"]))
             end = argument.end()
         if body[end:] != closer:
             return ParsedToolCall(name=name, arguments={}, arguments_valid_json=False, raw=raw)

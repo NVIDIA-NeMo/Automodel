@@ -108,6 +108,12 @@ def test_parse_function_tag_keeps_inner_newlines():
     assert parse_tool_calls(text)[0].arguments == {"code": "\nif x:\n    y()\n"}
 
 
+def test_parse_function_tag_without_layout_newlines_keeps_the_value():
+    # MiMo templates write the value right after the tag, so its last newline is part of the argument.
+    text = "<tool_call><function=write><parameter=content>a = 1\nb = 2\n</parameter></function></tool_call>"
+    assert parse_tool_calls(text)[0].arguments == {"content": "a = 1\nb = 2\n"}
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -464,3 +470,22 @@ def test_metrics_first_wrong_second_right():
     m = compute_sample_metrics(pred, gt)
     assert m["name_correct"] == pytest.approx(0.5)
     assert m["args_exact_match"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "10001"),
+        ({"oneOf": [{"type": "null"}, {"enum": ["10001", "94105"]}]}, "10001"),
+        ({"enum": ["10001", "94105", None]}, "10001"),
+        ({"const": "10001"}, "10001"),
+        ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, 10001),
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, 10001),
+        ({"enum": [10001, 94105]}, 10001),
+        ({"description": "no type given"}, 10001),
+    ],
+)
+def test_tagged_value_follows_schemas_without_a_top_level_type(schema, expected):
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"zip": schema}}}}]
+    text = "<tool_call><function=f><parameter=zip>\n10001\n</parameter></function></tool_call>"
+    assert parse_tool_calls(text, tools=tools)[0].arguments == {"zip": expected}
