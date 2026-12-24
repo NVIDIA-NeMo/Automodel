@@ -1,7 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Lightning on 8 GB300. For Super, pass its checkpoint, EP32 and a separate output directory.
+# Lightning on 8 GB300. For Super on 32 GB300, pass its checkpoint, --distributed.ep_size 32,
+# --optimizer.lr 1.0e-6 and a separate checkpoint directory.
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 

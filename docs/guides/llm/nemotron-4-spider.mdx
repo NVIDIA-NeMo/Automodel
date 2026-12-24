@@ -63,7 +63,7 @@ Both recipes use BF16 model weights, FP32 Adam moments and master weights, and a
 - `sft.yaml` updates the entire language model, including routed experts. It builds and freezes the vision tower and projector to preserve those weights in the exported multimodal checkpoint. FSDP2 reshards after the forward pass.
 - `lora.yaml` keeps the base frozen and trains rank-16 adapters with alpha 32 on `model.language_model.layers.*_proj`. It skips the vision tower during text training and keeps the gathered parameters for backward. Merge with the original multimodal model before serving.
 
-Run the following Bash function inside a Slurm allocation with the number of nodes in the table. Activate the training environment on every node. The example reserves 132 CPU cores per node. Adjust this to your allocation. The function starts one `torchrun` agent per node. Choose a new output directory for each run so the recipe cannot resume another run's state.
+Run the following Bash function inside a Slurm allocation with the number of nodes in the table. Activate the training environment on every node. The example reserves 132 CPU cores per node. Adjust this to your allocation. The function starts one `torchrun` agent per node. Start with a fresh checkpoint directory for each run. The function stops if the directory already exists to avoid resuming a previous run.
 
 ```bash
 export OMP_NUM_THREADS=4
@@ -72,8 +72,12 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 train_spider() {
     local size=$1 method=$2 base=$3 nodes=$4 lr=$5
-    local run_name=${6:-$size-$method}
+    local output="checkpoints/$size-$method"
     local master
+    if [[ -e "$output" ]]; then
+        echo "$output already exists. Move it before starting a new run." >&2
+        return 1
+    fi
     master=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n 1)
     srun --nodes="$nodes" --ntasks="$nodes" --ntasks-per-node=1 --cpus-per-task=132 --kill-on-bad-exit=1 \
         torchrun --numa-binding=node --nproc-per-node=4 --nnodes="$nodes" \
@@ -84,34 +88,26 @@ train_spider() {
         --model.pretrained_model_name_or_path "$base" \
         --distributed.ep_size "$((nodes * 4))" \
         --optimizer.lr "$lr" \
-        --checkpoint.checkpoint_dir "checkpoints/$run_name"
+        --checkpoint.checkpoint_dir "$output"
 }
 ```
 
-Select the line for your allocation. The YAML defaults are for Lightning. The commands set the local snapshot, EP size, learning rate and checkpoint location. For Super SFT, start at `1e-6` and name the run `super-sft-low` to match the results table.
+Select the command for your model and training method. The YAML defaults are for Lightning. The last two arguments set the node count and peak learning rate. Full SFT uses `5e-6` for Lightning and `1e-6` for Super. LoRA uses `2e-4` for both models.
 
 ```bash
 train_spider lightning lora "$LIGHTNING" 1 2.0e-4
 train_spider lightning sft  "$LIGHTNING" 2 5.0e-6
 train_spider super     lora "$SUPER"     2 2.0e-4
-train_spider super     sft  "$SUPER"     8 1.0e-6 super-sft-low
+train_spider super     sft  "$SUPER"     8 1.0e-6
 ```
 
 Watch the loss, gradient norm and label counts in the log. The first and last updates have 6,560 and 5,202 supervised tokens respectively. The logged number of trainable adapter parameters should be 27,934,720 on Lightning and 62,787,584 on Super. The last logged step is 35 because the counter starts at zero. These recipes save a final checkpoint without optimizer state.
 
-### Check the loss curves
+### Check training loss
 
-![Training loss over 36 updates and validation loss at updates 12, 24 and 36 for Lightning and Super. Lowering the Super SFT learning rate reduces the final validation loss.](./nemotron-4-spider-loss.png)
+![Training loss over 36 optimizer updates for full SFT and LoRA on Lightning and Super.](./nemotron-4-spider-loss.png)
 
-The chart uses the losses reported by AutoModel. The native distributed sampler drops the last incomplete group even when the validation loader has `drop_last: false`. On 4 or 8 ranks validation covers 1,032 examples (31,437 supervised tokens). On 32 ranks it covers 1,024 (31,197 supervised tokens). Use these curves to diagnose a run. The independent vLLM evaluation below always covers all 1,034 examples.
-
-In the first Super SFT run, the mean training loss fell from 0.3985 over the first five updates to 0.0717 over the last five. Validation loss rose from 0.1375 to 0.2265 between updates 12 and 36. To check sensitivity to the learning rate, we repeated the run from the same Super snapshot with the same batch order and changed only the peak learning rate from `5e-6` to `1e-6`. Validation loss then moved from 0.1379 to 0.1295.
-
-To reproduce the original `5e-6` comparison, run this optional command on 32 GPUs. It writes to `checkpoints/super-sft`, separate from `checkpoints/super-sft-low`.
-
-```bash
-train_spider super sft "$SUPER" 8 5.0e-6
-```
+On Super, LoRA finished with a lower training loss than full SFT (0.0930 vs. 0.1023). Full SFT answered six more questions correctly in the vLLM evaluation below. Use the curves to monitor training and the SQL execution results to compare checkpoints.
 
 ### Prepare the models for vLLM
 
@@ -137,10 +133,7 @@ complete_metadata() {
 }
 
 complete_metadata "$LIGHTNING" checkpoints/lightning-sft/LATEST/model/consolidated
-complete_metadata "$SUPER" checkpoints/super-sft-low/LATEST/model/consolidated
-if [[ -d checkpoints/super-sft/LATEST/model/consolidated ]]; then
-    complete_metadata "$SUPER" checkpoints/super-sft/LATEST/model/consolidated
-fi
+complete_metadata "$SUPER" checkpoints/super-sft/LATEST/model/consolidated
 ```
 
 ## Run end-to-end evaluation
@@ -185,9 +178,8 @@ Use the serving environment on a four-GPU node. In one terminal, set `MODEL` to 
 | `lightning-sft` | `checkpoints/lightning-sft/LATEST/model/consolidated` |
 | `lightning-lora` | `merged/lightning` |
 | `super-base` | `$SUPER` |
-| `super-sft-low` | `checkpoints/super-sft-low/LATEST/model/consolidated` |
+| `super-sft` | `checkpoints/super-sft/LATEST/model/consolidated` |
 | `super-lora` | `merged/super` |
-| `super-sft` (optional) | `checkpoints/super-sft/LATEST/model/consolidated` |
 
 ```bash
 MODEL="$LIGHTNING"
@@ -252,15 +244,12 @@ All rows use the same 1,034 development questions. We checked the actual token I
 | Lightning | Full SFT | 821 (79.40%) | +5.80 pp | 1,024 | 531 | 0 |
 | Lightning | LoRA | 825 (79.79%) | +6.19 pp | 1,029 | 527 | 0 |
 | Super | Midtrained | 725 (70.12%) | — | 980 | 240 | 33 |
-| Super | Full SFT, `1e-6` | 866 (83.75%) | +13.64 pp | 1,029 | 625 | 0 |
+| Super | Full SFT | 866 (83.75%) | +13.64 pp | 1,029 | 625 | 0 |
 | Super | LoRA | 860 (83.17%) | +13.06 pp | 1,028 | 603 | 0 |
-| Super | Full SFT, `5e-6` (comparison) | 812 (78.53%) | +8.41 pp | 1,033 | 531 | 0 |
 
-Changes are in percentage points (pp). Each training configuration ran once on the same examples. The development set informed the learning rate choice, so these are development scores.
+Changes are in percentage points (pp). Each training configuration ran once on the same examples. We used Spider development results to select the Super SFT learning rate. All scores are for the development set.
 
-For a first run, LoRA uses the fewest GPUs on each model. On Super it scored six questions below the best SFT run while using eight GPUs for training instead of 32. The two options use the same four GPUs for serving once merged or consolidated.
-
-For Super SFT, the lower learning rate improved test suite accuracy by 5.22 percentage points even though four fewer queries ran on the original databases. Of the 1,034 questions, 88 went from incorrect to correct and 34 changed in the opposite direction. On the 1,028 questions where both variants produced executable SQL, the lower learning rate raised the number of correct answers from 808 to 865.
+LoRA uses fewer GPUs for training on both models. On Super, LoRA used eight GPUs and full SFT used 32. Both ran on four GPUs for serving after merging or consolidation.
 
 ### What changed in the SQL?
 
@@ -278,7 +267,9 @@ All ten Lightning SFT execution errors were missing columns (six) or ambiguous c
 
 ### Check output format and repeatability
 
-In the first Super baseline run, 52 responses contained thinking tags or Markdown fences. None executed directly. All 33 truncated replies included a thinking tag even though the prompt ended in `<think></think>`. Super SFT at `5e-6` fixed 35 of those 52 questions and gained another 52 net correct answers on the other 982.
+In the first Super baseline run, 52 responses contained thinking tags or Markdown fences. None executed directly. All 33 truncated replies included a thinking tag even though the prompt ended in `<think></think>`. Super SFT answered 46 of those 52 questions correctly. On the other 982 questions, correct answers rose from 725 to 820.
+
+To isolate changes in query correctness, compare the 975 questions where both the baseline and Super SFT produced executable SQL. Super SFT fixed 119 and regressed on 20, raising the number of correct answers from 720 to 819. The main results table includes all 1,034 questions.
 
 To investigate the length cap, we retried the 33 cut-off prompts with 1,024 output tokens on the same server. Six passed. All six ended within 41 tokens, and only five of the 33 retries reproduced the first 256 tokens. The retry changed the batch composition, so those six passes cannot be attributed to a larger token budget. We kept the original outputs for scoring.
 
