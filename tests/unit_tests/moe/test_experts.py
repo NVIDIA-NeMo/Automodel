@@ -4352,10 +4352,16 @@ def test_scatter_add_chunked_matches_full_scatter(chunk_tokens):
     token_ids = torch.tensor([0, 2, 1, 2, 0, 3])
     index = token_ids.unsqueeze(1).expand_as(src)
 
+    reference_src = src.detach().clone().requires_grad_()
+    src.requires_grad_()
     expected = torch.zeros(4, 3, dtype=torch.float32)
-    expected.scatter_add_(0, index, src.float())
+    expected.scatter_add_(0, index, reference_src.float())
 
     actual = torch.zeros_like(expected)
     experts_module._scatter_add_chunked(actual, index, src, chunk_tokens=chunk_tokens)
 
-    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    grad_output = torch.arange(12, dtype=torch.float32).reshape_as(expected)
+    actual.backward(grad_output)
+    expected.backward(grad_output)
+    torch.testing.assert_close(src.grad, reference_src.grad, rtol=0, atol=0)

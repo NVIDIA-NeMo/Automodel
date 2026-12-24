@@ -776,9 +776,11 @@ def _scatter_add_chunked(
         src: Expert outputs of shape [routed_tokens, hidden].
         chunk_tokens: Maximum number of routed rows converted at once.
     """
-    for start in range(0, src.shape[0], chunk_tokens):
-        stop = start + chunk_tokens
-        y.scatter_add_(0, index[start:stop], src[start:stop].to(y.dtype))
+    if src.shape[0] == 0:
+        return
+    # Split once so backward assembles the source gradient in one operation.
+    for index_chunk, src_chunk in zip(index.split(chunk_tokens), src.split(chunk_tokens), strict=True):
+        y.scatter_add_(0, index_chunk, src_chunk.to(y.dtype))
 
 
 class GroupedExperts(TransposedMatrixModule, nn.Module):
