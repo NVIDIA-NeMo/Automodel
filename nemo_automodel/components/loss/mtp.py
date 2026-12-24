@@ -54,8 +54,8 @@ def apply_mtp_kl_recovery(
     seq_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route each MTP depth's forward-KL(main-head's own distribution ‖ depth's own distribution)
-    gradient into the main loss's backward, at zero extra softmax cost (experimental; non-packed
-    sequences only — see the packed-sequence guard at this function's call site).
+    gradient into the main loss's backward, at zero extra softmax cost (experimental;
+    batch-major packed sequences need ``seq_idx`` — flat THD packing is rejected at the call site).
 
     Mechanism (straight-through estimator): for depth ``k`` (0-indexed, offset ``depth = k + 1``),
     add ``coeff * (head_reprs[k].detach() - head_reprs[k])`` into ``main_repr`` at the aligned

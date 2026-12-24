@@ -154,6 +154,20 @@ class GatedMTPLayout:
         """Number of MTP depths ``D``."""
         return len(self.mask_token_ids)
 
+    @staticmethod
+    def count_samples(labels: torch.Tensor, doc_ids: torch.Tensor | None = None) -> int:
+        """Count the samples a batch holds, so packing does not change the per-sample mean.
+
+        Args:
+            labels: Next-token labels, Tensor of shape [batch, sequence].
+            doc_ids: Optional packed document IDs, integer Tensor of shape [batch, sequence], numbered from one
+                in each row with zero at padding.
+
+        Returns:
+            The number of packed documents, or of rows without ``doc_ids``.
+        """
+        return labels.shape[0] if doc_ids is None else int(doc_ids.amax(-1).sum())
+
     def paper_loss(
         self,
         output: GatedMTPOutput,
@@ -171,6 +185,7 @@ class GatedMTPLayout:
         over supervised clean positions. Clean LCM targets are detached. Mask
         positions whose anchor is unsupervised are excluded, as in Section 2.1.
         The dense layout still computes those positions, but they contribute no loss.
+        Each packed document is a sample with its own means, so packing preserves the objective.
 
         Args:
             output: Clean logits, Tensor of shape [batch, sequence, vocab]; clean hidden
@@ -183,9 +198,12 @@ class GatedMTPLayout:
             labels: Next-token labels, Tensor of shape [batch, sequence], with
                 ``ignore_index`` at unsupervised and padded positions.
             ignore_index: Label value excluded from both objectives.
+            doc_ids: Optional packed document IDs, integer Tensor of shape [batch, sequence], numbered from one
+                in each row with zero at padding. Depths whose target lies in another document contribute no loss.
 
         Returns:
-            Tensor of shape [batch], containing the scaled objective per sample.
+            Tensor of shape [batch], containing the scaled objective summed over each row's samples: its packed
+            documents, or the row itself without ``doc_ids``. Divide by :meth:`count_samples` for the mean.
             Empty-supervision samples contribute zero while retaining a backward graph.
         """
         if len(sampler_logits) != self.num_depths + 1:
@@ -213,28 +231,44 @@ class GatedMTPLayout:
                 reduction="none",
             ).reshape(batch, -1)
 
-        ce = cross_entropy(output.logits, labels).sum(-1) + cross_entropy(sampler_logits[0], labels).sum(-1)
-        ce_count = supervised.sum(-1)
+        sample_ids = torch.zeros_like(labels) if doc_ids is None else doc_ids.long()
+
+        def per_sample_total(counts: torch.Tensor) -> torch.Tensor:
+            """Give every position the total count of the sample it belongs to.
+
+            Args:
+                counts: Integer Tensor of shape [batch, sequence].
+
+            Returns:
+                Integer Tensor of shape [batch, sequence], at least one everywhere.
+            """
+            totals = counts.new_zeros(batch, sequence + 1).scatter_add(1, sample_ids, counts)
+            return totals.gather(1, sample_ids).clamp_min(1)
+
+        # Accumulated at the anchor position, which always shares a sample with its valid targets.
+        ce = cross_entropy(output.logits, labels) + cross_entropy(sampler_logits[0], labels)
+        ce_count = supervised.long()
         lcm = torch.zeros(batch, sequence, device=labels.device, dtype=torch.float32)
         lcm_count = torch.zeros_like(lcm)
         for depth, hidden in enumerate(output.mtp_per_depth_h, start=1):
             if depth >= sequence:
                 # Keep every sampler parameter connected even with no valid targets.
-                ce = ce + sampler_logits[depth].float().sum((1, 2)) * 0.0
+                ce = ce + sampler_logits[depth].float().sum(-1) * 0.0
                 continue
             valid = supervised[:, :-depth] & supervised[:, depth:]
             if doc_ids is not None:
                 valid = valid & (doc_ids[:, :-depth] == doc_ids[:, depth:])
             targets = labels[:, depth:].masked_fill(~valid, ignore_index)
-            ce = ce + cross_entropy(lm_head(hidden[:, :-depth]), targets).sum(-1)
-            ce = ce + cross_entropy(sampler_logits[depth][:, :-depth], targets).sum(-1)
-            ce_count = ce_count + valid.sum(-1)
+            depth_ce = cross_entropy(lm_head(hidden[:, :-depth]), targets)
+            depth_ce = depth_ce + cross_entropy(sampler_logits[depth][:, :-depth], targets)
+            ce = ce + F.pad(depth_ce, (0, depth))
+            ce_count = ce_count + F.pad(valid.long(), (0, depth))
             error = (hidden[:, :-depth].float() - output.hidden_states[:, depth:].detach().float()).square().mean(-1)
             lcm = lcm + F.pad(error * valid, (depth, 0))
             lcm_count = lcm_count + F.pad(valid.float(), (depth, 0))
-        ce = ce / ce_count.clamp_min(1)
-        lcm = ((lcm / lcm_count.clamp_min(1)) * supervised).sum(-1) / supervised.sum(-1).clamp_min(1)
-        return self.scaling_factor * (ce + lcm)
+        ce = ce / per_sample_total(ce_count)
+        lcm = (lcm / lcm_count.clamp_min(1)) * supervised / per_sample_total(supervised.long())
+        return self.scaling_factor * (ce + lcm).sum(-1)
 
     def prepare_inputs(self, input_ids: torch.Tensor, position_ids: torch.Tensor | None = None) -> GatedMTPInputs:
         """Append one mask token per depth after every position.

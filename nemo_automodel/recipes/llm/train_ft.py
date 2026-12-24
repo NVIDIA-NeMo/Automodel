@@ -774,7 +774,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             # damaged (embedding_row_repair wouldn't touch them), just duplicated copies of one
             # placeholder vector in the base checkpoint, so every depth needs its own random row.
             randomize_embedding_rows(model, list(self.cfg.gated_mtp.mask_token_ids), seed=self.cfg.get("seed", 42))
-            # The paper objective and the experimental soft-MTP objective train the
+            # The ce_lcm objective and the experimental soft-MTP objective train the
             # sampler. The existing hard-MTP baseline has no sampler and retains DP support.
             if self.cfg.gated_mtp.objective == "ce_lcm" or self.cfg.mtp.distillation_mode == "soft":
                 # Attached here, after `build_model()` has already applied FSDP2 sharding (for
@@ -1317,7 +1317,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         if self.pp_enabled or self.mesh_context.cp_size > 1 or self.mesh_context.tp_size > 1:
             raise NotImplementedError("gated_mtp does not support pipeline, context, or tensor parallelism yet.")
         if is_packed and not is_neat_packed:
-            raise NotImplementedError("gated_mtp only supports NEAT packing (packing_strategy: neat), not THD.")
+            raise NotImplementedError(
+                "gated_mtp only supports batch-major NEAT packing: set packing_strategy: neat and leave "
+                "output_format unset, not thd."
+            )
         if self.gated_mtp.objective == "ce_lcm":
             if self.cfg.mtp.distillation_mode != "hard":
                 raise ValueError("gated_mtp.objective='ce_lcm' uses CE and LCM; remove mtp.distillation_mode='soft'.")
@@ -1448,8 +1451,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_label_tokens: Global supervised-token count for loss normalization.
             num_batches: Number of microbatches in the accumulation window.
             is_train: Whether to backpropagate the combined main and MTP loss.
-            num_samples: Sample count across the accumulation window, for the paper
-                objective's per-sample mean. Defaults to equal-sized microbatches.
+            num_samples: Sample count across the accumulation window (packed documents
+                count individually), for the ``ce_lcm`` objective's per-sample mean.
+                Defaults to equal-sized microbatches.
             num_loops: The step's recurrent loop count for a looped LM (:meth:`_draw_num_loops`), passed to the
                 forward; ``None`` passes none.
         """
@@ -1636,11 +1640,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             raise ValueError("lm_head module not found in model")
                         sampler_logits = self._gated_mtp_sampler_logits(model, out, out.mtp_per_depth_h)
                         if sampler_logits is None:
-                            raise ValueError("The paper objective requires a gated_mtp_sampler")
+                            raise ValueError("gated_mtp.objective='ce_lcm' requires a gated_mtp_sampler")
                         clean_sampler_logits = lm_head(
                             model.gated_mtp_sampler(out.hidden_states, model.get_input_embeddings()(clean_input_ids))
                         )
-                        per_sample_loss = self.gated_mtp.paper_loss(
+                        per_row_loss = self.gated_mtp.paper_loss(
                             out,
                             sampler_logits=[clean_sampler_logits, *sampler_logits],
                             lm_head=lm_head,
@@ -1648,8 +1652,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             ignore_index=ignore_index,
                             doc_ids=mtp_seq_idx,
                         )
-                        normalizer = num_samples if num_samples is not None else labels.shape[0] * num_batches
-                        local_loss = per_sample_loss.sum() / normalizer
+                        if num_samples is None:
+                            num_samples = self.gated_mtp.count_samples(labels, mtp_seq_idx) * num_batches
+                        local_loss = per_row_loss.sum() / num_samples
                         loss_buffer.append(local_loss.detach())
                         local_loss.backward()
                         return
@@ -1924,7 +1929,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         paper_step_kwargs = {}
         if self.gated_mtp is not None and self.gated_mtp.objective == "ce_lcm":
-            paper_step_kwargs["num_samples"] = sum(batch["labels"].shape[0] for batch in batches)
+            paper_step_kwargs["num_samples"] = sum(
+                self.gated_mtp.count_samples(batch["labels"], batch.get("_packed_seq_ids")) for batch in batches
+            )
 
         for i, batch in enumerate(batches):
             if i == num_batches - 1:

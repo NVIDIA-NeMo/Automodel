@@ -93,22 +93,25 @@ automodel examples/llm_finetune/mtp_finetune/qwen3_0p6b_gated_lora_mtp.yaml --np
 The 0.6B example is a small validation setup. The
 `qwen3_4b_gated_lora_mtp_paper.yaml` example uses eight depths, LoRA rank 128,
 AdamW at `2e-4`, 5,000 warmup steps, and 50,000 updates. A single GPU accumulates
-an effective batch of eight. Qwen3-4B, Dolly data, sequence length 512, and one
-GPU are adaptations; this does not reproduce the paper's speedup experiments.
+an effective batch of eight packs, about 28 Dolly samples. Qwen3-4B, Dolly data,
+sequence length 512, and one GPU are adaptations; this does not reproduce the
+paper's speedup experiments.
 
 For compatibility, omitting `objective` retains `objective: mtp`: the existing
 hard-MTP CE baseline (without a sampler), or experimental soft distillation
 following [Multi-Token Prediction Done Right](https://arxiv.org/abs/2610.38331)
 (straight-through KL gradient recovery via `apply_mtp_kl_recovery`) when
 `mtp.distillation_mode: soft` is supplied. The hard baseline supports
-FSDP2/HSDP and DDP. The paper objective and soft sampler currently support only
+FSDP2/HSDP and DDP. The `ce_lcm` objective and soft sampler currently support only
 one GPU because the sampler is attached after the base model is sharded.
 All variants require `flex_attention`, `sdpa`, or `eager`, and exclude tensor,
 context, and pipeline parallelism, THD packing, DoRA, sliding-window
 attention, and a LoRA-adapted LM head. Use batch-major NEAT packing
 (`packing_strategy: neat`) with a `packed_sequence_size` matched to the clean
 length (since the dense layout expands length by `1 + num_depths`); `objective:
-ce_lcm`, `hard`, and `soft` modes support it via document-ID masking. The
+ce_lcm`, `hard`, and `soft` modes support it via document-ID masking. Each packed
+document counts as one sample in `ce_lcm`'s means. Set the training dataset's
+`padding` to `do_not_pad`: padded samples each fill a whole pack. The
 `ce_lcm` objective additionally requires `MaskedCrossEntropy` and excludes
 domain-mixture loss weights.
 

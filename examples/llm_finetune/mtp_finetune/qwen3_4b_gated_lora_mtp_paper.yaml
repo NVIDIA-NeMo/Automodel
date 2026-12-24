@@ -14,8 +14,9 @@
 
 # Section 2.5's objective with Section 3's k=8, rank=128, AdamW, flat 2e-4 LR,
 # 5,000-step warmup and 50,000 updates. One GPU accumulates the effective batch
-# of eight. Qwen3-4B, Dolly, and sequence length 512 are validation adaptations,
-# not a reproduction of the paper's models, data, hardware, or speedups.
+# of eight packs, about 28 Dolly samples. Qwen3-4B, Dolly, and sequence length
+# 512 are validation adaptations, not a reproduction of the paper's models, data,
+# hardware, or speedups.
 # automodel examples/llm_finetune/mtp_finetune/qwen3_4b_gated_lora_mtp_paper.yaml --nproc-per-node 1
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
@@ -69,7 +70,8 @@ dataset:
     answer: response
   seq_length: 512
   answer_only_loss_mask: true
-  padding: max_length
+  # Padded samples would each fill a whole pack.
+  padding: do_not_pad
   truncation: longest_first
 
 validation_dataset:

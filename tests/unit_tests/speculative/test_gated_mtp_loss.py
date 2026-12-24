@@ -126,89 +126,41 @@ def test_paper_loss_empty_supervision_has_zero_finite_gradients(sequence: int) -
 
 
 def test_ce_lcm_loss_doc_ids_match_separate_unpacked_documents() -> None:
-    """Packed ce_lcm loss and every leaf gradient must equal the exact combined two-document reference."""
+    """Each packed document keeps its own means, whatever its share of the pack's supervision."""
     torch.manual_seed(13)
-    sequence, hidden, vocab = 7, 4, 7
-    doc_slices = [slice(0, 4), slice(4, 7)]
-    scaling_factor = 0.8
-    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="ce_lcm", scaling_factor=scaling_factor).build()
+    sequence, hidden, vocab = 10, 4, 7
+    documents = [slice(0, 5), slice(5, 8), slice(8, 9)]
+    doc_ids = torch.tensor([[1, 1, 1, 1, 1, 2, 2, 2, 3, 0]])
+    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="ce_lcm", scaling_factor=0.8).build()
     head = torch.nn.Linear(hidden, vocab, bias=False).requires_grad_(False)
     clean = torch.randn(1, sequence, hidden)
     logits = torch.randn(1, sequence, vocab, requires_grad=True)
     masks = [torch.randn(1, sequence, hidden, requires_grad=True) for _ in range(2)]
     sampler = [torch.randn(1, sequence, vocab, requires_grad=True) for _ in range(3)]
     labels = torch.randint(0, vocab, (1, sequence))
-    labels[0, 1] = -100  # unsupervised anchor inside doc 1
-    doc_ids = torch.tensor([[1, 1, 1, 1, 2, 2, 2]], dtype=torch.long)
+    labels[0, 1] = labels[0, -1] = -100  # An ignored anchor inside document 1, and the padding.
 
-    output = GatedMTPOutput(logits, clean, masks, None, scaling_factor)
-    packed_loss = layout.paper_loss(
-        output,
+    actual = layout.paper_loss(
+        GatedMTPOutput(logits, clean, masks, None, 0.8),
         sampler_logits=sampler,
         lm_head=head,
         labels=labels,
         ignore_index=-100,
         doc_ids=doc_ids,
     )
-    packed_grads = torch.autograd.grad(packed_loss.sum(), [logits, *masks, *sampler])
-
-    # Independent per-document reference computed by calling paper_loss without doc_ids on each slice.
-    ref_ce_num = torch.zeros(())
-    ref_ce_den = 0
-    ref_lcm_num = torch.zeros(())
-    ref_lcm_den = 0
-    ref_grads = [torch.zeros_like(t) for t in [logits, *masks, *sampler]]
-    doc_leaves = []
-    for sl in doc_slices:
-        d_len = sl.stop - sl.start
-        d_labels = labels[:, sl]
-        d_sup = d_labels != -100
-        d_logits = logits[:, sl].detach().requires_grad_(True)
-        d_masks = [m[:, sl].detach().requires_grad_(True) for m in masks]
-        d_sampler = [s[:, sl].detach().requires_grad_(True) for s in sampler]
-        d_ce = (
-            F.cross_entropy(d_logits.float().reshape(-1, vocab), d_labels.reshape(-1), reduction="none").sum()
-            + F.cross_entropy(d_sampler[0].float().reshape(-1, vocab), d_labels.reshape(-1), reduction="none").sum()
+    expected = 0.8 * sum(
+        _reference_loss(
+            GatedMTPOutput(logits[:, doc], clean[:, doc], [mask[:, doc] for mask in masks], None, 0.8),
+            [value[:, doc] for value in sampler],
+            labels[:, doc],
+            head,
         )
-        d_ce_cnt = int(d_sup.sum())
-        d_lcm_sum = torch.zeros(1, d_len)
-        d_lcm_cnt = torch.zeros(1, d_len)
-        for depth, h in enumerate(d_masks, start=1):
-            valid = d_sup[:, :-depth] & d_sup[:, depth:]
-            tgt = d_labels[:, depth:].masked_fill(~valid, -100)
-            d_ce = (
-                d_ce
-                + F.cross_entropy(
-                    head(h[:, :-depth]).float().reshape(-1, vocab), tgt.reshape(-1), reduction="none"
-                ).sum()
-            )
-            d_ce = (
-                d_ce
-                + F.cross_entropy(
-                    d_sampler[depth][:, :-depth].float().reshape(-1, vocab), tgt.reshape(-1), reduction="none"
-                ).sum()
-            )
-            d_ce_cnt += int(valid.sum())
-            err = (h[:, :-depth].float() - clean[:, sl][:, depth:].detach().float()).square().mean(-1)
-            d_lcm_sum = d_lcm_sum + F.pad(err * valid, (depth, 0))
-            d_lcm_cnt = d_lcm_cnt + F.pad(valid.float(), (depth, 0))
-        ref_ce_num = ref_ce_num + d_ce
-        ref_ce_den += d_ce_cnt
-        ref_lcm_num = ref_lcm_num + ((d_lcm_sum / d_lcm_cnt.clamp_min(1)) * d_sup).sum()
-        ref_lcm_den += int(d_sup.sum())
-        doc_leaves.append((sl, [d_logits, *d_masks, *d_sampler]))
-
-    ref_loss = scaling_factor * (ref_ce_num / max(ref_ce_den, 1) + ref_lcm_num / max(ref_lcm_den, 1))
-    torch.testing.assert_close(packed_loss.squeeze(0), ref_loss, atol=1e-6, rtol=1e-5)
-
-    all_doc_leaves = [t for _, ls in doc_leaves for t in ls]
-    all_doc_grads = list(torch.autograd.grad(ref_loss, all_doc_leaves))
-    offset = 0
-    for sl, ls in doc_leaves:
-        n = len(ls)
-        for i in range(n):
-            ref_grads[i][:, sl] = all_doc_grads[offset + i]
-        offset += n
-
-    for actual_g, ref_g in zip(packed_grads, ref_grads):
-        torch.testing.assert_close(actual_g, ref_g, atol=1e-6, rtol=1e-5)
+        for doc in documents
+    )
+    assert layout.count_samples(labels, doc_ids) == len(documents)
+    torch.testing.assert_close(actual, expected)
+    leaves = [logits, *masks, *sampler]
+    for actual_grad, expected_grad in zip(
+        torch.autograd.grad(actual.sum(), leaves), torch.autograd.grad(expected.sum(), leaves)
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad, atol=1e-7, rtol=1e-5)

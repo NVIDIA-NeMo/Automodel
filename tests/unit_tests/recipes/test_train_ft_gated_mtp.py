@@ -30,16 +30,23 @@ from typing import Literal
 import pytest
 import torch
 import torch.nn.functional as F
+from datasets import Dataset
 from torch.utils.data import DataLoader
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules, lora_token_gate
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
 from nemo_automodel.components.config.loader import load_yaml_config
+from nemo_automodel.components.datasets.llm.neat_packing import neat_pack_dataset
+from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.models.common.packing import configure_packing
 from nemo_automodel.components.speculative.gated_mtp import GatedMTPConfig, GatedMTPSampler
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
+from tests.unit_tests.recipes.test_train_ft import (
+    TestRunTrainOptimStepSetsMoEScale as _OptimizerStepFixture,
+)
 
 _VOCAB = 64
 _MASK_IDS = [62, 63]
@@ -352,6 +359,82 @@ def test_paper_step_matches_causal_reference_after_clipping_and_update(
     for name, param in model.named_parameters():
         torch.testing.assert_close(param, reference_params[name], atol=1e-7, rtol=1e-5)
     assert all(getattr(module, "_lora_token_gate", None) is None for module in model.modules())
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize(("objective", "distillation_mode"), [("mtp", "hard"), ("mtp", "soft"), ("ce_lcm", "hard")])
+def test_neat_packed_optimizer_step_matches_unpacked_documents(
+    monkeypatch: pytest.MonkeyPatch, objective: str, distillation_mode: str, attn_implementation: str
+) -> None:
+    """Real NEAT packs must log the loss and produce the gradients of their separate documents.
+
+    The recipe's own optimizer step counts the samples, so uneven packs, a single-document pack, and a
+    document without supervision all have to keep the unpacked per-sample weights.
+    """
+    torch.manual_seed(5)
+    documents = []
+    for length in (12, 5, 4, 3):
+        ids = torch.randint(0, 60, (length,)).tolist()
+        documents.append({"input_ids": ids, "labels": [-100, *ids[2:], -100]})
+    documents[2]["labels"] = [-100] * 4
+
+    def build() -> Qwen3ForCausalLM:
+        needs_sampler = objective == "ce_lcm" or distillation_mode == "soft"
+        model = (_build_lora_model_with_sampler() if needs_sampler else _build_lora_model()).train()
+        model.config._attn_implementation = attn_implementation
+        return model
+
+    def optimizer_step(
+        model: Qwen3ForCausalLM, batches: list[dict[str, torch.Tensor]]
+    ) -> tuple[float, dict[str, torch.Tensor]]:
+        """Run the recipe's whole optimizer step.
+
+        Args:
+            model: The gated-LoRA model to train.
+            batches: Accumulation microbatches of Tensors of shape [batch, sequence].
+
+        Returns:
+            The logged loss, and each trainable parameter's gradient by name, in the parameter's shape.
+        """
+        forward_recipe = _make_recipe(model, monkeypatch, distillation_mode=distillation_mode, objective=objective)
+        fixture = _OptimizerStepFixture()
+        fixture.setup_method()
+        recipe = fixture._make_recipe(monkeypatch, pp_enabled=False, dp_group_size=1)
+        recipe.cfg.mtp = forward_recipe.cfg.mtp
+        for name in ("model_parts", "loss_fn", "gated_mtp", "distributed_config"):
+            object.__setattr__(recipe, name, getattr(forward_recipe, name))
+        monkeypatch.setattr(
+            recipe,
+            "_forward_backward_step",
+            TrainFinetuneRecipeForNextTokenPrediction._forward_backward_step.__get__(recipe),
+        )
+        trainable = {name: param for name, param in model.named_parameters() if param.requires_grad}
+        optimizer = torch.optim.SGD(trainable.values(), lr=0.01)
+        recipe.optimizer = [optimizer]
+        grads = {}
+        optimizer.register_step_pre_hook(
+            lambda *_: grads.update({name: param.grad.clone() for name, param in trainable.items()})
+        )
+        try:
+            sample = recipe._run_train_optim_step(batches)
+        finally:
+            fixture.teardown_method()
+        return sample.metrics["loss"], grads
+
+    packed_model = build()
+    packing = configure_packing(attn_implementation, model=packed_model)
+    packs = neat_pack_dataset(Dataset.from_list(documents), split="train", pack_size=14)
+    packed = [neat_packed_collater([pack], packing=packing) for pack in packs]
+    assert sorted(int(batch["_packed_seq_ids"].max()) for batch in packed) == [1, 3]
+    unpacked = [{key: torch.tensor([value]) for key, value in document.items()} for document in documents]
+
+    loss, grads = optimizer_step(packed_model, packed)
+    expected_loss, expected_grads = optimizer_step(build(), unpacked)
+    assert loss == pytest.approx(expected_loss, rel=1e-5)
+    assert grads.keys() == expected_grads.keys()
+    for name, expected in expected_grads.items():
+        assert torch.count_nonzero(expected) > 0, name
+        torch.testing.assert_close(grads[name], expected, atol=1e-6, rtol=1e-4, msg=lambda msg: f"{name}: {msg}")
 
 
 def test_paper_checkpoint_resume_matches_uninterrupted_update(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
