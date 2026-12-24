@@ -132,6 +132,23 @@ def test_evaluate_perfect_predictions(monkeypatch):
     assert metrics["tool_call/args_exact_match"] == 1.0
 
 
+def test_evaluate_reads_tagged_arguments_with_the_tool_schema(monkeypatch):
+    """Tagged formats carry no types, so ``"94016"`` is only a string because the sample's tool says so."""
+    sample = {
+        "prompt_messages": [{"role": "user", "content": "weather in 94016?"}],
+        "tools": [{"name": "get_weather", "parameters": {"properties": {"zip": {"type": "string"}}}}],
+        "gt_tool_calls": [{"name": "get_weather", "arguments": {"zip": "94016"}}],
+    }
+    ev = _make_evaluator(monkeypatch)
+    monkeypatch.setattr(ev, "_load_samples", lambda: [sample])
+    tok = FakeTokenizer()
+    tok.responses = [
+        "<tool_call>\n<function=get_weather>\n<parameter=zip>\n94016\n</parameter>\n</function>\n</tool_call>"
+    ]
+    out = ev.evaluate(FakeModel(), tok)
+    assert {k: out[f"tool_call/{k}"] for k in ev.METRIC_KEYS} == dict.fromkeys(ev.METRIC_KEYS, 1.0)
+
+
 def test_evaluate_partial_predictions(monkeypatch):
     evaluator = _make_evaluator(monkeypatch)
     tok = FakeTokenizer()
