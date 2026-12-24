@@ -72,7 +72,7 @@ docker pull nvcr.io/nvidia/nemo-automodel:26.10.00
 docker run --gpus all -it --rm --shm-size=8g nvcr.io/nvidia/nemo-automodel:26.10.00
 ```
 
-For the full set of installation methods, see the [Installation Guide](/get-started/installation).
+For the full set of installation methods, refer to the [Installation Guide](/get-started/installation).
 
 ## Configure Your Training Recipe
 
@@ -121,7 +121,7 @@ with **uniform token transitions**, so the model is trained on contexts that con
 wrong-but-plausible tokens and learns to overwrite them. The objective adds a correction term at
 every visible position on top of the familiar denoising term at `[MASK]` positions. That extra term
 lets the sampler decode many tokens per step without the quality collapse a pure absorbing model
-shows under parallel decoding.
+shows under parallel decoding. For details, refer to the [SCDD paper](https://openreview.net/forum?id=zQKlzKB6I9).
 
 Because the objective covers every supervised position (corrupted or not), the loss denominator is
 the supervised-token count, not the corrupted-token count.
@@ -227,16 +227,18 @@ The following table describes the key configuration fields for dLLM fine-tuning:
 | `dllm.block_length` | Diffusion block size for the I-DLM block-diffusion mask (paper curriculum 1→2→3). I-DLM, Uno, and Uno-Plus modes; in Uno and Uno-Plus, use either this fixed size or `block_curriculum`. |
 | `dllm.clean_loss_weight` | Fixed `α` on the clean-copy verification CE (paper `0.2`). I-DLM mode only. |
 | `dllm.auto_balance_clean_loss` | Replaces `α` with `(CE_noisy/CE_clean).detach()` (paper Equation 2, b3 stage). I-DLM mode only. |
-| `dllm.block_curriculum` | Block-size curriculum: `tokens_per_step` (`global_batch_size × seq_length`) and `stages` of `{block_size, tokens}`; the block size grows as training passes each stage's token budget. Uno and Uno-Plus modes; replaces `block_length`. |
+| `dllm.block_curriculum` | Block-size curriculum. Supports token-budget `tokens_per_step` plus `stages` of `{block_size, tokens}`, or Uno-Plus step-based `schedule` (`staged` or `balanced`) with `choices` (for example `[2, 4, 8, 16]`) and optional `choice_seed` / `reset_optimizer_each_stage`. Uno and Uno-Plus modes; replaces `block_length`. |
+| `dllm.draft_window` | Optional maximum clean-prefix distance `q_pos - kv_pos` that noisy `x_t` tokens can cross-attend in `M_OBC` (default `0`, disabled). Supported by I-DLM, Uno, and Uno-Plus modes for both `sdpa` and `flex_attention`. |
 | `dllm.tv_weight` / `dllm.kl_weight` | Weights of the total-variation and reverse-KL terms (defaults `1.0` and `0.0`). Uno mode only. |
-| `dllm.loss_chunk_size` | Positions per checkpointed chunk of the total-variation loss (default `1024`); bounds the live fp32 `[chunk, vocab]` probabilities. Uno and Uno-Plus modes. |
-| `dllm.rectifier_rank` / `dllm.confidence_weight` | Rank of the rectifier factorization and weight of the confidence-head loss (defaults `256` and `1.0`). Uno-Plus mode only. |
+| `dllm.loss_chunk_size` | Positions per checkpointed chunk of the total-variation loss (default `1024`). This setting bounds the live fp32 `[chunk, vocab]` probabilities. Uno and Uno-Plus modes. |
+| `dllm.rectifier_type` / `dllm.rectifier_rank` | Rectifier architecture (`vanilla` or `gated`, default `vanilla`) and factorization rank (default `256`). Uno-Plus mode only. |
+| `dllm.confidence_weight` / `dllm.confidence_with_rectifier` / `dllm.detach_confidence_features` | Confidence-head loss weight (default `1.0`), whether to concatenate `W1[x_0[i]]` with hidden states (default `true`), and whether to detach confidence features (default `true`). Uno-Plus mode only. |
 | `dllm.vocab_size` | Vocabulary size, including `[MASK]`. Required by `scdd` and `block_diffusion`, whose corruption draws replacement tokens over the vocabulary (`262144` for DiffusionGemma). |
 | `dllm.num_timesteps` | Number of discrete diffusion steps `T` in the SCDD NELBO (default `1000`). SCDD mode only. |
 | `dllm.uniform_ratio` | Peak share of uniform (correctable) noise. `0` degenerates SCDD to plain MDLM. SCDD mode only. |
-| `dllm.schedule_shape` | Shape mass of the uniform-noise bump; larger values concentrate the noise near the peak. SCDD mode only. |
+| `dllm.schedule_shape` | Shape mass of the uniform-noise bump. Larger values concentrate the noise near the peak. SCDD mode only. |
 | `dllm.schedule_peak` | Time in `(0, 1)` at which the uniform-noise ratio peaks. SCDD mode only. |
-| `dllm.chunk_size` | Positions per checkpointed chunk of the SCDD loss's vocabulary reduction. Lower it first if the loss runs out of memory; `null` disables chunking. SCDD mode only. |
+| `dllm.chunk_size` | Positions per checkpointed chunk of the SCDD loss's vocabulary reduction. Lower it first if the loss runs out of memory. The value `null` disables chunking. SCDD mode only. |
 | `dataset.unshifted` | Must be `true` for dLLM. Disables the autoregressive input and target shift. |
 
 ### Configure DFlash
@@ -281,7 +283,7 @@ The following table describes the key configuration fields for DFlash fine-tunin
 | `dflash.attention_backend` | `flex_attention` (sparse, scales to 512 anchors) or `sdpa` (dense, runs out of memory above approximately 64). The default is `sdpa` for backward compatibility. Set it to `flex_attention` for production runs. |
 | `dflash.overlap_anchors` | `true` (paper, independent sampling) or `false` (non-overlapping stars-and-bars, caps at `seq_len // block_size`). |
 | `dflash.loss_type` | `dflash` (decay-weighted CE, default) or a D-PACE variant: `dpace`, `dpace-cumulative-confidence-only`, `dpace-continuation-value-only` (detached confidence-aware weights). |
-| `dflash.dpace_alpha` | Smoothing α in `[0, 1]` for the D-PACE confidence products; ignored when `loss_type: dflash`. |
+| `dflash.dpace_alpha` | Smoothing α in `[0, 1]` for the D-PACE confidence products. This setting is ignored when `loss_type: dflash`. |
 
 <Note>
 The `dpace*` variants implement D-PACE (Dynamic Position-Aware Cross-Entropy),
@@ -418,7 +420,9 @@ dllm:
       - {block_size: 8, tokens: 1638400000}
 ```
 
-Uno-Plus has the same requirements as Uno and follows the reference Uno-Plus trainer where the two differ: the adapter is gated on for the noisy response tokens only; replacement tokens are drawn uniformly from the full vocabulary; the rectifier applies at position `i` only when position `i + 1` is a response token and `i` is not the last position of its block; and each curriculum stage restarts the optimizer state and the learning-rate warmup. The heads are attached to the model as `uno_plus_heads`, so they are saved in the checkpoint's `model/` directory next to the adapter and restored on resume. The logged `draft_acc_k{k}` is the mean `1 - TV/2` at block offset `k - 1`.
+Uno-Plus has the same requirements as Uno and follows the reference Uno-Plus trainer where the two differ: the adapter is gated on for the noisy response tokens only; replacement tokens are drawn uniformly from the full vocabulary; the rectifier applies at position `i` only when position `i + 1` is a response token and `i` is not the last position of its block; and each curriculum stage restarts the optimizer state and the learning-rate warmup (configurable via `block_curriculum.reset_optimizer_each_stage`). The heads are attached to the model as `uno_plus_heads`, so they are saved in the checkpoint's `model/` directory next to the adapter and restored on resume. On save, Automodel also exports standalone `rectifier_config.json`, `rectifier_model.safetensors`, `confidence_config.json`, and `confidence_model.safetensors` files in `model/` for serving loaders (Uno-Plus SGLang supports the `vanilla` rectifier). The logged `draft_acc_k{k}` is the mean `1 - TV/2` at block offset `k - 1`.
+
+For a larger Qwen3-8B setup using `flex_attention`, even-layer LoRA via layer-qualified `peft.target_modules`, optional `draft_window` context trimming, and a `staged` block-size schedule, refer to [`qwen3_8b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno_plus.yaml). You can also select `dllm.rectifier_type: gated` for a hidden-state-gated rectifier or `block_curriculum.schedule: balanced` to cycle block sizes across steps.
 
 ## Fine-Tune the Model
 

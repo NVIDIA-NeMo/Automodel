@@ -1822,3 +1822,53 @@ class TestUnoPlusDistillLoss:
         assert out.total_loss.item() == 0.0
         assert inputs["student_logits"].grad is not None
         assert inputs["correction"].grad is not None  # the heads still join the FSDP reduce-scatter
+
+    def test_gated_heads_and_confidence_feature_options(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss, UnoPlusHeads
+
+        torch.manual_seed(0)
+        hidden = torch.randn(6, 12, requires_grad=True)
+        prev_ids = torch.randint(0, 17, (6,))
+
+        vanilla = UnoPlusHeads(17, 12, rank=4, seed=9, rectifier_type="vanilla")
+        gated = UnoPlusHeads(17, 12, rank=4, seed=9, rectifier_type="gated")
+        assert vanilla.gate_proj is None
+        assert gated.gate_proj is not None
+        # Vanilla parameters are initialized identically regardless of gated option.
+        torch.testing.assert_close(vanilla.markov_w1.weight, gated.markov_w1.weight)
+        torch.testing.assert_close(vanilla.markov_w2.weight, gated.markov_w2.weight)
+        torch.testing.assert_close(vanilla.confidence.weight, gated.confidence.weight)
+
+        v_corr, _ = vanilla(hidden, prev_ids)
+        g_corr, g_conf = gated(hidden, prev_ids)
+        expected_gate = torch.sigmoid(gated.gate_proj(hidden))
+        torch.testing.assert_close(g_corr, expected_gate * v_corr)
+
+        # Empty microbatch still backpropagates to gate_proj so FSDP2 collectives stay aligned.
+        empty_corr, empty_conf = gated(hidden[:0], prev_ids[:0])
+        loss_out = UnoPlusDistillLoss()(
+            torch.zeros(0, 17, requires_grad=True),
+            torch.zeros(0, 17),
+            empty_corr,
+            torch.zeros(0, dtype=torch.bool),
+            empty_conf,
+            torch.zeros(0, dtype=torch.bool),
+            torch.zeros(0, dtype=torch.long),
+            block_size=4,
+            loss_scale=1.0,
+        )
+        loss_out.total_loss.backward()
+        assert gated.gate_proj.weight.grad is not None
+
+        # confidence_with_rectifier=False uses hidden_size only; detach_confidence_features=False propagates into hidden.
+        no_rect_conf = UnoPlusHeads(
+            17, 12, rank=4, seed=9, confidence_with_rectifier=False, detach_confidence_features=False
+        )
+        assert no_rect_conf.confidence.in_features == 12
+        hidden_leaf = torch.randn(6, 12, requires_grad=True)
+        _, conf_logits = no_rect_conf(hidden_leaf, prev_ids)
+        conf_logits.sum().backward()
+        assert hidden_leaf.grad is not None and hidden_leaf.grad.abs().sum() > 0
+
+        with pytest.raises(ValueError, match="rectifier_type"):
+            UnoPlusHeads(17, 12, rank=4, rectifier_type="unknown")
