@@ -108,7 +108,7 @@ context, and pipeline parallelism, THD packing, DoRA, sliding-window
 attention, and a LoRA-adapted LM head. Use batch-major NEAT packing
 (`packing_strategy: neat`) with a `packed_sequence_size` matched to the clean
 length (since the dense layout expands length by `1 + num_depths`); `objective:
-paper` and `hard` mode support it via document-ID masking. The paper objective
+paper`, `hard`, and `soft` modes support it via document-ID masking. The paper objective
 additionally requires `MaskedCrossEntropy` and excludes domain-mixture loss
 weights.
 

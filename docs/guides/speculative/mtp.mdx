@@ -149,7 +149,7 @@ context, and pipeline parallelism, THD packing, DoRA, sliding-window
 attention, and a LoRA-adapted LM head. Use batch-major NEAT packing
 (`packing_strategy: neat`) with a `packed_sequence_size` matched to the clean
 length (since the dense layout expands length by `1 + num_depths`); `objective:
-paper` and `hard` mode support it via document-ID masking. The paper objective
+paper`, `hard`, and `soft` modes support it via document-ID masking. The paper objective
 additionally requires `MaskedCrossEntropy` and excludes domain-mixture loss
 weights.
 
@@ -171,17 +171,3 @@ the mask IDs and embedding table size. PEFT restores those rows through
 into the native embedding table. External inference still needs to load the
 sampler explicitly. Start a new training run when switching from the former
 zero-initialized residual sampler to the paper sampler.
-
-{/* BEGIN GENERATED FERN CODE STYLES */}
-<style>{`
-  .light .fern-code-block,
-  .light .fern-prose code:not(.code-block) {
-    background-color: var(--nv-color-bg-alt, #f7f7f7) !important;
-  }
-
-  .dark .fern-code-block,
-  .dark .fern-prose code:not(.code-block) {
-    background-color: #1f1f1f !important;
-  }
-`}</style>
-{/* END GENERATED FERN CODE STYLES */}

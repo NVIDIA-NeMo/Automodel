@@ -1685,12 +1685,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # Experimental soft-MTP KL-recovery (apply_mtp_kl_recovery): must run BEFORE
                     # the main loss below, on the SAME representation (hidden states for the
                     # LinearCrossEntropy path, logits otherwise) that calculate_loss consumes.
-                    # Packed/THD sequences are out of scope: the main loss's own ignore_index
-                    # gradient masking only zeroes the correction at tail padding, not at
-                    # cross-document packing boundaries (see apply_mtp_kl_recovery's docstring).
-                    if mtp_per_depth_targets is not None or mtp_seq_idx is not None or mtp_is_packed:
+                    # Batch-major NEAT packing is supported via seq_idx=mtp_seq_idx; flat THD
+                    # packing and context-parallel MTP targets are still rejected.
+                    if mtp_per_depth_targets is not None or (mtp_is_packed and mtp_seq_idx is None):
                         raise NotImplementedError(
-                            "mtp.distillation_mode='soft' does not yet support packed/THD sequences "
+                            "mtp.distillation_mode='soft' does not yet support THD packed sequences "
                             "or context-parallel MTP targets"
                         )
                     soft_scaling_factor = (
@@ -1702,7 +1701,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         if mtp_per_depth_logits is not None:
                             raise ValueError(f"MTP logits are incompatible with {type(self.loss_fn).__name__}")
                         hidden_states_for_loss = apply_mtp_kl_recovery(
-                            hidden_states_for_loss, mtp_per_depth_h, scaling_factor=soft_scaling_factor
+                            hidden_states_for_loss,
+                            mtp_per_depth_h,
+                            scaling_factor=soft_scaling_factor,
+                            seq_idx=mtp_seq_idx,
                         )
                     else:
                         if mtp_per_depth_logits is not None:
@@ -1723,7 +1725,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                                     raise ValueError("lm_head module not found in model")
                                 head_logits = [lm_head(h) for h in mtp_per_depth_h]
                         logits_for_loss = apply_mtp_kl_recovery(
-                            logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
+                            logits_for_loss,
+                            head_logits,
+                            scaling_factor=soft_scaling_factor,
+                            seq_idx=mtp_seq_idx,
                         )
                         del head_logits
                 if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):

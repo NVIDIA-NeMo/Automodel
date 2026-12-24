@@ -168,3 +168,26 @@ def test_either_gradient_contribution_alone_does_not_match_forward_kl():
     expected = coeff * (p_k - q) / num_label_tokens
 
     assert not torch.allclose(grad_hard_only[:, :valid_len], expected, atol=1e-6)
+
+
+def test_seq_idx_zeroes_cross_document_kl_recovery_gradients():
+    """With NEAT-packed seq_idx, cross-document pairs receive zero gradient from apply_mtp_kl_recovery."""
+    torch.manual_seed(3)
+    batch, seq, vocab = 1, 6, 8
+    scaling_factor = 0.6
+    main_logits = torch.randn(batch, seq, vocab, dtype=torch.float64, requires_grad=True)
+    head_logits_list = [torch.randn(batch, seq, vocab, dtype=torch.float64, requires_grad=True) for _ in range(2)]
+    seq_idx = torch.tensor([[1, 1, 1, 2, 2, 2]], dtype=torch.long)
+
+    patched = apply_mtp_kl_recovery(main_logits, head_logits_list, scaling_factor=scaling_factor, seq_idx=seq_idx)
+    torch.testing.assert_close(patched, main_logits)
+    loss = (patched * torch.randn_like(patched)).sum()
+    grads = torch.autograd.grad(loss, head_logits_list)
+
+    # Depth 1 from pos 2 crosses into doc 2; depth 2 from pos 1 and 2 cross into doc 2.
+    assert torch.count_nonzero(grads[0][0, 2]) == 0
+    assert torch.count_nonzero(grads[1][0, 1]) == 0
+    assert torch.count_nonzero(grads[1][0, 2]) == 0
+    # Same-document pairs stay connected.
+    assert torch.count_nonzero(grads[0][0, 0]) > 0
+    assert torch.count_nonzero(grads[1][0, 0]) > 0
