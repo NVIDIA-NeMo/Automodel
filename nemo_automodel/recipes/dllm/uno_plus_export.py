@@ -12,31 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# The standalone rectifier/confidence checkpoint layout in UnoPlusHeadsAddon adapts:
+# The rectifier file names, config keys and tensor names in UnoPlusHeadsAddon follow the serving loader:
 #   https://github.com/MBZUAI-IFM/uno-plus
 #   Revision: 288b1b6d15f358a842d9ec6d7c056dbbf5165f18
 #   Files:
-#     - xllm/modules/rectifier.py
-#   License: MIT License
-#   Copyright (c) 2024 Max Ma
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
+#     - sglang/python/sglang/srt/speculative/uno_rectifier.py
+#   License: Apache License, Version 2.0 (sglang/LICENSE)
+#   Copyright 2023-2024 SGLang Team
 
 """Standalone serving-export checkpoint addon for Uno-Plus auxiliary heads."""
 
@@ -90,8 +72,8 @@ class UnoPlusHeadsAddon:
     """Export standalone Uno-Plus rectifier and confidence files alongside the PEFT adapter.
 
     Writes ``rectifier_config.json``, ``rectifier_model.safetensors``, ``confidence_config.json``,
-    and ``confidence_model.safetensors`` into ``<checkpoint>/model/`` so Uno-Plus serving loaders
-    (such as SGLang) can consume the heads directly without unpacking ``modules_to_save``.
+    and ``confidence_model.safetensors`` into ``<checkpoint>/model/``. The Uno-Plus SGLang loader reads the
+    rectifier files directly; it does not read the confidence files, whose layout is Automodel's own.
     """
 
     def __init__(self, heads: UnoPlusHeads) -> None:
@@ -133,9 +115,6 @@ class UnoPlusHeadsAddon:
             "markov_w1.weight": _to_full_cpu_tensor(self._heads.markov_w1.weight),
             "markov_w2.weight": _to_full_cpu_tensor(self._heads.markov_w2.weight),
         }
-        if self._heads.gate_proj is not None:
-            rectifier_tensors["gate_proj.weight"] = _to_full_cpu_tensor(self._heads.gate_proj.weight)
-            rectifier_tensors["gate_proj.bias"] = _to_full_cpu_tensor(self._heads.gate_proj.bias)
 
         conf_tensors: dict[str, torch.Tensor] = {
             "weight": _to_full_cpu_tensor(self._heads.confidence.weight),
@@ -145,7 +124,7 @@ class UnoPlusHeadsAddon:
         if _is_group_rank_0(process_group):
             os.makedirs(model_path, exist_ok=True)
             rectifier_cfg = {
-                "type": self._heads.rectifier_type,
+                "type": "vanilla",
                 "rank": self._heads.rank,
                 "vocab_size": self._heads.vocab_size,
                 "hidden_size": self._heads.hidden_size,

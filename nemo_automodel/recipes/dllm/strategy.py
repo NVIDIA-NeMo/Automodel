@@ -123,6 +123,8 @@ def _parse_block_choices(raw_choices: str | Sequence[int] | None) -> tuple[int, 
     choices = tuple(int(item) for item in items)
     if any(size <= 0 for size in choices):
         raise ValueError(f"dllm.block_curriculum.choices must contain positive integers, got {choices}.")
+    if len(set(choices)) != len(choices):
+        raise ValueError(f"dllm.block_curriculum.choices must be unique, got {choices}.")
     return choices
 
 
@@ -684,6 +686,9 @@ class UnoStrategy(IDLMStrategy):
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self._parse_block_config(dllm_cfg)
+        curriculum = dllm_cfg.get("block_curriculum", None)
+        if curriculum is not None and curriculum.get("reset_optimizer_each_stage", False):
+            raise ValueError("dllm.block_curriculum.reset_optimizer_each_stage requires dllm.mode: uno_plus.")
         return UnoDistillLoss(
             tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
             kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
@@ -726,6 +731,14 @@ class UnoStrategy(IDLMStrategy):
             choices = _parse_block_choices(choices_raw)
             if not choices:
                 raise ValueError(f"dllm.block_curriculum.choices must be non-empty for schedule={schedule_str!r}.")
+            if curriculum.get("stages", None) is not None or curriculum.get("tokens_per_step", None) is not None:
+                raise ValueError(
+                    "dllm.block_curriculum takes either schedule/choices or tokens_per_step/stages, not both."
+                )
+            if schedule_str == "balanced" and curriculum.get("reset_optimizer_each_stage", False):
+                raise ValueError(
+                    "dllm.block_curriculum.reset_optimizer_each_stage needs stages; schedule='balanced' has none."
+                )
             self._block_schedule = "staged" if schedule_str == "staged" else "balanced"
             self._block_choices = choices
             self._block_choice_seed = int(curriculum.get("choice_seed", 42))
@@ -945,7 +958,6 @@ class UnoPlusStrategy(UnoStrategy):
         super().__init__()
         self.heads: UnoPlusHeads | None = None
         self._rectifier_rank = 256
-        self._rectifier_type: Literal["vanilla", "gated"] = "vanilla"
         self._confidence_with_rectifier = True
         self._detach_confidence_features = True
         self._reset_optimizer_each_stage = True
@@ -956,13 +968,6 @@ class UnoPlusStrategy(UnoStrategy):
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self._parse_block_config(dllm_cfg)
         self._rectifier_rank = int(dllm_cfg.get("rectifier_rank", 256))
-        rectifier_type_raw = str(dllm_cfg.get("rectifier_type", "vanilla")).lower()
-        if rectifier_type_raw == "vanilla":
-            self._rectifier_type = "vanilla"
-        elif rectifier_type_raw == "gated":
-            self._rectifier_type = "gated"
-        else:
-            raise ValueError(f"Unsupported dllm.rectifier_type {rectifier_type_raw!r}; expected 'vanilla' or 'gated'.")
         self._confidence_with_rectifier = bool(dllm_cfg.get("confidence_with_rectifier", True))
         self._detach_confidence_features = bool(dllm_cfg.get("detach_confidence_features", True))
         curriculum = dllm_cfg.get("block_curriculum", None)
@@ -984,7 +989,6 @@ class UnoPlusStrategy(UnoStrategy):
             config.hidden_size,
             self._rectifier_rank,
             seed=int(recipe.cfg.get("seed", 42)),
-            rectifier_type=self._rectifier_type,
             confidence_with_rectifier=self._confidence_with_rectifier,
             detach_confidence_features=self._detach_confidence_features,
         ).to(recipe.dist_env.device)

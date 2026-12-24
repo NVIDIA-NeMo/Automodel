@@ -17,9 +17,9 @@
 # This example uses:
 #   - Sparse FlexAttention block-diffusion mask with optional draft_window trimming
 #   - Even-layer LoRA via layer-qualified peft.target_modules to reduce draft overhead
-#   - Causal Markov rectifier head (vanilla/gated) + acceptance-rate confidence head,
-#     attached as model.uno_plus_heads and also exported as standalone safetensors + JSON
-#     configs alongside adapter_model.safetensors (SGLang supports the vanilla rectifier)
+#   - Causal Markov rectifier head + acceptance-rate confidence head, attached as
+#     model.uno_plus_heads and also exported as standalone safetensors + JSON configs
+#     alongside adapter_model.safetensors (Uno-Plus SGLang loads the rectifier files)
 #   - Staged block-size schedule with per-stage optimizer & LR warmup reset
 #
 # Usage (8 GPUs, single node):
@@ -98,13 +98,12 @@ dllm:
   mode: uno_plus
   loss_chunk_size: 1024
   draft_window: 0            # Set > 0 (e.g. 2048) for draft context trimming
-  rectifier_type: vanilla    # Use vanilla for Uno-Plus SGLang; training also supports gated
   rectifier_rank: 256
   confidence_weight: 0.1
   confidence_with_rectifier: true
   detach_confidence_features: true
   block_curriculum:
-    schedule: staged         # staged | balanced | token_budget (stages + tokens_per_step)
+    schedule: staged         # staged | balanced
     choices: [2, 4, 8, 16]
     reset_optimizer_each_stage: true
 

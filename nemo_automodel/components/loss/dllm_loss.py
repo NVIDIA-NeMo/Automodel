@@ -21,7 +21,7 @@ uniformly without branching on model type.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, NamedTuple, Tuple
+from typing import NamedTuple, Tuple
 
 import torch
 import torch.nn as nn
@@ -1571,18 +1571,15 @@ class UnoPlusHeads(nn.Module):
     """Uno-Plus draft heads: a causal rectifier and a confidence head (https://github.com/MBZUAI-IFM/uno-plus).
 
     The rectifier adds a low-rank correction ``W2 W1[x_0[i]]`` to the draft logits at position ``i``, conditioned
-    on the token at that position. When ``rectifier_type="gated"``, a sigmoid gate over the hidden state scales
-    the correction: ``sigmoid(gate_proj(hidden)) * W2 W1[x_0[i]]``. The confidence head predicts the draft
-    acceptance probability from the final hidden state and (by default) ``W1[x_0[i]]``. Weights start from
-    ``N(0, 0.02)`` drawn from a ``seed``-ed generator, so all ranks build the same initial values, and biases
-    start at zero.
+    on the token at that position. The confidence head predicts the draft acceptance probability from the final
+    hidden state and (by default) ``W1[x_0[i]]``. Weights start from ``N(0, 0.02)`` drawn from a ``seed``-ed
+    generator, so all ranks build the same initial values, and the confidence bias starts at zero.
 
     Args:
         vocab_size: Vocabulary size of the base model.
         hidden_size: Hidden size of the base model.
         rank: Rank of the rectifier factorization.
         seed: Seed of the initialization.
-        rectifier_type: Rectifier variant: ``"vanilla"`` or ``"gated"``.
         confidence_with_rectifier: If True, concatenate ``W1[x_0[i]]`` with ``hidden`` as input to the
             confidence head; otherwise use ``hidden`` alone.
         detach_confidence_features: If True, detach features before the confidence head so its loss does not
@@ -1596,17 +1593,13 @@ class UnoPlusHeads(nn.Module):
         rank: int = 256,
         seed: int = 42,
         *,
-        rectifier_type: Literal["vanilla", "gated"] = "vanilla",
         confidence_with_rectifier: bool = True,
         detach_confidence_features: bool = True,
     ):
         super().__init__()
-        if rectifier_type not in ("vanilla", "gated"):
-            raise ValueError(f"Unsupported rectifier_type {rectifier_type!r}; expected 'vanilla' or 'gated'.")
         self.vocab_size = int(vocab_size)
         self.hidden_size = int(hidden_size)
         self.rank = int(rank)
-        self.rectifier_type: Literal["vanilla", "gated"] = rectifier_type
         self.confidence_with_rectifier = bool(confidence_with_rectifier)
         self.detach_confidence_features = bool(detach_confidence_features)
 
@@ -1614,16 +1607,12 @@ class UnoPlusHeads(nn.Module):
         self.markov_w2 = nn.Linear(self.rank, self.vocab_size, bias=False)
         conf_in_dim = self.hidden_size + (self.rank if self.confidence_with_rectifier else 0)
         self.confidence = nn.Linear(conf_in_dim, 1)
-        self.gate_proj: nn.Linear | None = nn.Linear(self.hidden_size, 1) if rectifier_type == "gated" else None
 
         generator = torch.Generator().manual_seed(seed)
         with torch.no_grad():
             for param in (self.markov_w1.weight, self.markov_w2.weight, self.confidence.weight):
                 param.normal_(std=0.02, generator=generator)
             self.confidence.bias.zero_()
-            if self.gate_proj is not None:
-                self.gate_proj.weight.normal_(std=0.02, generator=generator)
-                self.gate_proj.bias.zero_()
 
     def forward(self, hidden: torch.Tensor, previous_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the rectifier correction and the confidence logits.
@@ -1637,13 +1626,10 @@ class UnoPlusHeads(nn.Module):
         """
         previous = self.markov_w1(previous_ids)
         hidden_cast = hidden.to(previous.dtype)
-        correction = self.markov_w2(previous)
-        if self.gate_proj is not None:
-            correction = torch.sigmoid(self.gate_proj(hidden_cast)) * correction
         features = torch.cat([hidden_cast, previous], dim=-1) if self.confidence_with_rectifier else hidden_cast
         if self.detach_confidence_features:
             features = features.detach()
-        return correction, self.confidence(features).squeeze(-1)
+        return self.markov_w2(previous), self.confidence(features).squeeze(-1)
 
 
 def _rectified_total_variation_rows(
