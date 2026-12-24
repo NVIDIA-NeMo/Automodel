@@ -31,7 +31,7 @@ The 128K text SFT recipe uses four 131,072-position packs per global batch. The 
 
 ### Image-text SFT
 
-The [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) recipe loads the training split directly with `MedPixDatasetConfig`. It trains the language model for one epoch with four packs per optimizer step. Each pack has 131,072 positions shared by multiple image-question-answer examples, including alignment and padding. The loss covers the assistant responses and their stop tokens.
+The [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) recipe loads the training split directly with `MedPixDatasetConfig`. It trains the language model for 100 optimizer steps with four packs per step. The scheduler derives the number of epochs from the step limit. With 72 packs per epoch, training completes five epochs and 10 steps of the sixth. Each pack has 131,072 positions shared by multiple image-question-answer examples, including alignment and padding. The loss covers the assistant responses and their stop tokens.
 
 The model resets three-axis rotary positions at each document boundary. The frozen vision tower splits whole images across the 32 context-parallel ranks. After gathering the features in image order, each rank selects the features for its local image tokens. Use PP1 and single-frame images for this recipe.
 

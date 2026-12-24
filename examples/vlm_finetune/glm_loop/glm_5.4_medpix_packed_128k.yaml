@@ -6,7 +6,8 @@ seed: 42
 step_scheduler:
   global_batch_size: 4
   local_batch_size: 1
-  num_epochs: 1
+  max_steps: 100
+  num_epochs: null
   ckpt_every_steps: 1000
   val_every_steps: 1000
   gc_every_steps: 10
