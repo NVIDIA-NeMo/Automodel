@@ -137,12 +137,13 @@ def _build_tiny_drafter(base_text_cfg, device: torch.device, dtype: torch.dtype)
         hidden_size=24,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=12,
+        head_dim=16,
         num_hidden_layers=2,
         intermediate_size=48,
         rms_norm_eps=1e-6,
         max_position_embeddings=64,
-        layer_types=["full_attention", "sliding_attention"],
+        # Transformers forces the last layer to full attention, so the sliding layer comes first.
+        layer_types=["sliding_attention", "full_attention"],
         sliding_window=8,
         hidden_size_per_layer_input=0,
         vocab_size_per_layer_input=0,
@@ -305,17 +306,13 @@ def _serve_drafter(comp, ids, num_steps):
 
     hf_drafter = Gemma4AssistantForCausalLM(comp.drafter.config).to(device=ids.device, dtype=comp.drafter.dtype).eval()
     hf_drafter.load_state_dict(comp.drafter.state_dict())
-    window = comp.drafter.config.get_text_config().sliding_window
     seq = ids.shape[1]
     base_out = comp.base(input_ids=ids, output_hidden_states=True, return_shared_kv_states=True)
     embed = comp.base.get_input_embeddings()
     steps = [torch.full((seq - 1, embed.weight.shape[0]), float("nan"), device=ids.device) for _ in range(num_steps)]
     for i in range(1, seq):
-        starts = {"full_attention": 0, "sliding_attention": max(0, i - window + 1)}
-        kv = {
-            name: tuple(state[:, :, starts[name] : i] for state in states)
-            for name, states in base_out.shared_kv_states.items()
-        }
+        # As after a prefill, pass every key before the query and let the HF mask apply the window.
+        kv = {name: tuple(state[:, :, :i] for state in states) for name, states in base_out.shared_kv_states.items()}
         hidden = base_out.hidden_states[-1][:, i - 1 : i]
         for k in range(min(num_steps, seq - i)):
             out = hf_drafter(
@@ -338,7 +335,10 @@ def test_training_forward_matches_serving(device_and_dtype, attn_implementation,
     drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
     drafter.set_attn_implementation(attn_implementation)
     comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=3)
-    seq = 14  # longer than the sliding window of 8
+    text_config = drafter.config.get_text_config()
+    assert text_config.layer_types == ["sliding_attention", "full_attention"]
+    seq = 14
+    assert seq > text_config.sliding_window + 2  # some keys fall outside the window
     ids = _input_ids(base_text_cfg, device, seq=seq)
     batch, mask = ids, None
     if padding:

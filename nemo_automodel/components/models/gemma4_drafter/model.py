@@ -123,8 +123,9 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
             ends before it. A training forward passes one query per token and the KV of the whole
             sequence, so the same masks would expose future tokens. Query ``i`` holds token ``i``,
             which the target has not processed yet at serving time, so it may attend only to KV
-            positions ``j < i``, and to ``i - sliding_window < j < i`` in sliding layers. A query
-            without any visible position attends to itself, which keeps the softmax finite.
+            positions ``j < i``. In sliding layers it sees the newest ``sliding_window + 1`` of them,
+            because the HF mask counts an inclusive distance from the newest key, not from the query.
+            A query without any visible position attends to itself, which keeps the softmax finite.
 
             Args:
                 inputs_embeds: Projected drafter inputs of shape ``[batch, query, hidden]``.
@@ -160,7 +161,7 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
             itself = distance == 0
             allowed = {
                 "full_attention": distance > 0,
-                "sliding_attention": (distance > 0) & (distance < config.sliding_window),
+                "sliding_attention": (distance > 0) & (distance <= config.sliding_window + 1),
             }
             masks = {}
             for layer_type, mask in allowed.items():
