@@ -109,3 +109,41 @@ def test_flex_block_mask_matches_sdpa_outputs():
 
     # Different kernels agree only up to kernel precision; a mask bug shows O(0.1-1) differences.
     assert torch.allclose(out_sdpa, out_flex, atol=2e-3, rtol=1e-2), (out_sdpa - out_flex).abs().max()
+
+
+def test_packed_doc_ids_isolate_documents_in_sdpa_and_block_mask():
+    """Document IDs block cross-document attention for both clean and mask queries on SDPA and Flex BlockMask."""
+    num_depths, seq_len = 2, 6
+    # Row 0: two documents (1, 1, 1, 2, 2, 2). Row 1: doc 1, doc 2, plus trailing pad (0).
+    doc_ids = torch.tensor([[1, 1, 1, 2, 2, 2], [1, 1, 2, 2, 0, 0]], dtype=torch.long)
+    valid_mask = doc_ids != 0
+
+    sdpa = create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=torch.float32, doc_ids=doc_ids)
+    allowed_sdpa = sdpa == 0.0
+    total = seq_len * (1 + num_depths)
+    assert sdpa.shape == (2, 1, total, total)
+    assert torch.isfinite(sdpa.exp()).all()  # no all-(-inf) rows
+
+    # Evaluate FlexAttention's BlockMask.mask_mod directly on CPU over the full grid.
+    block_mask = create_gated_mtp_block_mask(num_depths, valid_mask, use_compile=False, doc_ids=doc_ids)
+    assert block_mask.mask_mod is not None
+    b_idx = torch.arange(2)[:, None, None, None]
+    h_idx = torch.zeros(1, 1, 1, 1, dtype=torch.long)
+    q_idx = torch.arange(total)[None, None, :, None]
+    kv_idx = torch.arange(total)[None, None, None, :]
+    allowed_block = block_mask.mask_mod(b_idx, h_idx, q_idx, kv_idx)
+    assert torch.equal(allowed_block, allowed_sdpa)
+
+    # Row 0: doc-2 clean query (pos 3) and depth-1 mask (pos 3 + S) must not attend doc-1 keys (0..2).
+    assert not allowed_sdpa[0, 0, 3, :3].any()
+    assert not allowed_sdpa[0, 0, seq_len + 3, :3].any()
+    assert not allowed_sdpa[0, 0, seq_len + 3, seq_len : seq_len + 3].any()
+    # Same-document clean key 3 is still attended by depth-1 mask of anchor 3.
+    assert allowed_sdpa[0, 0, seq_len + 3, 3]
+    # Padded clean queries (row 1, pos 4 and 5) stay self-attending to avoid NaN softmax.
+    assert allowed_sdpa[1, 0, 4, 4] and allowed_sdpa[1, 0, 5, 5]
+
+    with pytest.raises(ValueError, match="doc_ids must have shape"):
+        create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=torch.float32, doc_ids=doc_ids[:, :3])
+    with pytest.raises(ValueError, match="doc_ids must have shape"):
+        create_gated_mtp_block_mask(num_depths, valid_mask, use_compile=False, doc_ids=doc_ids[:, :3])

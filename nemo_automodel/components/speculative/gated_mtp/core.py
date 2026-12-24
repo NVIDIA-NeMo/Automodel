@@ -162,6 +162,7 @@ class GatedMTPLayout:
         lm_head: nn.Module,
         labels: torch.Tensor,
         ignore_index: int,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute Section 2.5's per-sample base CE, sampler CE, and LCM sum.
 
@@ -222,6 +223,8 @@ class GatedMTPLayout:
                 ce = ce + sampler_logits[depth].float().sum((1, 2)) * 0.0
                 continue
             valid = supervised[:, :-depth] & supervised[:, depth:]
+            if doc_ids is not None:
+                valid = valid & (doc_ids[:, :-depth] == doc_ids[:, depth:])
             targets = labels[:, depth:].masked_fill(~valid, ignore_index)
             ce = ce + cross_entropy(lm_head(hidden[:, :-depth]), targets).sum(-1)
             ce = ce + cross_entropy(sampler_logits[depth][:, :-depth], targets).sum(-1)
@@ -237,9 +240,9 @@ class GatedMTPLayout:
         """Append one mask token per depth after every position.
 
         Args:
-            input_ids: Clean token ids, Tensor of shape [batch, sequence]; not packed.
+            input_ids: Clean token ids, Tensor of shape [batch, sequence].
             position_ids: Optional clean position ids, Tensor of shape [batch, sequence]; defaults to
-                ``0..sequence - 1`` for every row.
+                ``0..sequence - 1`` for every row. Pass NEAT-packed per-document positions when packing.
 
         Returns:
             The :class:`GatedMTPInputs` of the depth-major layout.

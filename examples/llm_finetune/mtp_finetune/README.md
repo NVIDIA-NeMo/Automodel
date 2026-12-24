@@ -104,9 +104,13 @@ following [Multi-Token Prediction Done Right](https://arxiv.org/abs/2610.38331)
 FSDP2/HSDP and DDP. The paper objective and soft sampler currently support only
 one GPU because the sampler is attached after the base model is sharded.
 All variants require `flex_attention`, `sdpa`, or `eager`, and exclude tensor,
-context, and pipeline parallelism, packed sequences, DoRA, sliding-window
-attention, and a LoRA-adapted LM head. The paper objective additionally requires
-`MaskedCrossEntropy` and excludes domain-mixture loss weights.
+context, and pipeline parallelism, THD packing, DoRA, sliding-window
+attention, and a LoRA-adapted LM head. Use batch-major NEAT packing
+(`packing_strategy: neat`) with a `packed_sequence_size` matched to the clean
+length (since the dense layout expands length by `1 + num_depths`); `objective:
+paper` and `hard` mode support it via document-ID masking. The paper objective
+additionally requires `MaskedCrossEntropy` and excludes domain-mixture loss
+weights.
 
 Validation reports frozen-base CE and the sampler's teacher-forced prefix-hit
 metric `val_mtp_tau_sim`; validation CE does not measure sampler training loss.

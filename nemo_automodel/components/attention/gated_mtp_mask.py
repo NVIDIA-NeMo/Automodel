@@ -99,6 +99,7 @@ def create_gated_mtp_sdpa_mask(
     valid_mask: torch.Tensor,
     *,
     dtype: torch.dtype,
+    doc_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build the dense additive gated-MTP mask for SDPA or eager attention.
 
@@ -107,6 +108,8 @@ def create_gated_mtp_sdpa_mask(
         valid_mask: Padding-validity mask over the clean copy, Tensor of shape [batch, sequence] (non-zero = real
             token); padded clean keys are blocked.
         dtype: dtype of the additive mask (the dtype attention runs in).
+        doc_ids: Optional packed document IDs over the clean copy, integer Tensor of shape [batch, sequence].
+            When provided, queries may attend only keys whose anchor belongs to the same document.
 
     Returns:
         Tensor of shape [batch, 1, sequence * (1 + D), sequence * (1 + D)] on ``valid_mask``'s device: ``0`` at
@@ -118,6 +121,13 @@ def create_gated_mtp_sdpa_mask(
     self_diag = idx.view(-1, 1) == idx.view(1, -1)
     allowed = _gated_mtp_allowed(idx.view(-1, 1), idx.view(1, -1), seq_len)
     allowed = allowed.view(1, 1, total, total) & _key_valid(valid_mask, num_depths).view(batch, 1, 1, total)
+    if doc_ids is not None:
+        if doc_ids.shape != (batch, seq_len):
+            raise ValueError(f"doc_ids must have shape {(batch, seq_len)}, got {tuple(doc_ids.shape)}.")
+        anchor_idx = idx % seq_len
+        doc_at_anchor = doc_ids[:, anchor_idx]
+        same_doc = doc_at_anchor.unsqueeze(2) == doc_at_anchor.unsqueeze(1)
+        allowed = allowed & same_doc.unsqueeze(1)
     # A padded clean query would otherwise have no valid key (every clean key before it is also padding),
     # which turns its whole row -inf and NaNs the eager/sdpa softmax; let it attend only to itself instead.
     padded_query = _padded_clean_query(valid_mask, num_depths)
@@ -132,6 +142,7 @@ def create_gated_mtp_block_mask(
     valid_mask: torch.Tensor,
     *,
     use_compile: bool = True,
+    doc_ids: torch.Tensor | None = None,
 ) -> BlockMask:
     """Build the sparse FlexAttention :class:`BlockMask` for gated-MTP training.
 
@@ -143,11 +154,15 @@ def create_gated_mtp_block_mask(
         valid_mask: Padding-validity mask over the clean copy, Tensor of shape [batch, sequence] (non-zero = real
             token).
         use_compile: Reuse a cached ``torch.compile``'d ``create_block_mask``.
+        doc_ids: Optional packed document IDs over the clean copy, integer Tensor of shape [batch, sequence].
+            When provided, queries may attend only keys whose anchor belongs to the same document.
 
     Returns:
         :class:`~torch.nn.attention.flex_attention.BlockMask` over ``sequence * (1 + D)`` queries and keys.
     """
     batch, seq_len = valid_mask.shape
+    if doc_ids is not None and doc_ids.shape != (batch, seq_len):
+        raise ValueError(f"doc_ids must have shape {(batch, seq_len)}, got {tuple(doc_ids.shape)}.")
     total = seq_len * (1 + num_depths)
     key_valid = _key_valid(valid_mask, num_depths)
     padded_query = _padded_clean_query(valid_mask, num_depths)
@@ -165,12 +180,14 @@ def create_gated_mtp_block_mask(
             Bool Tensor of shape [], True when the attention edge is allowed.
         """
         # See create_gated_mtp_sdpa_mask: a padded clean query attends only itself, never nothing.
-        return (_gated_mtp_allowed(q_idx, kv_idx, seq_len) & key_valid[b, kv_idx]) | (
-            padded_query[b, q_idx] & (q_idx == kv_idx)
-        )
+        allowed = _gated_mtp_allowed(q_idx, kv_idx, seq_len) & key_valid[b, kv_idx]
+        if doc_ids is not None:
+            allowed = allowed & (doc_ids[b, q_idx % seq_len] == doc_ids[b, kv_idx % seq_len])
+        return allowed | (padded_query[b, q_idx] & (q_idx == kv_idx))
 
     # Disambiguate from other calls' closures under the shared compiled create_block_mask.
-    gated_mtp_mask_mod.__name__ = f"gated_mtp_mask_mod_b{batch}_s{seq_len}_d{num_depths}"
+    suffix = "_packed" if doc_ids is not None else ""
+    gated_mtp_mask_mod.__name__ = f"gated_mtp_mask_mod_b{batch}_s{seq_len}_d{num_depths}{suffix}"
 
     builder = _get_compiled_create_block_mask() if use_compile else create_block_mask
     return builder(gated_mtp_mask_mod, B=batch, H=None, Q_LEN=total, KV_LEN=total, device=valid_mask.device)

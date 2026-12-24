@@ -85,6 +85,10 @@ validation_dataset:
   padding: max_length
   truncation: longest_first
 
+packed_sequence:
+  packed_sequence_size: 512
+  packing_strategy: neat
+
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   collate_fn: nemo_automodel.components.datasets.utils.default_collater

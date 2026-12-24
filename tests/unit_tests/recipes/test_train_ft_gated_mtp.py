@@ -541,8 +541,9 @@ def test_validate_rejects_setups_that_break_losslessness(monkeypatch):
 
     object.__setattr__(recipe, "peft_config", PeftConfig(target_modules=["*_proj"], dim=4))
     recipe._validate_gated_mtp(is_packed=False)
-    with pytest.raises(NotImplementedError, match="packed sequences"):
-        recipe._validate_gated_mtp(is_packed=True)
+    recipe._validate_gated_mtp(is_packed=True, is_neat_packed=True)
+    with pytest.raises(NotImplementedError, match="NEAT packing"):
+        recipe._validate_gated_mtp(is_packed=True, is_neat_packed=False)
     object.__setattr__(recipe, "mesh_context", SimpleNamespace(cp_size=2, tp_size=1))
     with pytest.raises(NotImplementedError, match="context, or tensor parallelism"):
         recipe._validate_gated_mtp(is_packed=False)

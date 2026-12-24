@@ -123,3 +123,38 @@ def test_paper_loss_empty_supervision_has_zero_finite_gradients(sequence: int) -
     for value in [logits, *sampler]:
         assert value.grad is not None and torch.isfinite(value.grad).all()
         assert torch.count_nonzero(value.grad) == 0
+
+
+def test_paper_loss_doc_ids_exclude_cross_document_pairs() -> None:
+    """With NEAT-packed doc_ids, cross-document anchor/target shifts get zero CE and LCM gradients."""
+    torch.manual_seed(13)
+    sequence, hidden, vocab = 6, 4, 7
+    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="paper").build()
+    head = torch.nn.Linear(hidden, vocab, bias=False).requires_grad_(False)
+    clean = torch.randn(1, sequence, hidden)
+    logits = torch.randn(1, sequence, vocab, requires_grad=True)
+    masks = [torch.randn(1, sequence, hidden, requires_grad=True) for _ in range(2)]
+    sampler = [torch.randn(1, sequence, vocab, requires_grad=True) for _ in range(3)]
+    labels = torch.randint(0, vocab, (1, sequence))
+    doc_ids = torch.tensor([[1, 1, 1, 2, 2, 2]], dtype=torch.long)
+
+    output = GatedMTPOutput(logits, clean, masks, None, 1.0)
+    loss = layout.paper_loss(
+        output,
+        sampler_logits=sampler,
+        lm_head=head,
+        labels=labels,
+        ignore_index=-100,
+        doc_ids=doc_ids,
+    )
+    loss.sum().backward()
+    # Depth 1 from anchor 2 crosses into doc 2 (pos 3); depth 2 from anchors 1 and 2 cross into doc 2.
+    assert torch.count_nonzero(masks[0].grad[0, 2]) == 0
+    assert torch.count_nonzero(masks[1].grad[0, 1]) == 0
+    assert torch.count_nonzero(masks[1].grad[0, 2]) == 0
+    assert torch.count_nonzero(sampler[1].grad[0, 2]) == 0
+    assert torch.count_nonzero(sampler[2].grad[0, 1]) == 0
+    assert torch.count_nonzero(sampler[2].grad[0, 2]) == 0
+    # Same-document pairs (e.g. anchor 0 -> target 1 at depth 1) still receive gradients.
+    assert torch.count_nonzero(masks[0].grad[0, 0]) > 0
+    assert torch.count_nonzero(sampler[1].grad[0, 0]) > 0

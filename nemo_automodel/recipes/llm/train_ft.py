@@ -837,7 +837,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.gated_mtp = None
         if self.cfg.gated_mtp is not None:
             self.gated_mtp = self.cfg.gated_mtp.build()
-            self._validate_gated_mtp(is_packed=dataloader_config.is_packed)
+            is_neat_packed = (
+                isinstance(dataloader_config.packing, NeatPackingConfig) and dataloader_config.output_format != "thd"
+            )
+            self._validate_gated_mtp(is_packed=dataloader_config.is_packed, is_neat_packed=is_neat_packed)
 
         # Optional setup-time prewarms (cuBLAS workspaces, Triton autotune
         # caches, NCCL communicators) while the allocator pool is still small,
@@ -1295,15 +1298,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self._partial_cuda_graph_capture_pending = False
 
     # ------------------ helpers ------------------
-    def _validate_gated_mtp(self, *, is_packed: bool) -> None:
+    def _validate_gated_mtp(self, *, is_packed: bool, is_neat_packed: bool = False) -> None:
         """Reject setups that gated-LoRA MTP does not support.
 
         The base model must stay frozen with a plain LoRA adapter (else the next-token distribution changes and the
         drafts are no longer lossless), the attention backend must honor the gated-MTP mask, and the layout needs
-        unpacked sequences without context, tensor, or pipeline parallelism.
+        either unpacked or NEAT-packed batch-major sequences without context, tensor, or pipeline parallelism.
 
         Args:
             is_packed: Whether the dataloader packs sequences.
+            is_neat_packed: Whether packing uses batch-major NEAT packing (document IDs + reset positions).
         """
         model = self.model_parts[0]
         if self.peft_config is None or self.peft_config.use_dora:
@@ -1312,8 +1316,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             raise ValueError("gated_mtp cannot be combined with the model's native MTP layers; disable them.")
         if self.pp_enabled or self.mesh_context.cp_size > 1 or self.mesh_context.tp_size > 1:
             raise NotImplementedError("gated_mtp does not support pipeline, context, or tensor parallelism yet.")
-        if is_packed:
-            raise NotImplementedError("gated_mtp does not support packed sequences yet.")
+        if is_packed and not is_neat_packed:
+            raise NotImplementedError("gated_mtp only supports NEAT packing (packing_strategy: neat), not THD.")
         if self.gated_mtp.objective == "paper":
             if self.cfg.mtp.distillation_mode != "hard":
                 raise ValueError("gated_mtp.objective='paper' uses CE and LCM; remove mtp.distillation_mode='soft'.")
@@ -1344,13 +1348,18 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             )
 
     def _gated_mtp_attention_mask(
-        self, model: nn.Module, valid_mask: torch.Tensor
+        self,
+        model: nn.Module,
+        valid_mask: torch.Tensor,
+        *,
+        doc_ids: torch.Tensor | None = None,
     ) -> torch.Tensor | torch.nn.attention.flex_attention.BlockMask:
         """Build the gated-MTP attention mask for the model's attention backend.
 
         Args:
             model: The model the mask is passed to.
             valid_mask: Padding-validity mask over the clean copy, Tensor of shape [batch, sequence].
+            doc_ids: Optional NEAT-packed document IDs over the clean copy, Tensor of shape [batch, sequence].
 
         Returns:
             A FlexAttention ``BlockMask`` for ``flex_attention``, else a dense additive Tensor of shape
@@ -1358,7 +1367,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """
         num_depths = self.gated_mtp.num_depths
         if model.config._attn_implementation == "flex_attention":
-            return create_gated_mtp_block_mask(num_depths, valid_mask)
+            return create_gated_mtp_block_mask(num_depths, valid_mask, doc_ids=doc_ids)
         # Build the additive mask in the dtype attention runs in (autocast, else the FSDP2 mixed-precision param
         # dtype, else the weights' dtype, e.g. bf16 weights under DDP): SDPA does not cast the mask for us.
         mp_policy = getattr(self.distributed_config, "mp_policy", None)
@@ -1367,7 +1376,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             or getattr(mp_policy, "param_dtype", None)
             or model.get_input_embeddings().weight.dtype
         )
-        return create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=mask_dtype)
+        return create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=mask_dtype, doc_ids=doc_ids)
 
     def _gated_mtp_sampler_logits(
         self, model: nn.Module, out, mtp_per_depth_h: list[torch.Tensor]
@@ -1590,14 +1599,18 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if self.gated_mtp is not None:
                 # Append the mask tokens and gate the LoRA adapter on for them only. The gate stays installed
                 # through backward so that activation-checkpoint recomputation sees it too.
-                valid_mask = batch.get("attention_mask")
-                if valid_mask is None:
-                    valid_mask = torch.ones_like(batch["input_ids"])
+                if mtp_seq_idx is not None:
+                    # NEAT packing provides 2D document IDs (0 = padding); derive validity from them directly.
+                    valid_mask = mtp_seq_idx != 0
+                else:
+                    valid_mask = batch.get("attention_mask")
+                    if valid_mask is None:
+                        valid_mask = torch.ones_like(batch["input_ids"])
                 clean_input_ids = batch["input_ids"]
                 gated_mtp_inputs = self.gated_mtp.prepare_inputs(clean_input_ids, batch.get("position_ids"))
                 batch["input_ids"] = gated_mtp_inputs.input_ids
                 batch["position_ids"] = gated_mtp_inputs.position_ids
-                batch["attention_mask"] = self._gated_mtp_attention_mask(model, valid_mask)
+                batch["attention_mask"] = self._gated_mtp_attention_mask(model, valid_mask, doc_ids=mtp_seq_idx)
                 gated_mtp_ctx = lora_token_gate(model, gated_mtp_inputs.lora_gate)
             with train_ctx(), sync_ctx, te_ctx, gated_mtp_ctx:
                 batch = filter_forward_kwargs(model, batch)
@@ -1633,6 +1646,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             lm_head=lm_head,
                             labels=labels,
                             ignore_index=ignore_index,
+                            doc_ids=mtp_seq_idx,
                         )
                         normalizer = num_samples if num_samples is not None else labels.shape[0] * num_batches
                         local_loss = per_sample_loss.sum() / normalizer
