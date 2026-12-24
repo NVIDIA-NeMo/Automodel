@@ -89,7 +89,9 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
             * the architecture can be registered in NeMo's ``MODEL_ARCH_MAPPING``
               under a stable native class name;
             * a drafter with ``use_ordered_embeddings`` trains on full-vocabulary
-              logits (:class:`Gemma4DrafterFullVocabEmbedder`).
+              logits (:class:`Gemma4DrafterFullVocabEmbedder`);
+            * a full-sequence training forward sees only the target KV that exists
+              when the drafter is served (:meth:`create_attention_masks`).
         """
 
         # Only tied Gemma4 assistant checkpoints ship; untying is unsupported.
@@ -108,6 +110,69 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
                 full_vocab_head.logits_dtype = logits_dtype
                 self.masked_embedding = full_vocab_head
             self.tie_weights()
+
+        def create_attention_masks(
+            self,
+            inputs_embeds: torch.Tensor,
+            attention_mask: torch.Tensor | None,
+            shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]],
+        ) -> dict[str, torch.Tensor | None]:
+            """Build the masks from drafter queries to the shared target KV.
+
+            The HF masks are bidirectional because generation passes one query and a KV cache that
+            ends before it. A training forward passes one query per token and the KV of the whole
+            sequence, so the same masks would expose future tokens. Query ``i`` holds token ``i``,
+            which the target has not processed yet at serving time, so it may attend only to KV
+            positions ``j < i``, and to ``i - sliding_window < j < i`` in sliding layers. A query
+            without any visible position attends to itself, which keeps the softmax finite.
+
+            Args:
+                inputs_embeds: Projected drafter inputs of shape ``[batch, query, hidden]``.
+                attention_mask: Padding mask of shape ``[batch, kv]``, nonzero for real tokens, or None.
+                shared_kv_states: Target ``(key, value)`` pair per layer type, each of shape
+                    ``[batch, heads, kv, head_dim]``.
+
+            Returns:
+                Mask per layer type. For more than one query, each has shape ``[batch, 1, query, kv]``
+                and is additive for eager attention or boolean (True attends) for SDPA. A single
+                query keeps the HF masks.
+            """
+            batch, num_queries = inputs_embeds.shape[:2]
+            if num_queries == 1:
+                return super().create_attention_masks(inputs_embeds, attention_mask, shared_kv_states)
+
+            config = self.config.get_text_config()
+            attn_implementation = config._attn_implementation
+            if attn_implementation not in ("eager", "sdpa"):
+                raise NotImplementedError(
+                    "Gemma4 drafter training needs an explicit causal mask over the target KV; "
+                    f"use attn_implementation 'eager' or 'sdpa', got {attn_implementation!r}."
+                )
+            for layer_type, (key, _) in shared_kv_states.items():
+                if key.shape[2] != num_queries:
+                    raise ValueError(
+                        f"Gemma4 drafter training needs one target KV position per query, got "
+                        f"{key.shape[2]} {layer_type} positions for {num_queries} queries."
+                    )
+
+            positions = torch.arange(num_queries, device=inputs_embeds.device)
+            distance = positions[:, None] - positions[None, :]
+            itself = distance == 0
+            allowed = {
+                "full_attention": distance > 0,
+                "sliding_attention": (distance > 0) & (distance < config.sliding_window),
+            }
+            masks = {}
+            for layer_type, mask in allowed.items():
+                mask = mask.expand(batch, 1, num_queries, num_queries)
+                if attention_mask is not None:
+                    mask = mask & attention_mask[:, None, None, :].to(device=mask.device, dtype=torch.bool)
+                mask = mask | (itself & ~mask.any(dim=-1, keepdim=True))
+                if attn_implementation == "eager":
+                    blocked = torch.finfo(inputs_embeds.dtype).min
+                    mask = torch.zeros_like(mask, dtype=inputs_embeds.dtype).masked_fill(~mask, blocked)
+                masks[layer_type] = mask
+            return masks
 
         def tie_weights(self, *_args: set[str] | bool | None, **_kwargs: set[str] | bool | None) -> None:
             """Tie ``lm_head`` to the drafter token embedding."""
