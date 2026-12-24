@@ -98,7 +98,9 @@ GPU are adaptations; this does not reproduce the paper's speedup experiments.
 
 For compatibility, omitting `objective` retains `objective: mtp`: the existing
 hard-MTP CE baseline (without a sampler), or experimental soft distillation
-when `mtp.distillation_mode: soft` is supplied. The hard baseline supports
+following [Multi-Token Prediction Done Right](https://arxiv.org/abs/2610.38331)
+(straight-through KL gradient recovery via `apply_mtp_kl_recovery`) when
+`mtp.distillation_mode: soft` is supplied. The hard baseline supports
 FSDP2/HSDP and DDP. The paper objective and soft sampler currently support only
 one GPU because the sampler is attached after the base model is sharded.
 All variants require `flex_attention`, `sdpa`, or `eager`, and exclude tensor,
