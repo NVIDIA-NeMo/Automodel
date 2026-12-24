@@ -257,12 +257,13 @@ class DeepseekV4Block(nn.Module):
                 DeepseekV4VisionGate(
                     config,
                     moe_config,
-                    gate_precision=backend.gate_precision,
                     hash_routing=self.is_hash_routing_layer,
                 ),
             )
         elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
             replace_moe_gate(self.mlp, DeepseekV4HashGate(config, moe_config))
+        # Match the hash router: dispatch in the activation dtype even with FP32 logits.
+        self.mlp.gate.output_dtype = None
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -539,10 +540,9 @@ class DeepseekV4VisionGate(Gate):
         config: DeepseekV4Config,
         moe_config: MoEConfig,
         *,
-        gate_precision: torch.dtype | None,
         hash_routing: bool,
     ) -> None:
-        super().__init__(moe_config, gate_precision=gate_precision)
+        super().__init__(moe_config)
         self.vocab_size = int(config.vocab_size)
         self.hash_routing = hash_routing
         # Selection biases do not participate in autograd (top-k indices are
@@ -663,6 +663,7 @@ class DeepseekV4Model(nn.Module):
             raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
 
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.moe_intermediate_size,
             moe_inter_dim=config.moe_intermediate_size,

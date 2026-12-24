@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -120,14 +120,13 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: dict[str, Any] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config
         self.backend = backend or BackendConfig()
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
 
         top_dtype = getattr(config, "torch_dtype", None)
         if top_dtype is not None:
@@ -135,7 +134,11 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
                 sub_config.torch_dtype = top_dtype
 
         text_config = config.text_config
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         self.moe_config = moe_config or build_inkling_moe_config(text_config, self.backend)
+        if moe_overrides:
+            self.moe_config = replace(self.moe_config, **moe_overrides)
         self.model = InklingModel(config, self.backend, self.moe_config)
         self.model.moe_config = self.moe_config
 

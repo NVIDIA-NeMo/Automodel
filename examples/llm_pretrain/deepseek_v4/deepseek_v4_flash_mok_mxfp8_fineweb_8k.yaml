@@ -64,6 +64,8 @@ model:
     use_cache: false
   trust_remote_code: false
   load_base_model: true
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: tilelang
@@ -73,7 +75,6 @@ model:
     experts: torch_mm
     dispatcher: mok
     dispatcher_num_sms: 20
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

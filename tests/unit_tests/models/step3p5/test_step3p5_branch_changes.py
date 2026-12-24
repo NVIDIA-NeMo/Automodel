@@ -175,8 +175,8 @@ def test_step3p5_model_router_bias_config_uses_sigmoid_with_bias_and_force_flag(
     [
         (True, None, torch.float32),
         (False, None, torch.bfloat16),
-        (True, {"router_weights_fp32": False}, torch.bfloat16),
-        (False, {"router_weights_fp32": True}, torch.float32),
+        (True, {"gate_compute_dtype": None}, torch.bfloat16),
+        (False, {"gate_compute_dtype": torch.float32}, torch.float32),
     ],
 )
 def test_step_router_weight_precision(need_fp32_gate, overrides, expected_dtype):
@@ -203,7 +203,7 @@ def test_step_router_weight_precision(need_fp32_gate, overrides, expected_dtype)
 
     # The bias promotes expert 2 over expert 1 but does not contribute to the weights.
     torch.testing.assert_close(indices.sort().values, torch.tensor([[0, 2]]))
-    first_logit = 1 + 1 / 256 if need_fp32_gate else 1.0
+    first_logit = 1 + 1 / 256 if expected_dtype == torch.float32 else 1.0
     expected = torch.tensor([[first_logit, 0.0, -1.0]]).sigmoid().gather(1, indices)
     expected = expected / expected.sum(dim=-1, keepdim=True)
     torch.testing.assert_close(weights, expected.to(expected_dtype), rtol=0, atol=0)

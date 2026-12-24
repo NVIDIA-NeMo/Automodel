@@ -284,24 +284,13 @@ class Gate(nn.Module):
         bias (Optional[torch.nn.Parameter]): Optional bias term for the gate.
     """
 
-    def __init__(
-        self,
-        config: MoEConfig,
-        gate_precision: torch.dtype | None = None,
-    ):
-        """
-        Initializes the Gate module.
-
-        Args:
-            config (MoEConfig): Model configuration containing gating parameters.
-            gate_precision (torch.dtype | None): Precision for gate computations (linear, softmax/sigmoid).
-        """
+    def __init__(self, config: MoEConfig) -> None:
+        """Initialize the gate from the model's routing configuration."""
         super().__init__()
         self.dim = config.dim
         self.n_experts = config.n_routed_experts
         self.topk = config.n_activated_experts
         self.softmax_before_topk = config.softmax_before_topk
-        self.router_weights_fp32 = config.router_weights_fp32
         self.router_weight_uses_score_correction_bias = config.router_weight_uses_score_correction_bias
         self.n_groups = config.n_expert_groups
         self.topk_groups = config.n_limited_groups
@@ -311,14 +300,8 @@ class Gate(nn.Module):
         self.bias_update_factor = config.gate_bias_update_factor
         self.aux_loss_coeff = config.aux_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
-        self.gate_precision = gate_precision
-        # Score arithmetic always has a concrete dtype: an explicit
-        # gate_precision wins, otherwise fp32 (the shared default of both
-        # score branches). gate_precision itself stays tri-state because
-        # None means "project in the input's runtime dtype", which several
-        # reference routers require (AM-821: Qwen3-MoE, GPT-OSS, DSV4,
-        # Laguna project in bf16 while scoring in fp32).
-        self.score_dtype = gate_precision if gate_precision is not None else torch.float32
+        self.gate_compute_dtype = config.gate_compute_dtype
+        self.output_dtype = config.gate_compute_dtype
 
         if self.bias_update_factor > 0:
             assert self.train_gate, "Require train_gate to be set to True to apply the bias update"
@@ -363,6 +346,11 @@ class Gate(nn.Module):
         )
         self.routing_core = _GateRoutingCore()
         self.use_routing_core = False
+
+    @property
+    def score_dtype(self) -> torch.dtype:
+        """Score input-dtype projections in FP32 unless explicitly overridden."""
+        return self.gate_compute_dtype or torch.float32
 
     def _load_from_state_dict(
         self,
@@ -595,16 +583,10 @@ class Gate(nn.Module):
             indices: Integer tensor of shape [tokens, topk] with expert indices.
             aux_loss: Scalar auxiliary load-balancing loss, or None.
         """
-        original_dtype = x.dtype
-
-        if self.gate_precision is not None:
-            x_compute = x.to(dtype=self.gate_precision)
-            weight = self.weight.to(dtype=self.gate_precision)
-            bias = self.bias.to(dtype=self.gate_precision) if self.bias is not None else None
-        else:
-            x_compute = x
-            weight = self.weight.to(dtype=x.dtype)
-            bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+        compute_dtype = self.gate_compute_dtype or x.dtype
+        x_compute = x.to(dtype=compute_dtype)
+        weight = self.weight.to(dtype=compute_dtype)
+        bias = self.bias.to(dtype=compute_dtype) if self.bias is not None else None
 
         # Explicit gate precision must override an enclosing model autocast.
         with torch.autocast(device_type=x.device.type, enabled=False):
@@ -613,10 +595,6 @@ class Gate(nn.Module):
             weights, indices, original_scores = self.routing_core(scores, self)
         else:
             weights, indices, original_scores = self._route_scores(scores)
-
-        if self.gate_precision is not None and not self.router_weights_fp32:
-            weights = weights.to(dtype=original_dtype)
-            original_scores = original_scores.to(dtype=original_dtype)
 
         if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or self._track_load_balance:
             expert_load = self._compute_expert_load(indices, token_mask)
@@ -645,9 +623,7 @@ class Gate(nn.Module):
         if self._track_load_balance and aux_loss is not None:
             self._last_aux_loss = aux_loss.detach()
 
-        if self.router_weights_fp32:
-            return weights.float(), indices, aux_loss
-        return weights.type_as(x), indices, aux_loss
+        return weights.to(dtype=self.output_dtype or x.dtype), indices, aux_loss
 
     def update_bias(self) -> None:
         """
@@ -894,7 +870,7 @@ class MoE(nn.Module):
         if backend.fake_balanced_gate:
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
-            self.gate = Gate(config, gate_precision=backend.gate_precision)
+            self.gate = Gate(config)
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         if backend.dispatcher == "mok":
             world_size = get_world_size_safe()

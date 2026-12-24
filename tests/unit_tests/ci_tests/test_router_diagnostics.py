@@ -90,7 +90,7 @@ def _gate() -> Gate:
         force_e_score_correction_bias=True,
         dtype=torch.float32,
     )
-    gate = Gate(config, gate_precision=torch.float32)
+    gate = Gate(config)
     nn.init.zeros_(gate.weight)
     return gate
 

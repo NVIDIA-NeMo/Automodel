@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import replace
 from functools import lru_cache
 from typing import Any, NamedTuple
 
@@ -338,7 +337,6 @@ class ErgoMoE(MoE):
     _expert_norm_attached: bool = False
 
     def __init__(self, config: ErgoConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
-        backend = replace(backend, gate_precision=torch.float32)
         # Only the grouped GEMM expert paths call the per-expert output norm. The per-expert loop
         # (experts: torch) would skip it, and with an EP dispatcher that setting selects TE experts.
         if backend.experts not in ("torch_mm", "gmm") or backend.dispatcher not in ("torch", "deepep", "hybridep"):

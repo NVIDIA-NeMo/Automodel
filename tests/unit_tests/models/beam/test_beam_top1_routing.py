@@ -46,7 +46,7 @@ def _hf_router(cfg, seed, device, weight_scale=1.0):
 
 
 def _native_gate(cfg, hf_router, device, gate_cls=BeamGate):
-    gate = gate_cls(beam_moe_config(cfg, torch.bfloat16), gate_precision=torch.float32).to(device)
+    gate = gate_cls(beam_moe_config(cfg, torch.bfloat16)).to(device)
     with torch.no_grad():
         gate.weight.copy_(hf_router.weight)
         gate.e_score_correction_bias.copy_(hf_router.e_score_correction_bias)
@@ -144,7 +144,7 @@ class TestBeamMoEInstallation:
             assert isinstance(layer.mlp.gate, BeamGate) and isinstance(layer.mlp.gate, Gate)
             assert torch.isfinite(layer.mlp.gate.weight).all() and layer.mlp.gate.weight.std() > 0
             assert layer.mlp.gate.use_routing_core is False
-            assert layer.mlp.gate.weight.dtype == torch.float32 and layer.mlp.gate.gate_precision == torch.float32
+            assert layer.mlp.gate.weight.dtype == torch.float32 and layer.mlp.gate.gate_compute_dtype == torch.float32
         keys = set(model.state_dict().keys())
         assert {"model.layers.1.mlp.gate.weight", "model.layers.1.mlp.gate.e_score_correction_bias"} <= keys
 

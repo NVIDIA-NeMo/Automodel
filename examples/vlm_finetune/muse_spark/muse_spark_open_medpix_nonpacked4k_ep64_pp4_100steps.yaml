@@ -49,7 +49,6 @@ model:
     dispatcher: hybridep
     compile_router_weight: true
     rope_fusion: false
-    gate_precision: float32
     fake_balanced_gate: false
     fake_gate_noise: 0.0
     benchmark_static_routing: false

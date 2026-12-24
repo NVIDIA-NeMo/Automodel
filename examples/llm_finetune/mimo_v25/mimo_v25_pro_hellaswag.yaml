@@ -77,7 +77,6 @@ model:
     rope_fusion: false
     dispatcher: hybridep
     experts: torch_mm
-    gate_precision: float32
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true
 

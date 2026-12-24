@@ -136,7 +136,19 @@ def test_laguna_moe_defaults_match_checkpoint_routing():
     assert model.model.moe_config.route_scale == 2.5
     assert model.model.moe_config.n_shared_experts == 1
     assert sparse_layer.gate.e_score_correction_bias is not None
-    assert model.backend.gate_precision is torch.float32
+    assert sparse_layer.gate.gate_compute_dtype is None
+
+
+def test_laguna_fp32_recipe_keeps_dispatch_in_activation_dtype():
+    config = _tiny_config()
+    model = LagunaForCausalLM(config, backend=_backend(), moe_overrides={"gate_compute_dtype": "float32"})
+    gate = model.model.layers["1"].mlp.gate.eval()
+    gate.init_weights(buffer_device=torch.device("cpu"))
+    x = torch.randn(8, config.hidden_size, dtype=torch.bfloat16)
+    weights, _, _ = gate(x, torch.ones(8, dtype=torch.bool), None)
+
+    assert gate.gate_compute_dtype == torch.float32
+    assert weights.dtype == x.dtype
 
 
 def test_laguna_rejects_unsupported_swa_attention_sink():

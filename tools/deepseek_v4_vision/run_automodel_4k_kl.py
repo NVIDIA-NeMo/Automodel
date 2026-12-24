@@ -126,7 +126,6 @@ def main() -> None:
         rope_fusion=False,
         dispatcher="hybridep",
         experts="torch_mm",
-        gate_precision="float32",
         enable_hf_state_dict_adapter=True,
         enable_fsdp_optimizations=True,
     )

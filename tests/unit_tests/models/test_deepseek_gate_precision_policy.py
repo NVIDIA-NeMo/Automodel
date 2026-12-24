@@ -14,12 +14,8 @@
 
 """DeepSeek V3 and V3.2 must share one router precision policy.
 
-The policy has three parts: the dtype of the router projection
-(``gate_precision``), the dtype of the selected routing weights handed to
-expert compute (``router_weights_fp32``), and the fp32 score-correction
-bias. V3.2 skips ``DeepseekV3ForCausalLM.__init__``, so a default installed
-there does not reach it. Parametrizing every part over both classes keeps
-the two construction paths from drifting apart silently.
+The shared FP32 projection and dispatch defaults must survive each model
+construction path, including correction bias and explicit overrides.
 """
 
 from types import SimpleNamespace
@@ -27,7 +23,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -59,7 +54,7 @@ def _config() -> SimpleNamespace:
     )
 
 
-def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
+def _backend() -> BackendConfig:
     return BackendConfig(
         linear="torch",
         attn="sdpa",
@@ -69,32 +64,19 @@ def _backend(*, gate_precision: torch.dtype | None = None) -> BackendConfig:
         rope_fusion=False,
         fake_balanced_gate=False,
         enable_hf_state_dict_adapter=False,
-        gate_precision=gate_precision,
     )
 
 
 @pytest.mark.parametrize(("model_cls", "inner_model_path"), _DEEPSEEK_MODEL_CASES)
-def test_deepseek_gate_precision_defaults_to_fp32_without_mutating_backend(model_cls, inner_model_path):
+def test_deepseek_forwards_gate_compute_override(model_cls, inner_model_path):
     backend = _backend()
+    overrides = {"gate_compute_dtype": torch.bfloat16}
 
     with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
-
-    assert backend.gate_precision is None
-    assert model.backend.gate_precision is torch.float32
-    assert inner_model_cls.call_args.kwargs["backend"] is model.backend
-
-
-@pytest.mark.parametrize(("model_cls", "inner_model_path"), _DEEPSEEK_MODEL_CASES)
-def test_deepseek_gate_precision_respects_explicit_override(model_cls, inner_model_path):
-    backend = _backend(gate_precision=torch.bfloat16)
-
-    with patch(inner_model_path) as inner_model_cls:
-        model = model_cls(_config(), backend=backend)
+        model = model_cls(_config(), backend=backend, moe_overrides=overrides)
 
     assert model.backend is backend
-    assert model.backend.gate_precision is torch.bfloat16
-    assert inner_model_cls.call_args.kwargs["backend"] is backend
+    assert inner_model_cls.call_args.kwargs["moe_overrides"] == overrides
 
 
 @pytest.mark.parametrize("model_cls", [DeepseekV3ForCausalLM, DeepseekV32ForCausalLM])
@@ -168,16 +150,15 @@ def _router_config(**overrides) -> MoEConfig:
         score_func="sigmoid",
         route_scale=2.5,
         norm_topk_prob=True,
-        router_weights_fp32=True,
         dtype=torch.bfloat16,
     )
     base.update(overrides)
     return MoEConfig(**base)
 
 
-def _run_gate(moe_config, gate_precision):
+def _run_gate(moe_config):
     torch.manual_seed(0)
-    gate = Gate(moe_config, gate_precision=gate_precision)
+    gate = Gate(moe_config)
     gate.weight.data.normal_(std=0.02)
     x = torch.randn(16, moe_config.dim, dtype=torch.bfloat16)
     token_mask = torch.ones(16, dtype=torch.bool)
@@ -186,23 +167,23 @@ def _run_gate(moe_config, gate_precision):
 
 def test_gate_hands_fp32_weights_to_expert_compute():
     """Out stage: with the DeepSeek policy, bf16 in still yields fp32 weights."""
-    gate, (weights, indices, _) = _run_gate(_router_config(), torch.float32)
+    gate, (weights, indices, _) = _run_gate(_router_config())
 
     assert gate.score_dtype is torch.float32
     assert weights.dtype is torch.float32
     assert indices.shape == (16, 2)
 
 
-def test_gate_without_policy_downcasts_weights():
-    """The bug this PR fixes: type_as(x) hands bf16 weights to expert compute."""
-    _, (weights, _, _) = _run_gate(_router_config(router_weights_fp32=False), None)
+def test_gate_input_dtype_opt_out():
+    """The input-dtype opt-out hands BF16 weights to expert compute."""
+    _, (weights, _, _) = _run_gate(_router_config(gate_compute_dtype=None))
 
     assert weights.dtype is torch.bfloat16
 
 
-def test_explicit_gate_precision_also_moves_scoring():
+def test_explicit_gate_compute_dtype_also_moves_scoring():
     """Score has no separate knob: overriding Proj to bf16 takes Score with it."""
-    gate, _ = _run_gate(_router_config(), torch.bfloat16)
+    gate, _ = _run_gate(_router_config(gate_compute_dtype=torch.bfloat16))
 
     assert gate.score_dtype is torch.bfloat16
 
@@ -217,7 +198,7 @@ _DEEPSEEK_MOE_CONFIG_CASES = (
 @pytest.mark.parametrize(("model_cls", "config_fn"), _DEEPSEEK_MOE_CONFIG_CASES)
 def test_deepseek_selected_router_weights_default_to_fp32(model_cls, config_fn):
     model = model_cls(config_fn(), backend=_backend())
-    assert model.model.moe_config.router_weights_fp32 is True
+    assert model.model.moe_config.gate_compute_dtype is torch.float32
 
 
 @pytest.mark.parametrize(("model_cls", "config_fn"), _DEEPSEEK_MOE_CONFIG_CASES)
@@ -225,9 +206,9 @@ def test_deepseek_selected_router_weights_are_overridable(model_cls, config_fn):
     model = model_cls(
         config_fn(),
         backend=_backend(),
-        moe_overrides={"router_weights_fp32": False},
+        moe_overrides={"gate_compute_dtype": None},
     )
-    assert model.model.moe_config.router_weights_fp32 is False
+    assert model.model.moe_config.gate_compute_dtype is None
 
 
 @pytest.mark.parametrize(("model_cls", "config_fn"), _DEEPSEEK_MOE_CONFIG_CASES)
@@ -246,9 +227,9 @@ def test_deepseek_router_stages_on_constructed_model(model_cls, config_fn):
 
     assert gate.weight.dtype is torch.bfloat16  # Param: model dtype, cast at use
     assert gate.e_score_correction_bias.dtype is torch.float32
-    assert gate.gate_precision is torch.float32  # Proj
+    assert gate.gate_compute_dtype is torch.float32  # Proj
     assert gate.score_dtype is torch.float32  # Score
-    assert gate.router_weights_fp32 is True
+    assert gate.output_dtype is torch.float32
 
     torch.manual_seed(0)
     gate.weight.data.normal_(std=0.02)
@@ -297,7 +278,7 @@ def test_deepseek_gate_matches_hf_reference_router_grouped(bias_mean, bias_std, 
     from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3MoE
 
     cfg = _router_config(**router_overrides)
-    gate = Gate(cfg, gate_precision=torch.float32).eval()
+    gate = Gate(cfg).eval()
     torch.manual_seed(0)
     gate.weight.data.normal_(std=0.02)
     gate.e_score_correction_bias.normal_(mean=bias_mean, std=bias_std)
@@ -341,12 +322,7 @@ def test_deepseek_gate_matches_hf_reference_router_grouped(bias_mean, bias_std, 
 
 
 def test_kimi_k2_routes_to_the_deepseek_v3_construction_path():
-    """Kimi K2 is config only: it inherits V3's router precision policy.
-
-    If Kimi K2 ever gains its own ForCausalLM, it will also need its own copy of
-    the fp32 gate_precision default and router_weights_fp32, the same way V3.2
-    does. This test fails at that moment.
-    """
+    """Check that the registry still uses the construction path tested here."""
     from nemo_automodel._transformers.registry import ModelRegistry, resolve_custom_config_cls
 
     assert resolve_custom_config_cls("kimi_k2") is KimiK2Config

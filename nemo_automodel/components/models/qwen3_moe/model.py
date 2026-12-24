@@ -61,6 +61,8 @@ class Block(nn.Module):
         )
         if is_moe_layer:
             self.mlp = MoE(moe_config, backend)
+            # Keep Qwen dispatch in the activation dtype even when comparing FP32 projections.
+            self.mlp.gate.output_dtype = None
         else:
             self.mlp = MLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
 
@@ -136,6 +138,7 @@ class Qwen3MoeModel(nn.Module):
         # Qwen config fields from example config:
         # - hidden_size, intermediate_size, moe_intermediate_size, num_experts, num_experts_per_tok, norm_topk_prob
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=getattr(config, "moe_intermediate_size", config.intermediate_size),

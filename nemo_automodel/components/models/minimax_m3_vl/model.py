@@ -105,7 +105,6 @@ def build_moe_config(config: Any, dtype: torch.dtype) -> MoEConfig:
         # it fp32 so every construction path keeps the gate's FSDP dtype group
         # uniform with its fp32 bias buffer (AMINT-286 pattern).
         gate_dtype=torch.float32,
-        router_weights_fp32=True,
         dtype=dtype,
     )
 
@@ -122,12 +121,6 @@ class MiniMaxM3TextModel(nn.Module):
     ):
         super().__init__()
         self.backend = backend
-        # MiniMax M3 routes experts in fp32 (sglang hardcodes the router gate to
-        # fp32: projection + sigmoid + correction-bias add). Forcing it here avoids
-        # bf16 top-k drift -> different expert selection -> different logits. Set
-        # before the decoder/MTP blocks (which build the MoE gates) are constructed.
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
         self.config = config
         self.config.num_experts = getattr(config, "num_local_experts", getattr(config, "num_experts", None))
 

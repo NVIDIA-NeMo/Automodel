@@ -306,17 +306,14 @@ class TestFp32Router:
     def test_declares_fp32_router_contract(self, beam_config, backend_config):
         assert BeamForCausalLM._keep_in_fp32_modules_strict == ["mlp.gate.weight", "e_score_correction_bias"]
         model = BeamForCausalLM(beam_config, backend=backend_config)
-        assert model.backend.gate_precision == torch.float32  # defaulted from None
         gate = model.model.layers["1"].mlp.gate
         assert gate.weight.dtype == torch.float32 and gate.e_score_correction_bias.dtype == torch.float32
-        assert gate.gate_precision == torch.float32 and gate.router_weights_fp32
+        assert gate.gate_compute_dtype == torch.float32 and gate.output_dtype is torch.float32
 
-    def test_rejects_lower_gate_precision(self, beam_config, backend_config):
-        from dataclasses import replace
-
-        with pytest.raises(ValueError, match="gate_precision must be float32"):
-            BeamForCausalLM(beam_config, backend=replace(backend_config, gate_precision=torch.bfloat16))
-        assert BeamForCausalLM(beam_config, backend=replace(backend_config, gate_precision=torch.float32)) is not None
+    @pytest.mark.parametrize("dtype", [None, torch.bfloat16])
+    def test_rejects_non_fp32_router(self, beam_config, backend_config, dtype):
+        with pytest.raises(ValueError, match="gate_compute_dtype"):
+            BeamForCausalLM(beam_config, backend=backend_config, moe_overrides={"gate_compute_dtype": dtype})
 
     def test_router_values_survive_bf16_model_cast(self, beam_config, backend_config):
         """cast_model_to_dtype (what initialize_weights uses) must keep the pinned fp32 values bit-exact."""
@@ -374,7 +371,7 @@ class TestFp32Router:
         weight = _non_bf16_representable((beam_config.num_experts, beam_config.hidden_size), g, 0.5)
         bias = _non_bf16_representable((beam_config.num_experts,), g, 0.1)
         hf_router = BeamTopKRouter(beam_config)
-        native_gate = Gate(beam_moe_config(beam_config, torch.bfloat16), gate_precision=torch.float32)
+        native_gate = Gate(beam_moe_config(beam_config, torch.bfloat16))
         with torch.no_grad():
             hf_router.weight.copy_(weight)
             hf_router.e_score_correction_bias.copy_(bias)

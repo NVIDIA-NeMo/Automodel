@@ -51,7 +51,7 @@ def router(request, device):
     )
     torch.manual_seed(42)
     if request.param == "shared":
-        gate = Gate(config, gate_precision=torch.float32)
+        gate = Gate(config)
     elif request.param == "gemma4":
         from nemo_automodel.components.models.gemma4_moe.model import Gemma4Gate
 
@@ -67,7 +67,7 @@ def router(request, device):
     elif request.param == "kimi_k3":
         from nemo_automodel.components.models.kimi_k3.model import KimiK3Gate
 
-        gate = KimiK3Gate(config, gate_precision=torch.float32)
+        gate = KimiK3Gate(config)
     elif request.param == "muse_spark":
         from nemo_automodel.components.models.muse_spark.layers import MuseSparkGate
 

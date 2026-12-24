@@ -579,7 +579,7 @@ class BeamMoE(MoE):
     def __init__(self, config: MoEConfig, backend: BackendConfig) -> None:
         super().__init__(config, backend)
         if not backend.fake_balanced_gate:
-            gate = BeamGate(config, gate_precision=backend.gate_precision)
+            gate = BeamGate(config)
             gate.use_routing_core = self.gate.use_routing_core
             self.gate = gate
         if config.expert_activation != "swiglu":

@@ -35,7 +35,6 @@ model:
     rms_norm: torch
     experts: torch_mm
     dispatcher: hybridep
-    gate_precision: float32
     fake_balanced_gate: false
     fake_gate_noise: 0.0
     # The dispatcher kernels run alone on the GPU and move one row at a time: they gain from more SMs up

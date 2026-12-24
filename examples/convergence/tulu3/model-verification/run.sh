@@ -32,7 +32,7 @@ CONFIG="${CONFIG:-examples/llm_finetune/qwen/qwen3_moe_30b_te_chat_thd.yaml}"
 NPROC="${NPROC:-8}"
 NUM_PROMPTS="${NUM_PROMPTS:-3}"
 THRESHOLD="${THRESHOLD:-0.99}"
-GATE_PRECISION="${GATE_PRECISION:-fp32}"
+GATE_COMPUTE_DTYPE="${GATE_COMPUTE_DTYPE:-fp32}"
 LM_HEAD_PRECISION="${LM_HEAD_PRECISION:-fp32}"
 
 export NVTE_FUSED_ATTN="${NVTE_FUSED_ATTN:-1}"
@@ -45,7 +45,7 @@ echo "  Config:      ${CONFIG}"
 echo "  GPUs:        ${NPROC}"
 echo "  Prompts:     ${NUM_PROMPTS}"
 echo "  Threshold:   ${THRESHOLD} (cosine similarity)"
-echo "  Precision:   gate=${GATE_PRECISION}, lm_head=${LM_HEAD_PRECISION}"
+echo "  Precision:   gate=${GATE_COMPUTE_DTYPE}, lm_head=${LM_HEAD_PRECISION}"
 echo ""
 
 source /opt/venv/bin/activate
@@ -55,7 +55,7 @@ python "${SCRIPT_DIR}/compare_activations.py" \
     --nproc "${NPROC}" \
     --num-prompts "${NUM_PROMPTS}" \
     --threshold "${THRESHOLD}" \
-    --gate-precision "${GATE_PRECISION}" \
+    --gate-compute-dtype "${GATE_COMPUTE_DTYPE}" \
     --lm-head-precision "${LM_HEAD_PRECISION}" \
     --model.backend.rope_fusion False
 

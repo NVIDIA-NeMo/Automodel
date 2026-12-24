@@ -249,7 +249,7 @@ class ErgoForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config.validate_architecture()
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config
-        self.backend = replace(backend or BackendConfig(), gate_precision=torch.float32)
+        self.backend = backend or BackendConfig()
         self.compute_dtype = dtype_from_str(config.compute_dtype or config.dtype, torch.bfloat16)
         self.moe_config = config.build_moe_config(self.compute_dtype)
         if moe_overrides:

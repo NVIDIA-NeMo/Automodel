@@ -77,7 +77,7 @@ def parse_args():
     parser.add_argument(
         "--threshold", type=float, default=0.99, help="Minimum cosine similarity for PASS (default: 0.99)."
     )
-    parser.add_argument("--gate-precision", type=str, default=None)
+    parser.add_argument("--gate-compute-dtype", type=str, default=None)
     parser.add_argument("--lm-head-precision", type=str, default=None)
     return parser.parse_known_args()
 
@@ -130,7 +130,7 @@ def run_nemo_extraction(
     config: str,
     prompts: list[str],
     nproc: int,
-    gate_precision: str | None,
+    gate_compute_dtype: str | None,
     lm_head_precision: str | None,
     prompts_file: str | None,
     extra_args: list[str],
@@ -167,8 +167,8 @@ def run_nemo_extraction(
             "--prompts-file",
             pf,
         ]
-        if gate_precision:
-            cmd += ["--gate-precision", gate_precision]
+        if gate_compute_dtype:
+            cmd += ["--gate-compute-dtype", gate_compute_dtype]
         if lm_head_precision:
             cmd += ["--lm-head-precision", lm_head_precision]
         if extra_args:
@@ -293,7 +293,7 @@ def main():
         args.config,
         prompts,
         args.nproc,
-        args.gate_precision,
+        args.gate_compute_dtype,
         args.lm_head_precision,
         args.prompts_file,
         extra_args,

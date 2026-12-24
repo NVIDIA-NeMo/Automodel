@@ -85,7 +85,6 @@ def backend_config():
         experts="torch",
         dispatcher="torch",
         fake_balanced_gate=False,
-        gate_precision="float32",
         rope_fusion=False,
         enable_hf_state_dict_adapter=False,
         enable_fsdp_optimizations=False,

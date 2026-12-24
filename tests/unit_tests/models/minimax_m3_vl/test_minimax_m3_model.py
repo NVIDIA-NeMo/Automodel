@@ -65,8 +65,7 @@ def test_gemma_norm_zero_centered(text_config, backend):
 def test_gate_forced_to_fp32(model):
     # M3 routes experts in fp32 (sglang hardcodes the router gate to fp32) to
     # avoid bf16 top-k drift -> different expert selection.
-    assert model.backend.gate_precision == torch.float32
-    assert model.model.layers["1"].mlp.gate.gate_precision == torch.float32  # layer 1 is MoE
+    assert model.model.layers["1"].mlp.gate.gate_compute_dtype == torch.float32  # layer 1 is MoE
 
 
 def test_attention_output_gate_rejected(backend):

@@ -74,7 +74,6 @@ def test_target_build_preserves_loader_contract(
     assert backend.linear == "torch"
     assert backend.rms_norm == "torch_fp32"
     assert backend.rope_fusion is False
-    assert backend.gate_precision == torch.float32
     assert backend.enable_hf_state_dict_adapter is True
     assert asdict(options) == before
 

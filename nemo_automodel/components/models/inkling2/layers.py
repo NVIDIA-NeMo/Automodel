@@ -729,14 +729,14 @@ def _validate_moe_config(config: Inkling2TextConfig, moe_config: MoEConfig) -> N
         or moe_config.shared_expert_activation != MoEConfig.shared_expert_activation
         or moe_config.inter_dim != config.intermediate_size
         or moe_config.force_e_score_correction_bias != config.use_gate_bias
-        or not moe_config.router_weights_fp32
+        or moe_config.gate_compute_dtype != torch.float32
     ):
         raise ValueError(
             "Inkling2 experts always run the model's capped SwiGLU with FP32 routing weights, no shared "
             "experts, inter_dim=intermediate_size and the gate bias of use_gate_bias; leave "
             "expert_activation, activation_alpha, activation_limit, swiglu_limit, "
             "swiglu_clamp_after_activation, shared_expert_*, inter_dim, force_e_score_correction_bias and "
-            "router_weights_fp32 at those values"
+            "gate_compute_dtype at those values"
         )
 
 
@@ -776,7 +776,6 @@ class Inkling2MoE(MoE):
             score_func="sigmoid",
             route_scale=config.route_scale,
             norm_topk_prob=True,
-            router_weights_fp32=True,
             gate_dtype=torch.float32,
             dtype=dtype,
             force_e_score_correction_bias=config.use_gate_bias,

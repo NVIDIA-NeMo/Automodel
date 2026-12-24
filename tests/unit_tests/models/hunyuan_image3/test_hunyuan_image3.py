@@ -53,7 +53,6 @@ def _backend(**overrides) -> BackendConfig:
         experts="torch",
         dispatcher="torch",
         fake_balanced_gate=False,
-        gate_precision="float32",
         rope_fusion=False,
         enable_hf_state_dict_adapter=True,
         enable_fsdp_optimizations=False,

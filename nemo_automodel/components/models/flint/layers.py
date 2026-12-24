@@ -58,8 +58,8 @@ def _validate_backend(backend: BackendConfig) -> None:
         raise ValueError("Flint currently requires rope='torch' and rope_fusion=False")
     if backend.experts not in ("torch", "torch_mm") or backend.dispatcher not in ("torch", "deepep", "hybridep"):
         raise ValueError("Flint requires torch/torch_mm experts and torch/deepep/hybridep dispatch")
-    if backend.gate_precision is not None or backend.fake_balanced_gate:
-        raise ValueError("Flint requires gate_precision=None and fake_balanced_gate=False")
+    if backend.fake_balanced_gate:
+        raise ValueError("Flint requires fake_balanced_gate=False")
     if backend.cuda_graph.modules or backend.compile_router_weight or backend.shared_expert_overlap:
         raise ValueError(
             "Flint currently requires CUDA graphs, compiled router weighting and shared-expert overlap off"
@@ -434,7 +434,7 @@ class FlintDecoderLayer(nn.Module):
                 score_func="sigmoid_with_bias",
                 route_scale=1.0,
                 norm_topk_prob=True,
-                router_weights_fp32=True,
+                gate_compute_dtype=None,
                 router_bias=False,
                 expert_bias=False,
                 force_e_score_correction_bias=False,
@@ -444,6 +444,8 @@ class FlintDecoderLayer(nn.Module):
                 dtype=dtype,
             )
             self.mlp = MoE(self.moe_config, backend)
+            # Flint keeps the selected sigmoid probabilities in FP32.
+            self.mlp.gate.output_dtype = torch.float32
 
     def forward(
         self,

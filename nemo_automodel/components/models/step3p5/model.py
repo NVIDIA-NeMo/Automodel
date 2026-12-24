@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Union
 
 import torch
@@ -92,10 +92,6 @@ class Block(nn.Module):
         self.layer_idx = layer_idx
         self.config = config
 
-        # Handle need_fp32_gate config for MoE gate precision
-        if getattr(config, "need_fp32_gate", False) and backend.gate_precision is None:
-            backend.gate_precision = torch.float32
-
         # Attention
         self.self_attn = Step3p5Attention(config, layer_idx, backend)
 
@@ -125,29 +121,10 @@ class Block(nn.Module):
         # MLP or MoE with shared expert
         if self.is_moe_layer:
             # Create MoE config with per-layer swiglu limit
-            layer_moe_config = MoEConfig(
-                dim=moe_config.dim,
-                inter_dim=moe_config.inter_dim,
-                moe_inter_dim=moe_config.moe_inter_dim,
-                n_routed_experts=moe_config.n_routed_experts,
-                n_shared_experts=0,  # Shared expert handled separately in Step3p5
-                n_activated_experts=moe_config.n_activated_experts,
-                n_expert_groups=moe_config.n_expert_groups,
-                n_limited_groups=moe_config.n_limited_groups,
-                train_gate=moe_config.train_gate,
-                gate_bias_update_factor=moe_config.gate_bias_update_factor,
-                score_func=moe_config.score_func,
-                route_scale=moe_config.route_scale,
-                aux_loss_coeff=moe_config.aux_loss_coeff,
-                norm_topk_prob=moe_config.norm_topk_prob,
-                router_bias=moe_config.router_bias,
-                expert_bias=moe_config.expert_bias,
-                expert_activation=moe_config.expert_activation,
-                activation_limit=swiglu_limit if swiglu_limit else moe_config.activation_limit,
-                dtype=moe_config.dtype,
-                softmax_before_topk=moe_config.softmax_before_topk,
-                router_weights_fp32=moe_config.router_weights_fp32,
-                force_e_score_correction_bias=moe_config.force_e_score_correction_bias,
+            layer_moe_config = replace(
+                moe_config,
+                n_shared_experts=0,
+                activation_limit=swiglu_limit or moe_config.activation_limit,
             )
             self.moe = MoE(layer_moe_config, backend)
 
@@ -276,7 +253,7 @@ class Step3p5Model(nn.Module):
             expert_activation="swiglu",
             dtype=get_dtype(getattr(config, "torch_dtype", "bfloat16"), torch.bfloat16),
             force_e_score_correction_bias=use_router_bias,
-            router_weights_fp32=getattr(config, "need_fp32_gate", False),
+            gate_compute_dtype=torch.float32 if getattr(config, "need_fp32_gate", False) else None,
         )
         if moe_overrides:
             moe_defaults.update(moe_overrides)

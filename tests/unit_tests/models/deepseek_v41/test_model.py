@@ -417,7 +417,6 @@ def test_default_bf16_router_matches_fp32_reference():
     assert weights.dtype == torch.float32
     torch.testing.assert_close(actual, indices, atol=0, rtol=0)
     torch.testing.assert_close(weights, expected, atol=0, rtol=0)
-    assert model.backend.gate_precision is None
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])

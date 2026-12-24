@@ -255,20 +255,16 @@ class TestMiMoV2FlashModel:
         model = MiMoV2FlashModel(tiny_config, backend_config)
         assert model.moe_config.score_func == "softmax"
 
-    def test_sets_backend_gate_precision_to_fp32(self, tiny_config, backend_config):
-        """MiMo follows Pattern A — gate compute in fp32 via backend.gate_precision."""
-        assert backend_config.gate_precision is None
-        MiMoV2FlashModel(tiny_config, backend_config)
-        assert backend_config.gate_precision == torch.float32
-
-    def test_respects_existing_gate_precision(self, tiny_config, backend_config):
-        backend_config.gate_precision = torch.bfloat16
-        MiMoV2FlashModel(tiny_config, backend_config)
-        # Existing override is preserved
-        assert backend_config.gate_precision == torch.bfloat16
+    def test_gate_compute_defaults_to_fp32(self, tiny_config, backend_config):
+        """MiMo uses the shared FP32 default without modifying the caller."""
+        model = MiMoV2FlashModel(tiny_config, backend_config)
+        assert model.moe_config.gate_compute_dtype == torch.float32
 
     def test_moe_overrides_apply(self, tiny_config, backend_config):
-        model = MiMoV2FlashModel(tiny_config, backend_config, moe_overrides={"aux_loss_coeff": 0.5})
+        model = MiMoV2FlashModel(
+            tiny_config, backend_config, moe_overrides={"aux_loss_coeff": 0.5, "gate_compute_dtype": torch.bfloat16}
+        )
+        assert model.moe_config.gate_compute_dtype == torch.bfloat16
         assert model.moe_config.aux_loss_coeff == 0.5
 
     def test_rejects_both_moe_config_and_overrides(self, tiny_config, backend_config):
@@ -410,7 +406,7 @@ class TestMiMoV2FlashForCausalLM:
         """Buffers stay in fp32 regardless of activation dtype; gate weight is bf16 (Pattern A)."""
         assert "mlp.gate.e_score_correction_bias" in MiMoV2FlashForCausalLM._keep_in_fp32_modules_strict
         assert "attention_sink_bias" in MiMoV2FlashForCausalLM._keep_in_fp32_modules_strict
-        # gate weight is no longer kept in fp32 (Pattern A uses gate_precision instead).
+        # gate weight is no longer kept in fp32 (Pattern A uses gate_compute_dtype instead).
         assert "mlp.gate.weight" not in MiMoV2FlashForCausalLM._keep_in_fp32_modules_strict
 
     def test_customize_pipeline_stage_modules_keeps_swa_rotary(self, tiny_config, backend_config):

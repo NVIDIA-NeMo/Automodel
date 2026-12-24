@@ -35,7 +35,7 @@ Follow the [launcher guide](/job-launchers/overview) to run a multi-node recipe.
 | Model Implementation | `MiMoV2FlashForCausalLM` backs MiMo-V2-Flash. |
 | Model Implementation | `MiMoV2ForCausalLM` backs MiMo-V2.6-Flash-RL. |
 | Sliding-Window Attention | Sliding-window attention uses the `MiMoV2FlashAttention(is_swa=True)` path. |
-| Expert Routing | Expert routing maps `scoring_func="sigmoid"` to `score_func="sigmoid_with_bias"`; the recipes set `gate_precision=float32`. |
+| Expert Routing | Expert routing maps `scoring_func="sigmoid"` to `score_func="sigmoid_with_bias"` and uses the default FP32 router computation. |
 
 ### Available Models
 

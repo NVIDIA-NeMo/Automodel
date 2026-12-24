@@ -710,11 +710,6 @@ class MiMoV2FlashModel(nn.Module):
         if moe_config is not None and moe_overrides is not None:
             raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
 
-        # Route the gate compute in fp32 even when activations are bf16 to keep
-        # MiMo's routing decisions stable (mirrors step3p5 and nemotron_v3).
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
-
         moe_defaults = dict(
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,

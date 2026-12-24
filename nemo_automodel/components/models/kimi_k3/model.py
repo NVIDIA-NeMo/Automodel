@@ -1653,7 +1653,7 @@ class KimiK3MoE(MoE):
             # collapsing all traffic onto each EP group's first rank.
             self.gate = FakeBalancedGate(moe_config, noise=backend.fake_gate_noise)
         else:
-            self.gate = KimiK3Gate(moe_config, gate_precision=torch.float32)
+            self.gate = KimiK3Gate(moe_config)
         if backend.compile_situ:
             _compile_situ_cores()
         situ_backend = getattr(config, "situ_backend", "torch")
@@ -2428,8 +2428,6 @@ class KimiK3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         reject_unsupported_tie_word_embeddings(type(self), text_config)
         self.config = text_config
         self.backend = copy.copy(backend) if backend is not None else BackendConfig()
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
         self.model = KimiK3TextModel(
             text_config,
             self.backend,

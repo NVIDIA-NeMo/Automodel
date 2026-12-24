@@ -470,7 +470,7 @@ def test_dsv4_gates_extreme_negative_gradients(gate_kind: str, base_logit: float
         gate.tid2eid[3] = torch.tensor([0, 1])
         gate.set_input_ids(torch.tensor([[3]]))
     else:
-        gate = DeepseekV4VisionGate(config, moe_config, gate_precision=torch.float32, hash_routing=False)
+        gate = DeepseekV4VisionGate(config, moe_config, hash_routing=False)
     with torch.no_grad():
         gate.weight.zero_()
         gate.weight[:, 0] = base_logit - torch.arange(moe_config.n_routed_experts)
@@ -501,7 +501,6 @@ def test_vision_gate_uses_hash_for_text_and_visual_bias_for_image_tokens():
     gate = DeepseekV4VisionGate(
         _vision_config(),
         _moe_config(),
-        gate_precision=None,
         hash_routing=True,
     )
     with torch.no_grad():
@@ -522,7 +521,6 @@ def test_vision_gate_switches_between_text_and_visual_score_bias():
     gate = DeepseekV4VisionGate(
         _vision_config(),
         _moe_config(),
-        gate_precision=None,
         hash_routing=False,
     )
     with torch.no_grad():

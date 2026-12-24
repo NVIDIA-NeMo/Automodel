@@ -733,7 +733,6 @@ class Ernie5_5_MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin)
             force_e_score_correction_bias=True,
             dtype=dtype,
             gate_dtype=torch.float32,
-            router_weights_fp32=True,
         )
         self.model = Ernie5_5Model(self.config, self.backend, moe_config, logits_dtype=logits_dtype)
         freeze_ernie5_5_indexer_params(self.model)

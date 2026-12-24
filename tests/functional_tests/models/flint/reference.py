@@ -67,7 +67,6 @@ def torch_backend() -> BackendConfig:
         rope_fusion=False,
         experts="torch",
         dispatcher="torch",
-        gate_precision=None,
         enable_fsdp_optimizations=False,
     )
 

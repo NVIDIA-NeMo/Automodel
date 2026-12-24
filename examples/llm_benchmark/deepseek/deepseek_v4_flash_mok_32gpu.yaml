@@ -73,6 +73,8 @@ model:
        4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4]
   trust_remote_code: false
   load_base_model: false
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: torch
@@ -81,7 +83,6 @@ model:
     rope_fusion: false
     experts: torch_mm  # Ignored by MoK; retained for parity with HybridEP recipes.
     dispatcher: mok
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: false
     enable_fsdp_optimizations: true

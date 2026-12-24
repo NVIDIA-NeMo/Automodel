@@ -39,6 +39,8 @@ model:
   torch_dtype: bfloat16
   # Visual pseudo-token shifting is not defined by the released MTP path.
   num_nextn_predict_layers: 0
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: tilelang
@@ -47,7 +49,6 @@ model:
     rope_fusion: false
     dispatcher: hybridep
     experts: torch_mm
-    gate_precision: float32
     fake_balanced_gate: false
     enable_hf_state_dict_adapter: true
     enable_fsdp_optimizations: true

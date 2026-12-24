@@ -693,7 +693,6 @@ class DeepseekV41DSparkTargetConfig:
                 linear="torch",
                 rms_norm="torch_fp32",
                 rope_fusion=False,
-                gate_precision="float32",
                 dispatcher=self.dispatcher,
                 experts=self.experts,
                 enable_hf_state_dict_adapter=True,

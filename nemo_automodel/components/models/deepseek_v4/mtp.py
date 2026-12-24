@@ -102,10 +102,11 @@ class DeepseekV4MTPBlock(nn.Module):
                 DeepseekV4VisionGate(
                     config,
                     moe_config,
-                    gate_precision=backend.gate_precision,
                     hash_routing=False,
                 ),
             )
+        # Match the hash router: dispatch in the activation dtype even with FP32 logits.
+        self.mlp.gate.output_dtype = None
         self.input_layernorm = initialize_rms_norm_module(backend.rms_norm, H, eps=eps, dtype=dtype)
         self.post_attention_layernorm = initialize_rms_norm_module(backend.rms_norm, H, eps=eps, dtype=dtype)
 

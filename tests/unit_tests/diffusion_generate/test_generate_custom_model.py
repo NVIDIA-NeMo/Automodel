@@ -62,7 +62,7 @@ def test_build_mesh_context_passes_expert_parallelism(monkeypatch):
 
 def test_custom_model_backend():
     assert gen._custom_model_backend(SimpleNamespace(model=SimpleNamespace())) is None
-    fields = _Node(attn="sdpa", experts="torch_mm", gate_precision="float32")
+    fields = _Node(attn="sdpa", experts="torch_mm")
     backend = gen._custom_model_backend(SimpleNamespace(model=SimpleNamespace(backend=fields)))
     assert isinstance(backend, BackendConfig) and backend.experts == "torch_mm"
     sentinel = object()

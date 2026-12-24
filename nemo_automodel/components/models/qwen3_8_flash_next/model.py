@@ -224,6 +224,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             "dim": config.hidden_size,
             "inter_dim": config.hidden_size,
             "moe_inter_dim": config.moe_intermediate_size,
+            "gate_compute_dtype": None,
             "n_routed_experts": config.num_experts,
             "n_shared_experts": 1,
             "n_activated_experts": config.num_experts_per_tok,

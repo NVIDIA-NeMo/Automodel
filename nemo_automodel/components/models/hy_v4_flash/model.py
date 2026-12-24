@@ -95,10 +95,6 @@ def build_moe_config(text: HYV4FlashTextConfig, dtype: torch.dtype) -> MoEConfig
         score_func="sigmoid",
         route_scale=text.routed_scaling_factor,
         norm_topk_prob=text.norm_topk_prob,
-        # Router weights are stored in the released dtype (bf16) and upcast for the fp32 routing GEMM, as for the
-        # other sigmoid-router families; an fp32-stored weight next to the fp32 correction bias cannot be given its
-        # own FSDP unit.
-        router_weights_fp32=True,
         force_e_score_correction_bias=True,
         swiglu_limit=text.swiglu_limit,
         moe_latent_size=text.routed_expert_hidden_size,

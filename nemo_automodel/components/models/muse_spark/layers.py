@@ -625,7 +625,7 @@ class MuseSparkGate(Gate):
     """FP32 MetaP-scaled sigmoid router with bias used for selection only."""
 
     def __init__(self, config: MoEConfig, router_output_multiplier: float, division_eps: float) -> None:
-        super().__init__(config, gate_precision=torch.float32)
+        super().__init__(config)
         self.router_output_multiplier = router_output_multiplier
         self.division_eps = division_eps
 
@@ -685,7 +685,6 @@ def build_muse_spark_moe_config(
         "expert_bias": False,
         "expert_activation": "swiglu",
         "apply_router_weight_after_down": True,
-        "router_weights_fp32": True,
         "gate_dtype": torch.float32,
         "force_e_score_correction_bias": True,
         "moe_latent_size": config.expert_hidden_size,

@@ -88,6 +88,26 @@ def test_sparse_layers_use_inkling_moe():
             assert isinstance(layer.mlp, InklingDenseMLP)
 
 
+@pytest.mark.parametrize("compute_dtype", ["float32", None])
+def test_inkling_gate_compute_override(compute_dtype):
+    cfg = build_tiny_config()
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
+    model = InklingForConditionalGeneration.from_config(
+        cfg, backend=backend, moe_overrides={"gate_compute_dtype": compute_dtype}
+    )
+    gate = next(layer.gate for layer in model.modules() if isinstance(layer, InklingMoE))
+    with torch.no_grad():
+        gate.weight.normal_(std=0.02)
+        gate.e_score_correction_bias.zero_()
+        x = torch.randn(16, gate.hidden_dim, dtype=torch.bfloat16)
+        weights, indices, shared = gate(x)
+    dtype = torch.float32 if compute_dtype else x.dtype
+    scores = F.linear(x.to(dtype), gate.weight.to(dtype)).float().sigmoid()
+    expected = scores[:, : gate.num_experts].topk(gate.top_k, sorted=False).indices
+    torch.testing.assert_close(indices, expected)
+    assert weights.dtype == shared.dtype == dtype
+
+
 def test_pretrained_load_skips_redundant_full_model_initialization():
     assert InklingForConditionalGeneration._skip_init_weights_on_load is True
 

@@ -335,7 +335,6 @@ class Nemotron4TextConfig(PretrainedConfig):
             norm_topk_prob=True,
             expert_activation="relu2",
             moe_latent_size=self.moe_latent_size,
-            router_weights_fp32=True,
             force_e_score_correction_bias=True,
             dtype=dtype,
         )

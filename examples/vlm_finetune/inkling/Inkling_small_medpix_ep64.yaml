@@ -46,7 +46,6 @@ model:
     attn: sdpa
     linear: torch
     rms_norm: torch_fp32
-    gate_precision: float32
     experts: torch_mm
     dispatcher: hybridep
     enable_hf_state_dict_adapter: true

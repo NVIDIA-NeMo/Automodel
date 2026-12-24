@@ -367,8 +367,7 @@ def build_kimi_k3_dflash_target_kwargs(recipe_cfg) -> dict:
       mirroring the frozen large-MoE target backends the DSpark recipe builds.
       ``experts`` defaults to the native ``torch_mm`` backend. ``attn`` is left at ``eager``
       and is inert -- ``KimiK3ForCausalLM`` never reads ``backend.attn``, since
-      its MLA and KDA layers each have a fixed attention path -- and
-      ``gate_precision`` is left unset because K3 already defaults it to fp32.
+      its MLA and KDA layers each have a fixed attention path. K3 routes in FP32.
 
     Args:
         recipe_cfg: The recipe's ``recipe_args`` mapping.

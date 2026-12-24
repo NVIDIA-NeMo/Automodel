@@ -144,7 +144,6 @@ class DeepseekV41Block(nn.Module):
                 DeepseekV4VisionGate(
                     DeepseekV4Config(vocab_size=config.vocab_size),
                     moe_config,
-                    gate_precision=torch.float32,
                     hash_routing=False,
                 ),
             )
@@ -670,7 +669,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
             score_func="sqrtsoftplus",
             route_scale=text.routed_scaling_factor,
             norm_topk_prob=text.norm_topk_prob,
-            router_weights_fp32=True,
             force_e_score_correction_bias=True,
             swiglu_limit=text.swiglu_limit,
             dtype=dtype,

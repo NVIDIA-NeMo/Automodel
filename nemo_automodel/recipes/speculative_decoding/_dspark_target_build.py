@@ -284,7 +284,6 @@ def build_glm_5_2_backend(recipe_cfg) -> BackendConfig:
         linear="torch",
         rms_norm="torch_fp32",
         rope_fusion=False,
-        gate_precision="float32",
         dispatcher=str(recipe_cfg.get("target_dispatcher", "hybridep")),
         experts=str(recipe_cfg.get("target_experts", "torch_mm")),
         enable_hf_state_dict_adapter=True,
@@ -366,13 +365,8 @@ def build_kimi_k3_backend(recipe_cfg) -> BackendConfig:
     checkpoint is FP8) the HF weights on load. ``target_experts`` defaults to the
     native ``torch_mm`` backend.
 
-    Two fields differ from the GLM backend by design:
-
-    - ``attn`` defaults to ``eager`` and is inert for this target: ``KimiK3ForCausalLM``
-      never reads ``backend.attn`` (its MLA and KDA layers each have a fixed attention
-      path), so the field only records that no fused-kernel build is required.
-    - no ``gate_precision`` override is passed, because ``KimiK3ForCausalLM`` already
-      defaults ``backend.gate_precision`` to ``torch.float32`` itself.
+    Kimi K3 uses fixed MLA and KDA attention paths and always routes in FP32.
+    The attention backend only records that no fused kernel build is required.
     """
     return BackendConfig(
         attn=str(recipe_cfg.get("target_attn_backend", "eager")),

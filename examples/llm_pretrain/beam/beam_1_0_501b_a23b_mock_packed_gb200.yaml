@@ -70,7 +70,6 @@ model:
     fake_balanced_gate: true
     fake_gate_noise: 0.0
     benchmark_static_routing: true
-    gate_precision: float32
     rope_fusion: false
 
 distributed:

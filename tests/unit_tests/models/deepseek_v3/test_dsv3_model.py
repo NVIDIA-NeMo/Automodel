@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import inspect
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -96,35 +95,6 @@ class TestDeepseekV3BlockMlpDispatch:
         assert len(moe_mlp.calls[0]) == 2
         assert moe_mlp.calls[0][0] is x
         assert moe_mlp.calls[0][1] is padding_mask
-
-
-class TestDeepseekV3GatePrecision:
-    """DeepSeek-V3 installs the fp32 gate default on a copy, never on the caller's backend."""
-
-    @staticmethod
-    def _tiny_config():
-        # first_k_dense_replace >= num_hidden_layers keeps every layer dense so no MoE/Gate
-        # is constructed on CPU; the gate_precision default is set on the backend regardless.
-        return DeepseekV3Config(
-            vocab_size=100,
-            hidden_size=64,
-            num_attention_heads=4,
-            num_hidden_layers=1,
-            first_k_dense_replace=1,
-            intermediate_size=128,
-            qk_rope_head_dim=16,
-            v_head_dim=16,
-            qk_nope_head_dim=16,
-        )
-
-    def test_gate_precision_default_lands_on_a_copy(self):
-        from nemo_automodel.components.models.common.utils import BackendConfig
-
-        backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
-        model = DeepseekV3ForCausalLM(self._tiny_config(), backend=backend)
-
-        assert model.backend == replace(backend, gate_precision=torch.float32)
-        assert backend.gate_precision is None
 
 
 # NOTE: HFCheckpointingMixin tests are now in tests/unit_tests/models/common/test_hf_checkpointing_mixin.py

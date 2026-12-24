@@ -239,9 +239,8 @@ and UCCL-EP, so it does nothing under its HybridEP dispatcher. None of these exc
 is hidden in performance overrides. No current legacy benchmark enables a positive
 `packed_sequence_size`; fixed-length synthetic data alone does not request THD packing.
 
-GLM-4.7 Flash finetuning explicitly sets `gate_precision: float32`. The benchmark
-and pretraining configs omit this setting, and `Glm4MoeLiteForCausalLM` resolves it
-to `torch.float32`. All three use FP32 router projections.
+GLM-4.7 Flash finetuning, benchmark and pretraining recipes all inherit the
+shared FP32 router default.
 
 Other recorded differences:
 

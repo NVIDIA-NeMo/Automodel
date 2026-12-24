@@ -306,9 +306,6 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         self.config = config
         text_config = config.text_config
         backend = backend or BackendConfig()
-        if backend.gate_precision is None:
-            # The router is precision-sensitive: near-tied experts change with BF16 scores.
-            backend = replace(backend, gate_precision=torch.float32)
         self.backend = backend
         dtype = dtype_from_str(config.dtype, torch.bfloat16)
         self.moe_config = text_config.build_moe_config(dtype)

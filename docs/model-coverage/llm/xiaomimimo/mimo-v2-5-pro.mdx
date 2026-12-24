@@ -24,7 +24,7 @@ slug: model-coverage/large-language-models/xiaomimimo/MiMo-V2.5-Pro
 
 - The checkpoint declares `MiMoV2ForCausalLM`; the recipe selects the dedicated `mimo_v25` implementation with `architectures: [MiMoV25ForCausalLM]`.
 - Sliding-window attention using the `MiMoV2Attention(is_swa=True)` path.
-- MoE blocks use `nemo_automodel.components.moe.layers.MoE` with `score_func="sigmoid_with_bias"` and `gate_precision=fp32`.
+- MoE blocks use `nemo_automodel.components.moe.layers.MoE` with `score_func="sigmoid_with_bias"` and the default FP32 router computation.
 - `MiMoV2StateDictAdapter` dequantizes the pretrained FP8 checkpoint and restores canonical QKV row order. Unquantized export preserves weight precision; FP8 export is unsupported.
 
 ## Example HF Models

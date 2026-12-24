@@ -20,7 +20,6 @@ model:
     rope_fusion: false
     experts: torch_mm
     dispatcher: torch
-    gate_precision: float32
     enable_hf_state_dict_adapter: true
 
 inference:

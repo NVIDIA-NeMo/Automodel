@@ -113,6 +113,7 @@ class GptOssModel(nn.Module):
 
         # GPT-OSS is MoE everywhere; set shared experts to 0 to disable shared path in our MoE wrapper.
         moe_defaults = dict(
+            gate_compute_dtype=None,
             dim=config.hidden_size,
             inter_dim=config.intermediate_size,
             moe_inter_dim=config.intermediate_size,

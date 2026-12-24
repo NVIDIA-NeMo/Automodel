@@ -1027,7 +1027,6 @@ def _build_moe_config(
         router_bias=False,
         expert_bias=False,
         expert_activation="swiglu",
-        router_weights_fp32=True,
         router_weight_uses_score_correction_bias=True,
         # The reference implementation rounds each BF16 expert output before applying
         # its router weight and reducing the top-k outputs.
@@ -1279,8 +1278,6 @@ class KimiLinear48BForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config
         self.backend = copy.copy(backend) if backend is not None else BackendConfig()
-        if self.backend.gate_precision is None:
-            self.backend.gate_precision = torch.float32
         self.model = KimiLinear48BModel(config, self.backend, moe_config=moe_config, moe_overrides=moe_overrides)
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype)

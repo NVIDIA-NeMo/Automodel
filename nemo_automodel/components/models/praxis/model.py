@@ -82,7 +82,6 @@ def praxis_backend(dispatcher: Literal["torch", "deepep", "hybridep", "uccl_ep"]
         # HybridEP buffer shared across layers would be reallocated inside one forward, which invalidates the
         # dispatch handles the earlier layers' backward still needs.
         dispatcher_share_token_dispatcher=False,
-        gate_precision=torch.float32,
         enable_hf_state_dict_adapter=True,
     )
 

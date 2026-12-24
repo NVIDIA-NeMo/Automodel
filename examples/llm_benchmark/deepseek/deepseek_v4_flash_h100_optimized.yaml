@@ -80,6 +80,8 @@ lr_scheduler:
   min_lr: 0.0
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
+  moe_overrides:
+    gate_compute_dtype: float32
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: cudnn
@@ -97,7 +99,6 @@ model:
     experts: torch_mm
     fake_balanced_gate: true
     fake_gate_noise: 0.0
-    gate_precision: float32
     linear: torch
     rms_norm: torch_fp32
     rope: triton

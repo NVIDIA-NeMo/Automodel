@@ -336,7 +336,6 @@ class MistralLarge4Block(nn.Module):
                 # Selected softmax gives exactly one for top-1, as required by
                 # Mistral's normalized routing. For top-k retain full-softmax rounding.
                 softmax_before_topk=config.num_experts_per_tok > 1,
-                router_weights_fp32=True,
                 gate_dtype=torch.float32,
                 apply_router_weight_after_down=True,
                 dtype=dtype,
@@ -347,7 +346,7 @@ class MistralLarge4Block(nn.Module):
         if self.moe_config is not None and moe_overrides:
             self.moe_config = replace(self.moe_config, **moe_overrides)
         self.mlp = (
-            MoE(self.moe_config, replace(backend, gate_precision=torch.float32))
+            MoE(self.moe_config, backend)
             if is_moe
             else MLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
         )
@@ -549,7 +548,6 @@ class MistralLarge4ForCausalLM(MistralLarge4PipelineMixin, HFCheckpointingMixin,
             raise ValueError("Mistral FlashAttention requires BF16")
         if self.backend.dispatcher == "hybridep" and dtype != torch.bfloat16:
             raise ValueError("Mistral HybridEP requires BF16 model storage and compute")
-        self.backend = replace(self.backend, gate_precision=torch.float32)
         self.model = MistralLarge4Model(config, self.backend, dtype=dtype, moe_overrides=moe_overrides)
         self.moe_config = next((block.moe_config for block in self.model.layers if block.moe_config is not None), None)
         self.cp_mesh: DeviceMesh | None = None

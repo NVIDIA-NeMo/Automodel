@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Union
 
 import torch
@@ -159,11 +159,6 @@ class DeepseekV3Model(nn.Module):
             route_scale=config.routed_scaling_factor,
             aux_loss_coeff=0,
             norm_topk_prob=config.norm_topk_prob,
-            # HF gathers topk_weights from the fp32 scores and returns them with
-            # no cast back, so expert compute sees fp32. Without this, Gate.forward
-            # applies weights.type_as(x) and hands over bf16. Set in moe_defaults,
-            # above the moe_overrides update, so a caller override still wins.
-            router_weights_fp32=True,
             dtype=model_dtype,
         )
         if moe_overrides:
@@ -345,15 +340,7 @@ class DeepseekV3ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
-        # HF's DeepseekV3TopkRouter runs the router projection in fp32, so default
-        # gate_precision to fp32. Scoring is already fp32 via Gate's score_dtype
-        # default - this covers the projection only.
-        # replace() rather than in-place: the caller's BackendConfig may be shared
-        # with other models, which must not inherit a model-owned default.
-        resolved_backend = backend or BackendConfig()
-        if resolved_backend.gate_precision is None:
-            resolved_backend = replace(resolved_backend, gate_precision=torch.float32)
-        self.backend = resolved_backend
+        self.backend = backend or BackendConfig()
         self.model = DeepseekV3Model(
             config,
             backend=self.backend,

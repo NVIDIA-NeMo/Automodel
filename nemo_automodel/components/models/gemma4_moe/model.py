@@ -273,7 +273,7 @@ class Gemma4Gate(nn.Module):
         # dtype. With bf16 storage (e.g. bf16 weights + fp32 master weights via
         # TE FusedAdam), bf16 logits can flip top-k expert selection, so keep
         # the linear, scaling, and softmax in fp32 — mirroring the fp32 routing
-        # the standard MoE Gate enforces via gate_precision. Weights are cast
+        # the shared MoE gate uses by default. Weights are cast
         # back to the input dtype for the downstream expert computation.
         input_dtype = x.dtype
 

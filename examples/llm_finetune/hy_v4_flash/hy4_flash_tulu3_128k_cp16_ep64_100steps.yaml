@@ -51,7 +51,6 @@ model:
     rms_norm: torch
     experts: torch_mm
     dispatcher: hybridep
-    gate_precision: float32
     rope_fusion: false
     shared_expert_overlap: true
     compile_router_weight: true
