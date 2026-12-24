@@ -295,6 +295,24 @@ class TestResizeAndCrop:
 
         assert cropped.size == (64, 64)
 
+    @pytest.mark.parametrize("crop_mode", ["center", "random", "smart"])
+    @pytest.mark.parametrize(
+        "image_size, target_size",
+        [
+            ((736, 1104), (832, 1216)),  # int(736 * (832 / 736)) == 831
+            ((1104, 736), (1216, 832)),
+        ],
+    )
+    def test_resize_crop_has_no_padding(self, image_size, target_size, crop_mode):
+        """The resized image covers the target, so the crop never reads outside it and pads with black."""
+        img = Image.new("RGB", image_size, color="white")
+
+        cropped, (left, top) = MultiTierBucketCalculator().resize_and_crop(img, *target_size, crop_mode=crop_mode)
+
+        assert cropped.size == target_size
+        assert left >= 0 and top >= 0
+        assert np.asarray(cropped).min() == 255
+
 
 class TestDynamicBatchSize:
     """Tests for dynamic batch size calculation."""

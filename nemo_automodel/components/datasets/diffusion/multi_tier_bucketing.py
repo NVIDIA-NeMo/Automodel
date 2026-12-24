@@ -32,6 +32,16 @@ class ResolutionBucket(TypedDict):
     pixels: int
 
 
+def resize_to_cover(orig_width: int, orig_height: int, target_width: int, target_height: int) -> tuple[int, int]:
+    """Return the (width, height) that scales an image to cover the target, keeping its aspect ratio.
+
+    Truncation alone can land one pixel under the target (``int(736 * (832 / 736))`` is 831), and a crop of a
+    smaller image is padded or cut short, so neither side goes below the target.
+    """
+    scale = max(target_width / orig_width, target_height / orig_height)
+    return max(target_width, int(orig_width * scale)), max(target_height, int(orig_height * scale))
+
+
 class MultiTierBucketCalculator:
     """
     Calculate resolution buckets constrained by a maximum pixel budget.
@@ -240,14 +250,8 @@ class MultiTierBucketCalculator:
         if not isinstance(image, Image.Image):
             image = Image.fromarray(image)
 
-        orig_width, orig_height = image.size
-
-        # Calculate scale to cover target area
-        scale = max(target_width / orig_width, target_height / orig_height)
-
-        # Resize
-        new_width = int(orig_width * scale)
-        new_height = int(orig_height * scale)
+        # Resize to cover the target area
+        new_width, new_height = resize_to_cover(*image.size, target_width, target_height)
         image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
         # Calculate crop position

@@ -25,6 +25,8 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import torch
 
+from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import resize_to_cover
+
 from .base import BaseModelProcessor
 
 
@@ -327,11 +329,7 @@ class BaseVideoProcessor(BaseModelProcessor):
 
             # Resize and optionally center crop
             if center_crop:
-                # Calculate scale to cover target area
-                scale = max(target_width / orig_width, target_height / orig_height)
-                new_width = int(orig_width * scale)
-                new_height = int(orig_height * scale)
-
+                new_width, new_height = resize_to_cover(orig_width, orig_height, target_width, target_height)
                 frame = cv2.resize(frame, (new_width, new_height), interpolation=interpolation)
 
                 # Center crop
