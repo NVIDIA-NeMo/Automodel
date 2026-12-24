@@ -89,7 +89,7 @@ Two settings differ from Lightricks' trainer. Lightricks keeps the LoRA weights 
 
 ## Generate Video with Audio
 
-Point `model.checkpoint` at a full fine-tuning checkpoint step, `<checkpoint_dir>/epoch_<e>_step_<s>` (steps count from 0, so the save every 1,000 steps is `step_999`, `step_1999`, and so on), or set `model.lora_weights` to a LoRA step's `model/` directory, which holds `adapter_model.safetensors`. The config sets `vae.enable_cpu_offload: true`, as the model card does, so each component moves to the GPU only while it runs.
+Point `model.checkpoint` at a full fine-tuning checkpoint step, `<checkpoint_dir>/epoch_<e>_step_<s>` (steps count from 0, so the save every 1,000 steps is `step_999`, `step_1999`, and so on), or set `model.lora_weights` to a LoRA step's `model/` directory, which holds `adapter_model.safetensors`. The config sets `vae.enable_cpu_offload: true`, as the model card does, so each component stays in CPU memory until it runs. Even so, generating the config's 544x960 video with 121 frames peaked at about 48 GiB of GPU memory and ran out of memory on a 48 GB L40S, which has 44.4 GiB usable. On that GPU, a 256x448 video with 33 frames fit with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
 
 ```bash
 uv run python examples/diffusion/generate/generate.py \
