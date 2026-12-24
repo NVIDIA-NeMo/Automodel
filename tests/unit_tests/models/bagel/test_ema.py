@@ -25,12 +25,15 @@ state-dict round trip.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
-from nemo_automodel.components.training.ema import EMAManager
+from nemo_automodel.components.training.ema import EMAManager, ShardedModelEMAManager
 
 
 def _tiny_model() -> nn.Module:
@@ -182,3 +185,57 @@ def test_ema_decay_validation():
         EMAManager(m, decay=-0.1)
     with pytest.raises(ValueError):
         EMAManager(m, decay=1.1)
+
+
+def _update_from_fixed_target(make_ema, dtype: torch.dtype, *, decay: float = 0.9999, steps: int = 2000):
+    """Run EMA updates toward a fixed target and return (initial, actual, expected) weights in float64."""
+    torch.manual_seed(0)
+    train_model = nn.Linear(16, 16, bias=False).to(dtype)
+    initial = train_model.weight.detach().double()
+    ema = make_ema(train_model, decay)
+    with torch.no_grad():
+        train_model.weight.add_(0.02 * torch.randn_like(train_model.weight))
+    target = train_model.weight.detach().double()
+
+    for _ in range(steps):
+        ema.update(train_model)
+
+    expected = target + decay**steps * (initial - target)
+    return initial, ema.state_dict()["weight"].double(), expected
+
+
+def _shadow_ema(train_model: nn.Module, decay: float) -> EMAManager:
+    return EMAManager(train_model, decay=decay)
+
+
+def _sharded_model_ema(train_model: nn.Module, decay: float) -> ShardedModelEMAManager:
+    return ShardedModelEMAManager(copy.deepcopy(train_model), train_model, decay=decay)
+
+
+@pytest.mark.parametrize("make_ema", [_shadow_ema, _sharded_model_ema])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_ema_tracks_low_precision_params(make_ema, dtype):
+    """Each decay=0.9999 step is far below bf16/fp16 resolution, so it must not be rounded away."""
+    initial, actual, expected = _update_from_fixed_target(make_ema, dtype)
+
+    assert (actual - expected).norm() < 0.01 * (expected - initial).norm()
+
+
+def test_ema_keeps_float64_params_in_float64():
+    m = _tiny_model().double()
+    assert EMAManager(m).state_dict()["weight"].dtype == torch.float64
+
+
+def test_ema_resumes_from_low_precision_checkpoint(tmp_path):
+    """Checkpoints written when the shadow used the bf16 parameter dtype still load."""
+    torch.manual_seed(0)
+    m = _tiny_model().to(torch.bfloat16)
+    saved = m.weight.detach().clone()
+    dcp.save({"ema": {"weight": saved}}, checkpoint_id=str(tmp_path))
+
+    ema = EMAManager(_tiny_model().to(torch.bfloat16), decay=0.5)
+    state = {"ema": ema.state_dict()}
+    dcp.load(state, checkpoint_id=str(tmp_path))
+    ema.load_state_dict(state["ema"])
+
+    assert torch.equal(ema.state_dict()["weight"], saved.float())
