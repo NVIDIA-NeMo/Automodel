@@ -80,7 +80,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+      id-token: write
+    uses: $/.github/workflows/_pre-flight.yml
 
   release-workflow-tests:
     runs-on: ubuntu-latest
@@ -89,7 +90,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout workflow and regression tests
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
       - name: Set up Python
@@ -164,7 +165,8 @@ jobs:
       && needs.release-workflow-tests.result == 'success'
     permissions:
       contents: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_bump.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo_automodel
@@ -177,7 +179,7 @@ jobs:
       release-environment: automodel-release
       restrict-to-admins: true
     secrets:
-      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   build-wheel:
     needs: [bump, pre-flight]
@@ -226,7 +228,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@f47f58bcf571d7dee8678e0fc5f6eec7800dadd4
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_finalize.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       library-name: NeMo-Automodel
@@ -241,7 +244,7 @@ jobs:
       release-version: ${{ needs.bump.outputs.release-version || needs.build-wheel.outputs.version }}
       pypi-name: ${{ needs.build-wheel.outputs.pypi-name }}
     secrets:
-      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
       SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
 
   release-summary:

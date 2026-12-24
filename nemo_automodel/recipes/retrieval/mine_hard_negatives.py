@@ -547,6 +547,12 @@ class MineHardNegativesRecipe:
         num_texts = len(texts)
         num_batches = (num_texts + batch_size - 1) // batch_size
 
+        # Some tokenizer backends, including MistralCommonBackend, do not support
+        # the return_token_type_ids kwarg and do not advertise token type IDs.
+        token_type_kwargs = {}
+        if "token_type_ids" in getattr(self.tokenizer, "model_input_names", []):
+            token_type_kwargs["return_token_type_ids"] = False
+
         for i in tqdm(range(0, num_texts, batch_size), desc="Encoding", total=num_batches):
             batch_texts = texts[i : i + batch_size]
 
@@ -560,7 +566,7 @@ class MineHardNegativesRecipe:
                 max_length=max_length,
                 truncation=True,
                 padding=False,
-                return_token_type_ids=False,
+                **token_type_kwargs,
             )
 
             # Convert to list of dicts for padding

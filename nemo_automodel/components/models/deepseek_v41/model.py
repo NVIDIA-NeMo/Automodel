@@ -39,11 +39,11 @@ caching and SWA bounded replay remain out of scope.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -70,7 +70,7 @@ from nemo_automodel.components.models.common.utils import (
     cast_model_to_dtype,
 )
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
-from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate
+from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate, replace_moe_gate
 from nemo_automodel.components.models.deepseek_v41.attention import (
     DeepseekV41Attention,
     DeepseekV41AttentionState,
@@ -114,6 +114,9 @@ from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.shared.utils import dtype_from_str
 
+if TYPE_CHECKING:
+    from nemo_automodel.components.speculative.dfly2.common import DFly2TargetFeatures
+
 
 class DeepseekV41Block(nn.Module):
     """CSA2 and MoE sublayers with the single-pass mHC coefficient handoff."""
@@ -136,11 +139,14 @@ class DeepseekV41Block(nn.Module):
         # As in DeepSeek-V4, BackendConfig.fake_balanced_gate keeps the
         # FakeBalancedGate that MoE built (benchmark forced balance).
         if not backend.fake_balanced_gate:
-            self.ffn.gate = DeepseekV4VisionGate(
-                DeepseekV4Config(vocab_size=config.vocab_size),
-                moe_config,
-                gate_precision=torch.float32,
-                hash_routing=False,
+            replace_moe_gate(
+                self.ffn,
+                DeepseekV4VisionGate(
+                    DeepseekV4Config(vocab_size=config.vocab_size),
+                    moe_config,
+                    gate_precision=torch.float32,
+                    hash_routing=False,
+                ),
             )
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.attn.wq_a.weight.device)
@@ -739,6 +745,23 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
                 f"DSpark target layer IDs must be integers in [0, {len(self.model.layers)}), got {layer_ids}"
             )
         return tuple(self.model.layers[str(layer_id)].attn_hc for layer_id in layer_ids)
+
+    def dfly2_target_features(
+        self, input_ids: torch.Tensor, *, attention_mask: torch.Tensor, layer_ids: Sequence[int]
+    ) -> DFly2TargetFeatures:
+        """Run the frozen forward and return the keys and key lists of the layers paired with a DFly2 draft.
+
+        Args:
+            input_ids: Integer tensor of shape [batch, sequence].
+            attention_mask: Binary right-padding tensor of shape [batch, sequence].
+            layer_ids: Paired ratio-1 layers, in draft-layer order.
+
+        Returns:
+            Features documented by :func:`dfly2_target.dfly2_target_features`.
+        """
+        from nemo_automodel.components.models.deepseek_v41.dfly2_target import dfly2_target_features
+
+        return dfly2_target_features(self, input_ids, attention_mask=attention_mask, layer_ids=layer_ids)
 
     def _nemo_prepare_model_owned_dtensors(self, fsdp_mesh: DeviceMesh) -> set[nn.Parameter]:
         """Register owner table DTensors before FSDP records ignored parameters.

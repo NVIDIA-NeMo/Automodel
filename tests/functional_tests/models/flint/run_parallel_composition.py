@@ -23,7 +23,7 @@ import hashlib
 import json
 import math
 import os
-import socket
+import tempfile
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -417,18 +417,18 @@ def _packed(device: torch.device, *, flatten: bool) -> dict[str, torch.Tensor | 
 
 
 def _worker(
-    rank: int, port: int, source: str, evidence: str, released: bool = False, dispatcher: str = "torch"
+    rank: int, rendezvous: str, source: str, evidence: str, released: bool = False, dispatcher: str = "torch"
 ) -> None:
     """Hold source, tokens, TE kernel and precision fixed while composing parallel axes."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="4", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="4", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     faulthandler.enable()
     faulthandler.dump_traceback_later(120)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=4, timeout=timedelta(minutes=12))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=4, timeout=timedelta(minutes=12)
+    )
     try:
         provenance = _runtime_receipt()
         provenance["composition_harness_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -794,15 +794,21 @@ def main() -> None:
         model.config.save_pretrained(source)
         save_file(model.state_dict_adapter.to_hf(model.state_dict()), source / "model.safetensors")
         del model
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    mp.spawn(
-        _worker,
-        args=(port, str(source), str(args.output / "composition.json"), bool(args.checkpoint), args.dispatcher),
-        nprocs=4,
-        join=True,
-    )
+    # A fresh directory per run: --output may be reused, and a FileStore file left there by an
+    # interrupted run would leak its keys into the next run's rendezvous.
+    with tempfile.TemporaryDirectory() as rendezvous_dir:
+        mp.spawn(
+            _worker,
+            args=(
+                str(Path(rendezvous_dir) / "rendezvous"),
+                str(source),
+                str(args.output / "composition.json"),
+                bool(args.checkpoint),
+                args.dispatcher,
+            ),
+            nprocs=4,
+            join=True,
+        )
 
 
 if __name__ == "__main__":

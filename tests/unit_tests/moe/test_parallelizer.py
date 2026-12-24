@@ -19,6 +19,7 @@ from dataclasses import replace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from torch import nn
 
 from nemo_automodel.components.moe.config import MoEConfig
 from tests.utils.moe_config import make_moe_config
@@ -53,8 +54,16 @@ class DummyExperts:
 
 
 class DummyMoE:
-    def __init__(self):
-        self.experts = DummyExperts()
+    def __init__(self, experts=None):
+        self.experts = experts if experts is not None else DummyExperts()
+
+
+class DummyDispatcherExperts(DummyExperts):
+    """Experts that build a token dispatcher from ``config.n_routed_experts``, like ``GroupedExpertsDeepEP``."""
+
+    def __init__(self, n_routed_experts):
+        super().__init__()
+        self.config = types.SimpleNamespace(n_routed_experts=n_routed_experts)
 
 
 class DummyBlock:
@@ -353,6 +362,11 @@ def _install_torch_and_layers_stubs(monkeypatch):
     experts_stub.GroupedExpertsTE = GroupedExpertsTE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.experts", experts_stub)
 
+    # The fake model trees contain no checkpoint-packed operands.
+    packed_stub = types.ModuleType("nemo_automodel.components.moe.quantized_experts")
+    packed_stub.packed_expert_parameters = lambda _model: set()
+    monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.quantized_experts", packed_stub)
+
     # Stub MoK experts to keep this import-isolation test independent of the
     # real DTensor stack, just like the TE and DeepEP expert implementations.
     mok_experts_stub = types.ModuleType("nemo_automodel.components.moe.mok_experts")
@@ -579,7 +593,7 @@ def test_expert_parallel_partition_fn_shards_and_dispatcher(monkeypatch):
             super().__init__()
             self.dispatch_called_with = None
 
-        def init_token_dispatcher(self, ep_mesh):
+        def init_token_dispatcher(self, ep_mesh, max_num_local_experts=None):
             self.dispatch_called_with = ep_mesh
 
         # override register_parameter to avoid strict type checks
@@ -689,6 +703,108 @@ def test_apply_ep_parallelizes_moe_experts(monkeypatch):
     assert isinstance(kwargs["parallelize_plan"], P.ExpertParallel)
 
 
+def _dispatcher_moe(n_routed_experts):
+    return DummyMoE(DummyDispatcherExperts(n_routed_experts))
+
+
+def test_max_local_experts_per_rank_is_the_largest_layer_per_ep_rank(monkeypatch):
+    """Layers with 240 to 496 routed experts on 8 EP ranks need a buffer for 62 experts per rank."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    layers = [_dispatcher_moe(240), _dispatcher_moe(496), _dispatcher_moe(368)]
+
+    assert P.max_local_experts_per_rank(layers, ep_size=8) == 62
+    assert P.max_local_experts_per_rank([_dispatcher_moe(64), _dispatcher_moe(64)], ep_size=8) == 8
+    assert P.max_local_experts_per_rank([], ep_size=8) == 0
+
+
+def test_max_local_experts_per_rank_counts_te_experts_and_skips_experts_without_a_dispatcher(monkeypatch):
+    """The count comes from the experts that build a dispatcher; a layer without one adds nothing."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+
+    class DummyTEExperts(DummyDispatcherExperts):
+        pass
+
+    monkeypatch.setattr(P, "GroupedExpertsTE", DummyTEExperts)
+    layers = [DummyMoE(DummyTEExperts(96)), DummyMoE()]
+
+    assert P.max_local_experts_per_rank(layers, ep_size=8) == 12
+    assert P.max_local_experts_per_rank([DummyMoE()], ep_size=8) == 0
+
+
+def test_apply_ep_accepts_a_moe_layer_that_only_has_shardable_experts(monkeypatch):
+    """A layer with no ``n_routed_experts`` and experts with no ``config`` is still made expert parallel.
+
+    ``apply_ep`` needs only ``experts`` whose parameters shard on dim 0; the HSDP replica-sync
+    functional test drives it with such a layer.
+    """
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    moe = DummyMoE()
+    assert not hasattr(moe, "n_routed_experts") and not hasattr(moe.experts, "config")
+    ep_mesh = type("Mesh", (), {"size": lambda self: 2})()
+
+    P.apply_ep(DummyModel([DummyBlock(mlp=moe)]), ep_mesh)
+
+    (call,) = parallelize_module_mock.call_args_list
+    assert call.kwargs["module"] is moe.experts
+    assert call.kwargs["parallelize_plan"].max_num_local_experts == 0
+
+
+def test_apply_ep_gives_every_layer_the_largest_per_rank_expert_count(monkeypatch):
+    """Each layer's dispatcher is built with the maximum over all layers, not only its own expert count."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    model = DummyModel([DummyBlock(mlp=_dispatcher_moe(n)) for n in (240, 496, 368)])
+    ep_mesh = type("Mesh", (), {"size": lambda self: 8})()
+
+    P.apply_ep(model, ep_mesh)
+
+    plans = [call.kwargs["parallelize_plan"] for call in parallelize_module_mock.call_args_list]
+    assert [plan.max_num_local_experts for plan in plans] == [62, 62, 62]
+
+
+def test_apply_ep_on_a_uniform_model_passes_the_layers_own_per_rank_count(monkeypatch):
+    """With one expert count the value equals what each layer requests on its own."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", DummyDispatcherExperts)
+    parallelize_module_mock = MagicMock()
+    monkeypatch.setattr(P, "parallelize_module", parallelize_module_mock)
+    model = DummyModel([DummyBlock(mlp=_dispatcher_moe(64)) for _ in range(3)])
+    ep_mesh = type("Mesh", (), {"size": lambda self: 8})()
+
+    P.apply_ep(model, ep_mesh)
+
+    plans = [call.kwargs["parallelize_plan"] for call in parallelize_module_mock.call_args_list]
+    assert [plan.max_num_local_experts for plan in plans] == [8, 8, 8]
+
+
+def test_expert_parallel_hands_the_maximum_to_the_deepep_experts_dispatcher(monkeypatch):
+    """ExpertParallel passes its model-wide maximum to the experts' ``init_token_dispatcher``."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "distribute_tensor", lambda param, mesh, placements: MagicMock())
+    monkeypatch.setattr(P, "Shard", lambda dim: object())
+
+    class FakeDeepEPExperts:
+        init_token_dispatcher = MagicMock()
+
+        def named_parameters(self, recurse=False):
+            return iter(())
+
+    monkeypatch.setattr(P, "GroupedExpertsDeepEP", FakeDeepEPExperts)
+    device_mesh = type("Mesh", (), {"ndim": 1})()
+
+    P.ExpertParallel(62)._partition_fn("experts", FakeDeepEPExperts(), device_mesh)
+
+    FakeDeepEPExperts.init_token_dispatcher.assert_called_once_with(ep_mesh=device_mesh, max_num_local_experts=62)
+
+
 def test_apply_ep_excludes_te_owned_experts_from_tp_replica_sync(monkeypatch):
     """TE's plain local expert tensors remain owned by the folded EP mesh."""
     P = _import_parallelizer_with_stubs(monkeypatch)
@@ -696,6 +812,7 @@ def test_apply_ep_excludes_te_owned_experts_from_tp_replica_sync(monkeypatch):
 
     class DummyGroupedExpertsTE:
         def __init__(self):
+            self.config = types.SimpleNamespace(n_routed_experts=8)
             self.init_token_dispatcher = MagicMock()
 
     experts = DummyGroupedExpertsTE()
@@ -714,7 +831,7 @@ def test_apply_ep_excludes_te_owned_experts_from_tp_replica_sync(monkeypatch):
 
     P.apply_ep(model, ep_mesh, moe_mesh=moe_mesh)
 
-    experts.init_token_dispatcher.assert_called_once_with(ep_mesh=ep_mesh, moe_mesh=moe_mesh)
+    experts.init_token_dispatcher.assert_called_once_with(ep_mesh=ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=4)
     exclude_mock.assert_called_once_with(experts)
 
 
@@ -1052,6 +1169,50 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
 
     model_call = _find_call_by_first_arg(fully_shard_mock, model)
     assert model_call is not None and model_call[1]["mesh"] is fsdp_mesh
+
+
+@pytest.fixture
+def packed_lora_fsdp(monkeypatch: pytest.MonkeyPatch) -> tuple[nn.ModuleDict, MagicMock]:
+    from nemo_automodel.components._peft.lora import patch_linear_module
+    from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
+    from nemo_automodel.components.moe import parallelizer
+
+    linear = ModelOptLinear(nn.Linear(16, 16, bias=False), "W4A16_NVFP4")
+    projection = patch_linear_module(linear, dim=2, use_triton=False)
+    model = nn.ModuleDict({"layers": nn.ModuleList([projection])})
+    shard = MagicMock()
+    monkeypatch.setattr(parallelizer, "fully_shard", shard)
+    monkeypatch.setattr(parallelizer.parallelizer_utils, "fully_shard", shard)
+    return model, shard
+
+
+def test_apply_fsdp_replicates_packed_operands_but_shards_lora(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, shard = packed_lora_fsdp
+    projection = model.layers[0]
+    apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
+
+    packed = {projection.weight, projection.weight_scale, projection.weight_scale_2}
+    for module in (projection, model):
+        (call,) = [call for call in shard.call_args_list if call.args[0] is module]
+        assert call.kwargs["ignored_params"] == packed
+    assert set(projection.parameters()) - packed == {projection.lora_A.weight, projection.lora_B.weight}
+
+
+def test_apply_fsdp_rejects_trainable_replicated_packed_operand(
+    packed_lora_fsdp: tuple[nn.ModuleDict, MagicMock],
+) -> None:
+    from nemo_automodel.components.moe.parallelizer import apply_fsdp
+
+    model, _ = packed_lora_fsdp
+    model.layers[0].weight_scale_2.requires_grad_(True)
+    with pytest.raises(
+        ValueError, match=r"must be frozen.*not be synchronized across ranks.*layers\.0\.weight_scale_2"
+    ):
+        apply_fsdp(model, fsdp_mesh=MagicMock(), ep_enabled=True, ep_shard_enabled=False)
 
 
 def test_apply_fsdp_installs_accumulated_grad_guard(monkeypatch):

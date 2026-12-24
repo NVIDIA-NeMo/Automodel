@@ -119,6 +119,9 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         layer_norm_eps: float = 1e-5,
         layer_types: list[str] | None = None,
         rope_parameters: dict[str, Any] | None = None,
+        *,
+        use_ij_pos_encoding: bool = False,
+        video_compression_ratio: int = 1,
         **kwargs: Any,
     ) -> None:
         if layer_types is None:
@@ -137,6 +140,10 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         self.patch_size = patch_size
         self.patch_temporal = patch_temporal
         self.merge_size = merge_size
+        if video_compression_ratio not in (1, 4, 16):
+            raise ValueError("MuseGlimmer video_compression_ratio must be 1, 4, or 16.")
+        self.use_ij_pos_encoding = use_ij_pos_encoding
+        self.video_compression_ratio = video_compression_ratio
         self.pos_emb_height = pos_emb_height
         self.pos_emb_width = pos_emb_width
         self.max_position_embeddings = max_position_embeddings

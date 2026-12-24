@@ -20,7 +20,8 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
 The flag (or the `benchmark: true` switch described below) applies
 `ci.perf_testing.fake_balanced_gate`, `fake_gate_noise`,
 `benchmark_static_routing` and `dispatcher_equal_token_counts` when specified,
-disables checkpoint saving, and defaults to 50 steps with no epoch limit. Validation is
+disables checkpoint saving, mocks the data (below), and defaults to 50 steps with no
+epoch limit. Validation is
 disabled unless `ci.perf_testing.validation: true` retains the recipe's cadence.
 `ci.perf_testing.warmup_steps` does not change the run: Core Models and the run's own
 summary (below) leave that many leading steps out of their averages, as the legacy
@@ -49,6 +50,19 @@ error. The example recipes never set the switch, which the YAML linter enforces:
 it would turn every launch of the recipe, CI tests included, into a short
 performance run without checkpoints. A mapping under `benchmark` remains the
 section of the deprecated benchmarking recipes, which reject `--benchmark`.
+
+In a benchmark run, every dataset that can serve mock token ids (the
+Megatron and NanoGPT pretraining datasets) defaults to `mock: true`, so a pretraining recipe
+can be benchmarked before its data is downloaded or preprocessed. The mock dataset
+keeps the sequence length, sample fields and number of samples of the real one, and
+its token ids walk the tokenizer's vocabulary in order without the special tokens,
+which costs no random number generation. A dataset that sets `mock` itself keeps
+that setting, so `--dataset.mock false` benchmarks the real data. Recipes with
+`domain_mixture` keep real data by default because mock samples have no `dataset_id`.
+Explicitly enabling mocks for those recipes is unsupported. A NanoGPT recipe
+without a tokenizer also needs `--dataset.mock_vocab_size`. Like the synthetic
+workloads below, a mock run measures runtime performance, not learning, and MoE
+routing on mock tokens differs from routing on text.
 
 ### How the performance number is computed
 
@@ -273,19 +287,15 @@ Other recorded differences:
 | [qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml](qwen/qwen3_moe_30b_te_mxfp8_gb200.yaml) | [qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_te_hybridep_mxfp8_gb200.yaml) |
 | [qwen/qwen3_moe_30b_torchmm_gb200.yaml](qwen/qwen3_moe_30b_torchmm_gb200.yaml) | [qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml](../llm_finetune/qwen/qwen3_moe_30b_squad_torchmm_gb200.yaml) |
 
-The following legacy LoRA benchmarks were migrated to SQuAD fine-tuning.
-The replacements preserve TP2, local/global batch sizes, compilation settings,
-and one- or two-node topology. They pack real examples into 4,096-token rows,
-so local batches count packed rows; performance figures from the historical mock
-workloads do not measure these replacements.
-Run each replacement with `automodel <config.yaml> --benchmark` for its nightly
-performance workload.
+The one-node Llama 70B and two-node Qwen 32B mock benchmarks use two
+full-length sequences per local batch. Their fine-tuning counterparts pack
+SQuAD examples into 4,096-token rows.
 
-| Removed benchmark | Fine-tuning replacement |
+| Mock benchmark | Packed SQuAD recipe |
 |---|---|
-| `llama3_3/custom_llama3_3_70b_instruct_peft_benchmark.yaml` | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
-| `llama3_3/custom_llama3_3_70b_instruct_peft_benchmark_2nodes.yaml` | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml) |
-| `qwen/custom_qwen2_5_32b_peft_benchmark_2nodes.yaml` | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
+| [llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_mock_tp2_peft.yaml) | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft.yaml) |
+| Archived two-node Llama 70B benchmark | [llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml](../llm_finetune/llama3_3/llama_3_3_70b_instruct_squad_tp2_peft_2nodes.yaml) |
+| [qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_mock_tp2_peft_2nodes.yaml) | [qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml](../llm_finetune/qwen/qwen2_5_32b_squad_tp2_peft_2nodes.yaml) |
 
 ## Interpreting throughput
 

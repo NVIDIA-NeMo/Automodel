@@ -907,17 +907,19 @@ class MiMoV2FlashModel(nn.Module):
         """
         del seq_lens, seq_lens_padded, kwargs
         is_thd = qkv_format == "thd"
-        indexed_attention = (
-            isinstance(attention_mask, torch.Tensor)
-            and attention_mask.ndim == 2
-            and attention_mask.numel() > 0
-            and bool((attention_mask > 1).any().item())
-        )
-        if self.backend.attn == "te" and not is_thd and (_packed_seq_ids is not None or indexed_attention):
-            raise ValueError(
-                "MiMo TE packed attention requires THD packing with seq_lens/seq_lens_padded; "
-                "NEAT document IDs cannot be represented safely by TE context parallelism."
+        if self.backend.attn == "te" and not is_thd:
+            multiple_documents = _packed_seq_ids is not None and bool((_packed_seq_ids > 1).any().item())
+            indexed_attention = (
+                not multiple_documents
+                and isinstance(attention_mask, torch.Tensor)
+                and attention_mask.ndim == 2
+                and bool((attention_mask > 1).any().item())
             )
+            if multiple_documents or indexed_attention:
+                raise ValueError(
+                    "MiMo TE packed attention requires THD packing with seq_lens/seq_lens_padded; "
+                    "NEAT document IDs cannot be represented safely by TE context parallelism."
+                )
         if is_thd and self.backend.attn != "te":
             raise ValueError(
                 "MiMo THD packed attention requires backend.attn='te'; select THD packing and TE together."

@@ -59,17 +59,40 @@ runs:
             exit 1
           fi
           pr_number=${BASH_REMATCH[1]}
-          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" \
-            --jq '[.state, .head.sha, .base.sha, .merge_commit_sha] | @tsv')
-          read -r state head base sha <<< "$pr"
-          if [[ "$state" != open || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$base" =~ ^[0-9a-f]{40}$ ]]; then
+          # shellcheck disable=SC2016
+          pr=$(gh api graphql -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" -F number="$pr_number" \
+            -f query='query($owner: String!, $repo: String!, $number: Int!) {
+              repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                  state
+                  headRefOid
+                  baseRef { target { oid } }
+                  potentialMergeCommit { oid parents(first: 3) { nodes { oid } } }
+                }
+              }
+            }' --jq '.data.repository.pullRequest | [.state, .headRefOid, .baseRef.target.oid, .potentialMergeCommit.oid,
+              ((.potentialMergeCommit.parents.nodes // []) | map(.oid) | join(" "))] | @tsv')
+          IFS=$'\t' read -r state head live_base sha parents <<< "$pr"
+          if [[ "$state" != OPEN || "$head" != "$GITHUB_SHA" || ! "$sha" =~ ^[0-9a-f]{40}$ || ! "$live_base" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::The PR mirror is stale or the current test merge is unavailable."
             exit 1
           fi
-          parents=$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq '[.parents[].sha] | join(" ")')
-          if [[ "$parents" != "$base $GITHUB_SHA" ]]; then
-            echo "::error::Test merge parents do not match the current base and vetted PR head."
+          read -r base pr_parent extra_parent <<< "$parents"
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$pr_parent" != "$GITHUB_SHA" || -n "$extra_parent" ]]; then
+            echo "::error::Test merge parents must be a base branch commit and the vetted PR head."
             exit 1
+          fi
+          # GitHub rebuilds the test merge on every PR push, but not reliably when the base
+          # branch moves, so its first parent can trail the live base. Accept that parent
+          # only when the live base branch contains it.
+          if [[ "$base" != "$live_base" ]]; then
+            comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base...$live_base" --jq '[.status, .ahead_by] | @tsv')
+            IFS=$'\t' read -r status trailing <<< "$comparison"
+            if [[ "$status" != ahead ]]; then
+              echo "::error::Test merge base $base is not in the history of the base branch at $live_base."
+              exit 1
+            fi
+            echo "::notice::Testing the merge on base $base, $trailing commit(s) behind $live_base; GitHub has not rebuilt the test merge since the base branch moved."
           fi
         fi
         printf 'sha=%s\npr_number=%s\nbase=%s\n' "$sha" "$pr_number" "$base" | tee -a "$GITHUB_OUTPUT"
@@ -81,6 +104,7 @@ runs:
         persist-credentials: false
 
     - name: Normalize repo name to lowercase
+      id: names
       shell: bash
       env:
         REPO: ${{ inputs.repo-name }}
@@ -90,8 +114,8 @@ runs:
           echo "::error::Repository and registry names must fit on one line."
           exit 1
         fi
-        echo "REPO_LOWER=${REPO,,}" >> "$GITHUB_ENV"
-        echo "container-registry=${REGISTRY}" >> "$GITHUB_ENV"
+        echo "REPO_LOWER=${REPO,,}" >> "$GITHUB_OUTPUT"
+        echo "container-registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
 
     - name: Get last merged PR
       shell: bash
@@ -100,6 +124,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
         REPO_NAME: ${{ inputs.repo-name }}
         REGISTRY: ${{ inputs.container-registry }}
+        REPO_LOWER: ${{ steps.names.outputs.REPO_LOWER }}
       run: |
         # shellcheck disable=SC2016
         LAST_PRS=$(gh api graphql \
@@ -167,12 +192,12 @@ runs:
         build-args: |
           BASE_IMAGE=pytorch
         cache-from: |
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:main-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:main-buildcache,mode=max
           ${{ steps.cache_from.outputs.LAST_PRS }}
         cache-to: |
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
         no-cache: false
         tags: |
-          ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}
-          ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ github.sha }}
+          ${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}
+          ${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ github.sha }}

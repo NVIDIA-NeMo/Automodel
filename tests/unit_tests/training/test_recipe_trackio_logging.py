@@ -57,6 +57,7 @@ def _ft_recipe(run, recipe_cls=None):
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
     recipe.metric_logger_train = types.SimpleNamespace(log=lambda x: None)
+    recipe.wandb_run = None
     recipe.comet_logger = None
     recipe._moe_layer_loads = None
     recipe.trackio_logger = TrackioLogger(run)
@@ -103,6 +104,25 @@ def test_log_val_metrics_calls_trackio_with_named_set_prefix():
     ]
 
 
+def test_kd_log_val_metrics_names_each_validation_set():
+    """Validation sets log at the same step, so each named set needs its own W&B and Trackio keys."""
+    from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction
+
+    run = Mock()
+    recipe = _ft_recipe(run, recipe_cls=KnowledgeDistillationRecipeForNextTokenPrediction)
+    recipe.wandb_run = Mock()
+    recipe.kd_ratio = 1.0
+    metrics = {"val_loss": 0.75, "kd_loss": 0.5, "lr": 1e-3, "num_label_tokens": 3}
+    log_data = MetricsSample(step=5, epoch=0, metrics=metrics)
+
+    recipe.log_val_metrics("default", log_data)
+    recipe.log_val_metrics("squad", log_data)
+
+    squad = {f"val_squad/{k}": v for k, v in metrics.items()}
+    assert recipe.wandb_run.log.call_args_list == [call(metrics, step=5), call(squad, step=5)]
+    assert run.log.call_args_list == [call(metrics, step=5), call(squad, step=5)]
+
+
 def test_log_train_metrics_without_trackio_logger_does_not_raise():
     """Recipes built without a ``trackio:`` section (or before setup) skip Trackio."""
     from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
@@ -111,6 +131,7 @@ def test_log_train_metrics_without_trackio_logger_does_not_raise():
     recipe.dist_env = types.SimpleNamespace(is_main=True)
     recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
     recipe.metric_logger_train = types.SimpleNamespace(log=lambda x: None)
+    recipe.wandb_run = None
     recipe.comet_logger = None
     recipe._moe_layer_loads = None
 

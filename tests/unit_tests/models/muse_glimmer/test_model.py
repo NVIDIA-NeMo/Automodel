@@ -98,7 +98,8 @@ def test_registered_config_and_model_resolve_without_remote_code(tmp_path):
     )
 
 
-def test_canonical_nested_config_and_model_resolve_without_remote_code(tmp_path):
+@pytest.mark.parametrize("glimmer15", [False, True])
+def test_canonical_nested_config_and_model_resolve_without_remote_code(tmp_path, glimmer15):
     payload = {
         "architectures": ["MuseGlimmerForConditionalGeneration"],
         "model_type": "muse_glimmer",
@@ -134,12 +135,20 @@ def test_canonical_nested_config_and_model_resolve_without_remote_code(tmp_path)
             "pos_emb_width": 4,
         },
     }
+    if glimmer15:
+        payload["text_config"].update(pad_token_id=18, max_position_embeddings=1048576)
+        payload["vision_config"].update(use_ij_pos_encoding=True, video_compression_ratio=4)
     (tmp_path / "config.json").write_text(json.dumps(payload))
 
     resolved = AutoConfig.from_pretrained(tmp_path, trust_remote_code=False)
 
     assert type(resolved) is MuseGlimmerConfig
-    assert resolved.max_position_embeddings == 1024
+    assert resolved.max_position_embeddings == (1048576 if glimmer15 else 1024)
+    assert resolved.vision_config.use_ij_pos_encoding is glimmer15
+    assert resolved.vision_config.video_compression_ratio == (4 if glimmer15 else 1)
+    with torch.device("meta"):
+        model = MuseGlimmerForConditionalGeneration(resolved, backend=BackendConfig(attn="sdpa"))
+    assert model.get_input_embeddings().padding_idx == (18 if glimmer15 else None)
     assert resolved.patch_token_id == 120
     assert resolved.scale_query_by == 3.87
     assert resolved.no_rope_layers == [1, 1, 1, 0]
@@ -519,17 +528,17 @@ def test_packed_thd_forward_keeps_a_batch_axis():
     torch.testing.assert_close(output.loss, expected_loss)
 
 
-def test_packed_thd_requires_documents_within_muse_glimmer_sliding_window():
+def test_packed_thd_selects_sliding_window_transport_for_long_documents():
     model = MuseGlimmerForConditionalGeneration(_tiny_config(), backend=BackendConfig(attn="sdpa"))
     model.cp_mesh = SimpleNamespace(size=lambda: 2)
     transports = []
     model._set_te_cp_transport = transports.append
 
     model.prepare_model_inputs_for_cp({"qkv_format": "thd", "seq_lens": torch.tensor([[64, 32]])})
-    with pytest.raises(ValueError, match="sliding window.*64 tokens"):
-        model.prepare_model_inputs_for_cp({"qkv_format": "thd", "seq_lens": torch.tensor([[65, 32]])})
+    long_inputs = model.prepare_model_inputs_for_cp({"qkv_format": "thd", "seq_lens": torch.tensor([[65, 32]])})
 
-    assert transports == ["p2p"]
+    assert long_inputs["_muse_glimmer_thd_max_real_seqlen"] == 65
+    assert transports == ["p2p", "all_gather"]
 
 
 @pytest.mark.parametrize(
@@ -545,7 +554,8 @@ def test_packed_vlm_splices_local_features_using_te_partition_indices(local_indi
     features = torch.arange(4 * config.hidden_size, dtype=torch.float32).view(4, config.hidden_size)
 
     class _Vision(torch.nn.Module):
-        def forward(self, _pixel_values, _grid_thw):
+        def forward(self, _pixel_values, _grid_thw, *, is_video=False):
+            assert not is_video
             return features
 
     model.model.vision_encoder = _Vision()
@@ -664,12 +674,19 @@ def test_model_parallelizer_rejects_tp_above_kv_head_count(monkeypatch, tp_size)
         model.parallelizer._apply(model, _Mesh())
 
 
-def _grid_sample_position_oracle(table: torch.Tensor, side: int, grid_thw: list[list[int]]) -> torch.Tensor:
-    """Independent position-table read: `F.grid_sample` on `meshgrid(pos_h, pos_w, indexing="xy")`.
+def _grid_sample_position_oracle(
+    table: torch.Tensor, side: int, grid_thw: list[list[int]], *, raster: bool = False
+) -> torch.Tensor:
+    """Independently sample the learned table at pixel centers with zero padding.
 
-    Mirrors the reference trainer's construction (bilinear, ``align_corners=False``, zero padding). ``"xy"``
-    indexing makes the first grid coordinate (the table's width axis) follow the patch *height* axis, so patch
-    (h, w) reads the table at (w, h). Output rows are row-major over the ``(w, h)`` sample grid, repeated per frame.
+    Args:
+        table: Tensor of shape [side * side, channels] in raster order.
+        side: Size of each spatial table axis.
+        grid_thw: Per-item (frames, height, width) patch counts.
+        raster: Read patches in (height, width) order for 1.5 or the legacy swapped order.
+
+    Returns:
+        Tensor of shape [patches, channels], concatenated in frame order.
     """
     import torch.nn.functional as F
 
@@ -677,20 +694,24 @@ def _grid_sample_position_oracle(table: torch.Tensor, side: int, grid_thw: list[
     for t, h, w in grid_thw:
         pos_h = (torch.arange(h, dtype=torch.float32) + 0.5) / h * 2 - 1
         pos_w = (torch.arange(w, dtype=torch.float32) + 0.5) / w * 2 - 1
-        xx, yy = torch.meshgrid(pos_h, pos_w, indexing="xy")
-        sample_grid = torch.stack([xx, yy], dim=-1)[None]  # (1, w, h, 2)
+        x, y = (pos_w, pos_h) if raster else (pos_h, pos_w)
+        xx, yy = torch.meshgrid(x, y, indexing="xy")
+        sample_grid = torch.stack([xx, yy], dim=-1)[None]
         source = table.t().reshape(1, -1, side, side)
         sampled = F.grid_sample(source, sample_grid, mode="bilinear", padding_mode="zeros", align_corners=False)
         chunks.append(sampled[0].flatten(1).t().repeat(t, 1))
     return torch.cat(chunks)
 
 
-def _vision_encoder_embeddings_before_ln_pre(grid_thw: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor, int]:
+def _vision_encoder_embeddings_before_ln_pre(
+    grid_thw: list[list[int]], *, raster: bool = False
+) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Run the vision encoder and capture ``conv(pixels) + position`` as it enters ``ln_pre``."""
     from nemo_automodel.components.models.muse_glimmer.vision import MuseGlimmerVisionEncoder
 
     torch.manual_seed(7)
     config = _tiny_config(has_vision=True, vision_pos_emb_grid_h=8, vision_pos_emb_grid_w=8)
+    config.vision_config.use_ij_pos_encoding = raster
     encoder = MuseGlimmerVisionEncoder(config).eval()
     side = config.vision_config.pos_emb_height
     encoder.positional_embedding_vlm.data.normal_()
@@ -703,7 +724,9 @@ def _vision_encoder_embeddings_before_ln_pre(grid_thw: list[list[int]]) -> tuple
         encoder(pixel_values, torch.tensor(grid_thw))
         conv = encoder.conv1_linear(pixel_values)
     handle.remove()
-    expected_pos = _grid_sample_position_oracle(encoder.positional_embedding_vlm.detach(), side, grid_thw)
+    expected_pos = _grid_sample_position_oracle(
+        encoder.positional_embedding_vlm.detach(), side, grid_thw, raster=raster
+    )
     return captured[0], conv.flatten(-2).reshape(n_patches, -1) + expected_pos, side
 
 
@@ -722,3 +745,70 @@ def test_vision_position_table_read_swaps_height_and_width_for_mixed_multi_image
     grid_thw = [[1, 12, 20], [1, 20, 12], [1, 8, 8], [2, 8, 12]]
     actual, expected, _ = _vision_encoder_embeddings_before_ln_pre(grid_thw)
     torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_glimmer15_raster_positions_mixed_rectangular_images():
+    actual, expected, _ = _vision_encoder_embeddings_before_ln_pre([[1, 8, 12], [1, 20, 12]], raster=True)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_glimmer15_video_pool_before_pixel_shuffle():
+    config = _tiny_config(has_vision=True)
+    config.vision_config.video_compression_ratio = 4
+    model = MuseGlimmerForConditionalGeneration(config, backend=BackendConfig(attn="sdpa"))
+    encoder = model.model.vision_encoder
+    grid = torch.tensor([[2, 4, 8]])
+    pixels = torch.randn(64, 24, requires_grad=True)
+    post_norm = []
+    handle = encoder.ln_post.register_forward_hook(lambda module, args, output: post_norm.append(output))
+    try:
+        actual = encoder(pixels, grid, is_video=True)
+    finally:
+        handle.remove()
+    features = post_norm[0].reshape(2, 4, 8, -1)
+    pooled = features.reshape(2, 2, 2, 4, 2, -1).mean((2, 4))
+    expected = pooled.reshape(2, 1, 2, 2, 2, -1).permute(0, 1, 3, 5, 2, 4).reshape(4, -1)
+    assert torch.equal(actual, expected)
+    probe = torch.randn_like(expected)
+    (dx,) = torch.autograd.grad((actual * probe).sum(), pixels, retain_graph=True)
+    (ref_dx,) = torch.autograd.grad((expected * probe).sum(), pixels)
+    torch.testing.assert_close(dx, ref_dx)
+
+
+@pytest.mark.parametrize(("total", "expected_count"), [(1, 2), (3, 2), (30000, 600)])
+def test_glimmer15_video_sampler_complete_temporal_groups(total, expected_count):
+    from transformers.video_utils import VideoMetadata
+
+    from nemo_automodel.components.models.muse_glimmer.processing import MuseGlimmer15VideoProcessor
+
+    processor = MuseGlimmer15VideoProcessor(temporal_patch_size=2, fps=2, num_frames=600)
+    indices = processor.sample_frames(VideoMetadata(total_num_frames=total, fps=24))
+    assert indices.shape == (expected_count,)
+    assert indices[0] == 0
+    assert indices[-1] == total - 1
+    assert indices.tolist() == [i * (total - 1) // (expected_count - 1) for i in range(expected_count)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_glimmer15_rectangular_interpolation_matches_reference_bytes(dtype):
+    from transformers.vision_utils import get_vision_interpolation_indices_and_weights
+
+    from nemo_automodel.components.models.muse_glimmer.vision import MuseGlimmerVisionEncoder
+
+    config = _tiny_config(has_vision=True, vision_pos_emb_grid_h=8, vision_pos_emb_grid_w=8)
+    config.vision_config.use_ij_pos_encoding = True
+    encoder = MuseGlimmerVisionEncoder(config).to(dtype)
+    grid = torch.tensor([[1, 40, 38]])
+    table = encoder.positional_embedding_vlm
+    with torch.no_grad():
+        table.copy_(((torch.arange(table.numel()).reshape_as(table) * 37) % 127) - 63)
+        encoder.conv1_linear.weight.zero_()
+        if encoder.conv1_linear.bias is not None:
+            encoder.conv1_linear.bias.zero_()
+        # The released HF patch embedder accumulates the four FP32 taps before casting.
+        indices, weights = get_vision_interpolation_indices_and_weights(grid, 8, align_corners=False, padding="zeros")
+        expected = (torch.nn.functional.embedding(indices, table) * weights.unsqueeze(-1)).sum(1).to(dtype)
+        observed = []
+        with encoder.ln_pre.register_forward_pre_hook(lambda _module, args: observed.append(args[0])):
+            encoder(torch.zeros(40 * 38, 24, dtype=dtype), grid)
+    assert torch.equal(observed[0].contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))

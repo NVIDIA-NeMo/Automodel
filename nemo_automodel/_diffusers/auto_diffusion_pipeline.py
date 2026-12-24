@@ -44,6 +44,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable
 
 import torch
@@ -57,6 +58,7 @@ from nemo_automodel.components.distributed.model_parallelizer import (
     compile_parallelized_model,
     parallelize_model,
 )
+from nemo_automodel.components.models.common.utils import row_padded_te_linear_cls
 from nemo_automodel.shared.import_utils import safe_import_te
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -204,6 +206,87 @@ def _load_modular_transformer(
     return NeMoAutoDiffusionPipeline(transformer=transformer)
 
 
+_HUB_SNAPSHOT_KWARGS = ("revision", "cache_dir", "local_files_only", "token", "force_download")
+
+
+def _load_modular_pipeline(
+    model_dir: str,
+    torch_dtype: torch.dtype | str | None,
+    *,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool | None = None,
+    token: str | bool | None = None,
+    force_download: bool | None = None,
+    **kwargs: Any,
+) -> "ModularPipeline":
+    """Load a modular pipeline, pinning unpinned local components to ``model_dir`` on diffusers<0.41.
+
+    diffusers<0.41 keeps the Hub repo ID with ``revision=None`` on component specs, so
+    ``load_components()`` resolves the default branch instead of the local snapshot or copy.
+    External and pinned components inherit Hub access options, never the parent repo's revision.
+    Components at a repo root load from the repo and revision the index names (see below).
+    """
+    import diffusers
+    from diffusers import ModularPipeline
+    from packaging.version import Version
+
+    hub_access = {
+        key: value
+        for key, value in (
+            ("cache_dir", cache_dir),
+            ("local_files_only", local_files_only),
+            ("token", token),
+            ("force_download", force_download),
+        )
+        if value is not None
+    }
+    kwargs.update(hub_access)
+    pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
+
+    # A pipeline keeps its own components in subfolders, so a component at a repo root (empty
+    # subfolder) comes from another repo, like FLUX.3's prompt upsampler from
+    # black-forest-labs/flux-3-image-klein-pup. diffusers>=0.41 still binds it to model_dir when
+    # that root holds any weight file (FLUX.3 klein-base keeps BFL-format model.safetensors there).
+    model_path = Path(model_dir)
+    index = json.loads((model_path / "modular_model_index.json").read_text())
+    root_specs = {
+        name: entry[2]
+        for name, entry in index.items()
+        if isinstance(entry, list)
+        and len(entry) == 3
+        and not entry[2].get("subfolder")
+        and entry[2].get("pretrained_model_name_or_path")
+    }
+    component_paths = {name: spec["pretrained_model_name_or_path"] for name, spec in root_specs.items()}
+    component_revisions = {name: spec.get("revision") for name, spec in root_specs.items()}
+
+    # diffusers 0.40 added `dtype` and deprecated `torch_dtype` (removed in 1.0);
+    # diffusers 0.41 added local-component resolution in `ModularPipeline.__init__`.
+    # Remove both branches once pyproject.toml requires diffusers>=0.41.
+    diffusers_version = Version(diffusers.__version__)
+    if diffusers_version < Version("0.41.0"):
+        for name in pipe.pretrained_component_names:
+            spec = pipe.get_component_spec(name)
+            if (
+                spec.revision is None
+                and spec.pretrained_model_name_or_path
+                and spec.subfolder
+                and (model_path / spec.subfolder).is_dir()
+            ):
+                component_paths[name] = model_dir
+
+    dtype_key = "dtype" if diffusers_version >= Version("0.40.0") else "torch_dtype"
+    # The FLUX.3 image VAE was trained in FP32. Keep that precision
+    # while loading the denoiser and text encoder in the requested dtype.
+    pipe.load_components(
+        **hub_access,
+        **{dtype_key: {"default": torch_dtype, "vae": torch.float32}},
+        pretrained_model_name_or_path=component_paths,
+        revision=component_revisions,
+    )
+    return pipe
+
+
 def _choose_device(device: torch.device | None) -> torch.device:
     """Choose device, defaulting to CUDA with LOCAL_RANK if available."""
     if device is not None:
@@ -340,6 +423,8 @@ def _replace_linear_with_transformer_engine(
         raise ImportError("model.transformer_engine_linear=true requires transformer_engine.pytorch to be importable")
 
     te_linear_cls = transformer_engine.pytorch.Linear
+    # Under FP8 the row count must be FP8-friendly; pad it inside each converted linear instead of in the model.
+    converted_linear_cls = row_padded_te_linear_cls(te_linear_cls) if fp8_safe_only else te_linear_cls
     converted = 0
     skipped = 0
 
@@ -357,7 +442,7 @@ def _replace_linear_with_transformer_engine(
                         tuple(child.weight.shape),
                     )
                     continue
-                te_linear = te_linear_cls(
+                te_linear = converted_linear_cls(
                     child.in_features,
                     child.out_features,
                     bias=child.bias is not None,
@@ -464,8 +549,11 @@ def _enable_context_parallel(
 
     Raises:
         ValueError: If the strategy is not FSDP2, the ring/ulysses split does not
-            multiply to ``cp_size``, ring is requested (training backward is
-            broken in diffusers<=0.39), or the model has no ``_cp_plan``.
+            multiply to ``cp_size``, ``cp_ring_degree > 2`` (``TemplatedRingAttention.backward``
+            permutes K/V gradients in the wrong direction for ``ring_degree >= 3``,
+            ``huggingface/diffusers#15510``), ``cp_ring_degree > 1`` is combined with
+            ``activation_checkpointing`` (repeated ``ctx.saved_tensors`` unpack raises
+            ``CheckpointError``, ``huggingface/diffusers#15687``), or the model has no ``_cp_plan``.
     """
     if not isinstance(mesh_context.strategy_config, FSDP2Config):
         raise ValueError("Context parallelism requires FSDP2; DDP is not supported.")
@@ -475,15 +563,23 @@ def _enable_context_parallel(
     ulysses_degree = mesh_context.cp_ulysses_degree
     if ulysses_degree is None:
         ulysses_degree = cp_size // ring_degree if ring_degree else 0
-    if ring_degree * ulysses_degree != cp_size:
+    if ring_degree < 1 or ulysses_degree < 1 or ring_degree * ulysses_degree != cp_size:
         raise ValueError(
             f"cp_ring_degree ({ring_degree}) * cp_ulysses_degree ({ulysses_degree}) must equal cp_size ({cp_size})."
         )
-    if ring_degree > 1:
+    if ring_degree > 2:
         raise ValueError(
-            "cp_ring_degree > 1 is not supported for training: ring-attention backward is broken in "
-            "diffusers<=0.39 (the backward op reuses iteration-0 KV from ctx.saved_tensors). Use pure "
-            "Ulysses (cp_ulysses_degree == cp_size) instead."
+            f"cp_ring_degree={ring_degree} (> 2) is not supported for training: diffusers' "
+            "TemplatedRingAttention.backward permutes the K/V gradient accumulator in the wrong "
+            "direction for ring_degree >= 3, producing incorrect dK/dV gradients "
+            "(huggingface/diffusers#15510). Use cp_ring_degree <= 2 (pure Ulysses or ring=2 hybrid)."
+        )
+    if ring_degree > 1 and mesh_context.activation_checkpointing:
+        raise ValueError(
+            "cp_ring_degree > 1 is not supported with activation_checkpointing enabled: diffusers' "
+            "TemplatedRingAttention.backward unpacks ctx.saved_tensors more than once, which raises "
+            "CheckpointError under torch.utils.checkpoint (huggingface/diffusers#15687). Disable "
+            "activation_checkpointing or use pure Ulysses (cp_ring_degree=1) instead."
         )
     if getattr(module, "_cp_plan", None) is None or not hasattr(module, "enable_parallelism"):
         raise ValueError(
@@ -496,16 +592,7 @@ def _enable_context_parallel(
 
     from diffusers import ContextParallelConfig
 
-    from nemo_automodel._diffusers.diffusers_patches import (
-        apply_cudnn_attention_patch,
-        apply_native_flash_backward_patch,
-    )
     from nemo_automodel.components.distributed.mesh_utils import create_ring_ulysses_mesh
-
-    # Interim fixes for the diffusers<=0.39 _native_flash/_native_cudnn backward
-    # bugs on the CP path; feature-detected, no-ops once upstream ships the fix.
-    apply_native_flash_backward_patch()
-    apply_cudnn_attention_patch()
 
     cp_mesh = create_ring_ulysses_mesh(
         mesh_context.device_mesh,
@@ -773,8 +860,11 @@ class NeMoAutoDiffusionPipeline:
                 ``gen_type``/``cond_type`` mode selection for partial loading). Only
                 supported for modular checkpoints; classic model_index.json pipelines
                 cannot override per-component configs at load time.
-            **kwargs: Additional arguments passed to DiffusionPipeline.from_pretrained
-                (or, for modular checkpoints, to the transformer's from_pretrained)
+            **kwargs: Hub options such as revision, cache_dir, local_files_only, token, and
+                force_download apply to the initial snapshot lookup; access options other than
+                revision are also forwarded when loading modular inference components. Additional
+                arguments are passed to DiffusionPipeline.from_pretrained (or, for modular
+                checkpoints, to ModularPipeline.from_pretrained / the transformer's from_pretrained).
 
         Returns:
             The loaded diffusers pipeline with requested components replaced by their parallelized modules, or a
@@ -782,9 +872,8 @@ class NeMoAutoDiffusionPipeline:
         """
         logger.info("[INFO] Loading pipeline from pretrained: %s", pretrained_model_name_or_path)
 
-        # Resolve to a local snapshot dir so a warm HF cache is not re-validated
-        # (and potentially re-downloaded) over the network on every run.
-        model_dir = resolve_diffusion_model_dir(pretrained_model_name_or_path)
+        hub_kwargs = {k: kwargs[k] for k in _HUB_SNAPSHOT_KWARGS if kwargs.get(k) is not None}
+        model_dir = resolve_diffusion_model_dir(pretrained_model_name_or_path, **hub_kwargs)
 
         transformer_dir = _transformer_dir(model_dir)
         if _has_custom_model(transformer_dir):
@@ -836,12 +925,11 @@ class NeMoAutoDiffusionPipeline:
             and not transformer_config_overrides
         )
         if load_modular_components:
-            from diffusers import ModularPipeline
-
-            pipe = ModularPipeline.from_pretrained(model_dir, **kwargs)
-            # The FLUX.3 image VAE was trained in FP32. Keep that precision
-            # while loading the denoiser and text encoder in the requested dtype.
-            pipe.load_components(dtype={"default": torch_dtype, "vae": torch.float32})
+            pipe = _load_modular_pipeline(
+                model_dir,
+                torch_dtype=torch_dtype,
+                **kwargs,
+            )
         elif is_modular_checkpoint:
             # Training needs only the denoiser, without text/VAE residency.
             pipe = _load_modular_transformer(
@@ -1099,7 +1187,8 @@ class NeMoAutoDiffusionPipeline:
             backend: ``BackendConfig`` of a custom-model transformer.
             config_overrides: Fields set on the custom-model transformer's config before it is built; every key
                 must be a field of that config.
-            **kwargs: Additional arguments
+            **kwargs: Hub options for resolving the config snapshot, including revision, cache_dir,
+                local_files_only, token, and force_download.
 
         Returns:
             The initialized diffusers pipeline with requested components replaced by their parallelized modules, or
@@ -1107,7 +1196,9 @@ class NeMoAutoDiffusionPipeline:
         """
         # Parse and validate pipeline spec
         spec = PipelineSpec.from_dict(pipeline_spec)
-        transformer_dir = _transformer_dir(resolve_diffusion_model_dir(model_id), spec.subfolder)
+        hub_kwargs = {k: kwargs[k] for k in _HUB_SNAPSHOT_KWARGS if kwargs.get(k) is not None}
+        model_dir = resolve_diffusion_model_dir(model_id, **hub_kwargs)
+        transformer_dir = _transformer_dir(model_dir, spec.subfolder)
         if _has_custom_model(transformer_dir):
             _validate_custom_model_options(
                 mesh_context,
@@ -1135,16 +1226,12 @@ class NeMoAutoDiffusionPipeline:
         logger.info("[INFO] Model ID: %s", model_id)
         logger.info("[INFO] Transformer class: %s", spec.transformer_cls)
 
-        # Resolve to a local snapshot dir so config/pipeline loads reuse the
-        # warm HF cache instead of re-validating over the network.
-        model_id = resolve_diffusion_model_dir(model_id)
-
         # Dynamically import transformer class from diffusers
         TransformerCls = _import_diffusers_class(spec.transformer_cls)
 
-        # Load config from the model_id
-        logger.info("[INFO] Loading config from %s/%s", model_id, spec.subfolder)
-        config = TransformerCls.load_config(model_id, subfolder=spec.subfolder)
+        # Load config from the resolved snapshot
+        logger.info("[INFO] Loading config from %s/%s", model_dir, spec.subfolder)
+        config = TransformerCls.load_config(model_dir, subfolder=spec.subfolder)
 
         # Initialize transformer with random weights
         logger.info("[INFO] Creating %s with random weights", spec.transformer_cls)
@@ -1160,7 +1247,7 @@ class NeMoAutoDiffusionPipeline:
             PipelineCls = _import_diffusers_class(spec.pipeline_cls)
             logger.info("[INFO] Loading full pipeline %s with random transformer", spec.pipeline_cls)
             pipe = PipelineCls.from_pretrained(
-                model_id,
+                model_dir,
                 transformer=transformer,
                 torch_dtype=torch_dtype,
             )
