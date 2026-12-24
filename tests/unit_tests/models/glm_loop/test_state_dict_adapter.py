@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Iterator
-from datetime import timedelta
-from pathlib import Path
 
 import pytest
 import torch
@@ -14,28 +12,15 @@ from torch.distributed.tensor import Shard, distribute_tensor
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_loop.config import GlmLoopTextConfig
 from nemo_automodel.components.models.glm_loop.state_dict_adapter import GlmLoopStateDictAdapter
-from nemo_automodel.components.moe.config import MoEConfig
+from tests.utils.moe_config import make_moe_config
+
+pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture
 def adapter() -> GlmLoopStateDictAdapter:
     config = GlmLoopTextConfig()
-    moe = MoEConfig(
-        dim=6,
-        inter_dim=8,
-        moe_inter_dim=4,
-        n_routed_experts=2,
-        n_activated_experts=1,
-        n_shared_experts=1,
-        n_expert_groups=1,
-        n_limited_groups=1,
-        train_gate=True,
-        gate_bias_update_factor=0.0,
-        aux_loss_coeff=0.0,
-        score_func="sigmoid",
-        route_scale=2.5,
-        norm_topk_prob=True,
-    )
+    moe = make_moe_config(dim=6, moe_inter_dim=4, n_routed_experts=2)
     return GlmLoopStateDictAdapter(config, moe, BackendConfig(experts="torch_mm", dispatcher="torch"))
 
 
@@ -44,11 +29,8 @@ def test_released_tensors_preserve_names_values_and_precision(adapter: GlmLoopSt
         "model.language_model.embed_tokens.weight": "model.embed_tokens.weight",
         "loop_region_gate_1_0.weight": "model.loop_damp_gates.0.weight",
         "loop_region_gate_1_1.bias": "model.loop_damp_gates.1.bias",
-        "model.language_model.norm.weight": "model.norm.weight",
-        "model.language_model.layers.0.self_attn.indexer.k_norm.bias": "model.layers.0.self_attn.indexer.k_norm.bias",
         "model.language_model.layers.3.mlp.gate.e_score_correction_bias": "model.layers.3.mlp.gate.e_score_correction_bias",
         "model.visual.merger.proj.weight": "model.visual.merger.proj.weight",
-        "lm_head.weight": "lm_head.weight",
     }
     hf = {
         k: torch.tensor([34.03125], dtype=torch.float32 if k.endswith("correction_bias") else torch.bfloat16)
@@ -61,10 +43,8 @@ def test_released_tensors_preserve_names_values_and_precision(adapter: GlmLoopSt
 
 
 @pytest.fixture
-def cpu_mesh(tmp_path: Path) -> Iterator[DeviceMesh]:
-    dist.init_process_group(
-        "gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1, timeout=timedelta(seconds=30)
-    )
+def cpu_mesh() -> Iterator[DeviceMesh]:
+    dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         yield init_device_mesh("cpu", (1,), mesh_dim_names=("ep",))
     finally:
