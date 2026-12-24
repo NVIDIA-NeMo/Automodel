@@ -86,7 +86,7 @@ def _build_lora_model() -> Qwen3ForCausalLM:
     return model
 
 
-def _make_recipe(model, monkeypatch, *, distillation_mode: str, objective: Literal["mtp", "paper"] = "mtp"):
+def _make_recipe(model, monkeypatch, *, distillation_mode: str, objective: Literal["mtp", "ce_lcm"] = "mtp"):
     """Build a minimal harness around the real non-PP ``_forward_backward_step`` with gated MTP enabled."""
     recipe = TrainFinetuneRecipeForNextTokenPrediction.__new__(TrainFinetuneRecipeForNextTokenPrediction)
     object.__setattr__(
@@ -316,7 +316,7 @@ def test_paper_step_matches_causal_reference_after_clipping_and_update(
     if activation_checkpointing:
         model.config.use_cache = False
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    recipe = _make_recipe(model, monkeypatch, distillation_mode="hard", objective="paper")
+    recipe = _make_recipe(model, monkeypatch, distillation_mode="hard", objective="ce_lcm")
     ids, labels = _batch()
     ids, labels = torch.cat([ids, ids[:1].flip(-1)]), torch.cat([labels, labels[:1]])
     labels[0, 0] = -100  # A future supervised target cannot activate this ignored anchor.
@@ -358,7 +358,7 @@ def test_paper_checkpoint_resume_matches_uninterrupted_update(monkeypatch: pytes
     """Production PEFT serialization must preserve sampler weights and Adam moments."""
     model = _build_lora_model_with_sampler().train()
     optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
-    recipe = _make_recipe(model, monkeypatch, distillation_mode="hard", objective="paper")
+    recipe = _make_recipe(model, monkeypatch, distillation_mode="hard", objective="ce_lcm")
     ids, labels = _batch()
 
     def step(trainer: TrainFinetuneRecipeForNextTokenPrediction, opt: torch.optim.Optimizer) -> None:
@@ -386,7 +386,7 @@ def test_paper_checkpoint_resume_matches_uninterrupted_update(monkeypatch: pytes
     state = torch.load(path, weights_only=True)
     ModelState(resumed, is_peft=True).load_state_dict(state["adapter"], broadcast_from_rank0=False)
     resumed_optimizer.load_state_dict(state["optimizer"])
-    resumed_recipe = _make_recipe(resumed, monkeypatch, distillation_mode="hard", objective="paper")
+    resumed_recipe = _make_recipe(resumed, monkeypatch, distillation_mode="hard", objective="ce_lcm")
     step(resumed_recipe, resumed_optimizer)
     for actual, expected in zip(resumed.parameters(), model.parameters()):
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -402,7 +402,7 @@ def test_paper_setup_rejects_incompatible_objectives(monkeypatch: pytest.MonkeyP
 
     model = _build_lora_model_with_sampler()
     recipe = _make_recipe(
-        model, monkeypatch, distillation_mode="soft" if unsupported == "soft" else "hard", objective="paper"
+        model, monkeypatch, distillation_mode="soft" if unsupported == "soft" else "hard", objective="ce_lcm"
     )
     object.__setattr__(recipe, "peft_config", PeftConfig(target_modules=["*_proj"]))
     object.__setattr__(recipe, "mesh_context", SimpleNamespace(cp_size=1, tp_size=1))
@@ -412,7 +412,7 @@ def test_paper_setup_rejects_incompatible_objectives(monkeypatch: pytest.MonkeyP
     elif unsupported == "domain_mixture":
         object.__setattr__(recipe, "domain_mixture", SimpleNamespace())
     expected = NotImplementedError if unsupported == "domain_mixture" else ValueError
-    with pytest.raises(expected, match="paper"):
+    with pytest.raises(expected, match="ce_lcm"):
         recipe._validate_gated_mtp(is_packed=False)
 
 

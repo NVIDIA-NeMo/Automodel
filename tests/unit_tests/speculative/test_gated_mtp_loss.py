@@ -76,7 +76,7 @@ def test_paper_loss_values_and_gradients_match_enumerated_reference(depths: int,
     """Unequal supervision, missing anchors, and short tails must preserve both means."""
     torch.manual_seed(7)
     batch, sequence, hidden, vocab = 2, 5, 4, 7
-    layout = GatedMTPConfig(mask_token_ids=list(range(depths)), objective="paper", scaling_factor=0.7).build()
+    layout = GatedMTPConfig(mask_token_ids=list(range(depths)), objective="ce_lcm", scaling_factor=0.7).build()
     head = torch.nn.Linear(hidden, vocab, bias=False).requires_grad_(False)
     clean = torch.randn(batch, sequence, hidden, requires_grad=True)
     logits = torch.randn(batch, sequence, vocab, requires_grad=True)
@@ -105,7 +105,7 @@ def test_paper_loss_values_and_gradients_match_enumerated_reference(depths: int,
 def test_paper_loss_empty_supervision_has_zero_finite_gradients(sequence: int) -> None:
     """Every sampler depth stays connected even when all its labels are ignored."""
     torch.manual_seed(11)
-    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="paper").build()
+    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="ce_lcm").build()
     head = torch.nn.Linear(4, 7, bias=False).requires_grad_(False)
     logits = torch.randn(2, sequence, 7, requires_grad=True)
     masks = [torch.randn(2, sequence, 4, requires_grad=True) for _ in range(2)]
@@ -129,7 +129,7 @@ def test_paper_loss_doc_ids_exclude_cross_document_pairs() -> None:
     """With NEAT-packed doc_ids, cross-document anchor/target shifts get zero CE and LCM gradients."""
     torch.manual_seed(13)
     sequence, hidden, vocab = 6, 4, 7
-    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="paper").build()
+    layout = GatedMTPConfig(mask_token_ids=[5, 6], objective="ce_lcm").build()
     head = torch.nn.Linear(hidden, vocab, bias=False).requires_grad_(False)
     clean = torch.randn(1, sequence, hidden)
     logits = torch.randn(1, sequence, vocab, requires_grad=True)

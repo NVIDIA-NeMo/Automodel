@@ -74,7 +74,7 @@ Select the paper's Section 2.5 objective explicitly:
 ```yaml
 gated_mtp:
   mask_token_ids: [151700, 151701, 151702]
-  objective: paper
+  objective: ce_lcm
 ```
 
 It trains base-head CE and sampler-head CE over supervised clean and mask
@@ -108,9 +108,9 @@ context, and pipeline parallelism, THD packing, DoRA, sliding-window
 attention, and a LoRA-adapted LM head. Use batch-major NEAT packing
 (`packing_strategy: neat`) with a `packed_sequence_size` matched to the clean
 length (since the dense layout expands length by `1 + num_depths`); `objective:
-paper`, `hard`, and `soft` modes support it via document-ID masking. The paper objective
-additionally requires `MaskedCrossEntropy` and excludes domain-mixture loss
-weights.
+ce_lcm`, `hard`, and `soft` modes support it via document-ID masking. The
+`ce_lcm` objective additionally requires `MaskedCrossEntropy` and excludes
+domain-mixture loss weights.
 
 Validation reports frozen-base CE and the sampler's teacher-forced prefix-hit
 metric `val_mtp_tau_sim`; validation CE does not measure sampler training loss.

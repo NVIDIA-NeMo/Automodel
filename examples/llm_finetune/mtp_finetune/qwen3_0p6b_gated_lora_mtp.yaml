@@ -62,7 +62,7 @@ peft:
 gated_mtp:
   mask_token_ids: [151700, 151701, 151702]
   scaling_factor: 1.0
-  objective: paper
+  objective: ce_lcm
 
 distributed:
   strategy: fsdp2

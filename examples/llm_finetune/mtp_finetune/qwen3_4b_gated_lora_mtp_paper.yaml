@@ -49,7 +49,7 @@ peft:
 
 gated_mtp:
   mask_token_ids: [151700, 151701, 151702, 151703, 151704, 151705, 151706, 151707]
-  objective: paper
+  objective: ce_lcm
 
 distributed:
   strategy: fsdp2

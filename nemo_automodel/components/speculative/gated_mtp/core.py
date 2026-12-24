@@ -48,14 +48,14 @@ class GatedMTPConfig:
             the model vocabulary; reserved or otherwise unused special tokens work well, since only the gated
             LoRA adapter learns to use them.
         scaling_factor: Weight of the auxiliary loss for ``mtp``, or of the complete
-            CE-plus-LCM objective for ``paper``.
-        objective: ``paper`` trains base CE, sampler CE, and latent consistency from
+            CE-plus-LCM objective for ``ce_lcm``.
+        objective: ``ce_lcm`` trains base CE, sampler CE, and latent consistency from
             Section 2.5. ``mtp`` preserves the existing hard/soft MTP objectives.
     """
 
     mask_token_ids: list[int] = field(default_factory=list)
     scaling_factor: float = 1.0
-    objective: Literal["mtp", "paper"] = "mtp"
+    objective: Literal["mtp", "ce_lcm"] = "mtp"
 
     def build(self) -> GatedMTPLayout:
         """Build the layout helper for this config.
@@ -71,8 +71,8 @@ class GatedMTPConfig:
             raise ValueError("gated_mtp.mask_token_ids needs one token id per MTP depth.")
         if self.scaling_factor <= 0:
             raise ValueError(f"gated_mtp.scaling_factor must be positive, got {self.scaling_factor}.")
-        if self.objective not in ("mtp", "paper"):
-            raise ValueError(f"gated_mtp.objective must be 'mtp' or 'paper', got {self.objective!r}.")
+        if self.objective not in ("mtp", "ce_lcm"):
+            raise ValueError(f"gated_mtp.objective must be 'mtp' or 'ce_lcm', got {self.objective!r}.")
         return GatedMTPLayout(
             mask_token_ids=tuple(self.mask_token_ids), scaling_factor=self.scaling_factor, objective=self.objective
         )
@@ -136,14 +136,14 @@ class GatedMTPLayout:
     """Build the dense gated-MTP inputs and split the model output into the clean copy and the MTP depths."""
 
     def __init__(
-        self, *, mask_token_ids: tuple[int, ...], scaling_factor: float, objective: Literal["mtp", "paper"] = "mtp"
+        self, *, mask_token_ids: tuple[int, ...], scaling_factor: float, objective: Literal["mtp", "ce_lcm"] = "mtp"
     ) -> None:
         """Store the per-depth mask token ids and the MTP loss weight.
 
         Args:
             mask_token_ids: One token id per MTP depth.
             scaling_factor: Weight of the MTP loss.
-            objective: Training objective; ``paper`` enables Section 2.5's losses.
+            objective: Training objective; ``ce_lcm`` enables Section 2.5's CE-plus-LCM losses.
         """
         self.mask_token_ids = mask_token_ids
         self.scaling_factor = scaling_factor

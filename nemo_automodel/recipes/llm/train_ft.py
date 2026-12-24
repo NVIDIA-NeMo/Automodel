@@ -776,7 +776,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             randomize_embedding_rows(model, list(self.cfg.gated_mtp.mask_token_ids), seed=self.cfg.get("seed", 42))
             # The paper objective and the experimental soft-MTP objective train the
             # sampler. The existing hard-MTP baseline has no sampler and retains DP support.
-            if self.cfg.gated_mtp.objective == "paper" or self.cfg.mtp.distillation_mode == "soft":
+            if self.cfg.gated_mtp.objective == "ce_lcm" or self.cfg.mtp.distillation_mode == "soft":
                 # Attached here, after `build_model()` has already applied FSDP2 sharding (for
                 # NeMoAutoModel targets, infra runs inside `from_pretrained`/`from_config`): it's a
                 # new submodule (not a structural replacement like a wrapped embedding would be), so
@@ -1318,13 +1318,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             raise NotImplementedError("gated_mtp does not support pipeline, context, or tensor parallelism yet.")
         if is_packed and not is_neat_packed:
             raise NotImplementedError("gated_mtp only supports NEAT packing (packing_strategy: neat), not THD.")
-        if self.gated_mtp.objective == "paper":
+        if self.gated_mtp.objective == "ce_lcm":
             if self.cfg.mtp.distillation_mode != "hard":
-                raise ValueError("gated_mtp.objective='paper' uses CE and LCM; remove mtp.distillation_mode='soft'.")
+                raise ValueError("gated_mtp.objective='ce_lcm' uses CE and LCM; remove mtp.distillation_mode='soft'.")
             if not isinstance(self.loss_fn, MaskedCrossEntropy):
-                raise ValueError("gated_mtp.objective='paper' currently requires MaskedCrossEntropy.")
+                raise ValueError("gated_mtp.objective='ce_lcm' currently requires MaskedCrossEntropy.")
             if self.domain_mixture is not None:
-                raise NotImplementedError("gated_mtp.objective='paper' does not support domain-mixture loss weights.")
+                raise NotImplementedError("gated_mtp.objective='ce_lcm' does not support domain-mixture loss weights.")
         config = getattr(model, "config", None)
         if getattr(config, "_attn_implementation", None) not in ("sdpa", "eager", "flex_attention"):
             raise ValueError("gated_mtp needs attn_implementation 'sdpa', 'eager', or 'flex_attention'.")
@@ -1630,7 +1630,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if self.gated_mtp is not None:
                     # Split into the clean copy (the base model) and the MTP depths (the mask tokens).
                     out = self.gated_mtp.split_output(getattr(out, "logits", None), get_final_hidden_states(out))
-                    if is_train and self.gated_mtp.objective == "paper":
+                    if is_train and self.gated_mtp.objective == "ce_lcm":
                         lm_head = _get_lm_head_module(model)
                         if lm_head is None:
                             raise ValueError("lm_head module not found in model")
@@ -1757,7 +1757,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                                 seq_idx=mtp_seq_idx,
                                 cu_seqlens=mtp_cu_seqlens,
                                 anchor_mask=(labels != ignore_index) & (labels != -100)
-                                if self.gated_mtp is not None and self.gated_mtp.objective == "paper"
+                                if self.gated_mtp is not None and self.gated_mtp.objective == "ce_lcm"
                                 else None,
                             )
                         )
@@ -1923,7 +1923,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=self.pp_enabled)
 
         paper_step_kwargs = {}
-        if self.gated_mtp is not None and self.gated_mtp.objective == "paper":
+        if self.gated_mtp is not None and self.gated_mtp.objective == "ce_lcm":
             paper_step_kwargs["num_samples"] = sum(batch["labels"].shape[0] for batch in batches)
 
         for i, batch in enumerate(batches):
