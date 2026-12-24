@@ -179,6 +179,11 @@ def test_packed_documents_match_separate_forwards(model):
     torch.testing.assert_close(packed[:, 8:16], model(second).logits, atol=2e-6, rtol=2e-5)
 
 
+def test_packed_text_rejects_multi_axis_positions(model):
+    with pytest.raises(NotImplementedError, match="packed/CP training supports text only"):
+        model.prepare_model_inputs_for_cp({"qkv_format": "thd", "position_ids": torch.zeros(3, 1, 8)})
+
+
 def test_pipeline_keeps_recurrent_layers_and_both_gates_together(model):
     stages = model.customize_pipeline_stage_modules(
         generate_hf_model_fqn_per_model_part(3, 4), layers_prefix="model.", text_model=model.model

@@ -652,6 +652,13 @@ class GlmMoeDsaMLA(nn.Module):
         # reuse the previous full layer's top-k indices passed in via `prev_topk_indices`.
         self.indexer = None if skip_topk else self.indexer_cls(config, backend)
 
+    def _kv_b_weight(self) -> torch.Tensor:
+        """Return the live [heads * (key_dim + value_dim), latent_dim] projection weight."""
+        # torchao can replace the original linear with Float8Linear after construction.
+        # Read the current layer: only adapters expose a differentiable effective weight.
+        materialize = getattr(self.kv_b_proj, "materialize_effective_weight", None)
+        return self.kv_b_proj.weight if materialize is None else materialize()
+
     def _indexer_draws_random_numbers(self) -> bool:
         """Return whether the indexer forward draws random numbers: LoRA dropout on one of its projections."""
         return self.training and any(
@@ -895,11 +902,7 @@ class GlmMoeDsaMLA(nn.Module):
                     f"{dsa_backend} DSA sparse attention requires THD/packed sequences (qkv_format='thd'); "
                     f"got '{qkv_format}'. Use backend.attn in {{te, sdpa}} for the BSHD dense path."
                 )
-            materialize_effective_weight = getattr(self.kv_b_proj, "materialize_effective_weight", None)
-            kv_b_weight = (
-                materialize_effective_weight() if materialize_effective_weight is not None else self.kv_b_proj.weight
-            )
-            w = kv_b_weight.view(self.n_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
+            w = self._kv_b_weight().view(self.n_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
             w_kc = w[:, : self.qk_nope_head_dim, :]
             w_vc = w[:, self.qk_nope_head_dim :, :]
             q_sparse = absorbed_sparse_query(q_nope, q_pe.to(q_nope.dtype), w_kc.to(q_nope.dtype))

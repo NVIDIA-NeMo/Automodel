@@ -23,7 +23,6 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributed import ProcessGroup
 
-from nemo_automodel.components._peft.lora import LinearLoRA
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.cudnn_sparse_attention import cudnn_sparse_attention
 from nemo_automodel.components.models.glm_loop.config import GlmLoopTextConfig
@@ -199,11 +198,7 @@ class GlmLoopMLA(GlmMoeDsaMLA):
         Returns:
             Values of shape [local_tokens, heads, v_head_dim].
         """
-        weight = (
-            self.kv_b_proj.materialize_effective_weight()
-            if isinstance(self.kv_b_proj, LinearLoRA)
-            else self.kv_b_proj.weight
-        )
+        weight = self._kv_b_weight()
         w_key, w_value = weight.reshape(self.n_heads, -1, self.kv_lora_rank).split(
             (self.qk_nope_head_dim, self.v_head_dim), dim=1
         )

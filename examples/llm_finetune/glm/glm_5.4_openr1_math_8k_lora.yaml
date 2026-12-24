@@ -36,7 +36,7 @@ distributed:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: zai-org/GLM-5.4-BF16
-  revision: a546af7b525aac32187222e5fcff6a67ed960a08
+  revision: a546af7b525aac32187222e5fcff6a67ed960a08  # pragma: allowlist secret
   dtype: bfloat16
   trust_remote_code: false
   use_liger_kernel: false
@@ -101,7 +101,7 @@ dataset:
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: zai-org/GLM-5.4-BF16
-    revision: a546af7b525aac32187222e5fcff6a67ed960a08
+    revision: a546af7b525aac32187222e5fcff6a67ed960a08  # pragma: allowlist secret
 
 packed_sequence:
   packed_sequence_size: 8192

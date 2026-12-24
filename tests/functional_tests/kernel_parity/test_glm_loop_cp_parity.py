@@ -127,3 +127,106 @@ def _worker(rank: int, rendezvous: str) -> None:
 @pytest.mark.timeout(600)
 def test_dual_bank_cp_parity(tmp_path: Path) -> None:
     mp.spawn(_worker, (str(tmp_path / "group"),), nprocs=2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9 or not is_cudnn_dsa_available(),
+    reason="requires an SM90+ GPU with cuDNN DSA and FlashMLA",
+)
+@pytest.mark.parametrize(
+    ("linear", "mode"),
+    [
+        ("torch", "none"),
+        ("quack", "none"),
+        ("te", "none"),
+        ("torch", "lora"),
+        ("quack", "lora"),
+        ("te", "lora"),
+        ("torch", "dropout"),
+        ("torch", "dora"),
+        ("torch", "torchao"),
+    ],
+)
+def test_absorbed_kv_projection(linear: str, mode: str) -> None:
+    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+    from nemo_automodel.components.quantization.fp8 import apply_fp8_to_model
+
+    if linear == "quack":
+        pytest.importorskip("quack.linear")
+    if linear == "te":
+        pytest.importorskip("transformer_engine.pytorch")
+    torch.manual_seed(5465)
+    device = torch.device("cuda")
+    config = GlmLoopTextConfig(
+        num_hidden_layers=1,
+        loop_layers=1,
+        loop_prelude_layers=0,
+        loop_coda_layers=0,
+        hidden_size=512,
+        q_lora_rank=256,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        dtype="bfloat16",
+    )
+    backend = BackendConfig(attn="cudnn", linear=linear, rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    with torch.device(device):
+        attn = GlmLoopMLA(config, backend, skip_topk=True)
+    base = attn.kv_b_proj
+    if mode == "torchao":
+        float8 = pytest.importorskip("torchao.float8.float8_linear")
+        apply_fp8_to_model(attn)
+        assert isinstance(attn.kv_b_proj, float8.Float8Linear) and attn.kv_b_proj.weight is base.weight
+    elif mode != "none":
+        matched = apply_lora_to_linear_modules(
+            attn,
+            PeftConfig(
+                target_modules=["kv_b_proj"],
+                dim=8,
+                alpha=16,
+                dropout=0.1 if mode == "dropout" else 0.0,
+                use_dora=mode == "dora",
+                use_memory_efficient_lora=False,
+            ),
+        )
+        assert matched == 1 and attn.kv_b_proj is base
+        with torch.no_grad():
+            base.lora_A.weight.normal_(std=0.02)
+            base.lora_B.weight.normal_(std=0.02)
+
+    n = 64
+    plain, rot = [
+        torch.randn(n, attn.n_heads, width, device=device, dtype=torch.bfloat16)
+        for width in (attn.qk_nope_head_dim, attn.qk_rope_head_dim)
+    ]
+    bank = torch.randn(n, attn.kv_lora_rank + attn.qk_rope_head_dim, device=device, dtype=torch.bfloat16)
+    rows = torch.arange(n, device=device, dtype=torch.int32)
+    indices = rows.view(1, 1, n).expand(n, 1, n).contiguous()
+    lengths = torch.full_like(rows, n)
+
+    if mode in ("dropout", "dora") or (linear == "te" and mode == "lora"):
+        error, reason = {
+            "dropout": (RuntimeError, "active LoRA training dropout"),
+            "dora": (NotImplementedError, "does not support DoRA"),
+            "lora": (NotImplementedError, "delegated"),
+        }[mode]
+        with pytest.raises(error, match=reason):
+            attn._sparse(plain, rot, bank, indices, lengths, {})
+        return
+
+    actual = attn._sparse(plain, rot, bank, indices, lengths, {})
+    # Same selected bank, expanded keys and values, and one dense softmax.
+    weight = base.weight
+    if mode == "lora":
+        weight = weight + base.scale * (base.lora_B.weight @ base.lora_A.weight)
+    kv = torch.nn.functional.linear(bank[:, : attn.kv_lora_rank].float(), weight.float())
+    keys, values = kv.view(n, attn.n_heads, -1).split((attn.qk_nope_head_dim, attn.v_head_dim), dim=-1)
+    scores = torch.einsum("thk,shk->ths", plain.float(), keys)
+    scores += torch.einsum("thr,sr->ths", rot.float(), bank[:, attn.kv_lora_rank :].float())
+    expected = torch.einsum("ths,shv->thv", (scores * attn.softmax_scale).softmax(-1), values)
+    assert _relative(actual, expected) < 0.02
+    params = (base.lora_A.weight, base.lora_B.weight) if mode == "lora" else (base.weight,)
+    upstream = torch.randn_like(actual)
+    actual_grads = torch.autograd.grad(actual, params, upstream)
+    expected_grads = torch.autograd.grad(expected, params, upstream.float())
+    for grad, ref in zip(actual_grads, expected_grads, strict=True):
+        assert ref.norm() > 0 and _relative(grad, ref) < 0.03

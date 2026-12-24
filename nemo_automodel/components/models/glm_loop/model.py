@@ -1,9 +1,11 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Copyright 2026 The HuggingFace Team. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 training model with a recurrent central stack of shared physical layers.
 
-Loop and gate semantics follow the Apache-2.0 Transformers reference at
+The mRoPE axis assignment is adapted from GlmLoopRotaryEmbedding.compute_mrope_axes.
+Loop and gate semantics also follow the Apache-2.0 Transformers reference at
 https://github.com/huggingface/transformers/blob/253bd4a79290501c0b8872347e2ce5a15a237566/src/transformers/models/glm_loop/modeling_glm_loop.py.
 """
 
@@ -48,6 +50,16 @@ class _ForwardKwargs(GlmDsaPackedInputs, total=False):
     seq_lens_padded: torch.Tensor
     padding_mask: torch.Tensor | None
     inputs_embeds: torch.Tensor | None
+
+
+class _RawBatch(_ForwardKwargs, total=False):
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor | None
+    attention_mask: torch.Tensor | None
+    pixel_values: torch.Tensor | None
+    image_grid_thw: torch.Tensor | None
+    pixel_values_videos: torch.Tensor | None
+    video_grid_thw: torch.Tensor | None
 
 
 class GlmLoopTextModel(GlmMoeDsaModel):
@@ -189,6 +201,7 @@ class GlmLoopTextModel(GlmMoeDsaModel):
 class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
     """GLM-5.4 text and image model with native packed DSA, expert parallelism, and pipeline transport."""
 
+    ModelCapabilities = GlmMoeDsaForCausalLM.ModelCapabilities
     flops_formula = staticmethod(model_flops)
     decoder_cls = GlmLoopTextModel
     adapter_cls = GlmLoopStateDictAdapter
@@ -232,7 +245,7 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
 
     def prepare_model_inputs_for_cp(
         self,
-        batch: dict[str, torch.Tensor | str | int],
+        batch: _RawBatch,
         *,
         num_chunks: int = 1,
     ) -> dict[str, ContextParallelSharder]:
@@ -248,10 +261,13 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
             Native GLM packed batch sharder and per-rank token layout.
         """
         positions = batch.get("position_ids")
-        if any(
-            batch.get(key) is not None
-            for key in ("pixel_values", "image_grid_thw", "pixel_values_videos", "video_grid_thw")
-        ) or (isinstance(positions, torch.Tensor) and positions.ndim == 3):
+        if (
+            batch.get("pixel_values") is not None
+            or batch.get("image_grid_thw") is not None
+            or batch.get("pixel_values_videos") is not None
+            or batch.get("video_grid_thw") is not None
+            or (positions is not None and positions.ndim == 3)
+        ):
             raise NotImplementedError(
                 "GLM-5.4 packed/CP training supports text only; image inputs require unpacked BSHD."
             )
