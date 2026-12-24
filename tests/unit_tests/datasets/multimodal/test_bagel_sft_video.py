@@ -82,3 +82,25 @@ def test_sft_drops_video_that_no_turn_references(tmp_path):
 
     assert [len(next(samples)["image_tensor_list"]) for _ in range(2)] == [0, 0]
     assert len(next(samples)["sequence_plan"]) == 2
+
+
+def test_sft_ignores_video_tag_in_assistant_turn(tmp_path):
+    reply_only = _turns("hello")
+    reply_only[1]["value"] = "literal <video> tag"
+    reply_then_human = _turns("hello", "<video> describe it")
+    reply_then_human[1]["value"] = "literal <video> tag"
+    rows = [
+        {"video": "clip.mp4", "conversations": reply_only},
+        {"video": "clip.mp4", "conversations": reply_then_human},
+    ]
+    samples = iter(_dataset(tmp_path, rows))
+
+    for _ in range(2):
+        assert [(item["type"], item["loss"]) for item in next(samples)["sequence_plan"]] == [
+            ("text", 0),
+            ("text", 1),
+            ("vit_image", 0),
+            ("vit_image", 0),
+            ("text", 0),
+            ("text", 1),
+        ]

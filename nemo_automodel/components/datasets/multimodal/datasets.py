@@ -179,7 +179,7 @@ class SftJSONLIterableDataset(DistributedIterableDataset):
                         raw_images = self.frame_sampler(os.path.join(image_dir, data_item["video"]))
                         special_tokens = "<image>" * len(raw_images)
                         for item in data_item["conversations"]:
-                            if "<video>" in item["value"]:
+                            if item["from"] == "human" and "<video>" in item["value"]:
                                 item["value"] = item["value"].replace("<video>", special_tokens)
                                 break
                         else:
