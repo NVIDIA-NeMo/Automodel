@@ -1053,6 +1053,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         if (
             not torch.is_grad_enabled()
             and x.dtype == torch.bfloat16
+            and (not torch.is_autocast_enabled(x.device.type) or torch.get_autocast_dtype(x.device.type) == x.dtype)
+            and (not self.expert_bias or weights.dtype == x.dtype)
             and weights.shape[1] <= 2
             and not self.config.apply_router_weight_after_down
             and post_expert_output is None
@@ -1162,6 +1164,8 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         if (
             not torch.is_grad_enabled()
             and x.dtype == torch.bfloat16
+            and (not torch.is_autocast_enabled(x.device.type) or torch.get_autocast_dtype(x.device.type) == x.dtype)
+            and (not self.expert_bias or weights.dtype == x.dtype)
             and weights.shape[1] <= 2
             and not self.config.apply_router_weight_after_down
             and post_expert_output is None

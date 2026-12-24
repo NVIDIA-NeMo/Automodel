@@ -4075,6 +4075,25 @@ class TestGroupedExpertsConvergenceFixes:
         assert output.dtype == x.dtype
         assert captured == [torch.float32, torch.float32 if route_after_down or top_k > 2 else x.dtype]
 
+    @pytest.mark.parametrize("mixed_precision", ["router_weights", "autocast"])
+    def test_no_grad_loop_keeps_fp32_for_promoted_expert_outputs(self, config, mixed_precision):
+        config.expert_bias = mixed_precision == "router_weights"
+        experts = self._init_experts(config)
+        if config.expert_bias:
+            with torch.no_grad():
+                experts.down_proj_bias.normal_(0, 0.02)
+        x = torch.randn(8, config.dim, dtype=torch.bfloat16)
+        mask = torch.ones(8, dtype=torch.bool)
+        indices = (torch.arange(8)[:, None] + torch.arange(2)) % config.n_routed_experts
+        weights = torch.rand(8, 2, dtype=torch.float32 if config.expert_bias else x.dtype)
+
+        with torch.autocast("cpu", dtype=torch.float16, enabled=mixed_precision == "autocast"):
+            expected = experts(x, mask, weights, indices).detach()
+            with torch.no_grad():
+                actual = experts(x, mask, weights, indices)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     # --- Test 3: Loop path matches grouped_mm (restructured to use WeightedSwiGLUFunction) ---
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for torch._grouped_mm")
