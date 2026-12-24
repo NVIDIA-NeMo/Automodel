@@ -4,6 +4,7 @@
 """CPU tests for GLM-5.4's physical-layer recurrence and image rotary layout."""
 
 from copy import deepcopy
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -51,8 +52,8 @@ def model() -> GlmLoopForConditionalGeneration:
     )
     vision = GlmLoopVisionConfig(
         depth=1,
-        hidden_size=16,
-        num_heads=2,
+        hidden_size=64,
+        num_heads=1,
         out_hidden_size=32,
         intermediate_size=32,
         projection_intermediate_size=32,
@@ -130,11 +131,12 @@ def test_loop_attention_combines_selected_prefix_and_local_window(model):
 def test_image_features_reach_the_decoder_and_vision_gradients(model):
     ids = torch.tensor([[1, 39, 39, 39, 39, 2]])
     grid = torch.tensor([[1, 4, 4]])
-    pos, delta = model.get_rope_index(ids, (ids == 39).long(), grid)
-    assert pos[:, 0].tolist() == [[0, 1, 1, 1, 1, 3], [0, 1, 1, 2, 2, 3], [0, 1, 2, 1, 2, 3]]
-    assert delta.item() == -2
+    positions = torch.tensor([[[0, 1, 1, 1, 1, 3]], [[0, 1, 1, 2, 2, 3]], [[0, 1, 2, 1, 2, 3]]])
     pixels = torch.randn(16, 12, requires_grad=True)
     output = model(ids, pixel_values=pixels, image_grid_thw=grid)
+    with torch.no_grad():
+        explicit = model(ids, position_ids=positions, pixel_values=pixels, image_grid_thw=grid)
+    torch.testing.assert_close(output.logits, explicit.logits)
     output.logits[..., -1, :].square().sum().backward()
     assert pixels.grad.abs().sum() > 0
     assert model.model.visual.patch_embed.proj.weight.grad.abs().sum() > 0
@@ -142,6 +144,10 @@ def test_image_features_reach_the_decoder_and_vision_gradients(model):
 
 def test_released_mrope_frequencies_and_axes(model):
     stack = model.model
+    # The released vision head has 64 channels. Meta initialization must reproduce the
+    # original table bit for bit, including FP32 rounding before the reciprocal.
+    vision_freqs = 1.0 / (10000.0 ** (torch.arange(0, 32, 2, dtype=torch.float32) / 32))
+    assert torch.equal(stack.visual.rotary_pos_emb.inv_freq, vision_freqs)
     dim = stack.config.qk_rope_head_dim
     assert dim == 64 and stack.config.rope_parameters["mrope_section"] == [8, 12, 12]
     at = torch.tensor([[0, 1, 4095, 32767, 1048575]])
@@ -179,9 +185,71 @@ def test_packed_documents_match_separate_forwards(model):
     torch.testing.assert_close(packed[:, 8:16], model(second).logits, atol=2e-6, rtol=2e-5)
 
 
-def test_packed_text_rejects_multi_axis_positions(model):
-    with pytest.raises(NotImplementedError, match="packed/CP training supports text only"):
-        model.prepare_model_inputs_for_cp({"qkv_format": "thd", "position_ids": torch.zeros(3, 1, 8)})
+def test_packed_boundaries_cannot_spill_into_another_batch_row(model):
+    # Total width is still 16. Flattening first would let row 2 attend to row 1.
+    data = dict(
+        input_ids=torch.arange(16).reshape(2, 8),
+        labels=torch.arange(16).reshape(2, 8),
+        position_ids=torch.arange(8).expand(2, -1),
+        seq_lens=torch.tensor([[10], [6]]),
+        seq_lens_padded=torch.tensor([[10], [6]]),
+        qkv_format="thd",
+    )
+    with pytest.raises(ValueError, match="each batch row"):
+        ContextParallelSharder(model=model, batch=data, device_mesh=None).shard(data)
+
+
+def test_packed_image_documents_match_unpacked_and_isolate_gradients(model):
+    # Images touch the end/start of adjacent documents and differ in aspect ratio. Global placeholder
+    # counting alone cannot distinguish these two image runs or reset the second document's MRoPE.
+    docs = [torch.tensor([[2, 39, 39]]), torch.tensor([[39, 39, 3, 4]])]
+    grid = torch.tensor([[1, 2, 4], [1, 4, 2]])
+    pixels = torch.randn(16, 12, requires_grad=True)
+    ids = torch.cat([*docs, torch.zeros((1, 1), dtype=torch.long)], dim=1)
+    data = dict(
+        input_ids=ids,
+        labels=ids,
+        position_ids=torch.arange(8)[None],
+        seq_lens=torch.tensor([[3, 4]]),
+        seq_lens_padded=torch.tensor([[3, 5]]),
+        qkv_format="thd",
+        image_grid_thw=grid,
+        pixel_values=pixels,
+    )
+    _, batch = ContextParallelSharder(model=model, batch=data, device_mesh=None).shard(data)
+    assert batch["image_feature_indices"].tolist() == [0, 1, 2, 3]
+    assert batch["position_ids"][:, 0].tolist() == [
+        [0, 1, 1, 0, 0, 2, 3, 0],
+        [0, 1, 1, 0, 1, 2, 3, 0],
+        [0, 1, 2, 0, 0, 2, 3, 0],
+    ]
+    # Rank 1 starts inside an image. Its first local placeholder is not global feature zero.
+    mesh = Mock()
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = 1
+    for layout, rows, features in (("contiguous", [4, 5, 6, 7], [3]), ("head_tail", [2, 3, 4, 5], [1, 2, 3])):
+        model.backend.cp_query_layout = layout
+        strategy = model.prepare_model_inputs_for_cp(data)["cp_sharder"]
+        _, local, _ = strategy.shard_batch(mesh, None, data)
+        assert local["image_feature_indices"].tolist() == features
+        assert torch.equal(local["position_ids"], batch["position_ids"][..., rows])
+        assert torch.equal(local["labels"], ids[0, rows])
+
+    packed = model(**batch).logits
+    # CP1 also accepts the native flattened batch directly (without a CP sharder).
+    direct = dict(batch)
+    del direct["image_feature_indices"]
+    direct["position_ids"] = torch.arange(ids.numel())
+    torch.testing.assert_close(model(**direct).logits, packed)
+
+    for index, (start, end) in enumerate([(0, 3), (3, 7)]):
+        separate = model(
+            docs[index], pixel_values=pixels[8 * index : 8 * (index + 1)], image_grid_thw=grid[index : index + 1]
+        )
+        torch.testing.assert_close(packed[:, start:end], separate.logits, atol=2e-6, rtol=2e-5)
+    packed[:, 6].square().sum().backward()
+    assert torch.count_nonzero(pixels.grad[:8]) == 0
+    assert torch.count_nonzero(pixels.grad[8:]) > 0
 
 
 def test_pipeline_keeps_recurrent_layers_and_both_gates_together(model):

@@ -1,15 +1,16 @@
 ---
 title: "GLM-5.4-BF16"
-description: "Use NeMo AutoModel to fine-tune GLM-5.4-BF16 on Open-R1 math with 8K or 128K packed sequences for full text SFT and 8K packed sequences for LoRA."
+description: "Use NeMo AutoModel to fine-tune GLM-5.4-BF16 on Open-R1 Math or on MedPix-VQA with packed images and context parallelism."
 slug: model-coverage/large-language-models/thudm/GLM-5.4-BF16
 ---
 
-NeMo AutoModel provides 8K and 128K full text SFT recipes and an 8K LoRA recipe for the BF16 release of GLM-5.4. All three load the multimodal `GlmLoopForConditionalGeneration` checkpoint and freeze the vision tower. Use the checkpoint and tokenizer revision pinned in the recipes. [GLM-5.4 BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.4-BF16)
+NeMo AutoModel supports full text SFT, text LoRA and full image-text SFT for GLM-5.4-BF16. All four recipes load the multimodal `GlmLoopForConditionalGeneration` checkpoint and freeze the vision tower. Use the checkpoint and tokenizer revision pinned in the recipes. [GLM-5.4 BF16 checkpoint](https://huggingface.co/zai-org/GLM-5.4-BF16)
 
 ## Choose a recipe
 
 | Recipe | Target GB200 GPUs | FSDP2 data-parallel degree | Context-parallel degree | Expert-parallel degree | Gradient accumulation steps |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [128K image-text SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/glm_loop/glm_5.4_medpix_packed_128k.yaml) | 128 | 4 | 32 | 64 | 1 |
 | [128K full text SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_openr1_math_128k.yaml) | 128 | 4 | 32 | 64 | 1 |
 | [8K full text SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_openr1_math_8k.yaml) | 128 | 32 | 4 | 64 | 1 |
 | [8K LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/glm/glm_5.4_openr1_math_8k_lora.yaml) | 32 | 32 | 1 | 32 | 1 |
@@ -20,11 +21,19 @@ The model weights use BF16. Transformer Engine FusedAdam keeps the master weight
 
 ## Data and launch
 
+### Text SFT and LoRA
+
 `ChatDataset` loads the `train` split of the `math` configuration directly from `open-r1/Mixture-of-Thoughts`. It shuffles conversations with seed 42 before THD packing. The data loader consumes the packs in order. [Open-R1 Mixture-of-Thoughts dataset](https://huggingface.co/datasets/open-r1/Mixture-of-Thoughts)
 
 The GLM training template uses its default Max reasoning effort and supervises the original reasoning trace, closing tag, answer and stop token. With truncation disabled, the packer skips an overlong conversation as a whole.
 
-The 128K full SFT recipe uses four 131,072-position packs per global batch. The 8K full SFT and LoRA recipes each use 32 packs of 8,192 positions. Each run uses one pack per local batch and takes 100 optimizer steps. Launch the selected YAML through the multi-node launcher at its indicated GPU count. [Slurm launcher guide](/job-launchers/slurm-cluster)
+The 128K text SFT recipe uses four 131,072-position packs per global batch. The 8K full SFT and LoRA recipes each use 32 packs of 8,192 positions. Each run uses one pack per local batch and takes 100 optimizer steps. Launch the selected YAML through the multi-node launcher at its indicated GPU count. [Slurm launcher guide](/job-launchers/slurm-cluster)
+
+### Image-text SFT
+
+The [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) recipe loads the training split directly with `MedPixDatasetConfig`. It trains the language model for one epoch with four packs per optimizer step. Each pack has 131,072 positions shared by multiple image-question-answer examples, including alignment and padding. The loss covers the assistant responses and their stop tokens.
+
+The model resets three-axis rotary positions at each document boundary. The frozen vision tower splits whole images across the 32 context-parallel ranks. After gathering the features in image order, each rank selects the features for its local image tokens. Use PP1 and single-frame images for this recipe.
 
 ### Optional 128K LoRA
 
