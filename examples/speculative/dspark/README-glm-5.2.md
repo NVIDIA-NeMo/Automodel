@@ -59,11 +59,13 @@ responses with GLM-5.2, and write OpenAI-format `messages` rows to a JSONL file:
 
 Point `recipe_args.train_data_path` at that JSONL file.
 
-**Chat template.** Unlike DeepSeek-V4-Flash, GLM-5.2 ships a chat template in its
-tokenizer, so `recipe_args.chat_template` is **not** required. The `messages` rows render
-with the tokenizer's own template. Set `recipe_args.chat_template` only to override it (it
-must match the template you used to regenerate the responses, and should mark the assistant
-span with `{% generation %}` so only those tokens carry loss).
+**Chat template.** Both `glm_5.2_dspark.yaml` and `glm_5.2_dspark_precompute.yaml` set
+`recipe_args.chat_template` to `examples/llm_finetune/glm/glm5_2_training_chat_template.jinja`.
+The released GLM-5.2 template places each turn's stop token (`<|user|>` or `<|observation|>`) at
+the start of the next message and omits a stop token after the final turn; the training template
+wraps each assistant reply and its stop token in `{% generation %}` so `loss_mask` covers turn
+termination. Rebuild any existing precomputed caches with `glm_5.2_dspark_precompute.yaml` so
+cached masks match.
 
 ## Smoke Test (Run This First on a Single Node)
 
