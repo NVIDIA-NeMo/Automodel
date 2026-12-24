@@ -182,8 +182,8 @@ class SftJSONLIterableDataset(DistributedIterableDataset):
                             if "<video>" in item["value"]:
                                 item["value"] = item["value"].replace("<video>", special_tokens)
                                 break
-                            else:
-                                raise ValueError("Cannot find <video> in the conversation!")
+                        else:
+                            raise ValueError("Cannot find <video> in the conversation!")
                 except Exception:
                     self._log_drop("jsonl_parse", "failed to parse multimodal JSONL row", exc_info=True)
                     continue
