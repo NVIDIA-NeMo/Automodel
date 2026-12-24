@@ -125,7 +125,7 @@ def test_paper_loss_empty_supervision_has_zero_finite_gradients(sequence: int) -
         assert torch.count_nonzero(value.grad) == 0
 
 
-def test_paper_loss_doc_ids_match_separate_unpacked_documents() -> None:
+def test_ce_lcm_loss_doc_ids_match_separate_unpacked_documents() -> None:
     """Packed ce_lcm loss and every leaf gradient must equal the exact combined two-document reference."""
     torch.manual_seed(13)
     sequence, hidden, vocab = 7, 4, 7
@@ -159,7 +159,6 @@ def test_paper_loss_doc_ids_match_separate_unpacked_documents() -> None:
     ref_lcm_den = 0
     ref_grads = [torch.zeros_like(t) for t in [logits, *masks, *sampler]]
     doc_leaves = []
-    doc_stats = []
     for sl in doc_slices:
         d_len = sl.stop - sl.start
         d_labels = labels[:, sl]
@@ -198,7 +197,6 @@ def test_paper_loss_doc_ids_match_separate_unpacked_documents() -> None:
         ref_lcm_num = ref_lcm_num + ((d_lcm_sum / d_lcm_cnt.clamp_min(1)) * d_sup).sum()
         ref_lcm_den += int(d_sup.sum())
         doc_leaves.append((sl, [d_logits, *d_masks, *d_sampler]))
-        doc_stats.append(d_ce_cnt)
 
     ref_loss = scaling_factor * (ref_ce_num / max(ref_ce_den, 1) + ref_lcm_num / max(ref_lcm_den, 1))
     torch.testing.assert_close(packed_loss.squeeze(0), ref_loss, atol=1e-6, rtol=1e-5)
