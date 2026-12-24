@@ -143,6 +143,21 @@ def test_packed_doc_ids_isolate_documents_in_sdpa_and_block_mask():
     # Padded clean queries (row 1, pos 4 and 5) stay self-attending to avoid NaN softmax.
     assert allowed_sdpa[1, 0, 4, 4] and allowed_sdpa[1, 0, 5, 5]
 
+    # End-to-end SDPA numerical parity: each packed document's output must match running it unpacked.
+    torch.manual_seed(7)
+    q, k, v = (torch.randn(2, 2, total, 8) for _ in range(3))
+    out_packed = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=sdpa)
+    assert torch.isfinite(out_packed).all()
+    for doc_slice in (slice(0, 3), slice(3, 6)):
+        d_len = doc_slice.stop - doc_slice.start
+        d_valid = torch.ones(1, d_len, dtype=torch.long)
+        d_mask = create_gated_mtp_sdpa_mask(num_depths, d_valid, dtype=torch.float32)
+        d_indices = [d * seq_len + i for d in range(1 + num_depths) for i in range(doc_slice.start, doc_slice.stop)]
+        out_unpacked = torch.nn.functional.scaled_dot_product_attention(
+            q[0:1, :, d_indices], k[0:1, :, d_indices], v[0:1, :, d_indices], attn_mask=d_mask
+        )
+        torch.testing.assert_close(out_packed[0:1, :, d_indices], out_unpacked, atol=1e-6, rtol=1e-5)
+
     with pytest.raises(ValueError, match="doc_ids must have shape"):
         create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=torch.float32, doc_ids=doc_ids[:, :3])
     with pytest.raises(ValueError, match="doc_ids must have shape"):

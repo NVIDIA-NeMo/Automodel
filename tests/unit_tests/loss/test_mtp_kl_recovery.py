@@ -37,10 +37,10 @@ from nemo_automodel.components.loss.mtp import apply_mtp_kl_recovery, calculate_
 IGNORE = -100
 
 
-def _combined_loss(main_logits, head_logits_list, labels, *, scaling_factor, num_label_tokens):
+def _combined_loss(main_logits, head_logits_list, labels, *, scaling_factor, num_label_tokens, seq_idx=None):
     """Main loss (on the KL-recovery-patched logits) + the unmodified hard-label MTP loss."""
     loss_fn = MaskedCrossEntropy(ignore_index=IGNORE, fp32_upcast=False)
-    patched_main = apply_mtp_kl_recovery(main_logits, head_logits_list, scaling_factor=scaling_factor)
+    patched_main = apply_mtp_kl_recovery(main_logits, head_logits_list, scaling_factor=scaling_factor, seq_idx=seq_idx)
     main_loss = loss_fn(logits=patched_main, labels=labels, num_label_tokens=num_label_tokens)
     mtp_loss = calculate_mtp_loss(
         loss_fn,
@@ -49,6 +49,7 @@ def _combined_loss(main_logits, head_logits_list, labels, *, scaling_factor, num
         model=None,
         scaling_factor=scaling_factor,
         num_label_tokens=num_label_tokens,
+        seq_idx=seq_idx,
     )
     return main_loss + mtp_loss, main_loss
 
@@ -170,24 +171,56 @@ def test_either_gradient_contribution_alone_does_not_match_forward_kl():
     assert not torch.allclose(grad_hard_only[:, :valid_len], expected, atol=1e-6)
 
 
-def test_seq_idx_zeroes_cross_document_kl_recovery_gradients():
-    """With NEAT-packed seq_idx, cross-document pairs receive zero gradient from apply_mtp_kl_recovery."""
+def test_seq_idx_matches_separate_unpacked_documents_in_float64():
+    """Packed combined Soft-MTP loss and all head gradients must equal running each document independently."""
     torch.manual_seed(3)
-    batch, seq, vocab = 1, 6, 8
+    batch, vocab = 1, 8
     scaling_factor = 0.6
+    doc_slices = [slice(0, 4), slice(4, 7)]
+    seq = 7
     main_logits = torch.randn(batch, seq, vocab, dtype=torch.float64, requires_grad=True)
     head_logits_list = [torch.randn(batch, seq, vocab, dtype=torch.float64, requires_grad=True) for _ in range(2)]
-    seq_idx = torch.tensor([[1, 1, 1, 2, 2, 2]], dtype=torch.long)
+    labels = torch.randint(0, vocab, (batch, seq))
+    seq_idx = torch.tensor([[1, 1, 1, 1, 2, 2, 2]], dtype=torch.long)
+    num_label_tokens = int((labels != IGNORE).sum().item())
 
-    patched = apply_mtp_kl_recovery(main_logits, head_logits_list, scaling_factor=scaling_factor, seq_idx=seq_idx)
-    torch.testing.assert_close(patched, main_logits)
-    loss = (patched * torch.randn_like(patched)).sum()
-    grads = torch.autograd.grad(loss, head_logits_list)
+    packed_total, packed_main = _combined_loss(
+        main_logits,
+        head_logits_list,
+        labels,
+        scaling_factor=scaling_factor,
+        num_label_tokens=num_label_tokens,
+        seq_idx=seq_idx,
+    )
+    packed_grads = torch.autograd.grad(packed_total, [main_logits, *head_logits_list])
 
-    # Depth 1 from pos 2 crosses into doc 2; depth 2 from pos 1 and 2 cross into doc 2.
-    assert torch.count_nonzero(grads[0][0, 2]) == 0
-    assert torch.count_nonzero(grads[1][0, 1]) == 0
-    assert torch.count_nonzero(grads[1][0, 2]) == 0
-    # Same-document pairs stay connected.
-    assert torch.count_nonzero(grads[0][0, 0]) > 0
-    assert torch.count_nonzero(grads[1][0, 0]) > 0
+    ref_total = torch.zeros((), dtype=torch.float64)
+    ref_main = torch.zeros((), dtype=torch.float64)
+    ref_main_grad = torch.zeros_like(main_logits)
+    ref_head_grads = [torch.zeros_like(h) for h in head_logits_list]
+    for sl in doc_slices:
+        m = main_logits[:, sl].detach().requires_grad_(True)
+        hs = [h[:, sl].detach().requires_grad_(True) for h in head_logits_list]
+        doc_total, doc_main = _combined_loss(
+            m, hs, labels[:, sl], scaling_factor=scaling_factor, num_label_tokens=num_label_tokens
+        )
+        ref_total = ref_total + doc_total
+        ref_main = ref_main + doc_main
+        dg = torch.autograd.grad(doc_total, [m, *hs])
+        ref_main_grad[:, sl] = dg[0]
+        for k, g in enumerate(dg[1:]):
+            ref_head_grads[k][:, sl] = g
+
+    torch.testing.assert_close(packed_main, ref_main, atol=1e-12, rtol=1e-10)
+    torch.testing.assert_close(packed_total, ref_total, atol=1e-12, rtol=1e-10)
+    torch.testing.assert_close(packed_grads[0], ref_main_grad, atol=1e-10, rtol=1e-8)
+    for k, (actual_g, ref_g) in enumerate(zip(packed_grads[1:], ref_head_grads)):
+        torch.testing.assert_close(actual_g, ref_g, atol=1e-10, rtol=1e-8)
+        # Also verify exact forward-KL identity on every within-document position.
+        depth = k + 1
+        for sl in doc_slices:
+            valid_len = (sl.stop - sl.start) - depth
+            p_k = torch.softmax(head_logits_list[k][:, sl][:, :valid_len].detach(), dim=-1)
+            q = torch.softmax(main_logits[:, sl][:, depth:].detach(), dim=-1)
+            expected_kl = (scaling_factor / 2) * (p_k - q) / num_label_tokens
+            torch.testing.assert_close(actual_g[:, sl][:, :valid_len], expected_kl, atol=1e-10, rtol=1e-8)
