@@ -45,7 +45,9 @@ class EMAManager:
     don't pin to a specific param-list ordering; sharded / re-wrapped models
     work as long as the names are stable.
 
-    Tensors are stored on the same device and dtype as the source params.
+    Tensors are stored on the same device as the source params, in float32 or
+    wider: at typical decays one update is smaller than bf16/fp16 rounding, so
+    a low-precision shadow would stay at its initial value.
     """
 
     use_distributed_checkpointing = True
@@ -58,7 +60,7 @@ class EMAManager:
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            shadow = p.detach().clone()
+            shadow = p.detach().to(dtype=torch.promote_types(p.dtype, torch.float32), copy=True)
             shadow.requires_grad = False
             self._shadow[name] = shadow
 
@@ -70,14 +72,14 @@ class EMAManager:
                 continue
             shadow = self._shadow[name]
             # ema = decay * ema + (1 - decay) * p
-            shadow.mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+            shadow.mul_(self.decay).add_(p.detach().to(dtype=shadow.dtype), alpha=1.0 - self.decay)
 
     def state_dict(self) -> Dict[str, torch.Tensor]:
         """Return the shadow tensors keyed by param name. Caller-owned copies."""
         return {name: t.detach().clone() for name, t in self._shadow.items()}
 
     def load_state_dict(self, state: Dict[str, torch.Tensor], strict: bool = True) -> None:
-        """Load shadow tensors from ``state``. Shapes/dtypes must match."""
+        """Load shadow tensors from ``state``. Shapes must match; values are cast to the shadow dtype."""
         if strict:
             extra = set(state) - set(self._shadow)
             missing = set(self._shadow) - set(state)
@@ -99,7 +101,8 @@ class ShardedModelEMAManager:
 
     Upstream BAGEL keeps EMA as a frozen model that is FSDP-wrapped like the
     train model. That keeps the EMA footprint sharded instead of materializing
-    a dense shadow copy on every rank.
+    a dense shadow copy on every rank. A bf16/fp16 EMA model is cast to float32,
+    for the reason given in :class:`EMAManager`.
     """
 
     use_distributed_checkpointing = True
@@ -108,6 +111,8 @@ class ShardedModelEMAManager:
         if not 0.0 <= decay <= 1.0:
             raise ValueError(f"decay must be in [0, 1], got {decay}")
         self.decay = float(decay)
+        if any(p.dtype in (torch.bfloat16, torch.float16) for p in ema_model.parameters()):
+            ema_model = ema_model.to(dtype=torch.float32)
         self.ema_model = ema_model
         self.ema_model.eval()
         for p in self.ema_model.parameters():
