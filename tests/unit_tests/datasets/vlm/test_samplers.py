@@ -544,6 +544,19 @@ class TestEdgeCases:
         sampler = LengthGroupedSampler(ds, seed=0, processor=processor)
         assert sampler.lengths[0] == 5 // 3  # text only
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(("processor_fps", "video_tokens"), [(None, 800), (0.0, 400), (3.0, 1200)])
+    def test_processor_fps_falls_back_only_when_unset(self, processor_fps, video_tokens):
+        """A fixed-frame processor may leave fps unset even for a text-only sample."""
+        processor = _make_processor(video_fps=processor_fps)
+        ds = _make_dataset(
+            [_text_msg("hello"), _media_msg(n_videos=1)],
+            [None, {"videos_meta": [[100, 320, 640, 25.0, 4.0]]}],
+        )
+        # A four-second clip gives 8 frames at the default 2 fps, 4 at the minimum, or 12 at 3 fps.
+        # Each pair of frames contributes 200 tokens.
+        assert LengthGroupedSampler(ds, processor=processor).lengths == [1, video_tokens]
+
     def test_video_zero_fps(self):
         """When source fps=0, duration is used to compute nframes."""
         processor = _make_processor(

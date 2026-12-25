@@ -18,14 +18,14 @@ import logging
 import math
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, cast
 
 import torch
 from torch.utils.data import Sampler
 
 if TYPE_CHECKING:
     from datasets import Dataset as HfDataset
-    from transformers import ProcessorMixin
+    from transformers import PreTrainedTokenizerBase, ProcessorMixin
 
     from nemo_automodel.components.datasets.vlm.conversation import ConversationSample, MediaValue
 
@@ -38,6 +38,11 @@ if TYPE_CHECKING:
 
     _SampleRecord: TypeAlias = ConversationSample | Mapping[str, MediaValue]
     _SampleDataset: TypeAlias = _IndexedSampleDataset | HfDataset
+
+    class _SampleWrapper(Protocol):
+        @property
+        def dataset(self) -> _SampleDataset: ...
+
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +155,7 @@ class LengthGroupedSampler(Sampler[int]):
     Args:
         dataset: The dataset to sample from.
         seed: Base random seed (same value on every rank).
-        processor: Optional HuggingFace processor (e.g. ``Qwen2VLProcessor``).
+        processor: Optional HuggingFace processor or tokenizer.
             Used to read ``image_processor`` / ``video_processor`` attributes
             for accurate media token estimation via ``smart_resize``.
     """
@@ -159,7 +164,7 @@ class LengthGroupedSampler(Sampler[int]):
         self,
         dataset: _SampleDataset,
         seed: int = 42,
-        processor: ProcessorMixin | None = None,
+        processor: ProcessorMixin | PreTrainedTokenizerBase | None = None,
         max_length: int | None = None,
         batch_size: int = 1,
     ) -> None:
@@ -251,7 +256,7 @@ class LengthGroupedSampler(Sampler[int]):
         """Unwrap dataset wrappers to get the underlying list for direct access."""
         raw: _SampleDataset = dataset
         while hasattr(raw, "dataset"):
-            raw = getattr(raw, "dataset")
+            raw = cast("_SampleWrapper", raw).dataset
         if isinstance(raw, list):
             return raw
         return None
@@ -294,7 +299,7 @@ class LengthGroupedSampler(Sampler[int]):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _extract_image_config(processor: ProcessorMixin) -> ImageResizeConfig | None:
+    def _extract_image_config(processor: ProcessorMixin | PreTrainedTokenizerBase) -> ImageResizeConfig | None:
         # HuggingFace ProcessorMixin sets sub-processor attributes dynamically per subclass.
         ip = getattr(processor, "image_processor", None)
         if ip is None:
@@ -322,7 +327,7 @@ class LengthGroupedSampler(Sampler[int]):
         }
 
     @staticmethod
-    def _extract_video_config(processor: ProcessorMixin) -> VideoResizeConfig | None:
+    def _extract_video_config(processor: ProcessorMixin | PreTrainedTokenizerBase) -> VideoResizeConfig | None:
         # HuggingFace ProcessorMixin sets sub-processor attributes dynamically per subclass.
         vp = getattr(processor, "video_processor", None)
         if vp is None:
@@ -342,7 +347,9 @@ class LengthGroupedSampler(Sampler[int]):
             or size.get("longest_edge")
             or 16 * 16 * 2 * 2 * 2 * 6144
         )
-        fps = float(getattr(vp, "fps", 2.0))
+        # Processors that sample a fixed frame count can explicitly set fps to None.
+        raw_fps = getattr(vp, "fps", None)
+        fps = 2.0 if raw_fps is None else float(raw_fps)
         min_frames = int(getattr(vp, "min_frames", 4))
         max_frames = int(getattr(vp, "max_frames", 768))
         return {
