@@ -1256,6 +1256,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         )
         kv_len = past_key_values.get_seq_length() + query_len
         causal_mask = self._make_causal_mask(query_len, kv_len, batch_size, self.dtype, self.device)
+        if attention_mask is not None and attention_mask.dim() == 2:
+            # Mask the padded keys in the prefill and in every decode step.
+            causal_mask.masked_fill_(attention_mask[:, None, None, -kv_len:] == 0, float("-inf"))
 
         model_inputs["causal_mask_mapping"] = {"full_attention": causal_mask}
         model_inputs["past_key_values"] = past_key_values

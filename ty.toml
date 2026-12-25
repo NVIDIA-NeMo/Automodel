@@ -88,6 +88,7 @@ include = [
     "nemo_automodel/components/datasets/diffusion/multi_tier_bucketing.py",
     "nemo_automodel/components/datasets/reservoir_sampler.py",
     "nemo_automodel/components/datasets/lazy_mapped_dataset.py",
+    "nemo_automodel/components/datasets/multimodal/distributed_iterable.py",
     "nemo_automodel/components/datasets/vlm/samplers.py",
 ]
 
