@@ -175,8 +175,8 @@ def default_collater(
             sequence length, and becomes ``[B, S]`` after padding, where ``B`` is the number of examples and
             ``S`` is the padded maximum. A tensor-valued field is already batched as ``[B_i, ...]`` with
             arbitrary trailing axes and becomes ``[sum_i(B_i), ...]``. The optional
-            ``___PAD_TOKEN_IDS___`` entry is removed from the first input mapping in place. Apart from
-            that removal, the input examples and their tensors are left unmodified.
+            ``___PAD_TOKEN_IDS___`` entry of the first example maps field names to pad values and is not
+            part of the output. The input examples and their tensors are left unmodified.
         pad_seq_len_divisible: If set, round padded ``S`` up to a multiple of this value.
         omit_empty_padding_mask: Omit ``padding_mask`` when it excludes no tokens. This opt-in check
             runs during collation, normally on CPU, so models can use their implicit unpadded-input
@@ -188,13 +188,16 @@ def default_collater(
         ``input_ids`` is present with shape ``[B, S]``, ``padding_mask`` is a boolean ``[B, S]`` tensor,
         unless ``omit_empty_padding_mask`` is enabled and the mask is entirely false.
     """
-    pad_token_ids = batch[0].pop("___PAD_TOKEN_IDS___", None)
+    # Read, never pop: datasets such as LazyMappedDataset hand back the same dicts in the next epoch.
+    pad_token_ids = batch[0].get("___PAD_TOKEN_IDS___")
     # ans contains a dict with:
     # key: str (e.g., "input_ids", "attention_mask", "labels", "loss_mask")
     # value: list[list[int]] (e.g., [[1, 2, 3], [4, 5, 6]])
     ans = {}
     scalar_keys = set()
     for key in batch[0].keys():
+        if key == "___PAD_TOKEN_IDS___":
+            continue
         values = extract_key_from_dicts(batch, key)
         if all(isinstance(v, torch.Tensor) and v.ndim > 0 for v in values):
             # Pre-batched fields: each value is a [batch_size, seq_len] tensor; concatenate along the

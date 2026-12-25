@@ -1,0 +1,134 @@
+{#- Training chat template for GLM-4.5, GLM-4.5-Air, and GLM-4.6, adapted from
+    https://huggingface.co/zai-org/GLM-4.5/blob/cbb2c7cfb52fa128a9660cb1a7a78e017899e115/chat_template.jinja
+    (MIT license; identical in zai-org/GLM-4.5-Air at a24ceef6ce4f3536971efe9b778bdaa1bab18daa
+    and zai-org/GLM-4.6 at be72194883d968d7923a07e2f61681ea9a2826d1). It renders
+    byte-identically to the released template, with two differences:
+
+    1. A generation block marks each assistant turn's supervised span together with the
+       end-of-turn role token (<|user|>, <|observation|>, or <|system|>) that follows, while
+       the next turn skips its own role token. In thinking mode the generation prompt ends at
+       <|assistant|>, so \n<think>...</think> stays inside the span; when enable_thinking=false
+       the prompt supplies \n<think></think>, so an empty think block stays outside the span.
+    2. An assistant turn that ends the conversation is followed by <|observation|> when it
+       calls a tool and <|user|> otherwise. Both tokens are in generation_config.eos_token_id.
+
+    See NOTICE in this directory for license terms.
+
+    Use it through the dataset's chat_template field, e.g.
+    chat_template: examples/llm_finetune/glm/glm4_5_training_chat_template.jinja -#}
+[gMASK]<sop>
+{%- if tools -%}
+<|system|>
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{% for tool in tools %}
+{{ tool | tojson(ensure_ascii=False) }}
+{% endfor %}
+</tools>
+
+For each function call, output the function name and arguments within the following XML format:
+<tool_call>{function-name}
+<arg_key>{arg-key-1}</arg_key>
+<arg_value>{arg-value-1}</arg_value>
+<arg_key>{arg-key-2}</arg_key>
+<arg_value>{arg-value-2}</arg_value>
+...
+</tool_call>{%- endif -%}
+{%- macro visible_text(content) -%}
+    {%- if content is string -%}
+        {{- content }}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is mapping and item.type == 'text' -%}
+                {{- item.text }}
+            {%- elif item is string -%}
+                {{- item }}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- content }}
+    {%- endif -%}
+{%- endmacro -%}
+{%- set ns = namespace(last_user_index=-1) %}
+{%- for m in messages %}
+    {%- if m.role == 'user' %}
+        {% set ns.last_user_index = loop.index0 -%}
+    {%- endif %}
+{%- endfor %}
+{% for m in messages %}
+{%- if m.role == 'user' -%}{%- if loop.first or messages[loop.index0 - 1].role != 'assistant' -%}<|user|>{%- endif -%}{{ '\n' + visible_text(m.content) }}
+{{- '/nothink' if (enable_thinking is defined and not enable_thinking and not visible_text(m.content).endswith("/nothink")) else '' -}}
+{%- elif m.role == 'assistant' -%}
+<|assistant|>
+{%- set reasoning_content = '' %}
+{%- set content = visible_text(m.content) %}
+{%- if m.reasoning_content is string %}
+    {%- set reasoning_content = m.reasoning_content %}
+{%- else %}
+    {%- if '</think>' in content %}
+        {%- set reasoning_content = content.split('</think>')[0].rstrip('\n').split('<think>')[-1].lstrip('\n') %}
+        {%- set content = content.split('</think>')[-1].lstrip('\n') %}
+    {%- endif %}
+{%- endif %}
+{%- set has_thinking = loop.index0 > ns.last_user_index and reasoning_content.strip() -%}
+{%- if not has_thinking and enable_thinking is defined and not enable_thinking -%}
+{{- '\n<think></think>' -}}
+{%- endif -%}
+{%- generation -%}
+{%- if has_thinking -%}
+{{ '\n<think>' + reasoning_content.strip() + '</think>' }}
+{%- elif not (enable_thinking is defined and not enable_thinking) -%}
+{{ '\n<think></think>' }}
+{%- endif -%}
+{%- if content.strip() -%}
+{{ '\n' + content.strip() }}
+{%- endif -%}
+{% if m.tool_calls %}
+{% for tc in m.tool_calls %}
+{%- if tc.function %}
+    {%- set tc = tc.function %}
+{%- endif %}
+{{ '\n<tool_call>' + tc.name }}
+{% set _args = tc.arguments %}
+{% for k, v in _args.items() %}
+<arg_key>{{ k }}</arg_key>
+<arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>
+{% endfor %}
+</tool_call>{% endfor %}
+{% endif %}
+{%- if loop.last -%}
+{{- '<|observation|>' if m.tool_calls else '<|user|>' -}}
+{%- elif messages[loop.index0 + 1].role == 'tool' -%}
+{{- '<|observation|>' -}}
+{%- elif messages[loop.index0 + 1].role == 'user' -%}
+{{- '<|user|>' -}}
+{%- elif messages[loop.index0 + 1].role == 'system' -%}
+{{- '<|system|>' -}}
+{%- endif -%}
+{%- endgeneration -%}
+{%- elif m.role == 'tool' -%}
+{%- if m.content is string -%}
+{%- if loop.first or (messages[loop.index0 - 1].role not in ["tool", "assistant"]) %}
+    {{- '<|observation|>' }}
+{%- endif %}
+{{- '\n<tool_response>\n' }}
+{{- m.content }}
+{{- '\n</tool_response>' }}
+{%- else -%}
+{%- if loop.first or messages[loop.index0 - 1].role != 'assistant' -%}<|observation|>{%- endif -%}{% for tr in m.content %}
+
+<tool_response>
+{{ tr.output if tr.output is defined else tr }}
+</tool_response>{% endfor -%}
+{% endif -%}
+{%- elif m.role == 'system' -%}
+{%- if loop.first or messages[loop.index0 - 1].role != 'assistant' -%}<|system|>{%- endif -%}{{ '\n' + visible_text(m.content) }}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    <|assistant|>{{- '\n<think></think>' if (enable_thinking is defined and not enable_thinking) else '' -}}
+{%- endif -%}

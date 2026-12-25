@@ -219,6 +219,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     - Keeps tool_calling fields if present (e.g., tool calls in assistant messages, tool role messages).
     - If content is a list of parts, only keep text parts.
+    - Drops null ``tool_calls``: Arrow-backed rows (HF, Parquet) carry the key on every message.
     """
 
     def _normalize_content(value: Any) -> str:
@@ -281,6 +282,9 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             raise ValueError(f"Unsupported role in messages: {role}")
 
         out["content"] = _normalize_content(m.get("content"))
+        if out.get("tool_calls") is None:
+            # Chat templates may test `'tool_calls' in message`, so remove the key for every role.
+            out.pop("tool_calls", None)
 
         if role == "assistant":
             if "reasoning_content" in m:
@@ -291,7 +295,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     if not isinstance(reasoning_content, str):
                         raise ValueError("assistant message `reasoning_content` must be a string when provided")
                     out["reasoning_content"] = reasoning_content
-            if "tool_calls" in m:
+            if "tool_calls" in out:
                 out["tool_calls"] = _normalize_tool_calls(m.get("tool_calls"))
 
         if role == "tool":
