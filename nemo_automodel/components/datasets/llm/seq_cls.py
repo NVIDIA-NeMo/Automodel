@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, TypedDict
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypedDict, overload
 
 from datasets import load_dataset
 
@@ -26,12 +26,14 @@ if TYPE_CHECKING:
     from transformers import BatchEncoding, PreTrainedTokenizerBase
 
 
-class _MRPCBatch(TypedDict):
-    """Columns read from a raw batch. ``Dataset.map`` passes a dict-like lazy batch, so only look up keys."""
+class _MRPCBatch(Protocol):
+    """Columns read from the lazy batch passed by ``Dataset.map``."""
 
-    sentence1: list[str]
-    sentence2: list[str]
-    label: list[int]
+    @overload
+    def __getitem__(self, key: Literal["sentence1", "sentence2"], /) -> list[str]: ...
+
+    @overload
+    def __getitem__(self, key: Literal["label"], /) -> list[int]: ...
 
 
 class SeqClsPadTokenIds(TypedDict):
