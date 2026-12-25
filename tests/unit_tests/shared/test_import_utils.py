@@ -330,3 +330,88 @@ def test_null_decorator_as_factory():
 def test_bitsandbytes_importable():
     """bitsandbytes must be importable in the current environment."""
     import bitsandbytes  # noqa: F401
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ImportError("undefined symbol"),
+        FileNotFoundError("Could not find shared object file for Transformer Engine torch lib."),
+        OSError("undefined symbol: cublasLtGroupedMatrixLayoutInit_internal"),
+        AssertionError("Could not find `transformer-engine`."),
+        AssertionError("Could not find `transformer-engine` PyPI package."),
+        AssertionError("Could not find `transformer_engine`."),
+        AssertionError("Could not find TE core package `transformer-engine-cu*`."),
+        AssertionError(
+            "Transformer Engine package version mismatch. Found transformer-engine v2.18 and transformer-engine-cu13 v2.19."
+        ),
+    ],
+)
+@pytest.mark.parametrize("failing_module", ["transformer_engine", "transformer_engine.pytorch"])
+def test_safe_import_te_handles_known_import_failures(exc: BaseException, failing_module: str):
+    """safe_import_te returns (False, UnavailableMeta) for known TE install/load failures."""
+    real_import = __import__
+    fake_te = types.ModuleType("transformer_engine")
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == failing_module:
+            raise exc
+        if name == "transformer_engine":
+            return fake_te
+        return real_import(name, globals, locals, fromlist, level)
+
+    with patch.dict(sys.modules, {}, clear=False):
+        for k in [k for k in sys.modules if k == "transformer_engine" or k.startswith("transformer_engine.")]:
+            sys.modules.pop(k, None)
+        with patch("builtins.__import__", side_effect=fake_import):
+            ok, placeholder = si.safe_import_te()
+
+    assert ok is False
+    assert si.is_unavailable(placeholder)
+
+
+@pytest.mark.cpu_only
+def test_safe_import_te_success():
+    """safe_import_te returns (True, te_module) when both TE and its pytorch extension import."""
+    fake_te = types.ModuleType("transformer_engine")
+    fake_te_pytorch = types.ModuleType("transformer_engine.pytorch")
+    fake_te.pytorch = fake_te_pytorch
+
+    with patch.dict(
+        sys.modules,
+        {"transformer_engine": fake_te, "transformer_engine.pytorch": fake_te_pytorch},
+    ):
+        ok, mod = si.safe_import_te()
+
+    assert ok is True
+    assert mod is fake_te
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "exc",
+    [
+        RuntimeError("unexpected failure"),
+        AssertionError("Minimum torch version 2.1 required"),
+    ],
+)
+@pytest.mark.parametrize("failing_module", ["transformer_engine", "transformer_engine.pytorch"])
+def test_safe_import_te_propagates_unexpected_errors(exc: BaseException, failing_module: str):
+    """Unexpected exceptions and unrelated assertions still propagate at both import stages."""
+    real_import = __import__
+    fake_te = types.ModuleType("transformer_engine")
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == failing_module:
+            raise exc
+        if name == "transformer_engine":
+            return fake_te
+        return real_import(name, globals, locals, fromlist, level)
+
+    with patch.dict(sys.modules, {}, clear=False):
+        for k in [k for k in sys.modules if k == "transformer_engine" or k.startswith("transformer_engine.")]:
+            sys.modules.pop(k, None)
+        with patch("builtins.__import__", side_effect=fake_import):
+            with pytest.raises(type(exc), match=str(exc)):
+                si.safe_import_te()

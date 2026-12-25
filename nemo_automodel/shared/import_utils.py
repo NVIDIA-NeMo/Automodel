@@ -381,6 +381,19 @@ def gpu_only_import_from(module, symbol, *, alt=None):
     )
 
 
+_TE_PACKAGING_ASSERTION_PREFIXES = (
+    "Could not find `transformer-engine`",
+    "Could not find `transformer_engine`",
+    "Could not find TE core package `transformer-engine-cu*`",
+    "Transformer Engine package version mismatch.",
+)
+
+
+def _is_te_packaging_assertion(exc: AssertionError) -> bool:
+    """Return True if *exc* matches Transformer Engine's PyPI packaging sanity checks."""
+    return str(exc).startswith(_TE_PACKAGING_ASSERTION_PREFIXES)
+
+
 def safe_import_te():
     """
     Safely import Transformer Engine (TE). Returns (True, module) only if the
@@ -401,6 +414,13 @@ def safe_import_te():
        e.g. a prebuilt wheel needing a newer cuBLAS than is installed:
        OSError: .../libtransformer_engine.so: undefined symbol: cublasLtGroupedMatrixLayoutInit_internal, version libcublasLt.so.13
 
+    4) AssertionError from TE's PyPI packaging sanity checks in
+       transformer_engine.common (sanity_checks_for_pypi_installation /
+       load_framework_extension), e.g. when transformer-engine-cu12/cu13 is
+       installed without the transformer-engine meta-package or with mismatched
+       package versions:
+       AssertionError: Could not find `transformer-engine`.
+
     Returns:
         Tuple[bool, Union[module, UnavailableMeta]]: (True, te_module) if import
         and TE torch lib load succeeded; (False, placeholder) otherwise.
@@ -413,8 +433,13 @@ def safe_import_te():
     #    FileNotFoundError: Could not find shared object file for Transformer Engine torch lib.
     # 3) OSError when TE's core .so is dlopen'd against an incompatible CUDA lib:
     #    OSError: .../libtransformer_engine.so: undefined symbol: cublasLtGroupedMatrixLayoutInit_internal, version libcublasLt.so.13
+    # 4) AssertionError from TE's PyPI packaging checks (missing meta-package or version mismatch):
+    #    AssertionError: Could not find `transformer-engine`.
     # FileNotFoundError is a subclass of OSError, so it must be caught first.
-    msg = "transformer_engine could not be imported (e.g. CUDA symbol mismatch or TE torch lib not found)."
+    msg = (
+        "transformer_engine could not be imported "
+        "(e.g. CUDA symbol mismatch, TE torch lib not found, or incomplete PyPI installation)."
+    )
     try:
         import transformer_engine as te
     except ImportError:
@@ -425,6 +450,14 @@ def safe_import_te():
         return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
     except OSError:
         logger.debug("safe_import_te: import transformer_engine failed (CUDA lib symbol mismatch)", exc_info=True)
+        return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
+    except AssertionError as exc:
+        if not _is_te_packaging_assertion(exc):
+            raise
+        logger.debug(
+            "safe_import_te: import transformer_engine failed (incomplete PyPI installation sanity check)",
+            exc_info=True,
+        )
         return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
 
     try:
@@ -438,6 +471,14 @@ def safe_import_te():
         return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
     except OSError:
         logger.debug("safe_import_te: transformer_engine.pytorch failed (CUDA lib symbol mismatch)", exc_info=True)
+        return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
+    except AssertionError as exc:
+        if not _is_te_packaging_assertion(exc):
+            raise
+        logger.debug(
+            "safe_import_te: transformer_engine.pytorch failed (incomplete PyPI installation sanity check)",
+            exc_info=True,
+        )
         return False, UnavailableMeta("transformer_engine", (), {"_msg": msg})
 
     return True, te
