@@ -75,6 +75,18 @@ def test_normalize_messages_supports_reasoning_and_tool_call_fields():
     assert none_reasoning[0]["reasoning_content"] == ""
 
 
+def test_normalize_messages_drops_null_tool_calls():
+    msgs = [
+        {"role": "user", "content": "hi", "tool_calls": None},
+        {"role": "assistant", "content": "hello", "tool_calls": None},
+    ]
+    assert tcd._normalize_messages(msgs) == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert msgs[1]["tool_calls"] is None  # input rows are left untouched
+
+
 def test_normalize_tool_calls_autofills_missing_id_and_type():
     msgs = [
         {
@@ -665,6 +677,26 @@ class TestParquetLoading:
         assert len(result) == 3
         assert result[0]["messages"][0]["content"] == "hello"
         assert result[2]["messages"][1]["content"] == "bar"
+
+    def test_parquet_tool_calls_only_on_calling_turn(self, tmp_path):
+        """Arrow fills `tool_calls` with null on the other turns; they must still normalize."""
+        from datasets import Dataset
+
+        tool_call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+        messages = [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+            {"role": "tool", "content": "sunny", "tool_call_id": "call_1"},
+            {"role": "assistant", "content": "It is sunny."},
+        ]
+        Dataset.from_list([{"messages": messages}]).to_parquet(tmp_path / "data.parquet")
+
+        row = tcd._load_openai_messages(str(tmp_path), split="train")[0]
+        assert row["messages"][3]["tool_calls"] is None
+
+        normalized = tcd._normalize_messages(row["messages"])
+        assert ["tool_calls" in m for m in normalized] == [False, True, False, False]
+        assert normalized[1]["tool_calls"] == [tool_call]
 
     def test_directory_without_parquet_falls_through(self, tmp_path):
         """A directory without .parquet files should not be handled by the Parquet path."""

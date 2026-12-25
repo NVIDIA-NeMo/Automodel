@@ -85,8 +85,10 @@ include = [
     "nemo_automodel/components/eval/tool_call_parser.py",
     "nemo_automodel/components/loss/kd_loss.py",
     "nemo_automodel/components/datasets/diffusion/__init__.py",
+    "nemo_automodel/components/datasets/diffusion/multi_tier_bucketing.py",
     "nemo_automodel/components/datasets/reservoir_sampler.py",
     "nemo_automodel/components/datasets/lazy_mapped_dataset.py",
+    "nemo_automodel/components/datasets/multimodal/distributed_iterable.py",
     "nemo_automodel/components/loss/infonce.py",
     "nemo_automodel/components/loss/dist_utils.py",
 ]

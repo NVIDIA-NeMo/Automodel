@@ -1,0 +1,113 @@
+---
+title: "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+description: "Fine-tune NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16, a looped hybrid language model, with NeMo AutoModel's native implementation and checked-in SQuAD recipes."
+slug: model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+---
+
+NeMo AutoModel supports [NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16), a looped hybrid decoder.
+It has an input block (14 layers), a recurrent block (24 layers) that runs 4 times, and an output block (14 layers).
+The layers are gated delta product (GDP) mixers, attention without positional encoding, and squared-ReLU MLPs.
+A small loop-conditioning network tells every layer which loop it is in, and gated seams join the loops.
+NeMo AutoModel runs its own `Dory2ForCausalLM`, so the checkpoint loads without remote code.
+
+## Fine-Tune Dory2.0-4B
+
+Follow the [installation instructions](/get-started/installation), then run the recipe from the repository root:
+
+```bash
+automodel examples/llm_finetune/dory2/dory2_0_4b_squad.yaml --nproc-per-node 8
+```
+
+## Choose a Workflow
+
+| Goal | Start Here |
+| --- | --- |
+| Full-parameter SFT on SQuAD | Use the [recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory2/dory2_0_4b_squad.yaml). |
+| Full-parameter SFT with tensor parallelism | Use the [TP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory2/dory2_0_4b_squad_tp2.yaml). |
+| Packed sequences with context parallelism | Use the [packed CP2 recipe configuration](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/dory2/dory2_0_4b_squad_packed_cp2.yaml). |
+
+### Configuration
+
+| Setting | Configuration |
+| --- | --- |
+| Hardware | - |
+| Strategy | FSDP2; `tp_size=1`, `cp_size=1` (TP2 and packed CP2 variants available) |
+| Nodes | - |
+| Features | NEAT sequence packing (2048 tokens; 4096 with CP2), fp32 parameters and Adam moments, bf16 compute, recurrent block in the root FSDP unit |
+| Advanced | - |
+
+<Note>
+The recipes follow Dory's fine-tuning settings: Adam without weight decay, betas (0.9, 0.95), no warmup, and a cosine decay to 0.
+</Note>
+
+## Kernels
+
+Pick the kernels under `model.backend`. The recipes turn on the fast ones.
+
+| Setting | Values | Notes |
+| --- | --- | --- |
+| `attn` | `te`, `sdpa` | `te` runs Transformer Engine attention on packed (THD) sequences. `sdpa` runs PyTorch attention per document. |
+| `linear` | `te`, `torch` | `te` enables FP8 through `backend.te_fp8`. Tensor parallelism needs `torch`. |
+| `gated_delta_product` | `fla`, `torch` | `fla` runs flash-linear-attention's chunked kernel (grouped value heads) on BF16 CUDA tensors. On Hopper with Triton 3.7.1 or newer, it sets `FLA_TILELANG=0` (unless you set it), because fla's default TileLang backward kernel can hang training there. `torch` is the FP32 reference loop. |
+| `compile_norm` | `true`, `false` | Compiles the gated GDP output norm. |
+
+With `linear: te`, set `backend.te_fp8` to train the linear layers in FP8. Grouped activation checkpointing recomputes them with the same FP8 recipe.
+
+## Tensor and Context Parallelism
+
+Set `distributed.tp_size` or `distributed.cp_size` to combine tensor or context parallelism with FSDP2:
+
+```bash
+automodel examples/llm_finetune/dory2/dory2_0_4b_squad_tp2.yaml --nproc-per-node 8
+automodel examples/llm_finetune/dory2/dory2_0_4b_squad_packed_cp2.yaml --nproc-per-node 8
+```
+
+| Parallelism | Supported Configuration | Limitations |
+| --- | --- | --- |
+| Tensor parallelism | Splits the attention heads and the MLP intermediate dimension. Shards the embedding and `lm_head` by vocabulary. GDP layers stay replicated. | Needs `tp_size` to divide both head counts (24 query, 8 KV heads: `tp_size` 2, 4 or 8). Requires `backend.linear: torch` without FP8. No `sequence_parallel`. |
+| Context parallelism | Packed sequences with document ids (`packing_strategy: neat`). Each pack is split into one contiguous chunk per rank. Attention sees the whole pack, and GDP layers pass their recurrent and convolution states from rank to rank. | Needs `backend.gated_delta_product: fla` and one pack per micro-batch. THD packs without document ids raise an error. |
+
+## Looped Training Options
+
+`Dory2ForCausalLM` takes training-only constructor arguments, set under `model:` in the recipe. They do not change the saved `config.json`.
+
+| Argument | Effect |
+| --- | --- |
+| `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. The recipe draws each step's count and passes it to the forward as `num_loops`. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (`14-37`), otherwise FSDP2 parallelization raises an error. |
+| `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing: one checkpoint per group of layers, and the last layers run without one. Replaces `distributed.activation_checkpointing`. |
+| `fsdp_root_layers` | Layers kept in the root FSDP unit. With `14-37`, the recurrent block is gathered once per step instead of once per loop. |
+
+`loop_schedule` is built from its own `_target_`:
+
+```yaml
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+  loop_schedule:
+    _target_: nemo_automodel.components.models.dory2.LoopSchedule
+    max_loops: 4
+    sampler: hash
+  fsdp_root_layers: 14-37
+```
+
+## Generation
+
+`generate()` keeps a per-loop cache: attention keys and values, GDP states, and convolution histories for every layer and loop. Each new token costs one step of every layer instead of a full recompute.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Text generation |
+| Architecture | `Dory2ForCausalLM` |
+| Parameters | 4B |
+
+### Available Models
+
+- [`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16)
+
+## Related Resources
+
+- [LLM Fine-Tuning Guide](/recipes-e2e-examples/sft-peft)
