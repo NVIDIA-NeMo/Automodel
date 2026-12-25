@@ -116,6 +116,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.glm_moe_dsa.model", "GlmMoeDsaForCausalLM"),
         ),
         (
+            "GlmLoopForConditionalGeneration",
+            ("nemo_automodel.components.models.glm_loop.model", "GlmLoopForConditionalGeneration"),
+        ),
+        (
             "Glm5NextForConditionalGeneration",
             (
                 "nemo_automodel.components.models.glm5_next.model",
@@ -504,6 +508,8 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ernie5_5_moe": ("nemo_automodel.components.models.ernie5_5.config", "Ernie5_5Config"),
     "flint": ("nemo_automodel.components.models.flint.config", "FlintConfig"),
     "glm_moe_dsa": ("nemo_automodel.components.models.glm_moe_dsa.config", "GlmMoeDsaConfig"),
+    "glm_loop": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopConfig"),
+    "glm_loop_text": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopTextConfig"),
     "glm5_next": ("nemo_automodel.components.models.glm5_next.config", "Glm5NextConfig"),
     "hy_v3": ("nemo_automodel.components.models.hy_v3.config", "HYV3Config"),
     "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashConfig"),
