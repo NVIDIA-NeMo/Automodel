@@ -543,6 +543,8 @@ navigation:
                 path: ../../model-coverage/llm/thudm/glm-5-2.mdx
               - page: "GLM-5.3"
                 path: ../../model-coverage/llm/thudm/glm-5-3.mdx
+              - page: "GLM-5.4-BF16"
+                path: ../../model-coverage/llm/thudm/glm-5-4.mdx
       - section: "Vision Language Models"
         slug: vision-language-models
         contents:

@@ -17,6 +17,9 @@ Different chat templates wrap tool calls in different syntax:
 
 * Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4:
   ``<tool_call>{"name": ..., "arguments": ...}</tool_call>``
+* Qwen3-Coder / Qwen3.5 / Nemotron 3:
+  ``<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>``
+* GLM-4.5+: ``<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value></tool_call>``
 * Llama 3.1+: ``<|python_tag|>{"name": ..., "parameters": ...}<|eom_id|>``
 * Mistral: ``[TOOL_CALLS][{...}, {...}]``, or one ``[TOOL_CALLS]NAME[ARGS]{...}``
   per call on v11+ tokenizers (Ministral 3, Devstral 2)
@@ -78,6 +81,22 @@ _HARMONY_ANCHOR_RE = re.compile(
 # Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4. The closing ``</tool_call>``
 # is a strong anchor so non-greedy capture is safe here.
 _QWEN_RE = re.compile(r"<tool_call>\s*(.+?)\s*</tool_call>", re.DOTALL)
+# Tagged bodies of a ``<tool_call>``: the call, one argument, and what must follow the last argument.
+# Templates put one newline on each side of a ``<parameter>`` value; any other newline belongs to the value.
+_TAGGED_CALL_FORMATS = (
+    (
+        re.compile(r"<function=(?P<name>[^>\s]+)>\s*(?P<body>.*)", re.DOTALL),
+        re.compile(r"<parameter=(?P<key>[^>]+)>\n?(?P<value>.*?)\n?</parameter>\s*", re.DOTALL),
+        "</function>",
+    ),
+    (
+        re.compile(r"(?P<name>[\w\-.]+)\s*(?P<body>(?:<arg_key>.*)?)", re.DOTALL),
+        re.compile(r"<arg_key>(?P<key>.*?)</arg_key>\s*<arg_value>(?P<value>.*?)</arg_value>\s*", re.DOTALL),
+        "",
+    ),
+)
+# Python spellings that templates write for non-string values with ``value | string``.
+_PYTHON_LITERALS: dict[str, bool | None] = {"True": True, "False": False, "None": None}
 # Llama 3.1+: ``<|python_tag|>{...}<|eom_id|>`` (closing tag optional at EOS).
 # The body is a balanced object: locate the start ``{`` and scan for its match
 # so nested ``{...}`` arguments aren't truncated.
@@ -193,14 +212,63 @@ def _iter_balanced_json_objects(text: str) -> Iterator[str]:
                 start = -1
 
 
-def _parse_qwen_style(text: str) -> list[ParsedToolCall]:
+def _parameter_schemas(tools: Sequence[Mapping[str, JsonValue]] | None, name: str) -> dict[str, JsonValue]:
+    """Return the JSON schema of each parameter of tool ``name``, or ``{}`` when it is not declared."""
+    for tool in tools or ():
+        function = tool.get("function", tool)
+        if isinstance(function, Mapping) and function.get("name") == name:
+            parameters = function.get("parameters")
+            properties = parameters.get("properties") if isinstance(parameters, dict) else None
+            return properties if isinstance(properties, dict) else {}
+    return {}
+
+
+def _tagged_value(text: str, schema: JsonValue) -> JsonValue:
+    """Read an argument written as plain text: verbatim for a string parameter, otherwise as JSON if it parses."""
+    declared = schema.get("type") if isinstance(schema, dict) else None
+    if declared == "string" or (isinstance(declared, list) and "string" in declared):
+        return text
+    if text in _PYTHON_LITERALS:
+        return _PYTHON_LITERALS[text]
+    try:
+        value: JsonValue = json.loads(text)
+    except ValueError:
+        return text
+    return value
+
+
+def _parse_tagged_call(inner: str, raw: str, tools: Sequence[Mapping[str, JsonValue]] | None) -> ParsedToolCall | None:
+    """Parse a ``<tool_call>`` body that tags each argument instead of holding a JSON object.
+
+    Returns ``None`` when ``inner`` is in neither tagged format. A call whose arguments are cut short or
+    malformed keeps its name, with ``arguments_valid_json=False``.
+    """
+    for call_re, argument_re, closer in _TAGGED_CALL_FORMATS:
+        call = call_re.fullmatch(inner)
+        if call is None:
+            continue
+        name, body = call["name"], call["body"]
+        schemas = _parameter_schemas(tools, name)
+        arguments: dict[str, JsonValue] = {}
+        end = 0
+        while argument := argument_re.match(body, end):
+            arguments[argument["key"]] = _tagged_value(argument["value"], schemas.get(argument["key"]))
+            end = argument.end()
+        if body[end:] != closer:
+            return ParsedToolCall(name=name, arguments={}, arguments_valid_json=False, raw=raw)
+        return ParsedToolCall(name=name, arguments=arguments, arguments_valid_json=True, raw=raw)
+    return None
+
+
+def _parse_qwen_style(text: str, tools: Sequence[Mapping[str, JsonValue]] | None = None) -> list[ParsedToolCall]:
     calls: list[ParsedToolCall] = []
     for m in _QWEN_RE.finditer(text):
         inner = m.group(1)
         try:
             obj: JsonValue = json.loads(inner)
         except json.JSONDecodeError:
-            calls.append(ParsedToolCall(name=None, arguments={}, arguments_valid_json=False, raw=m.group(0)))
+            tagged = _parse_tagged_call(inner, m.group(0), tools)
+            calls.append(tagged or ParsedToolCall(name=None, arguments={}, arguments_valid_json=False, raw=m.group(0)))
             continue
         if isinstance(obj, list):
             for item in obj:
@@ -305,7 +373,7 @@ def _parse_generic_json(text: str) -> list[ParsedToolCall]:
     return calls
 
 
-def parse_tool_calls(text: str) -> list[ParsedToolCall]:
+def parse_tool_calls(text: str, tools: Sequence[Mapping[str, JsonValue]] | None = None) -> list[ParsedToolCall]:
     """Extract every tool call from a generated model response.
 
     Wrappers are tried in order of specificity; the first wrapper that
@@ -315,6 +383,8 @@ def parse_tool_calls(text: str) -> list[ParsedToolCall]:
 
     Args:
         text: raw decoded text from ``model.generate()``.
+        tools: tool definitions the model was given. Tagged formats write argument values as plain text, so
+            the schemas tell the string ``"10001"`` from the number. JSON formats do not need them.
 
     Returns:
         Parsed tool calls in document order. Possibly empty.
@@ -322,17 +392,13 @@ def parse_tool_calls(text: str) -> list[ParsedToolCall]:
     if not text:
         return []
 
-    for parser in (
-        _parse_harmony_style,
-        _parse_qwen_style,
-        _parse_llama_style,
-        _parse_mistral_style,
-    ):
-        result = parser(text)
-        if result:
-            return result
-
-    return _parse_generic_json(text)
+    return (
+        _parse_harmony_style(text)
+        or _parse_qwen_style(text, tools)
+        or _parse_llama_style(text)
+        or _parse_mistral_style(text)
+        or _parse_generic_json(text)
+    )
 
 
 def _coerce_gt_args(args_value: JsonValue) -> dict[str, JsonValue]:
