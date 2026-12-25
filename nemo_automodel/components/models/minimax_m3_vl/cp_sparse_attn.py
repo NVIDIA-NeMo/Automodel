@@ -108,7 +108,7 @@ def _block_sel_flat_offset(
         batch_idx: Scalar batch coordinate of the table (after any head grouping).
         index_head: Scalar index-head coordinate.
         query_idx: Scalar local query coordinate, already clamped in range.
-        kv_block: Scalar key block coordinate (``kv_idx // block_size``), already clamped.
+        kv_block: Scalar key block coordinate relative to the document start, already clamped.
         num_index_heads: Size of the table's index-head axis.
         query_length: Size of the table's query axis.
         num_blocks: Size of the table's key-block axis.
@@ -633,9 +633,14 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             q_doc = doc_global.index_select(1, q_slots)  # [B, t_local]
 
         # 3. block selection: local queries vs the global key sequence (no grad).
-        document_starts = document_start_slots(doc_global)
+        idxer = self.indexer
+        # If every causal block fits, the existing document check handles position resets.
+        document_starts = (
+            document_start_slots(doc_global)
+            if packed_ids is not None or k_g.shape[1] > idxer.block_size * idxer.topk_blocks
+            else None
+        )
         with torch.no_grad():
-            idxer = self.indexer
             idx_q = idxer.index_q_norm(
                 idxer.index_q_proj(x).view(bsz, t_local, idxer.num_index_heads, idxer.index_head_dim)
             )
@@ -740,6 +745,12 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         # _block_sel_flat_offset.
         sel_heads, sel_queries, sel_blocks = block_sel.shape[1], block_sel.shape[2], block_sel.shape[3]
         block_sel_flat = block_sel.reshape(-1)
+        packed_blocks = None
+        if document_starts is not None:
+            slots = torch.arange(t_global, device=q.device)
+            query_starts = document_starts.index_select(1, q_positions)
+            key_blocks = (slots - document_starts) // block_size
+            packed_blocks = (query_starts, key_blocks)
 
         def cp_sparse_mask(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
             """Check whether a query can attend to a key.
@@ -766,14 +777,13 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             else:
                 h_idx = h // rep
             keep = kv_idx <= q_positions[q_idx]
-            key_pos = kv_idx
-            if document_starts is not None:
-                start = document_starts[b, q_positions[q_idx]]
-                keep = keep & (kv_idx >= start)
-                key_pos = torch.where(kv_idx >= start, kv_idx - start, 0)
-            sel_offset = _block_sel_flat_offset(
-                b, h_idx, q_idx, key_pos // block_size, sel_heads, sel_queries, sel_blocks
-            )
+            if packed_blocks is None:
+                key_block = kv_idx // block_size
+            else:
+                starts, blocks = packed_blocks
+                keep = keep & (kv_idx >= starts[b, q_idx])
+                key_block = blocks[b, kv_idx]
+            sel_offset = _block_sel_flat_offset(b, h_idx, q_idx, key_block, sel_heads, sel_queries, sel_blocks)
             keep = keep & block_sel_flat[sel_offset]
             if key_valid is not None:
                 keep = keep & key_valid[b, kv_idx]
