@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Two-rank packed CP parity for Qwen3.8-Flash-Next QSA on the CUDA flex and FA4 paths.
+"""Two-rank packed CP parity for Qwen3.8-Flash-Next QSA on CUDA with Flex, FA4 and Triton.
 
 One packed THD row (two documents plus CP padding) is sharded contiguously
 over CP=2 with the production sharder. Each rank runs its local shard through
@@ -30,7 +30,8 @@ selection sized the mask by the local shard instead of the gathered K/V
 it because the flex mask is only built on CUDA. The FA4 backend builds its
 membership table and block lists from local queries against global keys. It
 uses a longer row so each rank's queries and the global keys span multiple blocks.
-It runs on SM90 and SM100-family (10.x/11.x) GPUs.
+It runs on SM90 and SM100-family (10.x/11.x) GPUs. On SM90+, Triton reads
+the global routes directly on the same long row.
 
 Run::
 
@@ -129,15 +130,15 @@ def _check_packed_cp_parity(attn: str, cp_mesh: DeviceMesh, device: torch.device
     """Compare this rank's packed CP2 shard with the full packed row run in one process.
 
     Args:
-        attn: QSA backend (``"flex"`` or ``"fa4"``) of both the CP2 layer and the CP1 reference.
+        attn: QSA backend shared by the CP2 layer and the CP1 reference.
         cp_mesh: One-dimensional CP mesh over the two ranks.
         device: This rank's CUDA device.
     """
     rank = dist.get_rank()
     world_size = dist.get_world_size()
-    # The second FA4 document crosses the shard boundary. Each rank has two
+    # The second document crosses the shard boundary. Each rank on the long row has two
     # 128-query tiles and attends to keys in multiple global KV tiles.
-    boundaries, padded_length = ((0, 67, 266), 272) if attn == "fa4" else ((0, 3, 10), 16)
+    boundaries, padded_length = ((0, 67, 266), 272) if attn in ("fa4", "triton") else ((0, 3, 10), 16)
     total_tokens = boundaries[-1]
     input_ids = torch.arange(1, total_tokens + 1, dtype=torch.long).view(1, -1)
     document_positions = torch.cat([torch.arange(end - start) for start, end in zip(boundaries, boundaries[1:])]).view(
@@ -150,8 +151,9 @@ def _check_packed_cp_parity(attn: str, cp_mesh: DeviceMesh, device: torch.device
             "input_ids": input_ids.clone(),
             "labels": input_ids.clone(),
             "position_ids": document_positions.clone(),
-            "cu_seqlens": torch.tensor(boundaries, dtype=torch.int32),
-            "qkv_format": "thd",
+            "_packed_seq_ids": torch.repeat_interleave(
+                torch.arange(1, len(boundaries)), torch.tensor(boundaries).diff()
+            ).view(1, -1),
         },
         padding_token_id=0,
         pad_multiple=4,
@@ -245,7 +247,7 @@ def _check_packed_cp_parity(attn: str, cp_mesh: DeviceMesh, device: torch.device
         dist.all_reduce(summed_gradient, group=dist.group.WORLD)
         assert reference_gradient is not None, name
         reference_gradient = reference_gradient.float()
-        if attn == "fa4":
+        if attn in ("fa4", "triton"):
             # The longer row accumulates more BF16 terms. Bound both the total
             # error and the largest coordinate error relative to this parameter.
             error = summed_gradient - reference_gradient
@@ -276,6 +278,8 @@ def main() -> None:
 
     cp_mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("cp",))["cp"]
     backends = ["flex"]
+    if torch.cuda.get_device_capability(device)[0] >= 9:
+        backends.append("triton")
     if _fa4_supported(device):
         backends.append("fa4")
     elif rank == 0:

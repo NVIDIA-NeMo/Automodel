@@ -15,7 +15,7 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
-from typing import Any, Union
+from typing import TYPE_CHECKING, Any, TypedDict, Union, Unpack
 
 import torch
 import torch.distributed as dist
@@ -40,6 +40,8 @@ from nemo_automodel.components.models.deepseek_v3.rope_utils import (
     precompute_freqs_cis,
 )
 from nemo_automodel.components.models.glm_moe_dsa.cp import (
+    GatherOrder,
+    QueryLayout,
     gather_order,
     glm_dsa_cp_enabled,
     glm_dsa_gather_replay,
@@ -55,6 +57,37 @@ from nemo_automodel.components.moe.layers import MLP, MoE, MoEConfig
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
+if TYPE_CHECKING:
+    from nemo_automodel.components.models.glm_moe_dsa.kernels.cudnn_dsa import CudnnDsaPackedMetadata
+
+
+class GlmDsaPackedInputs(TypedDict, total=False):
+    """Packed THD metadata accepted from the collator and native CP sharder."""
+
+    qkv_format: str
+    cu_seqlens: torch.Tensor
+    cu_seqlens_padded: torch.Tensor
+    max_seqlen: torch.Tensor
+    glm_dsa_cp_query_indices: torch.Tensor
+    cp_size: int
+    cp_rank: int
+    _glm_dsa_cp_group: dist.ProcessGroup | None
+    _glm_dsa_shard_rows: torch.Tensor
+    _glm_dsa_shard_layout: QueryLayout
+
+
+class GlmDsaBlockKwargs(GlmDsaPackedInputs, total=False):
+    """Rotary phases, masks and precomputed sparse-attention metadata passed to each block."""
+
+    freqs_cis: torch.Tensor
+    attention_mask: torch.Tensor | None
+    padding_mask: torch.Tensor | None
+    _glm_dsa_cp_gather_order: GatherOrder | None
+    _cudnn_dsa_packed_metadata: "CudnnDsaPackedMetadata"
+    _cudnn_dsa_topk_length: torch.Tensor
+    _cudnn_dsa_all_rows_nonempty: bool
+    _cudnn_dsa_valid_row_indices: torch.Tensor | None
+
 
 def _uses_indexshare(config: GlmMoeDsaConfig) -> bool:
     """Return whether the model has layers that reuse another layer's DSA indices."""
@@ -63,6 +96,8 @@ def _uses_indexshare(config: GlmMoeDsaConfig) -> bool:
 
 
 class Block(nn.Module):
+    attention_cls = GlmMoeDsaMLA
+
     def __init__(self, layer_idx: int, config: GlmMoeDsaConfig, moe_config: MoEConfig, backend: BackendConfig):
         super().__init__()
         # IndexShare: per-layer indexer mode from `config.indexer_types`. A "shared" layer
@@ -70,7 +105,7 @@ class Block(nn.Module):
         # field (e.g. GLM-5.1, which runs a full indexer every layer), every layer is "full".
         indexer_types = getattr(config, "indexer_types", None)
         self.skip_topk = indexer_types is not None and indexer_types[layer_idx] == "shared"
-        self.self_attn = GlmMoeDsaMLA(config, backend, skip_topk=self.skip_topk)
+        self.self_attn = self.attention_cls(config, backend, skip_topk=self.skip_topk)
 
         # Thread dtype from config.torch_dtype so the block's own params stay
         # aligned with the rest of the model (fp32 under fp32 master weights).
@@ -83,6 +118,8 @@ class Block(nn.Module):
             first_k_dense_replace = getattr(config, "first_k_dense_replace", 0)
             is_moe_layer = layer_idx >= first_k_dense_replace
 
+        # The MoE-only activation checkpoint wrapper preserves attributes but changes isinstance checks.
+        self.is_moe = is_moe_layer
         if is_moe_layer:
             self.mlp = MoE(moe_config, backend)
         else:
@@ -152,11 +189,7 @@ class Block(nn.Module):
         return x, topk_indices
 
     def _mlp(self, x: torch.Tensor, padding_mask: torch.Tensor | None) -> torch.Tensor:
-        if isinstance(self.mlp, MLP):
-            return self.mlp(x)
-        else:
-            assert isinstance(self.mlp, MoE)
-            return self.mlp(x, padding_mask)
+        return self.mlp(x, padding_mask) if self.is_moe else self.mlp(x)
 
     def init_weights(self, buffer_device: torch.device):
         for norm in (self.input_layernorm, self.post_attention_layernorm):
@@ -166,6 +199,8 @@ class Block(nn.Module):
 
 
 class GlmMoeDsaModel(nn.Module):
+    block_cls = Block
+
     def __init__(
         self,
         config: GlmMoeDsaConfig,
@@ -214,7 +249,7 @@ class GlmMoeDsaModel(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=model_dtype)
         self.layers = torch.nn.ModuleDict()
         for layer_id in range(config.num_hidden_layers):
-            self.layers[str(layer_id)] = Block(layer_id, config, self.moe_config, backend)
+            self.layers[str(layer_id)] = self.block_cls(layer_id, config, self.moe_config, backend)
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -244,6 +279,7 @@ class GlmMoeDsaModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         prev_topk_indices: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run the decoder stack, returning ``(hidden_states, topk_indices)``.
@@ -258,6 +294,7 @@ class GlmMoeDsaModel(nn.Module):
                 additive attention mask broadcastable to ``[batch, heads, query, key]``.
             padding_mask: Optional boolean mask with the input token axes; ``True``
                 marks padding. Packed THD callers supply shape ``[tokens]``.
+            inputs_embeds: Optional embeddings [batch, sequence, hidden] or [tokens, hidden].
             prev_topk_indices: Optional previous pipeline stage's IndexShare selection,
                 shaped ``[batch, sequence, K]`` or packed ``[tokens, 1, K]``. Packed
                 values are global THD padded-storage K/V coordinates.
@@ -284,15 +321,15 @@ class GlmMoeDsaModel(nn.Module):
                 raise ValueError(f"cp_size must match the CP process group size ({group_size})")
             attn_kwargs["cp_size"] = group_size
 
-        freqs_cis = freqs_cis_from_position_ids(
+        freqs_cis = self._position_frequencies(
             position_ids,
-            self.freqs.to(position_ids.device),
             qkv_format=attn_kwargs.get("qkv_format", "bshd"),
-            for_fused_rope=self.backend.rope_fusion,
             cp_size=attn_kwargs.get("cp_size", 1),
         )
 
-        h = self.embed_tokens(input_ids) if self.embed_tokens is not None else input_ids
+        h = inputs_embeds if inputs_embeds is not None else input_ids
+        if inputs_embeds is None and self.embed_tokens is not None:
+            h = self.embed_tokens(input_ids)
 
         cp_size = int(attn_kwargs.get("cp_size", 1))
         if cp_size > 1 and attn_kwargs.get("qkv_format") == "thd":
@@ -358,6 +395,52 @@ class GlmMoeDsaModel(nn.Module):
             attn_kwargs["_cudnn_dsa_all_rows_nonempty"] = packed_metadata.all_rows_nonempty
             attn_kwargs["_cudnn_dsa_valid_row_indices"] = packed_metadata.valid_row_indices
 
+        h, topk_indices = self._run_layers(
+            h,
+            prev_topk_indices,
+            freqs_cis=freqs_cis,
+            attention_mask=attention_mask,
+            padding_mask=padding_mask,
+            **attn_kwargs,
+        )
+        h = self.norm(h) if self.norm else h
+        return h, topk_indices
+
+    def _position_frequencies(self, position_ids: torch.Tensor, *, qkv_format: str, cp_size: int) -> torch.Tensor:
+        """Build the rotary phases for each local query.
+
+        Args:
+            position_ids: Integer positions [batch, sequence] or packed [tokens].
+            qkv_format: BSHD or THD layout.
+            cp_size: Number of context-parallel ranks.
+
+        Returns:
+            Complex phases [batch, sequence, pairs] or [tokens, pairs], or fused real angles [sequence, 1, 1, 2*pairs].
+        """
+        return freqs_cis_from_position_ids(
+            position_ids,
+            self.freqs.to(position_ids.device),
+            qkv_format=qkv_format,
+            for_fused_rope=self.backend.rope_fusion,
+            cp_size=cp_size,
+        )
+
+    def _run_layers(
+        self,
+        h: torch.Tensor,
+        prev_topk_indices: torch.Tensor | None,
+        **block_kwargs: Unpack[GlmDsaBlockKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run the physical decoder layers owned by this pipeline stage.
+
+        Args:
+            h: Hidden states [batch, sequence, hidden] or packed [tokens, hidden].
+            prev_topk_indices: Incoming key selection [batch, sequence, k] or [tokens, 1, k].
+            **block_kwargs: Per-token rotary phases, masks and packed layout metadata from forward.
+
+        Returns:
+            Updated hidden states and selection with the corresponding input layouts.
+        """
         # IndexShare: thread the most recent "full" layer's top-k selection forward so the
         # following "shared" layers can reuse it. Legacy GLM configs have no shared layers, so
         # avoid retaining and propagating their per-layer selections.
@@ -366,16 +449,12 @@ class GlmMoeDsaModel(nn.Module):
         for layer in self.layers.values():
             h, layer_topk_indices = layer(
                 x=h,
-                freqs_cis=freqs_cis,
-                attention_mask=attention_mask,
-                padding_mask=padding_mask,
                 prev_topk_indices=topk_indices if uses_indexshare else None,
-                **attn_kwargs,
+                **block_kwargs,
             )
             if uses_indexshare:
                 topk_indices = layer_topk_indices
 
-        h = self.norm(h) if self.norm else h
         return h, topk_indices
 
     @torch.no_grad()
@@ -396,11 +475,13 @@ class GlmMoeDsaModel(nn.Module):
         """Update the noaux router correction bias of each local MoE layer; dense layers and disabled gates are skipped."""
         with torch.no_grad():
             for block in self.layers.values():
-                if isinstance(block.mlp, MoE) and block.mlp.gate.bias_update_factor > 0:
+                if block.is_moe and block.mlp.gate.bias_update_factor > 0:
                     block.mlp.gate.update_bias()
 
 
 class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
+    decoder_cls = GlmMoeDsaModel
+    adapter_cls = GlmMoeDsaStateDictAdapter
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
     _packed_cp_attn_backends = ("tilelang", "cudnn")
     _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
@@ -461,7 +542,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         if resolved_backend.gate_precision is None:
             resolved_backend = replace(resolved_backend, gate_precision=torch.float32)
         self.backend = resolved_backend
-        self.model = GlmMoeDsaModel(
+        self.model = self.decoder_cls(
             config,
             backend=self.backend,
             moe_config=moe_config,
@@ -473,7 +554,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         # the TE FP8 autocast that ``backend.linear='te'`` + ``te_fp8`` would otherwise apply to it.
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
-            self.state_dict_adapter = GlmMoeDsaStateDictAdapter(
+            self.state_dict_adapter = self.adapter_cls(
                 self.config, self.model.moe_config, self.backend, dtype=model_dtype
             )
 
@@ -549,7 +630,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         if self.model.embed_tokens is None:
             return True
         try:
-            return len(self.model.layers) != int(self.config.num_hidden_layers)
+            return len(self.model.layers) != int(self.config.get_text_config().num_hidden_layers)
         except TypeError:
             return False
 
@@ -580,13 +661,13 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             and ``[microbatch, seq_len, min(index_topk, seq_len)]``. Top-k carry metadata is
             float32 because pipeline receive buffers require gradients.
         """
-        hidden_size = self.config.hidden_size
-        vocab_size = self.config.vocab_size
+        hidden_size = self.config.get_text_config().hidden_size
+        vocab_size = self.config.get_text_config().vocab_size
         # Optimized indexers always return ``index_topk`` columns. Under TileLang
         # CP the query length is sharded (for example 4096 / cp8 = 512), while
         # K/V are gathered inside the model, so capping by the local query
         # length would under-declare the inter-stage carry shape.
-        index_topk = int(self.config.index_topk)
+        index_topk = int(self.config.get_text_config().index_topk)
         optimized_thd = self.backend.attn in ("tilelang", "cudnn")
         topk = index_topk if optimized_thd else min(index_topk, seq_len)
 
@@ -608,7 +689,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             hidden_meta = meta((microbatch_size, seq_len, hidden_size), dtype)
             topk_meta = meta((microbatch_size, seq_len, topk), torch.float32)
 
-        uses_indexshare = _uses_indexshare(self.config)
+        uses_indexshare = _uses_indexshare(self.config.get_text_config())
         if is_first:
             inputs_meta = (meta((microbatch_size, seq_len), torch.long),)
         elif uses_indexshare:
@@ -718,7 +799,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             else getattr(self.config, "output_hidden_states", False)
         )
 
-        uses_indexshare = _uses_indexshare(self.config)
+        uses_indexshare = _uses_indexshare(self.config.get_text_config())
 
         # Carry-in arrives as float32 (see get_pipeline_stage_metas, where the pipeline recv
         # buffer must be a grad-capable dtype); restore the int64 index values.
@@ -799,7 +880,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         buffer_device = buffer_device or torch.device(f"cuda:{torch.cuda.current_device()}")
         with buffer_device:
             self.model.init_weights(buffer_device=buffer_device)
-            final_out_std = self.config.hidden_size**-0.5
+            final_out_std = self.config.get_text_config().hidden_size ** -0.5
             cutoff_factor = 3
             if self.lm_head is not None:
                 nn.init.trunc_normal_(
@@ -812,9 +893,9 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
         cast_model_to_dtype(self, dtype)
         for layer in self.model.layers.values():
-            if isinstance(layer.mlp, MoE):
+            if layer.is_moe:
                 layer.mlp.gate.e_score_correction_bias = torch.zeros(
-                    (self.config.n_routed_experts), dtype=torch.float32
+                    (self.config.get_text_config().n_routed_experts), dtype=torch.float32
                 ).to(buffer_device)
 
 
