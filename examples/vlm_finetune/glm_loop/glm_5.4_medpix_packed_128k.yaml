@@ -1,0 +1,123 @@
+# GLM-5.4 MedPix SFT on 128 GB200 GPUs. DP4 x CP32, overlapping EP64, with PP1 and TP1.
+# Each step processes four 128K packs. Split whole images across the CP group before encoding.
+recipe: FinetuneRecipeForVLM
+seed: 42
+
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 1
+  max_steps: 100
+  num_epochs: null
+  ckpt_every_steps: 1000
+  val_every_steps: 1000
+  gc_every_steps: 10
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 60
+
+distributed:
+  strategy: fsdp2
+  dp_size: 4
+  cp_size: 32
+  ep_size: 64
+  pp_size: 1
+  tp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: true
+  multimodal:
+    frozen_sharding: per_layer
+    vision:
+      frame_sharding:
+        enabled: true
+        mesh_dims: [cp]
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+    ignore_router_for_ac: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: zai-org/GLM-5.4-BF16
+  revision: a546af7b525aac32187222e5fcff6a67ed960a08  # pragma: allowlist secret
+  dtype: bfloat16
+  trust_remote_code: false
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  moe_overrides:
+    gate_bias_update_factor: 0.0
+    force_e_score_correction_bias: true
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: cudnn
+    cp_query_layout: head_tail
+    linear: torch
+    rms_norm: torch_fp32
+    rope_fusion: false
+    experts: torch_mm
+    dispatcher: hybridep
+    gate_precision: float32
+    fake_balanced_gate: false
+    enable_hf_state_dict_adapter: true
+    enable_fsdp_optimizations: true
+
+freeze_config:
+  freeze_vision_tower: true
+
+checkpoint:
+  enabled: false
+  load_metadata_with_gloo: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.chunked_ce.ChunkedCrossEntropy
+
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  revision: 69eb219d477ab8699296da1fd6b89beb768042d3  # pragma: allowlist secret
+  split: train
+  seed: 42
+  chat_template: examples/llm_finetune/glm5_next/glm5_3_flash_training_chat_template.jinja
+  truncate: false
+  inject_fake_images: false
+
+packed_sequence:
+  pretokenize: true
+  max_length: 131073  # Keep one extra token for the per-document next-token shift.
+  pack_size: 131072
+  collate_max_length: 131072
+  packing_format: thd
+  packing_ratio: 0.96
+  drop_long_samples: true
+  balance_media_tokens: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 2
+  persistent_workers: true
+  prefetch_factor: 1
+  pin_memory: true
+  drop_last: true
+  shuffle: true
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  lr: 1.0e-5
+  weight_decay: 0
+  adam_w_mode: true
+  bias_correction: true
+  master_weights: true
+  master_weight_dtype: torch.float32
+  store_param_remainders: true
+  exp_avg_dtype: torch.float32
+  exp_avg_sq_dtype: torch.float32
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  cluster_tag: gb200
+  nemo_ci_schedule: skipped
