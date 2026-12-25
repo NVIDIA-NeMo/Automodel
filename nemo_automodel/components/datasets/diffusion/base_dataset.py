@@ -16,13 +16,22 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, TypedDict
 
 from torch.utils.data import Dataset
 
 from .multi_tier_bucketing import MultiTierBucketCalculator
 
 logger = logging.getLogger(__name__)
+
+
+class _BucketGroup(TypedDict):
+    indices: list[int]
+    aspect_name: str
+    aspect_ratio: float
+    resolution: tuple[int, int]
+    num_frames: int | None
+    pixels: int
 
 
 class BaseMultiresolutionDataset(Dataset, ABC):
@@ -85,7 +94,7 @@ class BaseMultiresolutionDataset(Dataset, ABC):
         else:
             return "square"
 
-    def _group_by_bucket(self):
+    def _group_by_bucket(self) -> None:
         """Group samples by bucket (aspect_ratio + resolution + num_frames).
 
         Video samples with different frame counts get separate buckets, because their latents cannot be
@@ -107,7 +116,7 @@ class BaseMultiresolutionDataset(Dataset, ABC):
             bucket_key = (aspect_name, resolution, num_frames)
 
             if bucket_key not in self.bucket_groups:
-                self.bucket_groups[bucket_key] = {
+                group: _BucketGroup = {
                     "indices": [],
                     "aspect_name": aspect_name,
                     "aspect_ratio": aspect_ratio,
@@ -115,6 +124,7 @@ class BaseMultiresolutionDataset(Dataset, ABC):
                     "num_frames": num_frames,
                     "pixels": resolution[0] * resolution[1],
                 }
+                self.bucket_groups[bucket_key] = group
 
             self.bucket_groups[bucket_key]["indices"].append(idx)
 
