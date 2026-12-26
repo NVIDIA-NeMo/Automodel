@@ -42,7 +42,31 @@ Start with a bi-encoder when you need embeddings for approximate nearest-neighbo
 the first pass if the model mostly sees easy negatives. Train a cross-encoder when a separate retriever already produces
 a small candidate set and you want a stronger reranking stage.
 
+## Choose a Released Checkpoint
+
+Start from a released embedding or reranking model when adapting retrieval to your data.
+The following examples load released checkpoints and preserve their task-specific model settings:
+
+| Task | Model | Configuration |
+| --- | --- | --- |
+| Text embedding distillation | Nemotron 3 Embed 1B with an 8B teacher | [Text distillation example](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/distillation/nemotron3_embed_1b_distill.yaml) |
+| Multimodal embedding | Nemotron 3.5 Embed 8B | [Embedding example](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/nemotron_3_5/embed_8b_multimodal.yaml) |
+| Multimodal reranking | Nemotron 3.5 Rerank 8B | [Reranking example](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/nemotron_3_5/rerank_8b_multimodal.yaml) |
+| Text reranking | Qwen3-Reranker-4B | [Qwen3 fine-tuning example](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/cross_encoder/qwen3_4b_reranker_agentir.yaml) |
+
+Follow the [Nemotron 3.5 README](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/retrieval/nemotron_3_5/README.md)
+for multimodal data and launch instructions. For Qwen3, follow the
+[model page](/model-coverage/reranking-models/qwen/Qwen3-Reranker-4B), including its model-specific collator.
+These workflows adapt existing checkpoints. They do not reproduce the released models' original training pipelines.
+
+Follow your selected released model's instructions first. The optional Llama verification below
+illustrates the shared training workflow using base language-model weights.
+For additional backbone initialization examples, refer to
+[Train Retrieval Models from Base Checkpoints](/recipes-e2e-examples/retrieval-base-models).
+
 ## Quickstart
+
+This optional verification uses base Llama weights. It does not fine-tune the released checkpoint selected above.
 
 Before running the examples:
 
@@ -72,12 +96,15 @@ automodel examples/retrieval/bi_encoder/llama3_2_1b.yaml --nproc-per-node 1 \
   --step_scheduler.global_batch_size 4 \
   --step_scheduler.local_batch_size 1 \
   --step_scheduler.max_steps 10 \
+  --lr_scheduler.lr_warmup_steps 0 \
   --dataset.max_train_samples 40
 ```
 
 `max_train_samples` shortens the training rows after the configured `hf://` split and corpus are loaded. This is a
 training-step verification, not a lightweight data-loading check. First-run downloads and corpus loading can still take
 time and disk. For a small data-loading check, point the config at a local retrieval JSON or JSONL sample.
+
+The short verification run disables warmup so the configured warmup does not exceed its 10 training steps.
 
 The first artifact to check is `training.jsonl` under `checkpoint.checkpoint_dir`. JSONL metrics are buffered, so
 standard output and error are still the best live signals during a very short run.
@@ -104,6 +131,11 @@ GPU counts that do not divide `32` need an explicit `--step_scheduler.global_bat
 For example, a 6-GPU run can use `--step_scheduler.global_batch_size 120` or another multiple of `4 * 6`.
 
 ## Choose a Recipe
+
+Choose a released model from [Embedding Models](/model-coverage/embedding-models/overview)
+or [Reranking Models](/model-coverage/reranking-models/overview). To initialize a custom
+retrieval model from Llama or Ministral weights, follow
+[Train Retrieval Models from Base Checkpoints](/recipes-e2e-examples/retrieval-base-models).
 
 Choose the recipe that matches your retrieval stage:
 
@@ -137,7 +169,7 @@ The following table summarizes the supported model families and their effective 
 | Model `config.model_type` | Bi-Encoder Behavior | Cross-Encoder Behavior | Effective Retrieval Keyword Arguments |
 |---------------------------|---------------------|------------------------|----------------------------|
 | `llama`, `llama_bidirec` | Uses `LlamaBidirectionalModel` with configurable text attention. | Uses `LlamaBidirectionalForSequenceClassification` with configurable text attention. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. Cross-encoder: `pooling`, `num_labels`, `temperature`, and `is_causal` on the Llama scoring config. |
-| `ministral3` | Uses the stock Hugging Face `Ministral3Model` with configurable text attention. | Uses the stock Hugging Face `Ministral3ForSequenceClassification` with configurable text attention. | Bi-encoder: wrapper-level `pooling`, `l2_normalize`, `is_causal`, plus top-level recipe `temperature`. Cross-encoder: forwards `num_labels` and applies `is_causal`; custom `pooling` and `temperature` are ignored. |
+| `ministral3` | Uses the stock Hugging Face `Ministral3Model` with configurable text attention. | Uses the stock Hugging Face `Ministral3ForSequenceClassification` with configurable text attention. | Bi-encoder: wrapper-level `pooling`, `l2_normalize`, `is_causal`, plus top-level recipe `temperature`. Cross-encoder: forwards `num_labels` and applies `is_causal`. Custom `pooling` and `temperature` are ignored. |
 | `ministral3_bidirec` | Uses the legacy custom `Ministral3BidirectionalModel` with configurable text attention. | Direct cross-encoder scoring is not supported by the custom retrieval registry. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. |
 | `llama_nemotron_vl` | Uses `LlamaNemotronVLModel` and applies the attention policy only to its language tower. | Direct cross-encoder scoring is not supported by the custom retrieval registry today. | Bi-encoder: `pooling`, wrapper-level `l2_normalize`, `is_causal`, and top-level recipe `temperature`. |
 | Any model type without a retrieval registry entry | Falls back to `AutoModel` and applies the resolved attention policy. | Falls back to `AutoModelForSequenceClassification` and applies the resolved attention policy. | Bi-encoder fallback receives standard Hugging Face `from_pretrained` keyword arguments. `pooling`, `l2_normalize`, and `is_causal` apply in the NeMo AutoModel wrapper. Cross-encoder fallback forwards `num_labels` and applies `is_causal`. Custom `pooling` and `temperature` are ignored. |
@@ -333,7 +365,7 @@ with `model.temperature`, replace `q_max_len` and `p_max_len` with `rerank_max_l
 now scales the cross-encoder's listwise training and validation loss, as it does for the bi-encoder. When converting
 an existing cross-encoder config, set it to `1.0` to preserve the previous loss behavior. For a non-unit top-level
 temperature, keep `model.temperature: 1.0` so scores are not scaled twice. `model.temperature` also changes exported
-inference scores; the top-level temperature changes only the recipe loss.
+inference scores. The top-level temperature changes only the recipe loss.
 
 ## Configure a Bi-Encoder
 
@@ -449,8 +481,8 @@ dataloader:
 
 The following settings control cross-encoder behavior:
 
-- `model.is_causal`: optional text self-attention policy. An explicit value overrides saved metadata; when omitted, the
-  wrapper restores a saved value or preserves the scoring backbone's native mode.
+- `model.is_causal`: optional text self-attention policy. An explicit value overrides saved metadata. If you omit this
+  setting, the wrapper restores a saved value or preserves the scoring backbone's native mode.
 - `rerank_max_length`: maximum combined query-passage sequence length.
 - `prompt_template`: controls how the pair is serialized before tokenization. It must include `{query}` and `{passage}`.
 - `n_passages`: number of candidates per query. The positive passage must remain first in each group because labels point
@@ -491,8 +523,8 @@ gradient_accumulation_steps = global_batch_size / (local_batch_size * data_paral
 ```
 
 `global_batch_size` must be divisible by `local_batch_size * data_parallel_size`, and the result must be at least `1`.
-For the supported data-parallel FSDP2 configuration, `data_parallel_size` is the total GPU count. For example, two
-8-GPU nodes have `data_parallel_size: 16`.
+For the supported data-parallel FSDP2 configuration, `data_parallel_size` is the total GPU count. For example,
+2 nodes with 8 GPUs each have `data_parallel_size: 16`.
 
 For Distributed Data Parallel (DDP) recipes, keep `distributed.static_graph: false` whenever
 `gradient_accumulation_steps > 1`. If the model
@@ -546,6 +578,8 @@ multi-rank runs, validation uses the same distributed sampler path as training a
 shapes even. Make the validation set divisible by
 `data_parallel_size * validation_dataloader.batch_size` for comparable per-batch `val_loss`, or run validation on one
 GPU when you need every candidate group included.
+
+Run the following command to check the latest validation metrics.
 
 ```bash
 tail -n 5 ./output/llama3_2_1b_encoder/checkpoints/validation.jsonl
@@ -851,14 +885,14 @@ Use a cross-encoder checkpoint to rerank a shortlist from a retriever. Cross-enc
 jointly, so they are usually too expensive for first-stage full-corpus search.
 
 Text reranker training with `CrossEncoderCollator` saves its `prompt_template` as a named `reranking` tokenizer
-chat template. Sentence Transformers 5.6 or later applies that template automatically when you pass query/document
+chat template. Sentence Transformers 5.6 or later applies that template automatically when you pass query and document
 pairs to `CrossEncoder.predict`. Both direct and consolidated saves preserve the template without adding custom
 Python code to the checkpoint. Any existing model requirement for `trust_remote_code` still applies.
 
 This export path supports right truncation and templates ending in `{query}` or `{passage}`. The tokenizer must
 represent its special tokens as a single-sequence prefix and suffix with zero token type IDs. Setup rejects
 incompatible tokenizers or templates because their training tokenization cannot be preserved by this export path.
-The checkpoint's inference limit comes from `tokenizer.model_max_length`; `rerank_max_length` remains the training limit.
+The checkpoint's inference limit comes from `tokenizer.model_max_length`. `rerank_max_length` remains the training limit.
 
 The following example loads a cross-encoder and ranks two passages:
 
