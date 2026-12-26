@@ -61,6 +61,14 @@ def test_conversation_records_are_kept_as_written(tmp_path: Path) -> None:
     assert RECORD["conversation"][1]["content"][0]["image"] == "charts/0.png"
 
 
+def test_conversation_records_keep_their_chat_template_kwargs(tmp_path: Path) -> None:
+    options = {"tools": [{"type": "function", "function": {"name": "done"}}], "reasoning_effort": "low"}
+    (example,) = make_meta_dataset(_meta(tmp_path, [{**RECORD, "chat_template_kwargs": options}]))
+    assert example["chat_template_kwargs"] == options
+    with pytest.raises(ValueError, match="'chat_template_kwargs' must be an object"):
+        make_meta_dataset(_meta(tmp_path, [{**RECORD, "chat_template_kwargs": ["tools"]}]))
+
+
 def test_conversation_records_take_source_options(tmp_path: Path) -> None:
     examples = make_meta_dataset(_meta(tmp_path, [RECORD, RECORD], sample_ratio=1.5, data_augment=True))
     assert len(examples) == 3 and all(example["data_augment"] for example in examples)

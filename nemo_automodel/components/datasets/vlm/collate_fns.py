@@ -1526,6 +1526,14 @@ def default_collate_fn(
         chat_template = chat_template.get("default")
     template_has_generation_kwd = bool(chat_template and GENERATION_REGEX.search(chat_template))
     template_kwargs = {"return_assistant_tokens_mask": True} if template_has_generation_kwd else {}
+    # One apply_chat_template call renders the batch, so its samples must share their options.
+    options = [example.get("chat_template_kwargs") or {} for example in examples]
+    if any(option != options[0] for option in options):
+        raise ValueError(
+            "Samples in one batch have different chat_template_kwargs; pretokenize them "
+            "(PreTokenizedDatasetWrapper renders each sample with its own options)"
+        )
+    template_kwargs.update(options[0] if options else {})
     render = partial(
         processor.apply_chat_template, tokenize=True, return_dict=True, return_tensors="pt", **template_kwargs
     )

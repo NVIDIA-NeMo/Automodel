@@ -952,7 +952,8 @@ def neat_pack_dataset_vlm(
                     conversation = attach_image_augment_seeds(conversation, i, processor)
                 if inject_fake_images and not _conversation_has_media(conversation):
                     conversation, _ = inject_fake_image(conversation, processor)
-                total_tokens, media_tokens = token_counter(conversation)
+                # Per-sample chat template options (tools, reasoning effort) change the rendering.
+                total_tokens, media_tokens = token_counter(conversation, **(example.get("chat_template_kwargs") or {}))
                 estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
             else:
                 estimate = _estimate_sample_length(

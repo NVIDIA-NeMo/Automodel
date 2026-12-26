@@ -930,11 +930,12 @@ def _convert_conversation_record(
         source: Dataset name for error messages.
 
     Returns:
-        ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta`` and
-        ``_text_tokens`` when present; the input record is not modified.
+        ``{"conversation": [...]}`` plus the record's ``mm_inputs_meta``, ``_text_tokens``
+        and ``chat_template_kwargs`` when present; the input record is not modified.
 
     Raises:
-        ValueError: The conversation is not a non-empty list of messages with a role and content.
+        ValueError: The conversation is not a non-empty list of messages with a role and
+            content, or ``chat_template_kwargs`` is not an object.
     """
     messages = example["conversation"]
     if not isinstance(messages, list) or not messages:
@@ -962,6 +963,11 @@ def _convert_conversation_record(
         result["mm_inputs_meta"] = example["mm_inputs_meta"]
     if "_text_tokens" in example:
         result["_text_tokens"] = example["_text_tokens"]
+    if "chat_template_kwargs" in example:
+        options = example["chat_template_kwargs"]
+        if not isinstance(options, dict):
+            raise ValueError(f"Dataset '{source}': a record's 'chat_template_kwargs' must be an object")
+        result["chat_template_kwargs"] = options
     return result
 
 
@@ -1371,7 +1377,9 @@ def make_meta_dataset(
     its whitespace and any ``<image>`` it contains, images can sit anywhere in a message,
     and message keys such as ``reasoning_content`` reach the processor. Relative
     ``image`` and ``video`` paths are joined to ``media_dir``; an image item may state
-    ``height`` and ``width`` as above. For example::
+    ``height`` and ``width`` as above. Such a record may also carry ``chat_template_kwargs``,
+    extra keyword arguments for its own chat template (for example a conversation's ``tools``
+    or ``reasoning_effort``). For example::
 
         {"conversation": [
             {"role": "user", "content": [
@@ -1842,6 +1850,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 if video_metadata:
                     processor_kwargs["video_metadata"] = [video_metadata]
 
+                # Per-sample chat template options, such as a conversation's tool declarations.
+                template_options = dict(example.get("chat_template_kwargs") or {})
                 chat_template = self.processor.chat_template if isinstance(self.processor, ProcessorMixin) else None
                 if isinstance(chat_template, dict):
                     chat_template = chat_template.get("default")
@@ -1854,14 +1864,17 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         return_tensors="pt",
                         return_assistant_tokens_mask=True,
                         processor_kwargs=processor_kwargs,
+                        **template_options,
                     )
                 elif any(base.__name__ == "MistralCommonBackend" for base in type(self.processor).__mro__):
                     # MistralCommonBackend and its subclasses own the HF token API and take no media kwargs.
+                    if template_options:
+                        raise ValueError("chat_template_kwargs are not supported for Mistral processors")
                     result = self.processor.apply_chat_template(
                         [conversation], tokenize=True, return_dict=True, return_tensors="pt"
                     )
                 else:
-                    text = self.processor.apply_chat_template([conversation], tokenize=False)
+                    text = self.processor.apply_chat_template([conversation], tokenize=False, **template_options)
                     if isinstance(text, list):
                         text = text[0]
                     images, videos = _extract_media_from_conversations([conversation])
