@@ -1838,7 +1838,8 @@ def packed_sequence_thd_vlm_collater(
     Args:
         batch: List of packed sample dicts. Each holds ``input_ids``/``labels``/
             ``attention_mask`` of shape ``[seq]`` (mask indexed by sub-sequence),
-            ``position_ids`` of shape ``[seq]`` (1D) or ``[3, seq]`` (mRoPE), and
+            ``position_ids`` of shape ``[seq]`` (1D) or ``[3, seq]`` (mRoPE), an
+            optional media-token mask ``mm_token_type_ids`` of shape ``[seq]``, and
             optional media tensors (``pixel_values`` ``[num_patches, dim]``,
             ``image_grid_thw`` ``[num_images, 3]``, video/second-per-grid analogues).
         padding_idx: Token ID used to pad ``input_ids`` (default 0).
@@ -1850,7 +1851,9 @@ def packed_sequence_thd_vlm_collater(
     Returns:
         Dict with ``input_ids``/``labels`` ``[batch, seq]``, ``position_ids``
         ``[batch, seq]`` or ``[3, batch, seq]``, ``seq_lens``/``seq_lens_padded``
-        ``[batch, max_packs]``, ``qkv_format='thd'``, and concatenated media tensors.
+        ``[batch, max_packs]``, ``qkv_format='thd'``, concatenated media tensors, and
+        ``mm_token_type_ids`` ``[batch, seq]`` (0 at padding) when any pack marks a
+        media token.
     """
     if not batch:
         return {}
@@ -1888,6 +1891,21 @@ def packed_sequence_thd_vlm_collater(
                 _pad_seq(x["vision_token_types"], -1, max_len)
                 if x.get("vision_token_types") is not None
                 else torch.full_like(input_ids[0], -1)
+                for x in batch
+            ]
+        )
+
+    # Keep the media-token mask when a pack marks media tokens: models such as Inkling2
+    # locate image features only through it. Text-only batches leave it out as before.
+    mm_token_type_ids = None
+    if any(
+        x.get("mm_token_type_ids") is not None and bool(torch.as_tensor(x["mm_token_type_ids"]).any()) for x in batch
+    ):
+        mm_token_type_ids = torch.stack(
+            [
+                _pad_seq(x["mm_token_type_ids"], 0, max_len)
+                if x.get("mm_token_type_ids") is not None
+                else torch.zeros_like(input_ids[0])
                 for x in batch
             ]
         )
@@ -1983,6 +2001,8 @@ def packed_sequence_thd_vlm_collater(
 
     if vision_types is not None:
         result["vision_token_types"] = vision_types
+    if mm_token_type_ids is not None:
+        result["mm_token_type_ids"] = mm_token_type_ids
     return result
 
 

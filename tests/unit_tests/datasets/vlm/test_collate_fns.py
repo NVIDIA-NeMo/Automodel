@@ -3753,6 +3753,27 @@ def test_thd_vlm_collater_preserves_multi_media_pack_counts_for_pp():
     assert tuple(media["video_grid_thw"][0].shape) == (2, 3)
 
 
+def test_thd_vlm_collater_keeps_media_token_mask_only_when_a_pack_marks_media():
+    from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
+
+    image_pack = _thd_vlm_make_sample([3, 2], 4)
+    image_pack["mm_token_type_ids"] = torch.tensor([0, 1, 1, 0, 0])
+    text_pack = _thd_vlm_make_sample([3])
+    text_pack["mm_token_type_ids"] = torch.zeros(3, dtype=torch.long)
+
+    out = packed_sequence_thd_vlm_collater([image_pack, text_pack], padding_idx=0, max_length=6)
+    # Padding and text-only packs are never media tokens.
+    assert out["mm_token_type_ids"].tolist() == [[0, 1, 1, 0, 0, 0], [0, 0, 0, 0, 0, 0]]
+
+    no_mask = _thd_vlm_make_sample([3])
+    assert packed_sequence_thd_vlm_collater([image_pack, no_mask])["mm_token_type_ids"].tolist() == [
+        [0, 1, 1, 0, 0],
+        [0, 0, 0, 0, 0],
+    ]
+    # Text-only batches keep the batch keys they had before.
+    assert "mm_token_type_ids" not in packed_sequence_thd_vlm_collater([text_pack])
+
+
 def test_merge_media_values_flattens_mixed_tensor_and_list_packs():
     from nemo_automodel.components.datasets.vlm.collate_fns import _merge_media_values
 

@@ -41,6 +41,7 @@ class _FakeDataset:
 
     def __init__(self, samples):
         self._samples = samples
+        self.inject_fake_images = False
 
     def __len__(self):
         return len(self._samples)

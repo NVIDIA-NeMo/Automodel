@@ -313,3 +313,24 @@ class TestMaskingIntegration:
         assert batch["attention_mask"][0].tolist() == [1, 1, 1]
         # Sample 1: masked.
         assert batch["attention_mask"][1].tolist() == [0, 1, 0]
+
+
+def test_inject_fake_image_lets_the_processor_place_it():
+    conversation = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]
+
+    class Plain:
+        pass
+
+    class Trailing:
+        def inject_fake_image(self, conversation, image):
+            return [*conversation, {"role": "user", "content": [{"type": "image", "image": image}]}]
+
+    leading, needs_mask = fake_image.inject_fake_image(conversation, Plain())
+    assert needs_mask
+    assert leading[0]["content"][0] == {"type": "image", "image": fake_image._FAKE_IMAGE}
+
+    trailing, needs_mask = fake_image.inject_fake_image(conversation, Trailing())
+    assert not needs_mask
+    assert trailing[:2] == conversation
+    assert trailing[2]["content"][0]["image"] is fake_image._FAKE_IMAGE
+    assert conversation == [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]

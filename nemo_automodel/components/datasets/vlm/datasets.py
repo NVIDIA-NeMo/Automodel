@@ -46,6 +46,46 @@ from nemo_automodel.components.datasets.vlm.utils import (
 logger = logging.getLogger(__name__)
 
 
+_recorded_size_mismatch_reported = False
+
+
+def _report_recorded_size_mismatch(idx: int, conversation: Sequence[dict]) -> None:
+    """Warn, once per process, when a loaded image differs from the size its record states.
+
+    Image records may state ``height`` and ``width`` so that packing plans without
+    opening the image. A wrong size mis-fills the packs that hold the sample.
+
+    Args:
+        idx: Dataset index of the sample, for the message.
+        conversation: The sample's messages after its images were loaded as PIL images.
+    """
+    global _recorded_size_mismatch_reported
+    if _recorded_size_mismatch_reported:
+        return
+    for message in conversation:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict) or item.get("type") != "image":
+                continue
+            image, height, width = item.get("image"), item.get("height"), item.get("width")
+            if not (isinstance(image, Image.Image) and type(height) is int and type(width) is int):
+                continue
+            if image.size != (width, height):
+                _recorded_size_mismatch_reported = True
+                logger.warning(
+                    "Sample %d: an image is %dx%d (width x height) but its record states %dx%d. Packing "
+                    "plans from recorded sizes, so packs holding such samples are mis-filled. "
+                    "Later mismatches in this process are not reported.",
+                    idx,
+                    *image.size,
+                    width,
+                    height,
+                )
+                return
+
+
 def _replacement_rng(idx: int) -> random.Random:
     """Per-sample RNG for picking a substitute when sample ``idx`` is unusable.
 
@@ -1216,6 +1256,11 @@ def make_meta_dataset(
         - media_dir (str): Directory prefix for media files.
         - sample_ratio (float): Sampling ratio (0.0 to 1.0, default 1.0).
 
+    A record's image entries are paths or ``{"path": ..., **extra}`` objects whose extra
+    keys are copied onto the image's content item. An entry may state the image's size
+    as ``"height"`` and ``"width"`` in pixels, as stored in the file; a processor that
+    counts packed tokens may then plan without opening the image.
+
     When ``shard_data=True``, each rank loads only its ``1/world_size`` slice of
     every dataset file (interleaved: ``raw_data[rank::world_size]``).  This
     reduces per-rank memory and I/O.  The caller should use a local sampler
@@ -1477,7 +1522,19 @@ def _grid_media_token_count(grid, merge_size: int) -> int:
 
 
 def _media_token_mismatch(input_ids, result, processor) -> str | None:
-    """Return a mismatch description if media grids survived without tokens."""
+    """Return a mismatch description if media grids survived without tokens.
+
+    The generic count expects ``prod(grid) / merge_size**2`` media tokens per image or
+    video. A processor whose token layout differs, for example one with image headers
+    that share the image token ID, checks its own output with
+    ``media_token_mismatch(input_ids, result)``, which returns a description or ``None``.
+    """
+    # TODO: Replace this runtime method lookup with an explicit processor interface,
+    # together with ``estimate_packed_tokens`` in neat_packing_vlm.py.
+    own_check = getattr(processor, "media_token_mismatch", None)
+    if own_check is not None:
+        return own_check(input_ids, result)
+
     image_token_id = _resolve_processor_token_id(
         processor,
         ("image_token_id", "image_token_index", "image_token"),
@@ -1603,7 +1660,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
         )
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
-            inject_fake_image_into_conversation,
+            inject_fake_image,
             mask_fake_vision_tokens_single,
         )
 
@@ -1618,11 +1675,12 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                     preserve_video_metadata=True,
                 )
                 conversation = example["conversation"]
+                _report_recorded_size_mismatch(idx, conversation)
 
                 # Inject fake image into pure-text samples for FSDP/Zero3.
-                injected_fake = self.inject_fake_images and not _conversation_has_media(conversation)
-                if injected_fake:
-                    conversation = inject_fake_image_into_conversation(conversation)
+                mask_fake = False
+                if self.inject_fake_images and not _conversation_has_media(conversation):
+                    conversation, mask_fake = inject_fake_image(conversation, self.processor)
 
                 # Ensure images are RGB
                 for message in conversation:
@@ -1744,7 +1802,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         output[key] = result[key]
 
                 # Mask fake vision tokens so they don't affect attention.
-                if injected_fake:
+                if mask_fake:
                     mask_fake_vision_tokens_single(output, self.processor)
 
                 return output
@@ -1789,7 +1847,7 @@ class RobustDatasetWrapper(torch.utils.data.Dataset):
         rng = _replacement_rng(idx)
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
-            inject_fake_image_into_conversation,
+            inject_fake_image,
         )
 
         for _ in range(self.max_retries):
@@ -1800,8 +1858,10 @@ class RobustDatasetWrapper(torch.utils.data.Dataset):
                     # Inject fake image into pure-text samples for FSDP/Zero3.
                     conversation = example.get("conversation")
                     if conversation and not _conversation_has_media(conversation):
-                        example["conversation"] = inject_fake_image_into_conversation(conversation)
-                        example["_injected_fake"] = True
+                        example["conversation"], mask_fake = inject_fake_image(conversation, self.processor)
+                        # Collators hide the fake image's tokens of samples flagged here.
+                        if mask_fake:
+                            example["_injected_fake"] = True
                 return example
             except Exception as e:
                 logger.warning(f"Error loading sample {idx}: {e}. Retrying with a different sample.")

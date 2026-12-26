@@ -14,10 +14,12 @@
 
 """Released Inkling2 image/chat preprocessing for the shared VLM collator."""
 
+import io
 import json
 import os
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import IO, Any, TypeAlias, TypedDict, cast
 
 import numpy as np
 import torch
@@ -44,6 +46,86 @@ _CHAT_TEMPLATE = """{%- for message in messages -%}
 {%- endfor -%}"""
 
 
+def image_grid(height: int, width: int) -> tuple[int, int]:
+    """Return the (rows, columns) of 40-pixel patches covering an unresized image.
+
+    Each patch is one image-body token, so an image takes rows * columns body tokens.
+    """
+    return (height + 39) // 40, (width + 39) // 40
+
+
+# The forms an image takes in a raw conversation: decoded or lazily opened PIL image, local path,
+# raw bytes, open binary file, or an undecoded {"bytes", "path"} record.
+_ImageSource: TypeAlias = (
+    Image.Image | str | os.PathLike[str] | bytes | IO[bytes] | Mapping[str, bytes | str | None] | None
+)
+
+
+class _ImageItem(TypedDict, total=False):
+    """An image content item: the image and, when the record states it, its size in pixels."""
+
+    image: _ImageSource
+    height: int
+    width: int
+
+
+def _image_size(image: _ImageSource) -> tuple[int, int]:
+    """Return an image's (height, width), reading only the header of a file or byte string.
+
+    Accepts PIL images (lazily opened handles included), local paths, raw bytes and
+    {"bytes", "path"} records. Raises OSError or ValueError when the size cannot be read.
+    """
+    if isinstance(image, Mapping):
+        image = image.get("bytes") or image.get("path")
+    if isinstance(image, Image.Image):
+        width, height = image.size
+        return height, width
+    if isinstance(image, bytes):
+        image = io.BytesIO(image)
+    if not isinstance(image, (str, os.PathLike, io.IOBase)):
+        raise ValueError(f"Cannot read the size of a {type(image).__name__} image")
+    with Image.open(image) as opened:
+        width, height = opened.size
+    return height, width
+
+
+def _recorded_image_size(item: _ImageItem) -> tuple[int, int] | None:
+    """Return the (height, width) an image item records, or None unless both are positive integers."""
+    height, width = item.get("height"), item.get("width")
+    if type(height) is int and type(width) is int and height > 0 and width > 0:
+        return height, width
+    return None
+
+
+def _render_messages(
+    messages: Sequence[dict[str, Any]], add_image: Callable[[_ImageItem], int]
+) -> list[dict[str, Any]]:
+    """Convert HF role/content records to the template's records, one per message.
+
+    ``add_image`` receives each input image's content item and returns its number of image-body tokens.
+    """
+    output = []
+    for message in messages:
+        role = message["role"]
+        if role not in ("user", "assistant", "system"):
+            raise ValueError("Inkling2 SFT currently supports user, assistant and system roles")
+        content = message["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        parts = []
+        for item in content:
+            if item["type"] == "text":
+                if _IMAGE_BODY in item["text"]:
+                    raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
+                parts.append({"type": "text", "text": item["text"]})
+            elif item["type"] == "image" and role != "assistant":
+                parts.append({"type": "image", "num_tokens": add_image(cast(_ImageItem, item))})
+            else:
+                raise ValueError("Inkling2 SFT supports input images and text only")
+        output.append({"role": role, "content": parts})
+    return output
+
+
 def image_patches(image: Image.Image) -> tuple[torch.Tensor, torch.Tensor]:
     """Prepare one unresized image using the released 40-pixel patch policy.
 
@@ -64,7 +146,7 @@ def image_patches(image: Image.Image) -> tuple[torch.Tensor, torch.Tensor]:
     else:
         rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
     height, width = rgb.shape[:2]
-    rows, columns = (height + 39) // 40, (width + 39) // 40
+    rows, columns = image_grid(height, width)
     padded = np.full((rows * 40, columns * 40, 3), -1, dtype=np.float32)
     padded[:height, :width] = rgb
     normalized = (
@@ -173,35 +255,20 @@ class Inkling2Processor(ProcessorMixin):
         batched = bool(conversation) and isinstance(conversation[0], list)
         conversations = cast(list[list[dict[str, Any]]], conversation if batched else [conversation])
         prepared, all_patches, all_grids, counts = [], [], [], []
+
+        def add_image(item: _ImageItem) -> int:
+            image = item.get("image")
+            if not isinstance(image, Image.Image):
+                raise TypeError("Inkling2 images must be decoded PIL images")
+            patches, grid = image_patches(image)
+            all_patches.append(patches)
+            all_grids.append(grid)
+            counts[-1] += patches.shape[0]
+            return patches.shape[0]
+
         for messages in conversations:
-            output, count = [], 0
-            for message in messages:
-                role = message["role"]
-                if role not in ("user", "assistant", "system"):
-                    raise ValueError("Inkling2 SFT currently supports user, assistant and system roles")
-                content = message["content"]
-                if isinstance(content, str):
-                    content = [{"type": "text", "text": content}]
-                parts = []
-                for item in content:
-                    if item["type"] == "text":
-                        if _IMAGE_BODY in item["text"]:
-                            raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
-                        parts.append({"type": "text", "text": item["text"]})
-                    elif item["type"] == "image" and role != "assistant":
-                        image = item.get("image")
-                        if not isinstance(image, Image.Image):
-                            raise TypeError("Inkling2 images must be decoded PIL images")
-                        patches, grid = image_patches(image)
-                        all_patches.append(patches)
-                        all_grids.append(grid)
-                        count += patches.shape[0]
-                        parts.append({"type": "image", "num_tokens": patches.shape[0]})
-                    else:
-                        raise ValueError("Inkling2 SFT supports input images and text only")
-                output.append({"role": role, "content": parts})
-            prepared.append(output)
-            counts.append(count)
+            counts.append(0)
+            prepared.append(_render_messages(messages, add_image))
         if tokenize and return_tensors != "pt":
             raise ValueError("Inkling2 tokenized image/text batches require return_tensors='pt'")
         result = self.tokenizer.apply_chat_template(
@@ -229,3 +296,88 @@ class Inkling2Processor(ProcessorMixin):
         if return_assistant_tokens_mask:
             result["assistant_masks"] = torch.as_tensor(result["assistant_masks"], dtype=torch.long)
         return BatchFeature(dict(result)) if return_dict else result["input_ids"]
+
+    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
+        """Count a conversation's tokens exactly without decoding image pixels.
+
+        Sequence packing calls this for every sample before training to fill packs.
+        Images are not resized, so each one costs ceil(height / 40) * ceil(width / 40)
+        body tokens plus its header. An image item's own ``height`` and ``width``, when
+        both are positive integers, give its size, so the image is not opened; otherwise
+        only the image's header is read.
+
+        Args:
+            conversation: Chat messages as consumed by apply_chat_template. Images may be
+                PIL images (lazily opened handles included), local paths, raw bytes or
+                {"bytes", "path"} records.
+
+        Returns:
+            The unshifted sequence length and the image-body tokens within it. An image
+            whose size cannot be read counts as no body tokens; tokenizing the sample
+            fails on it again, and PreTokenizedDatasetWrapper then replaces the sample.
+        """
+        media_tokens = 0
+
+        def add_image(item: _ImageItem) -> int:
+            nonlocal media_tokens
+            size = _recorded_image_size(item)
+            if size is None:
+                try:
+                    size = _image_size(item.get("image"))
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    return 0
+            rows, columns = image_grid(*size)
+            media_tokens += rows * columns
+            return rows * columns
+
+        messages = _render_messages(conversation, add_image)
+        ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
+        return len(ids), media_tokens
+
+    def inject_fake_image(self, conversation: Sequence[dict[str, Any]], image: Image.Image) -> list[dict[str, Any]]:
+        """Append a fake image after a media-free conversation's last turn.
+
+        Sharded training gives text-only samples a fake image so that every rank runs the
+        vision encoder. Other models hide it with an attention mask, but Inkling2 cannot
+        skip a masked span inside a sequence: positions must continue across it. Its
+        attention and convolution taps only look backward and its experts route each token
+        on its own, though, so an image after the last token changes no earlier logit, and
+        its labels are ignored.
+        Its tokens therefore need no masking, in unpacked or packed batches.
+
+        Args:
+            conversation: Chat messages without images; not mutated.
+            image: The fake image.
+
+        Returns:
+            A new message list ending in a user message that holds only the image.
+        """
+        return [*conversation, {"role": "user", "content": [{"type": "image", "image": image}]}]
+
+    def media_token_mismatch(self, input_ids: torch.Tensor, result: Mapping[str, Any]) -> str | None:
+        """Describe image-body tokens that the image grids expect but a truncated sample lacks.
+
+        PreTokenizedDatasetWrapper calls this after it truncates a sample. Image headers
+        share token ID 200005 with the bodies, so bodies are counted from mm_token_type_ids.
+        As in apply_chat_template, a body in the final position counts as missing: the
+        training collators drop that position when they shift inputs against labels.
+
+        Args:
+            input_ids: Tensor of shape [sequence] holding one sample's token IDs after
+                truncation. Unused: mm_token_type_ids marks the image bodies.
+            result: This processor's output for the sample, truncated alongside input_ids:
+                mm_token_type_ids of shape [1, sequence] and, for a sample with images,
+                image_grid_thw of shape [images, 3].
+
+        Returns:
+            None when every image body comes before the final position, otherwise a short
+            description of the mismatch.
+        """
+        del input_ids
+        grid = result.get("image_grid_thw")
+        expected = 0 if grid is None else int(torch.as_tensor(grid).prod(dim=-1).sum())
+        body = result.get("mm_token_type_ids")
+        actual = 0 if body is None else int(torch.as_tensor(body)[..., :-1].sum())
+        if actual != expected:
+            return f"image body tokens={actual}, expected={expected}"
+        return None

@@ -25,6 +25,9 @@ into pure-text samples.  The corresponding vision tokens get
 ``labels = -100`` (automatic, because the fake image lives in a *user*
 message, never an assistant turn).  This guarantees model correctness while
 keeping the visual encoder active.
+
+A processor can place the fake image itself (see :func:`inject_fake_image`), for
+models that cannot hide a masked span inside a sequence.
 """
 
 import copy
@@ -91,6 +94,28 @@ def inject_fake_image_into_conversation(conversation):
         },
     )
     return conversation
+
+
+def inject_fake_image(conversation, processor):
+    """Add the fake image to a media-free conversation, where *processor* wants it.
+
+    A processor that defines ``inject_fake_image(conversation, image)`` places the
+    image itself. It returns a new conversation in which the image cannot affect any
+    supervised token, so the image's tokens need no attention masking. Inkling2, for
+    example, appends it after the last turn. Otherwise the image goes into the first
+    user message, and the caller must hide its tokens with
+    :func:`mask_fake_vision_tokens_single` or :func:`mask_fake_vision_tokens_batch`.
+
+    Returns:
+        The new conversation (the input is not mutated) and whether its fake-image
+        tokens still need attention masking.
+    """
+    # TODO: Replace this runtime method lookup with an explicit processor interface,
+    # together with ``estimate_packed_tokens`` and ``media_token_mismatch``.
+    place = getattr(processor, "inject_fake_image", None)
+    if place is not None:
+        return place(conversation, _FAKE_IMAGE), False
+    return inject_fake_image_into_conversation(conversation), True
 
 
 # Attribute names that VLM processors / configs use to expose vision token IDs.
