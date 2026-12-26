@@ -22,6 +22,11 @@ from nemo_automodel.components.loss.te_parallel_ce import (
     MISSING_TE_PARALLEL_CE_MSG,
     TEParallelCrossEntropy,
 )
+from nemo_automodel.components.loss.triton.te_cross_entropy import (
+    MAX_FUSED_SIZE,
+    cross_entropy_kernel,
+    online_softmax_kernel,
+)
 
 
 @pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
@@ -302,3 +307,100 @@ def test_te_parallel_cross_entropy_copies_overlapping_logits_rows(row_stride: in
     torch.testing.assert_close(backing, original, rtol=0, atol=0)
     torch.testing.assert_close(loss, ref_loss)
     torch.testing.assert_close(grad, ref_grad)
+
+
+@pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("leading_blocks", [1, 2])
+def test_te_parallel_cross_entropy_all_neg_inf_leading_vocab_blocks(leading_blocks: int) -> None:
+    """Leading all -inf blocks leave the loss and gradient finite, as in PyTorch.
+
+    Regression for #5416: a row wider than MAX_FUSED_SIZE is walked in blocks, and
+    a first block of -inf logits turned the online softmax sum into NaN.
+    """
+    torch.manual_seed(0)
+    leading_columns = leading_blocks * MAX_FUSED_SIZE
+    vocab = leading_columns + 8
+    logits = torch.randn(1, 2, vocab, device="cuda")
+    logits[0, 0, :leading_columns] = float("-inf")
+    labels = torch.tensor([[vocab - 1, 0]], device="cuda")
+    ref_logits = logits.clone().requires_grad_()
+    logits.requires_grad_()
+
+    ref_loss = F.cross_entropy(ref_logits.flatten(0, 1), labels.flatten(), reduction="sum")
+    loss = TEParallelCrossEntropy(reduction="sum")(logits, labels)
+    (ref_grad,) = torch.autograd.grad(ref_loss, ref_logits)
+    (grad,) = torch.autograd.grad(loss, logits)
+
+    assert torch.isfinite(ref_loss)
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(grad, ref_grad)
+
+
+@pytest.mark.skipif(not HAVE_TE_PARALLEL_CE, reason=MISSING_TE_PARALLEL_CE_MSG)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "neg_inf_shards",
+    [(), (3,), (0, 1), (0, 1, 2, 3)],
+    ids=["finite", "last_shard", "first_two_shards", "whole_row"],
+)
+def test_te_parallel_cross_entropy_all_neg_inf_shards(neg_inf_shards: tuple[int, ...]) -> None:
+    """Vocab shards that are all -inf give PyTorch's loss and gradient on every rank.
+
+    Regression for #5416. The kernels run once per simulated rank on one GPU, and
+    concatenating the per-rank m/d/X_y buffers stands in for the all-gather. A row
+    that is entirely -inf stays NaN, as in PyTorch.
+    """
+    torch.manual_seed(0)
+    world_size, n_rows, n_cols = 4, 2, 16
+    logits = torch.randn(n_rows, world_size * n_cols, device="cuda")
+    for shard in neg_inf_shards:
+        logits[0, shard * n_cols : (shard + 1) * n_cols] = float("-inf")
+    # Row 0 targets shard 2, which is finite unless the whole row is -inf.
+    labels = torch.tensor([2 * n_cols + 1, 3], device="cuda")
+
+    ref_logits = logits.clone().requires_grad_()
+    ref_loss = F.cross_entropy(ref_logits, labels, reduction="none")
+    (ref_grad,) = torch.autograd.grad(ref_loss.sum(), ref_logits)
+
+    shards = [shard.contiguous() for shard in logits.chunk(world_size, dim=-1)]
+    m_d_X_y = torch.zeros(world_size, n_rows * 3, device="cuda")
+    for rank, shard in enumerate(shards):
+        online_softmax_kernel[(n_rows,)](
+            X_ptr=shard,
+            X_stride=n_cols,
+            Y_ptr=labels,
+            Y_stride=1,
+            m_d_X_y_ptr=m_d_X_y[rank],
+            m_d_X_y_stride=1,
+            rank=rank,
+            n_cols=n_cols,
+            BLOCK_SIZE=n_cols,
+        )
+
+    for rank, shard in enumerate(shards):
+        loss = torch.zeros(n_rows, device="cuda")
+        cross_entropy_kernel[(n_rows,)](
+            X_ptr=shard,
+            X_stride=n_cols,
+            Y_ptr=labels,
+            Y_stride=1,
+            loss_ptr=loss,
+            loss_stride=1,
+            m_d_X_y_ptr=m_d_X_y,
+            m_d_X_y_stride=1,
+            rank=rank,
+            world_size=world_size,
+            ignore_idx=-100,
+            n_cols=n_cols,
+            n_rows=n_rows,
+            n_non_ignore=n_rows,
+            reduce_loss=False,
+            label_smoothing=0.0,
+            BLOCK_SIZE=n_cols,
+        )
+        torch.testing.assert_close(loss, ref_loss, equal_nan=True)
+
+    assert ref_loss[0].isnan() == (len(neg_inf_shards) == world_size)
+    # The kernel overwrites each shard with its gradient.
+    torch.testing.assert_close(torch.cat(shards, dim=-1), ref_grad, equal_nan=True)

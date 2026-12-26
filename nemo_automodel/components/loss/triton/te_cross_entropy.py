@@ -17,6 +17,10 @@
 #   to [rows] before launching the kernels, copying only views that cannot be
 #   flattened, so the kernels address every row with a single row stride.
 #   `cross_entropy_backward` scales the gradient in that same layout.
+#
+# Modifications made on 2026-12-25:
+# - The online softmax shifts by 0 while every logit seen so far is -inf, both
+#   across the blocks of a rank and across ranks, so `d` no longer becomes NaN.
 
 
 """Efficient Cross Entropy kernels written with OpenAI Triton.
@@ -105,9 +109,13 @@ def online_softmax_kernel(
     for i in range(0, n_cols, BLOCK_SIZE):
         X_offsets = i + tl.arange(0, BLOCK_SIZE)
         X_block = tl.load(X_ptr + X_offsets, mask=X_offsets < n_cols, other=float("-inf")).to(tl.float32)
+        # While every logit seen so far is -inf, m_new is -inf too and
+        # exp(-inf - -inf) would make the sum NaN for good; shifting by 0 instead
+        # keeps d at 0 until a finite logit arrives.
         block_max = tl.max(X_block)
         m_new = tl.maximum(m, block_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(X_block - m_new))
+        shift = tl.where(m_new == float("-inf"), 0.0, m_new)
+        d = d * tl.exp(m - shift) + tl.sum(tl.exp(X_block - shift))
         m = m_new
 
     tl.store(m_d_X_y_ptr, m)
@@ -187,8 +195,11 @@ def cross_entropy_kernel(
         d_new = tl.load(access_ptr + m_d_X_y_stride)
         X_y_new = tl.load(access_ptr + (2 * m_d_X_y_stride))
 
-        d = d * tl.exp(m - tl.maximum(m, m_new)) + d_new * tl.exp(m_new - tl.maximum(m, m_new))
-        m = tl.maximum(m, m_new)
+        # Shift by 0 while every rank merged so far is all -inf, as in online_softmax_kernel.
+        m_max = tl.maximum(m, m_new)
+        shift = tl.where(m_max == float("-inf"), 0.0, m_max)
+        d = d * tl.exp(m - shift) + d_new * tl.exp(m_new - shift)
+        m = m_max
         ori_X_y = tl.maximum(ori_X_y, X_y_new)
 
     # Label smoothing is a general case of normal cross entropy
