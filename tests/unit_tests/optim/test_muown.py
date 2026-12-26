@@ -202,6 +202,7 @@ def test_adamw_fallback_matches_torch_with_missing_grad_and_resume():
             if expected in reference.state and reference.state[expected]:
                 actual_state = optimizer.state[param]
                 expected_state = reference.state[expected]
+                assert "step_dev" not in actual_state
                 for actual_key, expected_key in [
                     ("momentum", "exp_avg"),
                     ("variance", "exp_avg_sq"),
@@ -212,6 +213,25 @@ def test_adamw_fallback_matches_torch_with_missing_grad_and_resume():
             saved = copy.deepcopy(optimizer.state_dict())
             optimizer = Muown([{"params": params, "algorithm": "adamw"}], lr=0.002, weight_decay=0.1)
             optimizer.load_state_dict(saved)
+
+
+def test_cautious_adamw_resume_preserves_dion_step():
+    def make_optimizer(weight):
+        return Muown([{"params": [weight], "algorithm": "adamw", "cautious_wd": True}], weight_decay=0.1)
+
+    param = nn.Parameter(torch.ones(4))
+    optimizer = make_optimizer(param)
+    param.grad = torch.arange(4, dtype=param.dtype)
+    optimizer.step()
+    restored = nn.Parameter(param.detach().clone())
+    resumed = make_optimizer(restored)
+    resumed.load_state_dict(copy.deepcopy(optimizer.state_dict()))
+    restored.grad = param.grad.clone()
+    optimizer.step()
+    resumed.step()
+    torch.testing.assert_close(restored, param, rtol=0, atol=0)
+    assert resumed.state[restored]["step_dev"].item() == 2
+    assert "step" not in resumed.state[restored]
 
 
 def test_zero_gradient_zero_row_stays_finite():

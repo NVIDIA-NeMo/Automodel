@@ -804,6 +804,7 @@ class MuonConfig(_DionConfigBase):
             nesterov=self.nesterov,
             flatten=self.flatten,
             use_triton=self.use_triton,
+            use_polar_express=False,  # Preserve AutoModel's Newton–Schulz updates across the Dion upgrade.
         )
 
     def _spectral_norm_groups(self, group: _DionParamGroup) -> list[_DionParamGroup]:
@@ -906,6 +907,7 @@ class NorMuonConfig(_DionConfigBase):
             betas=self.betas,
             epsilon=self.epsilon,
             adjust_lr=self.adjust_lr,
+            use_polar_express=False,
         )
 
 
@@ -932,6 +934,7 @@ class Dion2Config(_DionConfigBase):
             betas=self.betas,
             epsilon=self.epsilon,
             adjust_lr=self.adjust_lr,
+            use_polar_express=False,
         )
 
 

@@ -18,14 +18,16 @@ import dataclasses
 import math
 import sys
 import types
+from datetime import timedelta
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
 from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
 from nemo_automodel.components.optim.optimizer import (
@@ -441,7 +443,6 @@ class TestBuildOptimizerTuple:
 @pytest.fixture
 def fake_world():
     """Single-process fake 4-rank world for building DTensor meshes on CPU."""
-    import torch.distributed as dist
     from torch.testing._internal.distributed.fake_pg import FakeStore
 
     dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
@@ -451,6 +452,43 @@ def fake_world():
 
 def _dion_test_model():
     return nn.Sequential(nn.Embedding(8, 16), nn.Linear(16, 16, bias=False), nn.Linear(16, 8, bias=False))
+
+
+def _muon_uneven_worker(rank: int, world_size: int, rendezvous: str) -> None:
+    from nemo_automodel.components.optim.optimizer import MuonConfig
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=45)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp_shard",))
+        config = MuonConfig(lr=0.02, nesterov=True)
+        torch.manual_seed(782)
+        # Use real all-to-all communication without paying the cost of compiling CPU kernels on each rank.
+        with torch.compiler.set_stance(force_backend="eager"):
+            for sizes in ((2, 2, 1), (2, 2, 0)):
+                reference = nn.Linear(8, sum(sizes), bias=False)
+                initial = reference.weight.detach().clone()
+                model = nn.Linear(8, sum(sizes), bias=False)
+                model.weight = nn.Parameter(distribute_tensor(initial.clone(), mesh, [Shard(0)]))
+                assert model.weight.to_local().size(0) == sizes[rank]
+                optimizer = config.build(model, device_mesh=mesh)[0]
+                expected = config.build(reference)[0]
+                for _ in range(2):
+                    grad = torch.randn_like(reference.weight)
+                    model.weight.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
+                    reference.weight.grad = grad
+                    optimizer.step()
+                    expected.step()
+                    torch.testing.assert_close(model.weight.full_tensor(), reference.weight)
+                    torch.testing.assert_close(
+                        optimizer.state[model.weight]["momentum"].full_tensor(),
+                        expected.state[reference.weight]["momentum"],
+                    )
+                assert not torch.equal(reference.weight, initial)
+    finally:
+        dist.destroy_process_group()
 
 
 class _TransposedExperts(TransposedMatrixModule, nn.Module):
@@ -546,6 +584,11 @@ class TestDionFamilyConfigs:
         assert type(opt).__name__ == "Muon"
         assert len(opt.param_groups) >= 2  # matrix group + scalar/embed group(s)
 
+    @pytest.mark.cpu_only
+    def test_muon_uneven_and_empty_shards_match_unsharded(self, tmp_path):
+        pytest.importorskip("dion")
+        torch.multiprocessing.spawn(_muon_uneven_worker, args=(3, (tmp_path / "rendezvous").as_uri()), nprocs=3)
+
     @pytest.mark.parametrize("adjust_lr", ["spectral_norm", "rms_norm"])
     def test_muon_transposed_experts_match_independent_matrices(self, adjust_lr, eager_dion):
         # Grouped experts store [expert, in, out]; Muon must update each expert like plain dion.Muon on its
@@ -580,6 +623,7 @@ class TestDionFamilyConfigs:
             mu=0.95,
             nesterov=False,
             epsilon=1e-8,
+            use_polar_express=False,
         )
         for _ in range(3):
             for param, matrices in zip(experts, references):
