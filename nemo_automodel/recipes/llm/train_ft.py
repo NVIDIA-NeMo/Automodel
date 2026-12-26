@@ -75,7 +75,7 @@ from nemo_automodel.components.distributed.context_parallel import ContextParall
 from nemo_automodel.components.distributed.context_parallel.magi import MagiState, setup_magi
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
 from nemo_automodel.components.distributed.mesh import MeshContext
-from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+from nemo_automodel.components.distributed.mesh_utils import get_dp_process_group
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import FirstRankPerNode, dp_eval_sample_shard, get_sync_ctx
@@ -1600,13 +1600,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         Unlike ``_get_dp_group`` this returns the group even when its size is 1, so callers never
         fall back to the default (world) group. Returns ``None`` only without a device mesh.
         """
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh:
-            return None
-        dp_mesh = get_flat_mesh(device_mesh, "dp")
-        if include_cp and device_mesh["cp"].size() > 1:
-            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
-        return dp_mesh.get_group()
+        return get_dp_process_group(getattr(self, "device_mesh", None), include_cp=include_cp)
 
     def _build_osft_config(self) -> OSFTConfig | None:
         """Instantiate the ``osft:`` section, or return ``None`` when the config has none.
