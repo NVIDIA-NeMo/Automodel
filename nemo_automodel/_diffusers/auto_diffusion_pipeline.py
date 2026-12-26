@@ -549,8 +549,11 @@ def _enable_context_parallel(
 
     Raises:
         ValueError: If the strategy is not FSDP2, the ring/ulysses split does not
-            multiply to ``cp_size``, ring is requested (training backward is
-            broken in diffusers<=0.39), or the model has no ``_cp_plan``.
+            multiply to ``cp_size``, ``cp_ring_degree > 2`` (``TemplatedRingAttention.backward``
+            permutes K/V gradients in the wrong direction for ``ring_degree >= 3``,
+            ``huggingface/diffusers#15510``), ``cp_ring_degree > 1`` is combined with
+            ``activation_checkpointing`` (repeated ``ctx.saved_tensors`` unpack raises
+            ``CheckpointError``, ``huggingface/diffusers#15687``), or the model has no ``_cp_plan``.
     """
     if not isinstance(mesh_context.strategy_config, FSDP2Config):
         raise ValueError("Context parallelism requires FSDP2; DDP is not supported.")
@@ -560,15 +563,23 @@ def _enable_context_parallel(
     ulysses_degree = mesh_context.cp_ulysses_degree
     if ulysses_degree is None:
         ulysses_degree = cp_size // ring_degree if ring_degree else 0
-    if ring_degree * ulysses_degree != cp_size:
+    if ring_degree < 1 or ulysses_degree < 1 or ring_degree * ulysses_degree != cp_size:
         raise ValueError(
             f"cp_ring_degree ({ring_degree}) * cp_ulysses_degree ({ulysses_degree}) must equal cp_size ({cp_size})."
         )
-    if ring_degree > 1:
+    if ring_degree > 2:
         raise ValueError(
-            "cp_ring_degree > 1 is not supported for training: ring-attention backward is broken in "
-            "diffusers<=0.39 (the backward op reuses iteration-0 KV from ctx.saved_tensors). Use pure "
-            "Ulysses (cp_ulysses_degree == cp_size) instead."
+            f"cp_ring_degree={ring_degree} (> 2) is not supported for training: diffusers' "
+            "TemplatedRingAttention.backward permutes the K/V gradient accumulator in the wrong "
+            "direction for ring_degree >= 3, producing incorrect dK/dV gradients "
+            "(huggingface/diffusers#15510). Use cp_ring_degree <= 2 (pure Ulysses or ring=2 hybrid)."
+        )
+    if ring_degree > 1 and mesh_context.activation_checkpointing:
+        raise ValueError(
+            "cp_ring_degree > 1 is not supported with activation_checkpointing enabled: diffusers' "
+            "TemplatedRingAttention.backward unpacks ctx.saved_tensors more than once, which raises "
+            "CheckpointError under torch.utils.checkpoint (huggingface/diffusers#15687). Disable "
+            "activation_checkpointing or use pure Ulysses (cp_ring_degree=1) instead."
         )
     if getattr(module, "_cp_plan", None) is None or not hasattr(module, "enable_parallelism"):
         raise ValueError(

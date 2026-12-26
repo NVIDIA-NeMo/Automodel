@@ -431,6 +431,11 @@ class Gate(nn.Module):
             error_msgs,
         )
 
+        if checkpoint_bias is not None and target_bias is not None:
+            # Rebuild the FP32 accumulator from the restored buffer on the next
+            # update. A partial load without the bias must preserve it.
+            self.e_score_correction_bias_master = None
+
     def _local_score_correction_bias(self) -> torch.Tensor | None:
         """Return the local tensor used to adjust this rank's routing scores.
 

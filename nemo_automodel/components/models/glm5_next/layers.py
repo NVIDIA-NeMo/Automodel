@@ -913,7 +913,7 @@ class Glm5NextSparseAttention(nn.Module):
         if packed_context.cp_enabled:
             # A short packed sample can leave this contiguous CP interval with
             # no valid queries. Keep the differentiable all-gather connected to
-            # the local output so every CP rank launches its backward AllReduce.
+            # the local output so every CP rank launches its backward reduce-scatter.
             output = output + all_gather_backward_anchor(full_hidden)
         if padding_mask is not None:
             output = output.masked_fill(padding_mask.unsqueeze(-1), 0)

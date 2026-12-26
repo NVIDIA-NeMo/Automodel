@@ -29,6 +29,9 @@ The SwiGLU activation/gradient are computed by elementwise Triton kernels (``_sw
 a pure-torch fallback is used when Triton is unavailable. The matmuls stay on cuBLAS.
 """
 
+import ast
+import inspect
+import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TypeGuard
@@ -563,21 +566,54 @@ def _is_silu(act_fn: Callable[[torch.Tensor], torch.Tensor] | None) -> bool:
         return False
 
 
+# The only spellings of plain SwiGLU that are fused: the two Transformers uses and liger-kernel's SiLU-only one.
+_PLAIN_SWIGLU_FORWARDS = (
+    "down_proj = self.down_proj(self.act_fn(self.gate_proj({x})) * self.up_proj({x}))\nreturn down_proj",
+    "return self.down_proj(self.act_fn(self.gate_proj({x})) * self.up_proj({x}))",
+    "return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj({x}), self.up_proj({x})))",
+)
+
+
+def _has_plain_swiglu_forward(module: torch.nn.Module) -> bool:
+    """Return True if the ``forward`` that ``module`` will run is one of ``_PLAIN_SWIGLU_FORWARDS``.
+
+    HF-style MLPs share the ``gate_proj``/``up_proj``/``down_proj``/``act_fn`` layout while some add math
+    in ``forward`` (``FalconH1MLP`` multipliers, sub-norms, clamps) that the fused path would silently
+    drop. No API exposes what a ``forward`` computes, so its source text is compared here, and only
+    here. ``module.forward`` is the instance-level forward when one is bound (liger-kernel binds its
+    own), so any other instance-level forward, or one without source, is declined.
+    """
+    forward = module.forward
+    if inspect.unwrap(forward) is not forward:  # ``inspect.getsource`` would read the wrapped function instead
+        return False
+    try:
+        func = ast.parse(textwrap.dedent(inspect.getsource(forward))).body[0]
+    except (OSError, TypeError, SyntaxError):
+        return False
+    if not isinstance(func, ast.FunctionDef) or len(func.args.args) != 2:
+        return False
+    body = func.body[1:] if ast.get_docstring(func) else func.body
+    text = "\n".join(ast.unparse(stmt) for stmt in body)
+    return text in {form.format(x=func.args.args[1].arg) for form in _PLAIN_SWIGLU_FORWARDS}
+
+
 def _is_silu_swiglu_mlp(module: torch.nn.Module) -> bool:
     """Return True if ``module`` is a SiLU-gated SwiGLU MLP with separate gate/up/down projections.
 
     Matches AutoModel's ``moe.layers.MLP`` (``activation == "swiglu"``) and HF-style MLPs whose
-    ``act_fn`` is SiLU (e.g. Llama / Qwen / Mistral, including HF's ``SiLUActivation``). Non-gated
-    (ReLU²), clamped-SwiGLU (``swiglu_limit > 0``), non-SiLU gated (e.g. GeGLU), and combined
-    ``gate_up_proj`` MLPs are excluded so the fused kernel is only used where
-    ``down(silu(gate(x)) * up(x))`` over separate projections is exactly correct.
+    ``act_fn`` is SiLU (e.g. Llama / Qwen / Mistral, including HF's ``SiLUActivation``) and whose
+    ``forward`` computes plain ``self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))``.
+    Non-gated (ReLU²), clamped-SwiGLU (``swiglu_limit > 0``), non-SiLU gated (e.g. GeGLU), combined
+    ``gate_up_proj`` MLPs, and MLPs with extra forward logic (such as ``FalconH1MLP`` multipliers or
+    sub-norms) are excluded so the fused kernel is only used where ``down(silu(gate(x)) * up(x))``
+    over separate projections is exactly correct.
     """
     if any(getattr(module, proj, None) is None for proj in ("gate_proj", "up_proj", "down_proj")):
         return False
     activation = getattr(module, "activation", None)
     if activation is not None:  # AutoModel native MLP carries an explicit activation tag
         return activation == "swiglu" and not getattr(module, "swiglu_limit", 0)
-    return _is_silu(getattr(module, "act_fn", None))  # HF-style MLP
+    return _is_silu(getattr(module, "act_fn", None)) and _has_plain_swiglu_forward(module)
 
 
 def _is_relu2_mlp(module: torch.nn.Module) -> bool:

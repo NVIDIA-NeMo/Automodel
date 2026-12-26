@@ -724,6 +724,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 ignore_index=_get_loss_ignore_index(self.loss_fn),
                 pp_n_microbatches=pp_n_microbatches,
                 cp_size=self.mesh_context.cp_size,
+                process_group=process_group,
             )
         self.dataloader = dataloader_build.dataloader
         self.processor = dataloader_build.processor
@@ -743,6 +744,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                     get_rope_index=get_rope_index,
                     packing_contract=packing_contract,
                     cp_size=self.mesh_context.cp_size,
+                    process_group=process_group,
                 )
             self.val_dataloader = validation_build.dataloader
 

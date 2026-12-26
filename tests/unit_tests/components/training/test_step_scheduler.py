@@ -76,6 +76,32 @@ def test_iteration_groups_and_epoch_increment_sized():
     assert scheduler.epoch == 1
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("num_batches, steps_per_epoch", [(4, 2), (5, 3)])
+def test_checkpoint_between_epochs(num_batches: int, steps_per_epoch: int) -> None:
+    """Saving after iteration must leave a full epoch of updates on resume."""
+    loader = SizedDataLoader(num_batches=num_batches)
+    scheduler = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+    for step, _ in enumerate(scheduler, start=1):
+        assert scheduler.state_dict()["step"] == step
+
+    state = scheduler.state_dict()
+    assert state == {"step": steps_per_epoch, "epoch": 1}
+    resumed = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+    resumed.load_state_dict(state)
+    assert len(list(resumed)) == steps_per_epoch
+
+
+@pytest.mark.cpu_only
+def test_checkpoint_without_iteration() -> None:
+    """Loading and re-saving a checkpoint must not consume an update."""
+    scheduler = StepScheduler(1, 1, 1, SizedDataLoader(4), num_epochs=2, preemption_signal=None)
+    assert scheduler.state_dict() == {"step": 0, "epoch": 0}
+    state = {"step": 4, "epoch": 1}
+    scheduler.load_state_dict(state)
+    assert scheduler.state_dict() == state
+
+
 @pytest.mark.parametrize(
     "max_steps, ckpt_every_steps",
     [

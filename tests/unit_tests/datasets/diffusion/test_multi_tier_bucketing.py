@@ -188,6 +188,22 @@ class TestBucketLookup:
         result = calc.get_bucket_by_resolution(*resolution)
         assert result == known_bucket
 
+    def test_lookup_preserves_bucket_record(self):
+        """All lookup methods retain the exact four-field record and its identity."""
+        calc = MultiTierBucketCalculator(max_pixels=512 * 512)
+        bucket = calc.get_bucket_for_image(1920, 1080)
+
+        assert set(bucket) == {"id", "resolution", "aspect_ratio", "pixels"}
+        assert isinstance(bucket["id"], int)
+        assert isinstance(bucket["resolution"], tuple)
+        assert len(bucket["resolution"]) == 2
+        assert all(isinstance(dimension, int) for dimension in bucket["resolution"])
+        assert isinstance(bucket["aspect_ratio"], float)
+        assert isinstance(bucket["pixels"], int)
+        assert calc.get_bucket_by_resolution(*bucket["resolution"]) is bucket
+        assert calc.get_bucket_by_id(bucket["id"]) is bucket
+        assert calc.get_all_buckets()[bucket["id"]] is bucket
+
     def test_get_bucket_by_resolution_nonexisting(self):
         """Test get_bucket_by_resolution for non-existing resolution."""
         calc = MultiTierBucketCalculator()

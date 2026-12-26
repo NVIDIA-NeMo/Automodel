@@ -24,6 +24,7 @@ from nemo_automodel.components.speculative.eagle.draft_gemma import (
     Gemma4Eagle3DraftModel,
     _extract_global_rope_theta,
     _normalize_gemma4_draft_config,
+    gemma4_eagle4_draft_config,
 )
 from nemo_automodel.components.speculative.eagle.registry import (
     EAGLE3_DRAFT_REGISTRY,
@@ -160,13 +161,41 @@ def test_gemma4_eagle3_draft_forward_shape():
     assert logits.shape == (batch_size, seq_len, config.draft_vocab_size)
 
 
+def test_normalize_preserves_256_head_dim_and_sliding_kv_heads_over_global_512():
+    config = Gemma4TextConfig(
+        hidden_size=5376,
+        intermediate_size=21504,
+        num_hidden_layers=6,
+        num_attention_heads=32,
+        num_key_value_heads=16,
+        num_global_key_value_heads=4,
+        attention_k_eq_v=True,
+        head_dim=256,
+        global_head_dim=512,
+        vocab_size=256,
+        max_position_embeddings=64,
+    )
+    eagle4_dict = gemma4_eagle4_draft_config(config)
+    assert eagle4_dict["head_dim"] == 256
+    assert eagle4_dict["num_key_value_heads"] == 16
+
+    _normalize_gemma4_draft_config(config)
+    assert config.head_dim == 256
+    assert config.num_key_value_heads == 16
+    reloaded = Gemma4TextConfig.from_dict(config.to_dict())
+    assert reloaded.head_dim == 256
+    assert reloaded.num_key_value_heads == 16
+
+
 def test_gemma4_draft_rope_uses_global_theta_not_local():
     """The draft's single full-attention layer must adopt the global base (1e6),
     a standard full-rotary Llama RoPE -- not the sliding base (1e4) nor a base-10000
     fallback from the unread nested ``rope_parameters``."""
     config = _tiny_gemma4_text_config()
+    expected_head_dim = config.__dict__["head_dim"]
     draft_rope = Gemma4Eagle3DraftModel(config).model.layers[0].self_attn.rotary_emb
 
+    assert config.head_dim == expected_head_dim
     head_dim = config.head_dim
     expected = 1.0 / (_GLOBAL_ROPE_THETA ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
     torch.testing.assert_close(draft_rope.inv_freq.float(), expected, rtol=1e-6, atol=1e-6)
