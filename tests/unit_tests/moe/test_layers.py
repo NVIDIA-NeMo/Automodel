@@ -34,6 +34,7 @@ from nemo_automodel.components.moe.layers import (
     sqrt_softplus_stable,
 )
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 HAVE_TE = importlib.util.find_spec("transformer_engine") is not None
 HAVE_CUDA = torch.cuda.is_available()
@@ -761,6 +762,320 @@ class TestGate:
 
         torch.testing.assert_close(indices, expected_indices)
         torch.testing.assert_close(weights.detach(), expected_weights, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        ("score_func", "use_bias_in_weights"),
+        [
+            ("sigmoid", False),
+            ("sigmoid", True),
+            ("softmax_with_bias", False),
+            ("sigmoid_with_bias", False),
+        ],
+    )
+    def test_gate_group_routing_negative_bias_matches_reference(
+        self,
+        moe_config: MoEConfig,
+        score_func: str,
+        use_bias_in_weights: bool,
+    ) -> None:
+        """Negative correction bias must not leak selections into unselected groups."""
+        moe_config.dim = 8
+        moe_config.n_routed_experts = 16
+        moe_config.n_expert_groups = 4
+        moe_config.n_limited_groups = 2
+        moe_config.n_activated_experts = 4
+        moe_config.score_func = score_func
+        moe_config.norm_topk_prob = True
+        moe_config.route_scale = 1.0
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.force_e_score_correction_bias = True
+        moe_config.router_weight_uses_score_correction_bias = use_bias_in_weights
+        moe_config.dtype = torch.float32
+        gate = Gate(moe_config, gate_precision=torch.float32)
+
+        torch.manual_seed(42)
+        with torch.no_grad():
+            gate.weight.normal_(0, 0.5)
+            # Negative biases make score + bias < 0 inside winning groups so multiplicative
+            # 0.0 masking would falsely prefer unselected groups.
+            gate.e_score_correction_bias.copy_(
+                torch.tensor(
+                    [-1.2, -1.3, -2.0, -2.1, -1.1, -1.4, -2.2, -2.3, -3.0, -3.1, -3.2, -3.3, -3.4, -3.5, -3.6, -3.7],
+                    dtype=torch.float32,
+                )
+            )
+
+        num_tokens = 12
+        x = torch.randn(num_tokens, moe_config.dim, dtype=torch.float32)
+        token_mask = torch.ones(num_tokens, dtype=torch.bool)
+        upstream = torch.linspace(-1.0, 1.0, num_tokens * moe_config.n_activated_experts).reshape(
+            num_tokens, moe_config.n_activated_experts
+        )
+
+        weights, indices, _ = gate(x, token_mask, cp_mesh=None)
+        (weights * upstream).sum().backward()
+
+        ref_weight = gate.weight.detach().clone().requires_grad_()
+        ref_logits = F.linear(x, ref_weight)
+        if score_func == "softmax_with_bias":
+            ref_scores = ref_logits.softmax(dim=-1)
+        else:
+            ref_scores = ref_logits.sigmoid()
+        ref_choice = ref_scores + gate.e_score_correction_bias
+        ref_original = ref_choice if (score_func == "sigmoid" and use_bias_in_weights) else ref_scores
+
+        grouped = ref_choice.view(num_tokens, moe_config.n_expert_groups, -1)
+        group_scores = grouped.topk(2, dim=-1)[0].sum(dim=-1)
+        sorted_topk = score_func != "sigmoid_with_bias"
+        winning_groups = torch.topk(group_scores, k=moe_config.n_limited_groups, dim=-1, sorted=sorted_topk)[1]
+        group_mask = torch.zeros_like(group_scores, dtype=torch.bool).scatter_(1, winning_groups, True)
+        masked_choice = grouped.masked_fill(~group_mask.unsqueeze(-1), float("-inf")).flatten(1)
+        ref_indices = torch.topk(masked_choice, k=moe_config.n_activated_experts, dim=-1, sorted=sorted_topk)[1]
+        ref_weights = ref_original.gather(1, ref_indices)
+        ref_weights = ref_weights / (ref_weights.sum(dim=-1, keepdim=True) + 1e-20)
+        (ref_weights * upstream).sum().backward()
+
+        experts_per_group = moe_config.n_routed_experts // moe_config.n_expert_groups
+        selected_groups = indices // experts_per_group
+        for row in range(num_tokens):
+            allowed = set(winning_groups[row].tolist())
+            chosen = set(selected_groups[row].tolist())
+            assert chosen <= allowed
+            assert len(chosen) <= moe_config.n_limited_groups
+
+        assert torch.equal(indices, ref_indices)
+        torch.testing.assert_close(weights.detach(), ref_weights.detach(), rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(gate.weight.grad, ref_weight.grad, rtol=1e-5, atol=1e-5)
+
+        gate.use_routing_core = True
+        with torch.no_grad():
+            core_weights, core_indices, _ = gate(x, token_mask, cp_mesh=None)
+        assert torch.equal(core_indices, ref_indices)
+        torch.testing.assert_close(core_weights, ref_weights.detach(), rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("score_func", ["sigmoid", "softmax_with_bias", "sigmoid_with_bias"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+    def test_gate_group_routing_underflow_zero_tie_without_bias(
+        self,
+        moe_config: MoEConfig,
+        score_func: str,
+        dtype: torch.dtype,
+    ) -> None:
+        """Underflow to 0.0 in a higher-indexed winning group must not tie-break to unselected groups."""
+        moe_config.dim = 1
+        moe_config.n_routed_experts = 8
+        moe_config.n_expert_groups = 2
+        moe_config.n_limited_groups = 1
+        moe_config.n_activated_experts = 2
+        moe_config.score_func = score_func
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.force_e_score_correction_bias = False
+        moe_config.dtype = dtype
+        gate = Gate(moe_config, gate_precision=dtype)
+
+        with torch.no_grad():
+            # Group 0 underflows to 0.0; Group 1 has one positive expert and three 0.0 experts.
+            logits = [-200.0, -200.0, -200.0, -200.0, 2.0, -200.0, -200.0, -200.0]
+            gate.weight.copy_(torch.tensor(logits, dtype=dtype).unsqueeze(1))
+
+        x = torch.ones(2, 1, dtype=dtype)
+        token_mask = torch.ones(2, dtype=torch.bool)
+        _, indices, _ = gate(x, token_mask, cp_mesh=None)
+
+        assert (indices // 4 == 1).all()
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("score_func", ["sigmoid", "softmax_with_bias", "sigmoid_with_bias"])
+    def test_gate_group_routing_update_bias_preserves_group_limit(
+        self,
+        moe_config: MoEConfig,
+        score_func: str,
+    ) -> None:
+        """Multi-step Gate.update_bias() driving biases negative must preserve n_limited_groups."""
+        moe_config.dim = 3
+        moe_config.n_routed_experts = 12
+        moe_config.n_expert_groups = 4
+        moe_config.n_limited_groups = 2
+        moe_config.n_activated_experts = 6
+        moe_config.score_func = score_func
+        moe_config.gate_bias_update_factor = 0.2
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.dtype = torch.float32
+        gate = Gate(moe_config, gate_precision=torch.float32)
+        gate.train()
+
+        with torch.no_grad():
+            gate.weight.zero_()
+            # Three token types load Groups 0, 1, 2 (9/12 experts > mean load), while Group 3
+            # starts cold, so update_bias() organically drives Groups 0-2 negative.
+            gate.weight[0:3, 0] = torch.tensor([6.0, 5.0, -2.0])
+            gate.weight[3:6, 0] = torch.tensor([5.5, 4.5, -2.0])
+            gate.weight[0:3, 1] = torch.tensor([6.0, 5.0, -2.0])
+            gate.weight[6:9, 1] = torch.tensor([5.5, 4.5, -2.0])
+            gate.weight[3:6, 2] = torch.tensor([6.0, 5.0, -2.0])
+            gate.weight[6:9, 2] = torch.tensor([5.5, 4.5, -2.0])
+            gate.weight[9:12, :] = -6.0
+
+        x = torch.eye(moe_config.dim, dtype=torch.float32).repeat(2, 1)
+        token_mask = torch.ones(x.size(0), dtype=torch.bool)
+
+        min_bias_seen = 0.0
+        saw_negative_winning_score = False
+        for _ in range(30):
+            _, indices, _ = gate(x, token_mask, cp_mesh=None)
+            with torch.no_grad():
+                logits = F.linear(x, gate.weight)
+                scores = logits.softmax(dim=-1) if score_func == "softmax_with_bias" else logits.sigmoid()
+                grouped = (scores + gate.e_score_correction_bias).unflatten(-1, (moe_config.n_expert_groups, -1))
+                sorted_topk = score_func != "sigmoid_with_bias"
+                winning_groups = (
+                    grouped.topk(2, dim=-1)[0]
+                    .sum(dim=-1)
+                    .topk(moe_config.n_limited_groups, dim=-1, sorted=sorted_topk)[1]
+                )
+                winning_scores = grouped.gather(1, winning_groups.unsqueeze(-1).expand(-1, -1, 3))
+                if (winning_scores < 0.0).any():
+                    saw_negative_winning_score = True
+            selected_groups = indices // 3
+            for row in range(x.size(0)):
+                chosen = set(selected_groups[row].tolist())
+                assert chosen <= set(winning_groups[row].tolist())
+                assert len(chosen) <= moe_config.n_limited_groups
+            gate.update_bias()
+            min_bias_seen = min(min_bias_seen, gate.e_score_correction_bias.min().item())
+
+        assert min_bias_seen < 0.0
+        assert saw_negative_winning_score
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize(
+        ("score_func", "use_bias_in_weights", "unselected_nonfinite"),
+        [
+            ("sigmoid", False, float("inf")),
+            ("sigmoid", False, float("-inf")),
+            ("sigmoid", True, float("-inf")),
+            ("softmax_with_bias", False, float("inf")),
+            ("softmax_with_bias", False, float("-inf")),
+            ("sigmoid_with_bias", False, float("-inf")),
+        ],
+    )
+    def test_gate_group_routing_nonfinite_unselected_group_no_nan(
+        self,
+        moe_config: MoEConfig,
+        score_func: str,
+        use_bias_in_weights: bool,
+        unselected_nonfinite: float,
+    ) -> None:
+        """Non-finite values in unselected groups must be masked to -inf without inf * 0.0 NaNs."""
+        moe_config.dim = 4
+        moe_config.n_routed_experts = 16
+        moe_config.n_expert_groups = 4
+        moe_config.n_limited_groups = 1
+        moe_config.n_activated_experts = 4
+        moe_config.score_func = score_func
+        moe_config.norm_topk_prob = True
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.force_e_score_correction_bias = True
+        moe_config.router_weight_uses_score_correction_bias = use_bias_in_weights
+        moe_config.dtype = torch.float32
+        gate = Gate(moe_config, gate_precision=torch.float32)
+
+        torch.manual_seed(0)
+        with torch.no_grad():
+            gate.weight.normal_(0, 0.2)
+            bias = torch.zeros(moe_config.n_routed_experts, dtype=torch.float32)
+            if unselected_nonfinite > 0:
+                # Group 0 wins the +inf tie on lowest index; Group 1 is unselected yet holds +inf.
+                bias[0:2] = float("inf")
+                bias[4] = float("inf")
+            else:
+                bias[0:4] = 5.0
+                bias[4:8] = float("-inf")
+            gate.e_score_correction_bias.copy_(bias)
+
+        x = torch.randn(4, moe_config.dim, dtype=torch.float32)
+        token_mask = torch.ones(4, dtype=torch.bool)
+
+        weights, indices, _ = gate(x, token_mask, cp_mesh=None)
+        weights.sum().backward()
+
+        assert torch.isfinite(weights).all()
+        assert torch.isfinite(gate.weight.grad).all()
+        assert (indices // 4 == 0).all()
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("score_func", ["sigmoid", "softmax_with_bias", "sigmoid_with_bias"])
+    def test_gate_group_routing_empty_batch(self, moe_config: MoEConfig, score_func: str) -> None:
+        """Empty token batches must not crash group reshaping."""
+        moe_config.dim = 8
+        moe_config.n_routed_experts = 16
+        moe_config.n_expert_groups = 4
+        moe_config.n_limited_groups = 2
+        moe_config.n_activated_experts = 4
+        moe_config.score_func = score_func
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.0
+        moe_config.force_e_score_correction_bias = True
+        moe_config.dtype = torch.float32
+        gate = Gate(moe_config, gate_precision=torch.float32)
+
+        x = torch.empty(0, moe_config.dim, dtype=torch.float32)
+        token_mask = torch.empty(0, dtype=torch.bool)
+        weights, indices, aux_loss = gate(x, token_mask, cp_mesh=None)
+
+        assert weights.shape == (0, moe_config.n_activated_experts)
+        assert indices.shape == (0, moe_config.n_activated_experts)
+        assert aux_loss is None
+
+    @pytest.mark.cpu_only
+    def test_gate_group_routing_bias_in_weights_preserves_original_scores(self, moe_config: MoEConfig) -> None:
+        """Out-of-place group masking must not mutate original_scores when aliased to biased scores."""
+        moe_config.dim = 4
+        moe_config.n_routed_experts = 8
+        moe_config.n_expert_groups = 2
+        moe_config.n_limited_groups = 1
+        moe_config.n_activated_experts = 2
+        moe_config.score_func = "sigmoid"
+        moe_config.gate_bias_update_factor = 0.0
+        moe_config.aux_loss_coeff = 0.01
+        moe_config.force_e_score_correction_bias = True
+        moe_config.router_weight_uses_score_correction_bias = True
+        moe_config.enable_routing_replay = True
+        moe_config.dtype = torch.float32
+
+        prev_scale = MoEAuxLossAutoScaler.main_loss_backward_scale
+        RouterReplay.clear_registry()
+        try:
+            gate = Gate(moe_config, gate_precision=torch.float32)
+            gate.train()
+            with torch.no_grad():
+                gate.weight.zero_()
+                gate.e_score_correction_bias.copy_(
+                    torch.tensor([1.0, 1.0, 0.5, 0.5, -1.0, -1.0, -1.0, -1.0], dtype=torch.float32)
+                )
+
+            x = torch.ones(2, moe_config.dim, dtype=torch.float32)
+            token_mask = torch.ones(2, dtype=torch.bool)
+            # Replay experts from the unselected group (Group 1) to verify original_scores stays finite.
+            replayed = torch.tensor([[4, 5], [6, 7]], dtype=torch.long)
+            MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(1.0)
+            with RouterReplay.replay([replayed]):
+                weights, indices, aux_loss = gate(x, token_mask, cp_mesh=None)
+                weights.sum().backward()
+
+            assert torch.equal(indices, replayed)
+            assert torch.isfinite(weights).all()
+            assert aux_loss is not None and torch.isfinite(aux_loss).all()
+            assert torch.isfinite(gate.weight.grad).all()
+            torch.testing.assert_close(weights.detach(), torch.full_like(weights, -0.5))
+        finally:
+            MoEAuxLossAutoScaler.main_loss_backward_scale = prev_scale
+            RouterReplay.clear_registry()
 
     @pytest.mark.cpu_only
     @pytest.mark.parametrize("normalize", [False, True])
