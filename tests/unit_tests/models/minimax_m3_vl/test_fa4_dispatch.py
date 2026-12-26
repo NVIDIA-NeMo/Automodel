@@ -140,15 +140,16 @@ def test_fa4_explicit_document_mask_and_none_metadata_remain_supported(monkeypat
 
 
 @pytest.mark.parametrize(
-    "major,backend,rescue,length,head_specific,query_block",
+    "major,backend,rescue,length,mask_kind,query_block",
     [
-        (10, "fa4", False, 17, False, 256),
-        (10, "fa4", False, 129, False, 256),
-        (10, "fa4", False, 257, True, 256),
-        (11, "fa4", False, 511, False, 256),
-        (9, "fa4", False, 257, False, 128),
-        (10, "sdpa", False, 257, False, 128),
-        (10, "fa4", True, 257, False, 128),
+        (10, "fa4", False, 17, "shared", 256),
+        (10, "fa4", False, 129, "shared", 256),
+        (10, "fa4", False, 257, "per_head", 256),
+        (11, "fa4", False, 511, "shared", 256),
+        (9, "fa4", False, 257, "shared", 128),
+        (10, "sdpa", False, 257, "shared", 128),
+        (10, "sdpa", False, 383, "compact", 128),
+        (10, "fa4", True, 257, "shared", 128),
     ],
 )
 def test_sparse_execution_tiles_preserve_selected_keys(
@@ -156,7 +157,7 @@ def test_sparse_execution_tiles_preserve_selected_keys(
     backend: str,
     rescue: bool,
     length: int,
-    head_specific: bool,
+    mask_kind: str,
     query_block: int,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -225,13 +226,20 @@ def test_sparse_execution_tiles_preserve_selected_keys(
     selected[:, 0, :, 0] = True
     selected[:, 1, :, -1] = True
     positions = torch.arange(length)
-    documents = positions >= 128
-    keep = (documents[:, None] == documents[None, :])[None, None]
-    keep = keep.expand(1, 4 if head_specific else 1, length, length).clone()
-    keep[:, :, -1, :] = False
-    keep[:, :, :, -1] = False
-    if head_specific:
-        keep[:, 1, :, ::2] = False
+    head_specific = mask_kind == "per_head"
+    if mask_kind == "compact":
+        # ID 1 repeats after an unaligned document. No external mask excludes the first run.
+        starts = cp.document_start_slots(torch.tensor([[1] * 17 + [2] * 330 + [1] * 36]))
+        keep = None
+    else:
+        starts = None
+        documents = positions >= 128
+        keep = (documents[:, None] == documents[None, :])[None, None]
+        keep = keep.expand(1, 4 if head_specific else 1, length, length).clone()
+        keep[:, :, -1, :] = False
+        keep[:, :, :, -1] = False
+        if head_specific:
+            keep[:, 1, :, ::2] = False
     module._flex_sparse_attention(
         torch.zeros(1, length, 4, 64),
         torch.zeros(1, length, 2, 64),
@@ -240,6 +248,7 @@ def test_sparse_execution_tiles_preserve_selected_keys(
         q_positions=positions,
         keep_mask=keep,
         rescue_pad_queries=rescue,
+        document_starts=starts,
     )
     assert module.indexer.block_size == 128
     assert len(captured) == 1
@@ -258,9 +267,12 @@ def test_sparse_execution_tiles_preserve_selected_keys(
         batch_id, mask_head = (head // 2, 0) if grouped else (0, head)
         actual = block_mask.mask_mod(torch.tensor(batch_id), torch.tensor(mask_head), query, key)
         first_key = 0 if head < 2 else (key_blocks - 1) * 128
+        if mask_kind == "compact":
+            first_key = first_key + torch.where(query < 17, 0, torch.where(query < 347, 17, 347))
         expected = (query < length) & (key < length) & (key <= query)
         expected &= (key >= first_key) & (key < first_key + 128)
-        expected[:length, :length] &= keep[0, head if head_specific else 0]
+        if keep is not None:
+            expected[:length, :length] &= keep[0, head if head_specific else 0]
         if rescue:
             expected |= (query == key) & (query < length)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)

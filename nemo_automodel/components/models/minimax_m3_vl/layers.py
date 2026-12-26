@@ -155,6 +155,23 @@ class MiniMaxM3MLP(nn.Module):
 _SELECT_SCORE_BUDGET_BYTES = 2 * (1024**3)
 
 
+def document_start_slots(document_ids: torch.Tensor | None) -> torch.Tensor | None:
+    """Locate the first global slot of each contiguous document.
+
+    Args:
+        document_ids: Optional integer map [batch, keys] in global token order.
+            A change in ID starts a new run. The caller handles padding.
+
+    Returns:
+        Int64 offsets [batch, keys] on the same device, or None when document_ids is None.
+    """
+    if document_ids is None:
+        return None
+    slots = torch.arange(document_ids.shape[1], device=document_ids.device)
+    starts = document_ids != document_ids.roll(1, dims=1)
+    return torch.where(starts, slots, 0).cummax(dim=1).values
+
+
 @torch.no_grad()
 def _select_sparse_blocks_chunk(
     idx_q: torch.Tensor,
@@ -166,6 +183,7 @@ def _select_sparse_blocks_chunk(
     init_blocks: int,
     local_blocks: int,
     score_type: str,
+    document_starts: torch.Tensor | None,
 ) -> torch.Tensor:
     """Select key blocks for one local query chunk using FP32 scores.
 
@@ -178,9 +196,11 @@ def _select_sparse_blocks_chunk(
         init_blocks: Number of initial blocks always selected.
         local_blocks: Number of recent blocks always selected.
         score_type: Block score reduction, max or log-sum-exp.
+        document_starts: Optional int64 [batch, keys] global start slot per document token.
 
     Returns:
         Boolean selection mask [batch, index_heads, queries, key_blocks].
+        Packed rows number blocks from the start of the query's document.
     """
     bsz, tq, h_idx, dim = idx_q.shape
     tk = idx_k.shape[1]
@@ -193,10 +213,18 @@ def _select_sparse_blocks_chunk(
     with torch.autocast(device_type=device.type, enabled=False):
         scores = torch.matmul(q, k.transpose(-1, -2)) * scale  # [B, H_idx, Tq, Tk]
 
-    # Key-level causal: key j is visible to query i iff j <= global_pos(i).
     kpos = torch.arange(tk, device=device)
-    causal_key = kpos[None, :] <= q_positions[:, None]  # [Tq, Tk]
-    scores = scores.masked_fill(~causal_key[None, None], neg_inf)
+    positions = q_positions[None, :]
+    if document_starts is not None:
+        # Masking attention alone lets other documents consume the top-k budget.
+        # Align each score row to its own block zero before pooling, including
+        # when the first key of the document is not on a global block boundary.
+        starts = document_starts.index_select(1, q_positions)
+        positions = positions - starts
+        source = (starts[..., None] + kpos).clamp_max_(tk - 1)
+        scores = scores.gather(-1, source[:, None].expand_as(scores))
+        del source
+    scores.masked_fill_(kpos > positions[:, None, :, None], neg_inf)
 
     num_blocks = (tk + block_size - 1) // block_size
     pad = num_blocks * block_size - tk
@@ -209,19 +237,15 @@ def _select_sparse_blocks_chunk(
         block_score = scores.amax(dim=-1)  # [B, H_idx, Tq, num_blocks]
 
     blk = torch.arange(num_blocks, device=device)
-    cur_block = q_positions // block_size  # [Tq]
-    valid_blocks = cur_block + 1  # causal: blocks [0, valid_blocks)
-    causal_block = blk[None, :] < valid_blocks[:, None]  # [Tq, num_blocks]
-    forced = ((blk[None, :] == cur_block[:, None]) & (local_blocks > 0)) | (blk[None, :] < init_blocks)
-    forced = forced & causal_block
-
-    sel = block_score.masked_fill(~causal_block[None, None], neg_inf)
-    sel = sel.masked_fill(forced[None, None], float("inf"))  # force-include init/local blocks
+    cur_block = (positions // block_size)[:, None, :, None]
+    causal_block = blk <= cur_block
+    forced = ((blk == cur_block) & (local_blocks > 0)) | (blk < init_blocks)
+    sel = block_score.masked_fill(forced & causal_block, float("inf"))
 
     k_eff = min(topk_blocks, num_blocks)
     topk_idx = sel.topk(k_eff, dim=-1).indices  # [B, H_idx, Tq, k_eff]
     block_sel = torch.zeros_like(block_score, dtype=torch.bool).scatter_(-1, topk_idx, True)
-    block_sel = block_sel & causal_block[None, None]  # drop non-causal padding picks
+    block_sel = block_sel & causal_block  # drop non-causal padding picks
     return block_sel  # [B, H_idx, Tq, num_blocks]
 
 
@@ -236,6 +260,7 @@ def select_sparse_blocks(
     local_blocks: int,
     score_type: str = "max",
     q_positions: torch.Tensor | None = None,
+    document_starts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Select, per query, which key blocks to attend to (DSA block top-k).
 
@@ -251,8 +276,8 @@ def select_sparse_blocks(
     case (``Tq == Tk``, ``q_positions`` defaulting to ``arange``) and the
     context-parallel case (local queries ``Tq`` against the gathered global key
     sequence ``Tk``, with ``q_positions`` giving each local query's global
-    position). Key block ``b`` spans key indices ``[b*block_size, ...)`` in the
-    (global) key order. The query dim is chunked so the fp32 score tensor stays
+    position). Block zero begins at the query's document start, or global slot
+    zero for unpacked inputs. The query dim is chunked so the fp32 score tensor stays
     within ``_SELECT_SCORE_BUDGET_BYTES`` (the long-context memory bottleneck);
     per-query independence makes chunking exact (concatenated along Tq).
 
@@ -261,6 +286,7 @@ def select_sparse_blocks(
         idx_k: ``[B, Tk, 1, D]`` shared index key (post norm + RoPE).
         q_positions: ``[Tq]`` long global position of each query; defaults to
             ``arange(Tq)`` (the eager square case).
+        document_starts: Optional int64 [B, Tk] global document start per key.
 
     Returns:
         ``[B, H_idx, Tq, num_blocks]`` bool block-selection mask (causal +
@@ -279,9 +305,12 @@ def select_sparse_blocks(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
         score_type=score_type,
+        document_starts=document_starts,
     )
 
-    bytes_per_query = max(1, bsz * h_idx * tk * 4)
+    # The packed gather holds two FP32 score tensors and one int64 key index shared across heads.
+    bytes_per_key = 2 * h_idx * 4 + 8 if document_starts is not None else h_idx * 4
+    bytes_per_query = max(1, bsz * tk * bytes_per_key)
     q_chunk = max(1, min(tq, _SELECT_SCORE_BUDGET_BYTES // bytes_per_query))
     if q_chunk >= tq:
         return _select_sparse_blocks_chunk(idx_q, idx_k, q_positions, **kwargs)
@@ -304,6 +333,7 @@ def build_block_sparse_attn_mask(
     local_blocks: int,
     num_q_heads: int,
     score_type: str = "max",
+    document_starts: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build the boolean ``[B, num_q_heads, T, T]`` block-sparse causal keep-mask.
 
@@ -323,6 +353,10 @@ def build_block_sparse_attn_mask(
         idx_k: ``[B, T, 1, D]`` shared index key (post norm + RoPE).
         num_q_heads: number of main attention heads; the per-idx-head mask is
             expanded ``num_q_heads // H_idx`` times (GQA, repeat-interleave).
+        document_starts: Optional int64 [B, T] global document start per key.
+
+    Returns:
+        Boolean keep mask [B, num_q_heads, T, T] in the original token order.
     """
     bsz, seqlen, h_idx, dim = idx_q.shape
     device = idx_q.device
@@ -335,10 +369,17 @@ def build_block_sparse_attn_mask(
         init_blocks=init_blocks,
         local_blocks=local_blocks,
         score_type=score_type,
+        document_starts=document_starts,
     )  # [B, H_idx, T, num_blocks]
 
     causal = torch.tril(torch.ones(seqlen, seqlen, dtype=torch.bool, device=device))
-    key_sel = block_sel.repeat_interleave(block_size, dim=-1)[..., :seqlen]  # [B, H_idx, Tq, Tk]
+    if document_starts is None:
+        key_sel = block_sel.repeat_interleave(block_size, dim=-1)[..., :seqlen]
+    else:
+        keys = torch.arange(seqlen, device=device)
+        blocks = (keys - document_starts) // block_size
+        key_sel = block_sel.gather(-1, blocks[:, None, None, :].expand(bsz, h_idx, seqlen, seqlen))
+        key_sel &= keys >= document_starts[:, None, :, None]
     key_sel = key_sel & causal[None, None]
 
     rep = num_q_heads // h_idx
@@ -428,8 +469,18 @@ class MiniMaxM3Indexer(nn.Module):
     def forward(
         self, x: torch.Tensor, *, freqs_cis: torch.Tensor, num_q_heads: int, **attn_kwargs: Any
     ) -> torch.Tensor:
-        """Map x[batch, sequence, hidden] and freqs_cis[batch, sequence, rotary] to a bool keep-mask
-        [batch, num_q_heads, sequence, sequence]."""
+        """Build the eager indexer mask.
+
+        Args:
+            x: Hidden states [batch, sequence, hidden].
+            freqs_cis: Rotary table [batch, sequence, rotary].
+            num_q_heads: Main attention head count.
+            **attn_kwargs: Optional packed document IDs [batch, sequence] in
+                ``_packed_seq_ids``, and rotary context-parallel options.
+
+        Returns:
+            Boolean keep mask [batch, num_q_heads, sequence, sequence].
+        """
         idx_q, idx_k = self.project_qk(
             x,
             freqs_cis=freqs_cis,
@@ -445,6 +496,7 @@ class MiniMaxM3Indexer(nn.Module):
             local_blocks=self.local_blocks,
             num_q_heads=num_q_heads,
             score_type=self.score_type,
+            document_starts=document_start_slots(attn_kwargs.get("_packed_seq_ids")),
         )
 
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02):
