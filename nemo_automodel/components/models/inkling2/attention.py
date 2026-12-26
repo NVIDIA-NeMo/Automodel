@@ -151,6 +151,8 @@ class Inkling2Attention(nn.Module):
         # Preserve the source's fused [Q, K, V, R, gate, sink, padding] row layout.
         padded_rows = sum(self.split_sizes) + (-sum(self.split_sizes) % 8)
         self.qkvr = nn.Linear(config.hidden_size, padded_rows, bias=config.q_bias, dtype=dtype)
+        # Matrix optimizers treat each projection as its own matrix.
+        self.qkvr.matrix_row_splits = (*self.split_sizes, padded_rows - sum(self.split_sizes))
         self.wo_ud = nn.Linear(q_size, config.hidden_size, bias=config.o_bias, dtype=dtype)
         self.relative_table = nn.Parameter(torch.empty(config.d_rel, self.rel_extent, dtype=dtype))
         self.q_l2_clip = L2Clip(self.heads, self.head_dim, config.qk_l2_clip_threshold, learned_scale=True)

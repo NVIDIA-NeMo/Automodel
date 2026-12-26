@@ -29,6 +29,7 @@ from .optimizer import (
     OptimizerConfig,
     OptimizerFromFactoryConfig,
     ParamGroupOverride,
+    PolarMuonConfig,
     build_optimizer,
     build_optimizer_config,
 )
@@ -50,6 +51,7 @@ __all__ = [
     "OptimizerConfig",
     "OptimizerFromFactoryConfig",
     "ParamGroupOverride",
+    "PolarMuonConfig",
     "OptimizerParamScheduler",
     "build_optimizer",
     "build_optimizer_config",

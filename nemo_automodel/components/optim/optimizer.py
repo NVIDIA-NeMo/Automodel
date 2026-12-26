@@ -969,6 +969,105 @@ class DionConfig(_DionConfigBase):
         )
 
 
+@dataclass
+class PolarMuonConfig(OptimizerConfig):
+    """Muon as Megatron-LM runs it: Polar Express steps, AdamW-sized updates, AdamW for non-matrices.
+
+    Needs no extra package, and works at any FSDP2 and expert-parallel size; see
+    :mod:`nemo_automodel.components.optim.polar_muon`. Megatron-LM's ``muon_momentum``, ``muon_num_ns_steps``
+    and ``muon_extra_scale_factor`` are ``momentum``, ``ns_steps`` and ``update_scale``.
+    """
+
+    # The optimizer reads DTensor placements, which Megatron-FSDP's own optimizer sharding replaces.
+    supports_megatron_fsdp_sharding: ClassVar[bool] = False
+
+    lr: float = 1.5e-5
+    weight_decay: float = 0.1
+    momentum: float = 0.9
+    ns_steps: int = 16
+    update_scale: float = 0.2
+    betas: tuple[float, float] = (0.9, 0.95)
+    eps: float = 1e-8
+    adamw_param_patterns: list[str] = field(default_factory=list)
+    """Regexes on parameter names for further matrices to update with AdamW."""
+
+    def build(
+        self,
+        model: torch.nn.Module,
+        *,
+        device_mesh: DeviceMesh | None = None,
+        is_peft: bool = False,
+    ) -> list[torch.optim.Optimizer]:
+        """Build one PolarMuon per ``model.parts`` (or ``[model]``).
+
+        Args:
+            model: Model (or model with ``.parts``) to optimize, after sharding.
+            device_mesh: Unused; each parameter's own placements are followed.
+            is_peft: Unused.
+        """
+        from nemo_automodel.components.optim.polar_muon import PolarMuon, route_parameters
+
+        patterns = [re.compile(pattern) for pattern in self.adamw_param_patterns]
+
+        def is_scalar(name: str) -> bool:
+            return any(pattern.search(canonical_parameter_fqn(name)) for pattern in patterns)
+
+        optimizers: list[torch.optim.Optimizer] = []
+        for part in getattr(model, "parts", [model]):
+            routed = route_parameters(part, is_scalar)
+            groups = [
+                {"params": routed.muon, "muon": True},
+                {"params": routed.decayed},
+                {"params": routed.undecayed, "weight_decay": 0.0},
+            ]
+            for label, group in zip(("Muon", "AdamW with weight decay", "AdamW without"), groups):
+                elements = sum(param.numel() for param in group["params"])
+                logger.info("PolarMuon: %s updates %d parameters, %d elements", label, len(group["params"]), elements)
+            optimizer = PolarMuon(
+                self._split_by_overrides(part, groups),
+                lr=self.lr,
+                weight_decay=self.weight_decay,
+                momentum=self.momentum,
+                ns_steps=self.ns_steps,
+                update_scale=self.update_scale,
+                betas=(self.betas[0], self.betas[1]),
+                eps=self.eps,
+                row_splits=routed.row_splits,
+            )
+            optimizers.append(_with_hypersphere_projection(part, optimizer))
+        return optimizers
+
+    def _split_by_overrides(self, part: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Split each group by the first of ``param_group_overrides`` that matches a parameter's name.
+
+        As in :func:`_build_param_groups`, the parts carry multipliers that the LR scheduler applies. Empty
+        groups are dropped.
+        """
+        patterns = [re.compile(override.pattern) for override in self.param_group_overrides]
+        matched: dict[int, int] = {}
+        for name, param in part.named_parameters():
+            hits = (i for i, pattern in enumerate(patterns) if pattern.search(canonical_parameter_fqn(name)))
+            matched[id(param)] = next(hits, -1)
+        for index, override in enumerate(self.param_group_overrides):
+            if index not in matched.values():
+                logger.warning("param_group_overrides pattern %r matched no parameters; skipping", override.pattern)
+        result = []
+        for group in groups:
+            for index in (-1, *range(len(patterns))):
+                params = [param for param in group["params"] if matched[id(param)] == index]
+                if not params:
+                    continue
+                split = {**group, "params": params}
+                if index >= 0:
+                    override = self.param_group_overrides[index]
+                    split["lr_mult"] = override.lr_mult
+                    split["wd_mult"] = 0.0 if group.get("weight_decay") == 0 else override.wd_mult
+                result.append(split)
+        if not result:
+            raise ValueError("optimizer received no trainable parameters")
+        return result
+
+
 # ---------------------------------------------------------------------------
 # Escape hatch: build from an arbitrary factory callable
 # ---------------------------------------------------------------------------
@@ -1251,6 +1350,7 @@ OPTIMIZER_CONFIG_REGISTRY: dict[str, type[OptimizerConfig]] = {
     "normuon": NorMuonConfig,
     "dion": DionConfig,
     "dion2": Dion2Config,
+    "polar_muon": PolarMuonConfig,
 }
 
 # Maps a resolved dion optimizer class name (e.g. from YAML ``_target_: dion.Muon``) to the
