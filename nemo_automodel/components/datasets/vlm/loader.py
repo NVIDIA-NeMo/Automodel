@@ -432,6 +432,24 @@ class VlmDataloaderConfig:
         """Selected native batch representation, independent of the packing algorithm."""
         return "thd" if self.packing is not None and self.packing.packing_format == "thd" else "batched"
 
+    def build_processor(self, *, pretrained_model_name_or_path: str) -> ProcessorMixin | None:
+        """Build the processor with this loader's chat template.
+
+        Args:
+            pretrained_model_name_or_path: Runtime model identifier used to build the processor.
+        """
+        processor = self.processor_config.build(
+            pretrained_model_name_or_path=pretrained_model_name_or_path,
+        )
+        if self.chat_template is not None and processor is not None:
+            chat_template = _resolve_chat_template(self.chat_template)
+            processor.chat_template = chat_template
+            tokenizer = getattr(processor, "tokenizer", None)
+            if tokenizer is None:
+                raise ValueError("A processor tokenizer is required to apply dataset.chat_template")
+            tokenizer.chat_template = chat_template
+        return processor
+
     def _build_source(
         self,
         *,
@@ -442,17 +460,7 @@ class VlmDataloaderConfig:
     ) -> tuple[object, ProcessorMixin | None]:
         """Build the processor and raw dataset under the caller-owned ordering context."""
         with dataset_build_context or nullcontext():
-            processor = self.processor_config.build(
-                pretrained_model_name_or_path=pretrained_model_name_or_path,
-            )
-            if self.chat_template is not None and processor is not None:
-                chat_template = _resolve_chat_template(self.chat_template)
-                processor.chat_template = chat_template
-                tokenizer = getattr(processor, "tokenizer", None)
-                if tokenizer is None:
-                    raise ValueError("A processor tokenizer is required to apply dataset.chat_template")
-                tokenizer.chat_template = chat_template
-
+            processor = self.build_processor(pretrained_model_name_or_path=pretrained_model_name_or_path)
             if isinstance(self.dataset_config, RankedVlmDatasetConfig):
                 dataset = self.dataset_config.build(rank=dp_rank, world_size=dp_world_size)
             elif isinstance(self.dataset_config, TokenizerDatasetConfig):

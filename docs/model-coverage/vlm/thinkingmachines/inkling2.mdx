@@ -115,8 +115,35 @@ loss. Once one message has the flag, every assistant message in the record needs
 }
 ```
 
-Packing counts every record's tokens at startup. For large datasets, set
-`packed_sequence.length_workers` to spread the count over that many processes per rank.
+### Large Datasets
+
+Packing needs every record's token count, so by default each rank loads its share of the data
+and counts it at every start. `packed_sequence.length_workers` spreads the count over that many
+processes per rank. When that is still too slow, or the share does not fit in memory, build a
+sample index once, on CPUs, and name it in the recipe:
+
+```yaml
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_meta_dataset
+  path_or_dataset: /data/meta.json
+  shard_data: true
+  index_dir: /data/index
+```
+
+```bash
+python -m nemo_automodel.components.datasets.vlm.sample_index recipe.yaml
+```
+
+The index holds each record's position and token count. Training then packs from the saved
+counts and reads records from disk as it uses them. One index serves any number of GPUs and any
+pack length. To build it on several nodes, run `--part I --parts N` for every part and then
+`--merge --parts N`. Rebuild it after changing the data or the recipe's processor section;
+training stops with an error if it does not fit them.
+
+### Image Size
+
+Images keep their own size, at one token per 40-pixel patch. `processor.max_image_pixels` shrinks
+images with more pixels than that, keeping their shape.
 
 ## Model Reference
 

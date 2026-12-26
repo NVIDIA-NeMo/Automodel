@@ -23,9 +23,9 @@ import os
 import random
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar, TypeAlias
 
 import torch
@@ -1092,12 +1092,12 @@ def _load_json_or_jsonl(file_path):
             raise ValueError(f"Expected a JSON array in {file_path}, got {type(data).__name__}")
 
 
-def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[tuple[int, _JsonRecord]]:
-    """Parse the JSONL records that start in this rank's contiguous share of the file's bytes.
+def _iter_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> Iterator[tuple[int, bytes]]:
+    """Yield the JSONL lines that start in this rank's contiguous share of the file's bytes.
 
     The file is cut into ``world_size`` equal byte ranges; a line belongs to the rank whose
     range holds its first byte. Each rank reads only its own range (plus the rest of its last
-    line), so the ranks together parse every non-blank line exactly once and none reads the
+    line), so the ranks together read every non-blank line exactly once and none reads the
     whole file.
 
     Args:
@@ -1105,12 +1105,11 @@ def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[t
         rank: This rank's index in ``[0, world_size)``.
         world_size: Number of ranks sharing the file.
 
-    Returns:
-        ``(byte offset, record)`` for each line that starts in this rank's range, in file order.
+    Yields:
+        ``(byte offset, line)`` for each non-blank line that starts in this rank's range, in file order.
     """
     size = os.path.getsize(file_path)
     start, end = size * rank // world_size, size * (rank + 1) // world_size
-    records = []
     with open(file_path, "rb") as f:
         if start > 0:
             f.seek(start - 1)
@@ -1121,8 +1120,12 @@ def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[t
             if not line:
                 break
             if line.strip():
-                records.append((offset, json.loads(line)))
-    return records
+                yield offset, line
+
+
+def _read_jsonl_byte_range(file_path: str, rank: int, world_size: int) -> list[tuple[int, _JsonRecord]]:
+    """Parse the lines of ``_iter_jsonl_byte_range``: ``(byte offset, record)`` in file order."""
+    return [(offset, json.loads(line)) for offset, line in _iter_jsonl_byte_range(file_path, rank, world_size)]
 
 
 def _line_copies(source: str, offset: int, sample_ratio: float) -> int:
@@ -1390,6 +1393,95 @@ def _log_dataset_loading_summary(timings, wall_time, total_samples, rank=None):
     logger.info("\n".join(lines))
 
 
+@dataclass(frozen=True)
+class MetaSource:
+    """One source of a meta JSON file: its data file and how a record becomes a sample."""
+
+    name: str
+    file_name: str
+    """The data file, resolved against the meta file's directory."""
+    columns: dict[str, str] = field(default_factory=dict)
+    tags: dict[str, str] = field(default_factory=dict)
+    media_dir: str | None = None
+    sample_ratio: float = 1.0
+    data_augment: bool = False
+    train_on_last_turn_only: bool = False
+    record_format: str | None = None
+
+    @classmethod
+    def from_meta(cls, name: str, config: dict[str, _JsonValue], meta_dir: str) -> "MetaSource":
+        """Read and check one entry of a meta JSON file.
+
+        Args:
+            name: The source's name, its key in the file.
+            config: The source's settings; see :func:`make_meta_dataset`.
+            meta_dir: Directory that relative data paths start from.
+        """
+        file_name = config.get("file_name")
+        if not file_name:
+            raise ValueError(f"Dataset '{name}' missing 'file_name' in meta config")
+        source = cls(
+            name=name,
+            file_name=file_name if os.path.isabs(file_name) else os.path.join(meta_dir, file_name),
+            columns=config.get("columns", {}),
+            tags=config.get("tags", {}),
+            media_dir=config.get("media_dir"),
+            sample_ratio=config.get("sample_ratio", 1.0),
+            data_augment=config.get("data_augment", False),
+            train_on_last_turn_only=config.get("train_on_last_turn_only", False),
+            record_format=config.get("format"),
+        )
+        for key in ("data_augment", "train_on_last_turn_only"):
+            if not isinstance(getattr(source, key), bool):
+                raise ValueError(f"Dataset '{name}': '{key}' must be a boolean")
+        if source.record_format not in (None, "openai"):
+            raise ValueError(f"Dataset '{name}': unknown 'format' {source.record_format!r}; expected \"openai\"")
+        return source
+
+    def convert(self, record: _JsonRecord) -> ConversationSample:
+        """Convert one record of the data file to Automodel's conversation format."""
+        sample = self._convert_messages(record)
+        if self.data_augment:
+            sample["data_augment"] = True
+        if self.train_on_last_turn_only:
+            sample["train_on_last_turn_only"] = True
+        return sample
+
+    def _convert_messages(self, record: _JsonRecord) -> ConversationSample:
+        if self.record_format == "openai":
+            return _convert_openai_record(record, source=self.name)
+        # Records already in Automodel's format keep their messages as written.
+        column = self.columns.get("messages", "messages")
+        if column != "conversation" and "conversation" in record:
+            return _convert_conversation_record(record, media_dir=self.media_dir, source=self.name)
+        messages = record.get(column)
+        if isinstance(messages, list) and all(isinstance(m, dict) for m in messages) and has_loss_flags(messages):
+            # ShareGPT conversion would drop the flags and train the turns they mask.
+            raise ValueError(
+                f"Dataset '{self.name}': messages have 'train_on_message', which ShareGPT records do not "
+                'support; set "format": "openai" for OpenAI chat records'
+            )
+        return _convert_sharegpt_to_conversation(record, columns=self.columns, tags=self.tags, media_dir=self.media_dir)
+
+
+def read_meta_sources(meta_path: str, dataset_names: Sequence[str] | None = None) -> list[MetaSource]:
+    """Read the sources of a meta JSON file, sorted by name, the order their samples are kept in.
+
+    Args:
+        meta_path: Path to the meta JSON file.
+        dataset_names: Sources to keep; None keeps all.
+    """
+    with open(meta_path) as f:
+        meta = json.load(f)
+    if dataset_names is not None:
+        missing = set(dataset_names) - set(meta.keys())
+        if missing:
+            raise ValueError(f"Dataset(s) not found in meta file: {missing}")
+        meta = {name: meta[name] for name in dataset_names}
+    meta_dir = os.path.dirname(os.path.abspath(meta_path))
+    return [MetaSource.from_meta(name, meta[name], meta_dir) for name in sorted(meta)]
+
+
 class _ExamplesWithStats(list):
     """list subclass that carries pre-computed dataset statistics.
 
@@ -1416,13 +1508,22 @@ class MetaDatasetConfig:
     shard_data: bool = False
     """If ``True``, each rank loads only its ``1/world_size`` slice, and the VLM loader
     samples each rank's own slice instead of splitting it again."""
+    index_dir: str | None = None
+    """Sample index of the meta file, built beforehand with ``python -m
+    nemo_automodel.components.datasets.vlm.sample_index``. Each rank then reads records from disk as they
+    are used, instead of holding its whole share in memory, and packing takes the token counts from the
+    index instead of counting at startup. Needs ``shard_data``."""
+
+    def __post_init__(self) -> None:
+        if self.index_dir is not None and not self.shard_data:
+            raise ValueError("index_dir needs shard_data: true; the index holds the samples a sharded load keeps")
 
     @property
     def partitions_by_rank(self) -> bool:
         """Whether each rank's built dataset holds only its own share of the samples."""
         return self.shard_data
 
-    def build(self, *, rank: int | None = None, world_size: int | None = None) -> list[ConversationSample]:
+    def build(self, *, rank: int | None = None, world_size: int | None = None) -> Sequence[ConversationSample]:
         """Build the meta VLM dataset from this config.
 
         Args:
@@ -1430,8 +1531,22 @@ class MetaDatasetConfig:
             world_size: Runtime data-parallel world size. Inferred from ``torch.distributed`` when ``None``.
 
         Returns:
-            Materialized multimodal examples from the selected source datasets.
+            The rank's examples from the selected source datasets: a list, or with ``index_dir`` a
+            sequence that reads each one when it is indexed.
         """
+        if self.index_dir is not None:
+            from nemo_automodel.components.datasets.vlm.sample_index import load_indexed_samples
+
+            if rank is None or world_size is None:
+                initialized = torch.distributed.is_available() and torch.distributed.is_initialized()
+                rank = torch.distributed.get_rank() if initialized else 0
+                world_size = torch.distributed.get_world_size() if initialized else 1
+            return load_indexed_samples(
+                self.index_dir,
+                read_meta_sources(self.path_or_dataset, self.dataset_names),
+                rank=rank,
+                world_size=world_size,
+            )
         return make_meta_dataset(
             path_or_dataset=self.path_or_dataset,
             dataset_names=self.dataset_names,
@@ -1555,43 +1670,14 @@ def make_meta_dataset(
                 )
                 shard_data = False
 
-    with open(path_or_dataset) as f:
-        meta = json.load(f)
+    # Name order, so that the concatenated result is identical across ranks and across runs
+    # (important for StatefulDataLoader resume).
+    sources = read_meta_sources(path_or_dataset, dataset_names)
 
-    meta_dir = os.path.dirname(os.path.abspath(path_or_dataset))
-
-    if dataset_names is not None:
-        missing = set(dataset_names) - set(meta.keys())
-        if missing:
-            raise ValueError(f"Dataset(s) not found in meta file: {missing}")
-        selected = {name: meta[name] for name in dataset_names}
-    else:
-        selected = meta
-
-    def _load_one_dataset(ds_name, ds_config):
+    def _load_one_dataset(source):
         """Load and convert a single dataset. Returns (name, examples, timing_dict)."""
         t_start = time.monotonic()
-
-        file_name = ds_config.get("file_name")
-        if not file_name:
-            raise ValueError(f"Dataset '{ds_name}' missing 'file_name' in meta config")
-
-        if not os.path.isabs(file_name):
-            file_name = os.path.join(meta_dir, file_name)
-
-        columns = ds_config.get("columns", {})
-        tags = ds_config.get("tags", {})
-        media_dir = ds_config.get("media_dir")
-        sample_ratio = ds_config.get("sample_ratio", 1.0)
-        data_augment = ds_config.get("data_augment", False)
-        if not isinstance(data_augment, bool):
-            raise ValueError(f"Dataset '{ds_name}': 'data_augment' must be a boolean")
-        train_on_last_turn_only = ds_config.get("train_on_last_turn_only", False)
-        if not isinstance(train_on_last_turn_only, bool):
-            raise ValueError(f"Dataset '{ds_name}': 'train_on_last_turn_only' must be a boolean")
-        record_format = ds_config.get("format")
-        if record_format not in (None, "openai"):
-            raise ValueError(f"Dataset '{ds_name}': unknown 'format' {record_format!r}; expected \"openai\"")
+        ds_name, file_name, sample_ratio = source.name, source.file_name, source.sample_ratio
 
         is_jsonl = file_name.endswith(".jsonl")
         do_shard = shard_data and world_size > 1
@@ -1652,30 +1738,7 @@ def make_meta_dataset(
         t_io = time.monotonic() - t_io_start
 
         t_convert_start = time.monotonic()
-        # Records already in Automodel's format keep their messages as written.
-        takes_conversation_records = columns.get("messages", "messages") != "conversation"
-
-        def convert(example: _JsonRecord) -> ConversationSample:
-            if record_format == "openai":
-                return _convert_openai_record(example, source=ds_name)
-            if takes_conversation_records and "conversation" in example:
-                return _convert_conversation_record(example, media_dir=media_dir, source=ds_name)
-            messages = example.get(columns.get("messages", "messages"))
-            if isinstance(messages, list) and all(isinstance(m, dict) for m in messages) and has_loss_flags(messages):
-                # ShareGPT conversion would drop the flags and train the turns they mask.
-                raise ValueError(
-                    f"Dataset '{ds_name}': messages have 'train_on_message', which ShareGPT records do not "
-                    'support; set "format": "openai" for OpenAI chat records'
-                )
-            return _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
-
-        examples = [convert(example) for example in raw_data]
-        if data_augment:
-            for example in examples:
-                example["data_augment"] = True
-        if train_on_last_turn_only:
-            for example in examples:
-                example["train_on_last_turn_only"] = True
+        examples = [source.convert(example) for example in raw_data]
         t_convert = time.monotonic() - t_convert_start
 
         t_total = time.monotonic() - t_start
@@ -1707,34 +1770,28 @@ def make_meta_dataset(
         timing = {"io": t_io, "convert": t_convert, "total": t_total, "n_samples": len(examples), **stats}
         return ds_name, examples, timing
 
-    # Use a deterministic iteration order (sorted keys) so that the
-    # concatenated result is identical across ranks and across runs
-    # (important for StatefulDataLoader resume).
-    ordered_names = sorted(selected.keys())
-    num_workers = min(len(ordered_names), os.cpu_count() or 8, 32)
+    num_workers = min(len(sources), os.cpu_count() or 8, 32)
     all_examples = []
     all_timings = {}  # name -> timing dict
 
     t_load_start = time.monotonic()
     if num_workers <= 1:
-        for ds_name in ordered_names:
-            name, examples, timing = _load_one_dataset(ds_name, selected[ds_name])
+        for source in sources:
+            name, examples, timing = _load_one_dataset(source)
             all_examples.extend(examples)
             all_timings[name] = timing
     else:
-        logger.info("Loading %d datasets in parallel with %d workers", len(ordered_names), num_workers)
+        logger.info("Loading %d datasets in parallel with %d workers", len(sources), num_workers)
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            future_map = {
-                ds_name: executor.submit(_load_one_dataset, ds_name, selected[ds_name]) for ds_name in ordered_names
-            }
-            # Collect in sorted key order, not completion order
-            for ds_name in ordered_names:
+            futures = [executor.submit(_load_one_dataset, source) for source in sources]
+            # Collect in source order, not completion order
+            for source, future in zip(sources, futures):
                 try:
-                    name, examples, timing = future_map[ds_name].result()
+                    name, examples, timing = future.result()
                     all_examples.extend(examples)
                     all_timings[name] = timing
                 except Exception:
-                    logger.exception("Failed to load dataset '%s'", ds_name)
+                    logger.exception("Failed to load dataset '%s'", source.name)
                     raise
     t_load_total = time.monotonic() - t_load_start
 
@@ -1955,7 +2012,9 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 conversation = example["conversation"]
                 _report_recorded_size_mismatch(idx, conversation)
                 if example.get("data_augment"):
-                    conversation = attach_image_augment_seeds(conversation, idx, self.processor)
+                    conversation = attach_image_augment_seeds(
+                        conversation, example.get("augment_key", idx), self.processor
+                    )
 
                 # Inject fake image into pure-text samples for FSDP/Zero3.
                 mask_fake = False

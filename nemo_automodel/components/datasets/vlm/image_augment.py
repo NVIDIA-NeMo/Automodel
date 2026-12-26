@@ -20,8 +20,8 @@
 then resizes the image to that size. Only the processor knows its patch geometry, so it
 owns the augmentation rule.
 
-A seed depends only on the sample's dataset index and the image's position in the
-sample. Packing estimates and tokenization therefore agree on every image's size, a
+A seed depends only on the sample's ``augment_key``, or its dataset index if it has none,
+and the image's position in the sample. Packing estimates and tokenization therefore agree on every image's size, a
 sample keeps its geometry across epochs, and repeated copies of a sample draw
 independently.
 """
@@ -52,8 +52,8 @@ def attach_image_augment_seeds(
 
     Args:
         conversation: Chat messages of a sample flagged with ``data_augment``; not mutated.
-        sample_index: The sample's index in the dataset that the packer and the
-            tokenizing wrapper share.
+        sample_index: The sample's ``augment_key``, or its index in the dataset that the
+            packer and the tokenizing wrapper share.
         processor: The model's processor. Without ``augmented_image_size`` it cannot
             augment, so the conversation is returned unchanged and a warning is logged once.
 
