@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from typing import Any, Literal
 
 import torch
@@ -435,6 +436,18 @@ def shard_glm_dsa_packed_cp_batch(
     the value check in :func:`validate_query_rows`.
     """
     layout = _packed_cp_layout(batch, num_chunks=num_chunks)
+    if cp_mesh is None or cp_mesh.size() == 1:
+        # Normalize the same compact/padded document boundaries as the distributed path even
+        # when no CP mesh exists. Pipeline microbatches retain their separate cumulative arrays.
+        packed = split_batch_into_thd_chunks(batch, num_chunks, seq_lens_padding_value, padding_token_id)
+        if layout is not None:
+            layout = replace(
+                layout,
+                local_token_global_indices=torch.arange(
+                    packed["input_ids"].shape[0], device=packed["input_ids"].device
+                ),
+            )
+        return contextlib.nullcontext, packed, layout
     ctx_factory, sharded_batch = make_glm_dsa_packed_cp_batch_and_ctx(
         cp_mesh,
         tp_mesh,

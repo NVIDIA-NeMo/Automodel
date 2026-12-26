@@ -10,6 +10,8 @@ import torch.nn.functional as F
 
 ProjectorLike = Callable[[torch.Tensor], torch.Tensor] | Mapping[int, Callable[[torch.Tensor], torch.Tensor]]
 HiddenStatesLike = Sequence[torch.Tensor] | Mapping[int, torch.Tensor]
+LayerOutput = torch.Tensor | tuple[torch.Tensor, ...]
+LayerHook = Callable[[nn.Module, tuple[object, ...], LayerOutput], None]
 
 
 class LayerCapture:
@@ -20,8 +22,8 @@ class LayerCapture:
         self._outputs: dict[int, torch.Tensor] = {}
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
 
-    def _make_hook(self, idx: int):
-        def hook(module, args, output):  # noqa: ARG001
+    def _make_hook(self, idx: int) -> LayerHook:
+        def hook(module: nn.Module, args: tuple[object, ...], output: LayerOutput) -> None:  # noqa: ARG001
             hidden = output[0] if isinstance(output, tuple) else output
             if self.detach:
                 hidden = hidden.detach()
@@ -179,7 +181,11 @@ def intermediate_loss_pair(
     layer_pairs: Sequence[tuple[int, int]],
     attn_q: torch.Tensor | None = None,
     attn_d: torch.Tensor | None = None,
-    **kwargs,
+    projector: ProjectorLike | None = None,
+    loss_type: str = "mse",
+    normalize: bool = False,
+    layer_weights: Sequence[float] | None = None,
+    reduction: str = "mean",
 ) -> torch.Tensor:
     """Sum of intermediate loss on query and doc sides."""
     loss_q = intermediate_loss_function(
@@ -187,16 +193,32 @@ def intermediate_loss_pair(
         t_q_hidden_states,
         layer_pairs=layer_pairs,
         attention_mask=attn_q,
-        **kwargs,
+        projector=projector,
+        loss_type=loss_type,
+        normalize=normalize,
+        layer_weights=layer_weights,
+        reduction=reduction,
     )
     loss_d = intermediate_loss_function(
         s_d_hidden_states,
         t_d_hidden_states,
         layer_pairs=layer_pairs,
         attention_mask=attn_d,
-        **kwargs,
+        projector=projector,
+        loss_type=loss_type,
+        normalize=normalize,
+        layer_weights=layer_weights,
+        reduction=reduction,
     )
     return loss_q + loss_d
+
+
+def _as_layer_pair(pair: Sequence[int]) -> tuple[int, int]:
+    if len(pair) != 2:
+        raise ValueError(
+            f"IntermediateDistillLoss: each layer pair must be (student_idx, teacher_idx), got {list(pair)!r}"
+        )
+    return int(pair[0]), int(pair[1])
 
 
 class IntermediateDistillLoss(nn.Module):
@@ -211,13 +233,13 @@ class IntermediateDistillLoss(nn.Module):
         reduction: str = "mean",
     ) -> None:
         super().__init__()
-        self.layer_pairs = [tuple(int(x) for x in pair) for pair in layer_pairs]
+        self.layer_pairs = [_as_layer_pair(pair) for pair in layer_pairs]
         self.loss_type = loss_type
         self.normalize = normalize
         self.layer_weights = layer_weights
         self.reduction = reduction
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         s_q_hidden_states: HiddenStatesLike,
         t_q_hidden_states: HiddenStatesLike,

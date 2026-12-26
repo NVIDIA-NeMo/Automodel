@@ -59,6 +59,68 @@ def test_parse_qwen_malformed_json_records_invalid():
     assert calls[0].arguments_valid_json is False
 
 
+# Qwen3-Coder / Qwen3.5 / Nemotron 3 write one tag per argument; GLM-4.5+ writes key/value pairs.
+FUNCTION_TAG_CALL = (
+    "<tool_call>\n<function=book>\n<parameter=city>\nNew York\n</parameter>\n<parameter=nights>\n3\n</parameter>\n"
+    '<parameter=refundable>\nTrue\n</parameter>\n<parameter=guests>\n[{"name": "Ana"}]\n</parameter>\n'
+    "<parameter=zip>\n10001\n</parameter>\n</function>\n</tool_call>"
+)
+ARG_KEY_CALL = (
+    "<tool_call>book\n<arg_key>city</arg_key>\n<arg_value>New York</arg_value>\n<arg_key>nights</arg_key>\n"
+    "<arg_value>3</arg_value>\n<arg_key>refundable</arg_key>\n<arg_value>true</arg_value>\n<arg_key>guests</arg_key>\n"
+    '<arg_value>[{"name": "Ana"}]</arg_value>\n<arg_key>zip</arg_key>\n<arg_value>10001</arg_value>\n</tool_call>'
+)
+BOOK_ARGUMENTS = {"city": "New York", "nights": 3, "refundable": True, "guests": [{"name": "Ana"}], "zip": "10001"}
+BOOK_TOOL = {
+    "name": "book",
+    "parameters": {"type": "object", "properties": {"nights": {"type": "integer"}, "zip": {"type": "string"}}},
+}
+
+
+@pytest.mark.parametrize("text", [FUNCTION_TAG_CALL, ARG_KEY_CALL, ARG_KEY_CALL.replace("\n", "")])
+@pytest.mark.parametrize("tool", [BOOK_TOOL, {"type": "function", "function": BOOK_TOOL}])
+def test_parse_tagged_arguments(text, tool):
+    calls = parse_tool_calls(text, tools=[tool])
+    assert calls == [ParsedToolCall(name="book", arguments=BOOK_ARGUMENTS, arguments_valid_json=True, raw=text)]
+    metrics = compute_sample_metrics(calls, [{"name": "book", "arguments": BOOK_ARGUMENTS}])
+    assert set(metrics.values()) == {1.0}
+
+
+def test_parse_tagged_arguments_without_a_schema_reads_values_as_json():
+    (call,) = parse_tool_calls(FUNCTION_TAG_CALL)
+    assert call.arguments == {**BOOK_ARGUMENTS, "zip": 10001}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tool_call>\n<function=now>\n</function>\n</tool_call>\n<tool_call>\n<function=today>\n</function>\n</tool_call>",
+        "<tool_call>now\n</tool_call>\n<tool_call>today</tool_call>",
+    ],
+)
+def test_parse_tagged_parallel_calls_without_arguments(text):
+    calls = parse_tool_calls(text)
+    assert [(c.name, c.arguments, c.arguments_valid_json) for c in calls] == [("now", {}, True), ("today", {}, True)]
+
+
+def test_parse_function_tag_keeps_inner_newlines():
+    text = "<tool_call>\n<function=run>\n<parameter=code>\n\nif x:\n    y()\n\n</parameter>\n</function>\n</tool_call>"
+    assert parse_tool_calls(text)[0].arguments == {"code": "\nif x:\n    y()\n"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tool_call>\n<function=book>\n<parameter=city>\nParis\n</function>\n</tool_call>",
+        "<tool_call>\n<function=book>\n<parameter=city>\nParis\n</parameter>\n</tool_call>",
+        "<tool_call>book\n<arg_key>city</arg_key>\n<arg_value>Paris\n</tool_call>",
+    ],
+)
+def test_parse_tagged_malformed_arguments_keep_the_name(text):
+    (call,) = parse_tool_calls(text)
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("book", {}, False)
+
+
 def test_parse_llama_python_tag():
     text = '<|python_tag|>{"name": "search", "parameters": {"q": "cats"}}<|eom_id|>'
     calls = parse_tool_calls(text)
