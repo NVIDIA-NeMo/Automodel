@@ -289,6 +289,9 @@ def prepare_vlm_media_for_pp(
             patch_pixel_values=patch_pixel_values,
             patch_newline_mask=patch_newline_mask,
         )
+        # Step3 defaults missing crop counts to zero, but other models only accept pixels.
+        if num_patches is None:
+            del step3_media["num_patches"]
         pp_media.update(step3_media)
 
     if pixel_values_videos is not None and video_grid_thw is None:
