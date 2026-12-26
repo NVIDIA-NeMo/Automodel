@@ -216,7 +216,7 @@ def test_mock_nanogpt_samples_have_the_real_fields():
 
 def test_ranks_and_workers_take_turns_along_the_mock_nanogpt_walk(monkeypatch):
     samples = MockSamples(64, length=9)
-    monkeypatch.setattr(nanogpt_dataset, "_get_worker_id_and_total_workers", lambda worker: (1, 3))
+    monkeypatch.setattr(nanogpt_dataset, "_get_worker_id_and_total_workers", lambda worker, *shard: (1, 3))
 
     stream = iter(NanogptDataset.mocked(samples))
 
