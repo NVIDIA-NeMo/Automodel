@@ -92,13 +92,18 @@ def released_tokenizer() -> PreTrainedTokenizerFast:
         "<|message_user|>": 200000,
         "<|message_model|>": 200001,
         "<|message_system|>": 200002,
+        "<|message_tool|>": 200003,
         "<|content_text|>": 200004,
         "<|content_image|>": 200005,
         "<|content_model_end_sampling|>": 200006,
+        "<|content_thinking|>": 200008,
         "<|end_message|>": 200010,
+        "<|content_xml|>": 200024,
+        "<|content_invoke_tool_json|>": 200049,
         "<|unused_200054|>": 200054,
     }
     words = ["[UNK]", "hello", "there", "describe", "this", "image", "a", "red", "square"]
+    words += ["Thinking", "effort", "level:", "0", "0.7", "0.9", "think", "hard", "done"]
     core = Tokenizer(models.WordLevel({**{word: i for i, word in enumerate(words)}, **controls}, unk_token="[UNK]"))
     core.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     core.add_special_tokens(list(controls))
@@ -135,10 +140,15 @@ def test_processor_and_collator_reject_images_cut_by_the_training_shift() -> Non
     assert headers.sum() == 1
     # User text, the image header and the image bodies are never targets; model turns are.
     assert not supervised[body.bool()].any() and not supervised[headers].any()
+    # Whole model messages are targets, their headers included.
     assert processor.tokenizer.convert_ids_to_tokens(full[1:][supervised].tolist()) == [
+        "<|message_model|>",
+        "<|content_text|>",
         "hello",
         "<|end_message|>",
         "<|content_model_end_sampling|>",
+        "<|message_model|>",
+        "<|content_text|>",
         "a",
         "red",
         "square",
