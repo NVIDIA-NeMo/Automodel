@@ -191,7 +191,7 @@ def unpermute(
     return output_tokens.to(dtype=input_dtype)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def swiglu(y):
     """Apply SwiGLU activation to an interleaved gate/up tensor."""
 
@@ -199,7 +199,7 @@ def swiglu(y):
     return F.silu(y_1) * y_2
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_swiglu(y, weights):
     """Apply SwiGLU activation and token-wise routing weights."""
 
@@ -211,7 +211,7 @@ def weighted_swiglu(y, weights):
 # gradient of tanh approximation of gelu
 # gradient of actual gelu is:
 # 0.5 * (1. + torch.erf(x * 0.70710678)) + 0.3989423 * x * torch.exp(-0.5 * x * x)
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def swiglu_back(g, y):
     """Compute the input gradient for SwiGLU activation."""
 
@@ -225,7 +225,7 @@ def swiglu_back(g, y):
     )
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_swiglu_back(
     g: torch.Tensor, y: torch.Tensor, weights: torch.Tensor, *, need_weight_grad: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -253,7 +253,7 @@ def weighted_swiglu_back(
     return input_grad.to(input_dtype), weights_grad.to(w_dtype)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def geglu(y):
     """GEGLU activation function.
     Splits the input in half along the last dimension and applies:
@@ -265,7 +265,7 @@ def geglu(y):
     return F.gelu(y_1, approximate="tanh") * y_2
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_geglu(y, weights):
     """Apply GEGLU activation and token-wise routing weights."""
 
@@ -274,7 +274,7 @@ def weighted_geglu(y, weights):
     return res.to(dtype)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def geglu_back(g, y):
     """Compute the input gradient for tanh-approximated GEGLU activation."""
 
@@ -300,7 +300,7 @@ def geglu_back(g, y):
     )
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_geglu_back(
     g: torch.Tensor, y: torch.Tensor, weights: torch.Tensor, *, need_weight_grad: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -390,13 +390,13 @@ def weighted_bias_swiglu_impl(input, weights, fp8_input_store=False):
     return output if len(ori_shape) <= 2 else output.view(ori_shape[0], ori_shape[1], -1)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def quick_gelu(y: torch.Tensor, alpha: float = 1.702) -> torch.Tensor:
     """Sigmoid approximation of gelu"""
     return y * torch.sigmoid(alpha * y)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def quick_geglu(y: torch.Tensor, linear_offset: float | torch.Tensor = 0.0) -> torch.Tensor:
     """Performs Quick-GELU-based GEGLU activation : quick_gelu(y1) * (y2 + offset).
 
@@ -411,7 +411,7 @@ def quick_geglu(y: torch.Tensor, linear_offset: float | torch.Tensor = 0.0) -> t
     return quick_gelu(y_1) * (y_2 + linear_offset)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_quick_geglu(
     y: torch.Tensor, weights: torch.Tensor, linear_offset: float | torch.Tensor = 0.0
 ) -> torch.Tensor:
@@ -426,7 +426,7 @@ def weighted_quick_geglu(
 
 
 # gradient of sigmoid approximation of gelu
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def quick_geglu_back(g, y, linear_offset: float | torch.Tensor = 0.0) -> torch.Tensor:
     """Compute the input gradient for Quick-GEGLU activation."""
 
@@ -437,7 +437,7 @@ def quick_geglu_back(g, y, linear_offset: float | torch.Tensor = 0.0) -> torch.T
     return torch.cat((dy_1, dy_2), -1)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_quick_geglu_back(
     g: torch.Tensor,
     y: torch.Tensor,
@@ -474,7 +474,7 @@ def weighted_quick_geglu_back(
 # ---------------- Weighted Bias Quick-GEGLU helpers -----------------
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_bias_quick_geglu(
     y: torch.Tensor, bias: torch.Tensor, weights: torch.Tensor, linear_offset: float = 0.0
 ) -> torch.Tensor:
@@ -494,7 +494,7 @@ def weighted_bias_quick_geglu(
     return res.to(dtype)
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def weighted_bias_quick_geglu_back(g, y, bias, weights, linear_offset: float = 0.0):
     """Backward helper for weighted Quick-GEGLU with bias.
 

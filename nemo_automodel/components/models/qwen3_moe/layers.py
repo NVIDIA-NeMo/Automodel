@@ -103,8 +103,12 @@ class Qwen3MoeAttention(nn.Module):
                     raise ValueError(
                         "Qwen3-MoE compiled FA4 requires linear='torch', rms_norm='torch', and rope_fusion=False"
                     )
-                self._compiled_qkv = torch.compile(type(self)._project_qkv, fullgraph=True, dynamic=False)
-                self._compiled_output = torch.compile(type(self)._project_output, fullgraph=True, dynamic=False)
+                self._compiled_qkv = torch.compile(
+                    type(self)._project_qkv, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+                )
+                self._compiled_output = torch.compile(
+                    type(self)._project_output, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+                )
             elif backend.attn != "sdpa":
                 logger.warning(
                     "backend.compile_attn=True ignored: requires attn='sdpa' or 'fa4' (got attn='%s'); "
@@ -115,7 +119,9 @@ class Qwen3MoeAttention(nn.Module):
                 logger.warning(
                     "backend.compile_attn=True: torch.compile(fullgraph=True) the Qwen3-MoE attention (attn=sdpa)."
                 )
-                self._compiled_forward = torch.compile(type(self)._forward_impl, fullgraph=True, dynamic=False)
+                self._compiled_forward = torch.compile(
+                    type(self)._forward_impl, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+                )
 
     def forward(
         self,

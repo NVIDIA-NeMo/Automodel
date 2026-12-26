@@ -146,7 +146,7 @@ def get_rope_shape_decorate(func):
 
 
 @get_rope_shape_decorate
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, options={"batch_invariant": True})
 def get_rope_shape(org, interpolation_mode, shape):
     return (
         F.interpolate(

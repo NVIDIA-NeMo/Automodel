@@ -149,7 +149,9 @@ def _compiled_norm_core(core: Callable[_NormArgs, _NormOutput]) -> Callable[_Nor
     """
     # Preserve explicit BF16 round trips at norm/residual boundaries, including
     # casts in the generated backward. This option is local to these callables.
-    compiled = torch.compile(core, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True})
+    compiled = torch.compile(
+        core, fullgraph=True, dynamic=True, options={"emulate_precision_casts": True, "batch_invariant": True}
+    )
 
     return _checkpoint_recomputed_math(compiled)
 

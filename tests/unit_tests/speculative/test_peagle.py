@@ -782,7 +782,11 @@ def test_peagle_flex_attention_compiles_with_dynamic_shapes(monkeypatch):
     try:
         importlib.reload(peagle_draft)
         assert captured["fn"] is peagle_draft.flex_attention
-        assert captured["kwargs"] == {"mode": "max-autotune-no-cudagraphs", "dynamic": True}
+        # The max-autotune-no-cudagraphs mode, spelled as its options so that batch_invariant can go with it.
+        assert captured["kwargs"] == {
+            "options": {"max_autotune": True, "coordinate_descent_tuning": True, "batch_invariant": True},
+            "dynamic": True,
+        }
     finally:
         # Re-execute the module under the real torch.compile so later tests see
         # the production lazy-compiled callable, not the mocked passthrough.

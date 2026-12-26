@@ -92,7 +92,7 @@ def compile_cache_quantization() -> None:
     global _quantize, _QUANT_COMPILED
     if _QUANT_COMPILED:
         return
-    _quantize = torch.compile(_cache_quantization_core, dynamic=False)
+    _quantize = torch.compile(_cache_quantization_core, dynamic=False, options={"batch_invariant": True})
     _QUANT_COMPILED = True
 
 

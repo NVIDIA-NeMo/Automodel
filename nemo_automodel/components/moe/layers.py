@@ -154,7 +154,7 @@ class MLP(nn.Module):
 
 # A cold Inductor autotune can zero a scratch tensor only during checkpoint replay.
 # Use the pointwise launch heuristic so selective checkpointing sees the same ops.
-@torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False})
+@torch.compile(fullgraph=True, options={"triton.autotune_pointwise": False, "batch_invariant": True})
 def _clamped_swiglu_act(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     """fp32 clamped SwiGLU on separate gate / up projections, cast back to the input dtype.
 
