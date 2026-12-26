@@ -25,6 +25,13 @@ def test_assert_finite_train_metrics_accepts_finite_steps(tmp_path):
     assert assert_finite_train_metrics(log) == 0
 
 
+def test_assert_finite_train_metrics_accepts_packed_steps(tmp_path):
+    log = tmp_path / "train.log"
+    log.write_text("step 0 | epoch 0 | loss 0.8481 | pack_fill 0.993 | grad_norm 4.4771 | lr 1.00e-05\n")
+
+    assert assert_finite_train_metrics(log) == 0
+
+
 def test_assert_finite_train_metrics_rejects_nan_grad_norm(tmp_path, capsys):
     log = tmp_path / "train.log"
     log.write_text("step 0 | epoch 0 | loss 12.2486 | grad_norm nan | lr 1e-5\n")

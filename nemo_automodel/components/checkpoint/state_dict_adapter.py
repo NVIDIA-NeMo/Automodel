@@ -78,6 +78,15 @@ class StateDictAdapter(ABC):
         """
         return self._supports_low_memory_dcp_load
 
+    @property
+    def loads_quantized_checkpoint_in_place(self) -> bool:
+        """Whether DCP can write a quantized base checkpoint into model storage without dequantizing it.
+
+        Enable this only when the model stores the checkpoint's own quantized tensors, so that the direct DCP load
+        of a checkpoint whose config declares a quantization method needs no converted copy.
+        """
+        return False
+
     def iter_checkpoint_load_parts(
         self,
         model_state_dict: dict[str, torch.Tensor],
@@ -181,3 +190,20 @@ class StateDictAdapter(ABC):
             The name in HuggingFace layout. Defaults to the name unchanged.
         """
         return name
+
+    def map_peft_target_modules_to_hf(self, name: str, *, v4_compatible: bool = False) -> list[str]:
+        """Translate a PEFT target-module name to the HuggingFace modules that hold its adapter.
+
+        adapter_config.json's target_modules use this. An adapter whose ``to_hf`` splits one native
+        module's LoRA tensors across several HuggingFace modules, such as a fused projection saved as
+        the projections it fuses, overrides this with the same split. Adapters that only rename modules
+        override ``map_peft_target_module_to_hf``.
+
+        Args:
+            name: A target-module name in native layout.
+            v4_compatible: Whether to target the legacy Transformers v4 layout.
+
+        Returns:
+            The names in HuggingFace layout. Defaults to the one name ``map_peft_target_module_to_hf`` gives.
+        """
+        return [self.map_peft_target_module_to_hf(name, v4_compatible=v4_compatible)]

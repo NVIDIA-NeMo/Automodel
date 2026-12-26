@@ -293,6 +293,10 @@ def flex_sparse_gqa_attention(
         block_mask=block_mask,
         scale=scale,
         enable_gqa=True,
+        # Below 128 queries FlexAttention switches to its decode kernel, whose
+        # query tile (the next power of two of ``S_q * Hq / Hkv``) does not divide
+        # the 128-row sparse block, so compilation fails for 16 < S_q < 128.
+        kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
     ).permute(0, 2, 1, 3)
     # Padding-query rows (no real routes) must be exactly zero in both output
     # and gradient, matching the oracle and the padded-gap training contract.

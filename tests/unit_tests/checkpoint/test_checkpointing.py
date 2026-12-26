@@ -20,6 +20,7 @@ import pickle
 import random
 from contextlib import ExitStack
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -145,6 +146,90 @@ def test_load_on_global_ranks_falls_back_to_legacy_rng_state(tmp_path, caplog):
     legacy.load_on_global_ranks(rng, "rng", str(tmp_path))
 
     assert (random.random(), np.random.rand(), torch.rand(1).item()) == expected
+
+
+def test_load_optimizer_skips_gracefully_when_optim_dir_missing(tmp_path, caplog):
+    """A checkpoint written with save_optimizer=False has no optim/ dir; loading it must
+    warn and leave the optimizer untouched instead of crashing on a missing DCP path."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    optimizer_state_before = optimizer.state_dict()
+    CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    ).save_optimizer(optimizer, model, str(tmp_path))
+
+    with caplog.at_level(logging.WARNING):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+    assert "checkpoint.save_optimizer was False" in caplog.text
+    assert optimizer.state_dict() == optimizer_state_before
+
+
+def test_load_optimizer_fails_when_optim_missing_without_recorded_omission(tmp_path):
+    """A damaged default checkpoint must not resume with a silently reset optimizer."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with pytest.raises(torch.distributed.checkpoint.CheckpointException):
+        checkpointer.load_optimizer(optimizer, model, str(tmp_path))
+
+
+def test_load_optimizer_reaches_dcp_for_msc_path(tmp_path):
+    """An msc:// path must not be probed on the local filesystem and skipped."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False).build(0, 0, 0)
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    with (
+        patch("nemo_automodel.components.checkpoint.checkpointing._optimizer_was_omitted", return_value=False),
+        patch.object(checkpointer, "_do_load", side_effect=RuntimeError("reached")) as do_load,
+        pytest.raises(RuntimeError, match="reached"),
+    ):
+        checkpointer.load_optimizer(optimizer, model, "msc://bucket/ckpt")
+
+    assert do_load.call_args.args[1] == "msc://bucket/ckpt/optim"
+
+
+def test_full_optimizer_save_clears_stale_omission_marker_on_msc_path(tmp_path):
+    """msc:// directories can be reused, so a full save must drop an earlier save's marker."""
+
+    def local(path):
+        return str(tmp_path / path.removeprefix("msc://bucket/"))
+
+    fake_msc = MagicMock()
+    fake_msc.open.side_effect = lambda path, mode: open(local(path), mode)
+    fake_msc.delete.side_effect = lambda path: os.remove(local(path))
+    model = torch.nn.Linear(2, 2, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+
+    def build(save_optimizer):
+        return CheckpointingConfig(
+            checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=save_optimizer
+        ).build(0, 0, 0)
+
+    module = "nemo_automodel.components.checkpoint.checkpointing"
+    with patch(f"{module}.msc", fake_msc), patch(f"{module}._ensure_msc_available"):
+        build(False).save_optimizer(optimizer, model, "msc://bucket/")
+        assert (tmp_path / "optimizer_omitted").exists()
+
+        full = build(True)
+        with patch.object(full, "_do_save", return_value=None):
+            full.save_optimizer(optimizer, model, "msc://bucket/")
+        assert not (tmp_path / "optimizer_omitted").exists()
+
+
+def test_save_optimizer_writes_nothing_when_disabled(tmp_path):
+    """The flag is enforced in the shared saver, so recipes overriding save_checkpoint honor it."""
+    checkpointer = CheckpointingConfig(checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=False).build(
+        0, 0, 0
+    )
+    model = torch.nn.Linear(2, 2, bias=False)
+
+    checkpointer.save_optimizer(torch.optim.SGD(model.parameters(), lr=0.1), model, str(tmp_path))
+
+    assert not (tmp_path / "optim").exists()
 
 
 class TestConsolidationProcessGroup:
@@ -624,6 +709,39 @@ def test_divide_keys_by_size_places_oversized_tensor_alone():
         "huge.weight": 1,
         "small.weight": 2,
     }
+
+
+def test_consolidated_index_excludes_osft_factors(tmp_path: Path) -> None:
+    """HF exports carry each OSFT layer's merged ``weight``; its factors stay in the resumable checkpoint."""
+
+    class FakeTensor:
+        def numel(self) -> int:
+            return 1
+
+        def element_size(self) -> int:
+            return 1
+
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="config-only/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    keys = ["q_proj.weight", "q_proj.bias", "q_proj.osft_U_high", "q_proj.osft_S_low", "norm.weight"]
+    state_dict = {key: FakeTensor() for key in keys}
+    model_state = SimpleNamespace(model=[SimpleNamespace(_pre_shard_hf_state_dict_keys=None)])
+
+    with patch(
+        "nemo_automodel.components.checkpoint.checkpointing._get_hf_safetensors_reference_path", return_value=None
+    ):
+        mapping = checkpointer._maybe_build_consolidated_index(model_state, state_dict)
+
+    assert set(mapping) == {"q_proj.weight", "q_proj.bias", "norm.weight"}
 
 
 def test_missing_original_hf_index_uses_size_based_consolidated_mapping(tmp_path, caplog):
@@ -2098,12 +2216,13 @@ class TestLoadModelCustomModelGuard:
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_hf_checkpoint_preserving_dtype")
     @patch("nemo_automodel.components.checkpoint.checkpointing._load_full_state_dict_into_model")
     @pytest.mark.parametrize(
-        ("dequantize_base_checkpoint", "quantization_config", "expect_full_cpu"),
+        ("dequantize_base_checkpoint", "quantization_config", "loads_in_place", "expect_full_cpu"),
         [
-            (False, {"quant_method": "fp8"}, False),
-            (True, None, False),
-            (True, {"quant_method": "fp8"}, True),
-            (None, {"quant_method": "fp8"}, True),
+            (False, {"quant_method": "fp8"}, False, False),
+            (True, None, False, False),
+            (True, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "fp8"}, False, True),
+            (None, {"quant_method": "modelopt"}, True, False),
         ],
     )
     def test_single_device_low_memory_dcp_routes_by_required_dequantization(
@@ -2114,9 +2233,10 @@ class TestLoadModelCustomModelGuard:
         caplog,
         dequantize_base_checkpoint,
         quantization_config,
+        loads_in_place,
         expect_full_cpu,
     ):
-        """Only an enabled conversion of quantized source weights keeps the full CPU fallback."""
+        """Only quantized source weights that the model does not store as they are keep the full CPU fallback."""
         CustomModel = type("CustomModel", (torch.nn.Module,), {})
         CustomModel.__module__ = "nemo_automodel.components.models.nemotron_v3.model"
         model = CustomModel()
@@ -2124,6 +2244,7 @@ class TestLoadModelCustomModelGuard:
         model.config = SimpleNamespace(quantization_config=quantization_config)
         model.state_dict_adapter = MagicMock(spec=StateDictAdapter)
         model.state_dict_adapter.supports_low_memory_dcp_load = True
+        model.state_dict_adapter.loads_quantized_checkpoint_in_place = loads_in_place
         model.state_dict_adapter.iter_checkpoint_load_parts.return_value = None
         mock_state_dict = {"layer.weight": torch.randn(4, 4), "layer.bias": torch.randn(4)}
         mock_load_hf.return_value = mock_state_dict

@@ -68,6 +68,13 @@ navigation:
                 path: ../../model-coverage/llm/allenai/olmo2.mdx
               - page: "OLMoE-1B-7B-0924"
                 path: ../../model-coverage/llm/allenai/olmoe.mdx
+          - section: "Amazon"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrABAABXRUJQVlA4TKMBAAAvE8AEAIfjIJIkReo5fvT1/lUw88902XAbgG3bgHQb/f8t/sfpvUcE4DaSJEXqYz7pHvw37lXmn+ma/8CUBUAhAgCkQpOF3/8Pw4IAy7Bgw5AKhFlmGZAALDTV6ofa2PeYX5oopMKbL//uTRm++Pq3HyJl//HVy0t30/5ozNF8Guk6ChTavhQoRJaaKDyeD9/2BeV0OcsWigEX7o8bSn78kfGvkBUEGJDQoPCvZBmAhWo/qWRJWDBsg6lCoEE4hErv34cMDIQSSOMrRjJMMCxF+7YvM0EAAQJhJ1CQbdGvtveT1/NjszSUlcalRo11bnoNxrE1anVbvwDLtm3T0cqObdsp27btlG30/9toQET/J4B/WEgSQkJCAhCAeF8gHK04/XYPTZZABI8HrwcNX40eXNQPO4/Wum+mN7YGzk5abFObx4vjE6tz86dtS5Njvbf9Kz3uy+3dmZGh2fP6zt513/768uBCF83tlVjcFw50RKtvtcYGWzDkAkovxSSQLb/meF8WQ+Hp7v7h8Tmf1vuACRKZTIovmswAJpPxU2A1Gq384wA="/></svg>'
+            slug: amazon
+            path: ../../model-coverage/llm/amazon/index.mdx
+            contents:
+              - page: "Ergo"
+                path: ../../model-coverage/llm/amazon/ergo.mdx
           - section: "BAAI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRkwCAABXRUJQVlA4TD8CAAAvE8AEAG8FoY0kSVLUrA7R4TjUR+j/eiozaECOJNlVVPNQV0zBb67YpXffFzPTDTuSJFdRzQIu4f8/vojTt2K65j+0MQQgDAEIpAHSEGFpiB6+mDFAuQ6aKITyP8SHQEtJAamtpJAqVKo1DftietixWJAAoYKRUira4bxRMCIr1tN1LnPE/6vFwXp1xTDH4Xf+OLP9vLekmpFC9tiMtlRQw9/yrwlqCEfXcpYtDYjfT2sjlqsMgCzpgpFscbCX7XaMKRDNvUAJARHK4QgCvdxjexNVkPhb/rx/P9kypALj7kPH9rF1KGk5oGK63Cz/c9Iqknb2BUNDoKSiivXxu/x7ez79zen18dDLREAaKlGIEOqoWlsZS6JJa8adhxE6UsF+NZSJMlGIcg38b8v3/49UC+3etq3j5KSxvT3f7h4xPF0BiLZtm272RVzbVmqbqW1bSW03qG3bxl+6/YGI/k8A/jXnnAKg/APOAXAAoPiUAASAt1xuAUosXRgAONgDAqfsrNx8R47kphBiDJuyYivYFsXFpjT6wamiKhNGiKmtiyZ2JYqk9GpfxJeG1bvDtDBRkQfbgrTUnBov64YElGcIw1ucPZtDDSsjI6I8YB60DLcA+AQCwa7wP3g/Mdu9Pl3bODo+x/7tJfYuDhdnJ18fp5ae7uYm+rbGOobfunS98xrt6sP0wv3NgK5TPNrWLesZV88MqVeUgyNnV/2qZ/327dYdpeplfdMAUrFQIpRAIhLCRA9fZ/iUMcY++W32owA="/></svg>'
             slug: baai
@@ -245,6 +252,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/llm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/llm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/llm/meta-models/muse-glimmer-30b.mdx
           - section: "Microsoft"
@@ -292,6 +301,13 @@ navigation:
                 path: ../../model-coverage/llm/mistralai/mixtral-8x7b-instruct-v0-1.mdx
               - page: "Mixtral-8x7B-v0.1"
                 path: ../../model-coverage/llm/mistralai/mixtral.mdx
+          - section: "MLX Community"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRsQAAABXRUJQVlA4TLgAAAAvE8AEAAXUbNuWLd/vGwjWvMkE7k6DaIkBvDqJSGIASy6V6O7u7vJ+//NcDR8gov8TwD+sgCr6uW81L4D9rm8CooBAT+S0viRWXMeMoc/rr+xcQZdVxaCVeWb1YbO7d7UWghZ/wl1lsPDc1y8Gs778DDRnl9fk1aZceocAs770AtRlTFnN3clXjraZJfYOTtcFOktDSbO9+dfRURFlD5sfsnkF5g0b86Yvz4+vIqDCdysKiqrqJ/5b"/></svg>'
+            slug: mlx-community
+            path: ../../model-coverage/llm/mlx-community/index.mdx
+            contents:
+              - page: "Relic-Y2K-20B-Chat-bf16"
+                path: ../../model-coverage/llm/mlx-community/relic-y2k-20b-chat-bf16.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -337,6 +353,10 @@ navigation:
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-3-ultra-550b-a55b-bf16.mdx
               - page: "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-3-5-lightning-30b-a3b-bf16.mdx
+              - page: "NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16"
+                path: ../../model-coverage/llm/nvidia/nvidia-nemotron-labs-dory1-0-4b-bf16.mdx
+              - page: "NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16"
+                path: ../../model-coverage/llm/nvidia/nvidia-nemotron-labs-dory2-0-4b-bf16.mdx
               - page: "NVIDIA-Nemotron-Nano-9B-v2"
                 path: ../../model-coverage/llm/nvidia/nvidia-nemotron-nano-9b-v2.mdx
           - section: "OpenAI"
@@ -523,6 +543,8 @@ navigation:
                 path: ../../model-coverage/llm/thudm/glm-5-2.mdx
               - page: "GLM-5.3"
                 path: ../../model-coverage/llm/thudm/glm-5-3.mdx
+              - page: "GLM-5.4-BF16"
+                path: ../../model-coverage/llm/thudm/glm-5-4.mdx
       - section: "Vision Language Models"
         slug: vision-language-models
         contents:
@@ -604,6 +626,8 @@ navigation:
             slug: meta-models
             path: ../../model-coverage/vlm/meta-models/index.mdx
             contents:
+              - page: "Muse-Glimmer-1.5-30B"
+                path: ../../model-coverage/vlm/meta-models/muse-glimmer-1-5-30b.mdx
               - page: "Muse-Glimmer-30B"
                 path: ../../model-coverage/vlm/meta-models/muse_glimmer.mdx
               - page: "Muse-Spark-open-816B-A42B"
@@ -636,6 +660,10 @@ navigation:
                 path: ../../model-coverage/vlm/mistralai/mistral-medium-3-5-128b.mdx
               - page: "Mistral-Small-4-119B-2603"
                 path: ../../model-coverage/vlm/mistralai/mistral-small-4.mdx
+              - page: "NemoChonk-Flash-422B-A24B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-flash-422b-a24b-preview.mdx
+              - page: "NemoChonk-Nano-95B-A7B-Preview"
+                path: ../../model-coverage/vlm/mistralai/nemochonk-nano-95b-a7b-preview.mdx
           - section: "Moonshot AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpICAABXRUJQVlA4TIUCAAAvE8AEAA0obNu2TRHI7Ijof0REZQQ+DCaYGQAE4T9cA5G2TeHg/eu8AAJJG/f+nd//9IkBCAA4DsgVAMi0ndmZw2fbtl+cKilfHbtSZyd9OttOOtu2bScXz37vzE7wEw7btg0k2v3ff+KLIbZtJEmiZnfzT3fv6XaoTduAQVPKJRyIr7blfeN7+/v2FvtnOOnwGvvXjlj0NuJtvpPSOCFBXdO3iz+SAGUENnNIOrT1xts9r17H3R8N8DV16Ps3+6hNXQSr5R5fHr+nZTgzNp2MoF7u6Usps/Pi91aI4PHUuoXnTN7v2v6s6hnvsP34heiuN6cvwBrsik/vCx4QK+RMz3fI+z8wJ3mxdVr7tt4T7XGu0Mu+FMn4/m8Y2KVdagNidO+Y6NZLjsxmNqbjrD1RN3sRgAEjCVM/O3xOzpUJbsI/4wW4X8YoUxAm2p8EptcaSiav2DnrOcgTY1q4rtmqACFMHBhsne8Z4vf/o52nLFbumjcX6UaYChBGKJxHwrqjbfdt31wfH4JwchUDAMAwhmMSRjheI7crZ9irl2dz9LaZDToinwnNHGEqSSChhBOJdrVj6Mn1PzRr5gDVLOc+jDAKRSwxeL3sYvrybc23w3F3ggjvt1lkAQBEA0/oxYTQu9qlzZdn+ddHDs461nMBDyHAIabi0omLgpBMm+dFXficGUH4TSLAkLSSN5whHuKfmLvNHmmS417mWqEgwiMWUAuA2ERgQghJjOzaHAIJ/TL3ApIZzxq2MI2fEA4mCpsOxjC3N/JuZ1FYB8MI4D/CBCFs2shkDalx16KqrwAFYRNOJNHEghCI0EEGuyhAzxf7qhlkYGHiEko4UcRAIEQSo1hLARoA"/></svg>'
             slug: moonshotai
@@ -656,6 +684,8 @@ navigation:
             contents:
               - page: "NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16"
                 path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-74b-a9b-bf16.mdx
+              - page: "NVIDIA-Nemotron-3.5-Bolt-E2B-BF16"
+                path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-e2b-bf16.mdx
               - page: "NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-BF16"
                 path: ../../model-coverage/vlm/nvidia/nvidia-nemotron-3-5-bolt-e4b-4gb-bf16.mdx
               - page: "NVIDIA-Nemotron-Parse-v1.1"
@@ -700,6 +730,8 @@ navigation:
                 path: ../../model-coverage/vlm/qwen/qwen3-6-35b-a3b.mdx
               - page: "Qwen3.8-27B"
                 path: ../../model-coverage/vlm/qwen/qwen3-8-vl.mdx
+              - page: "Qwen4-35B-A3B"
+                path: ../../model-coverage/vlm/qwen/qwen4-35b-a3b.mdx
           - section: "StepFun AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrYDAABXRUJQVlA4TKkDAAAvE8AEEB4ptm0rklTzHwpjMytSzMyM8R98iLhFg7gyVamUPRTudkyOuUPlCpsSsmzbpp257zNi27Zt27btpGWrZdvs5QMDWwDYQtL+/+Pu2bZt2zZWTdK041kjcGzbWtasXyAZj1Y4VHGZDDoSdxgEXdx/LWMtWuf7/v8dtW3bMK7J7C9I4nvKIhADf23n+O7s1Q/dQTnpXpa94UVZnA3qydVu7tw9x3/CIBCLXOH8myzht+MRb93gdhgcjNAsTlJPzYGBDdB6RKk4oWQ83FnYfZ5gylrh9NBaw2s/uBilrA1LXpiOMLoGuvZA3SlNwSUx6QqEvQN/Bo4Bqs1V+ZOrLIddVVzNkNfGozw3E+XhRXLbJql6/8sLTjxPuXE97OnXPD+2Zpd2VZd3VMiBRCi5Kn8yb47nsLlAmZrTsX9ZYvMWsWw/Rs4dKf4pS7pBXZoOxhxFLCrkgCqKmyJW9+00PveOoT1iw3YUSw7x9HMs+jZGwB/m+lME+/bQVfomCE2H29jfHarwJ6hJgJ6B2Ll5+wQNR8SCo9hTLvHIB9znDbX/jmGwRI3aI01FJRHqkfzU4JKxOHzs2ZcDpL6IhTxG5vWJ2qZRXQ4RJQ6j4DwIjkX0SIRuK4GvSrApQh0BWgqtDR2DUEywb4GvYeP+i1j+i2gUAiAgAZCMg8INx1z+doVrkAhQAJQYOEwA4oKLCIZqyiyiShNAEYiu6wGfBBySAh7VeBKA/wDoV207UGgh0MIxtG0A9edV4MlDMuEfgoBe13VLEKGw3xuAIt/fgQiHar9/qwKNLA7tMvrPTagPCUVEx0FwI+RbQq4j5JsV6kvA25dBcCwC88EyAhCBSAzqBxUfm+JgKo+7KvRI3ldRr1JRiYzw3oqn138AxL6mo5faWJXreu1tY98+ztcO2LdvaPXsjtbevHhRQcVaPCqBeKkbIhR8fcxLZk4H6yZnrY1PICYvmM3kqtm7JO/rOesan3uKioMAFSAK6YaABGcIxOIBR66dcquw39V39rs4zkFnxz3kZLZHHczfaRvrnrU03mUTf90wGG5pkTsqFQXBCFQI5Mr8yZ/c7RXWDgQJ+wOFPb4ldnn77PWIOepa5LRjzDlbn3OWOrpsQFFDRFKH3EdV+JNc2mBNaFTYEFm7XxNdYXOUsCW0zA7/kN1eAQfcQs45lrhsHXLb5D/cMFFxecsVGvkXYyJJzseTqr3J2FIwGxEvNgfFi53eYXDILeqeswvORkgY/EkSAA=="/></svg>'
             slug: stepfun-ai
@@ -802,6 +834,13 @@ navigation:
           - page: "Overview"
             path: ../../model-coverage/decision/index.mdx
             slug: overview
+          - section: "BIGAI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpoBAABXRUJQVlA4TI4BAAAvE8AEEB4otW3bbqZ/2y9fB4tWQGhopQRdnj/u0VDiuJEkRRrPx4ljxq7smmO+15q2BJK20P1wbls7HsUu7aQy/0DGtm1PyTJT27Zt20Zr2zafCeicesgZFUqF0UPdjzjpMJoBigeqAw0W7awS3Jp9CmQMR9bYrnQjA9fAH8D6ve+eWxot+/MG8A+n5MkTkPTu7WXowFrrVZiRkgQbzTPUzH321cUKTwcjG3TyrAUsXGBPe1WoNfWCdlcgZXOt3Ex9d9yreCGyVxJD04OOVMoaWu22JRWcGDNZLVxCgU/3LJPEQ316qM38UVncizsg+tgsWQKXK8uBUFa5K76rR+AKYIVR7JDhXQMw4xyQXBbvIruVClVBxJV9s2OwNkUSklkUE8v6LpoATclNB1PrHhORU2fwKwEZFsyqhATJq5YDI7BjuHJkAf0/8O8LXAHsQSkk8uJhnlQJ1UIdSQIfAxQFom+EZ0chuZN0oZPMkm3YZ+vSOGuVMoj3vwKxnXZPO2fT3Bl6fdve15oO/W7bDQ=="/></svg>'
+            slug: bigai
+            path: ../../model-coverage/decision/bigai/index.mdx
+            contents:
+              - page: "GS1-0.8B"
+                path: ../../model-coverage/decision/bigai/gs1-0-8b.mdx
           - section: "Cloudflare"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRlICAABXRUJQVlA4TEUCAAAvE8AEEC/kOJJtVZlz//+4x8DO8k8EQmDlru+eNBxHkuQoOXNo7MNK7MEEzYvgdWrGbWzbqrLPe98ypCEKojSaIfPU3f29A8W2tmXV+V0a1pzIBJiFS2J0VLfEDMiWSO7u3Pv9f7iR4L/7vKDaHpTLFMXNVqnjKB7rnjh8lPt0+Z1HFML8/Si+lP5R+g/MP1+9zqa8V4e6PJvdvueo9vS36Zyk8KGQYpMoa064VPFENbff4eBgVWokEoQEUuBf+sPXcdrIqeS9a6n73+X76rv8zavkSBiYgYGBoSElzP8kEJZcABQY8GdoMIZD61+kCBINEGaJdpxItwzvQuxBRCOREQIs/4OAkik8o7hYdlHI7mxUu6AETTT4QdPPBsoogMIxC3fQCCE5ysDArWeknyotcyp+1fmfIoQCBERIpjAGMB94WlKwpRmKCaKvpY/nVIvtMHeCvIOwrvj+QRE792erNAfH+1xsv7hc4A/fWu+00He5DtjcBq4BwrZtx5N3tu0tL7u+zGXbrjmvL/v54xk/4H4j+j8B9PvFuxz7yisjAPxzjHA0vxAj9hF7OqP+3dX4/tYU3X8AILZ93NfF109m6VYkgNHh3PREslMAeprWHgkvYBc346fxpW7hbe+i1REgJtLmRmNrR1s7AOGqTB0q8hNmdppb6utqa6qrKirLFcpgSb5zMrXcMFBqMhsNep1WLpGqNIW+lcQBkM5kkcnGL22ygnAkr3hsiPPB4dERzvnetcV+7nF7XfStuYdPR5+jb+nfBQA="/></svg>'
             slug: cloudflare
@@ -843,6 +882,13 @@ navigation:
             contents:
               - page: "LLaDA-8B-Base"
                 path: ../../model-coverage/dllm/gsai-ml/llada.mdx
+          - section: "IFM"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrgBAABXRUJQVlA4TKwBAAAvE8AEANXItW3r2J6v+212tm3bLplUdionlW3btu10tm0bv3kPcZfx1sk4V7BiazBs2zaMJKf7/+MZSNum2f1rfv8noJQql5BQ+ycExSRSC+GiMrPVQGqkPKY51r16Zezk5qBRbFWIwHNWx+7bcSNztL7bllskIlQp7LTtOqvOScoKOqr+McsoUUzIEzpDT+EaOWazsI1r7v9PY9NLmzwk4TmzzMvuE3dpvjXNajpGixN5iz0b6pItn7AU1XV6TAvVdIblrhRuQrVSihNm8M347ZRxWEaj/3aZ8Dwa34AjNIXaZW0ma6ct4hfZbuqU/bbcRtrompsFaTszdUhET8TDTlOdjAMZUVG9Ab9R+/aH4Am/0Wsa5PNSC6i+9oSe9zbLt5a3W/SIuiRljv69HjRdrYQ4ThaTe95SIop1Q5vtXc5cNRrG/XbXkKf/fd6aLIoJYEe0jvntnCT25v52VVJKwk16QCLCZrXJwJlsK61rcnLchljBlBAIQDFRf940GW6Zyc3txqT0MgAREA5av/n8mH5sz9hpQ2cJoeYKG5WnW6TURPkhoDz6o04FAA=="/></svg>'
+            slug: ifm
+            path: ../../model-coverage/dllm/ifm/index.mdx
+            contents:
+              - page: "K2-Horizon-0.9B"
+                path: ../../model-coverage/dllm/ifm/k2-horizon-uno-plus.mdx
           - section: "Inclusion AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRpQCAABXRUJQVlA4TIcCAAAvE8AEAFflOLbdVnmSbP8Iq9wRHdMHw54CcgYbWWoDgm1LhqQf0cl299ja/1ps2/YkIuDItm3amuuc8/Rtq//R68hPf/wz24dr/gMgIAQBATCHMQIQAAMCqBBgEGGAzNW0NBA4GcgIAMzEIGJfQVZjDO/3xltfNA+OLv9nt9cPWuz+8SLnf4fjW/9anB5ePN4/XU+3hF15pwnTF0pdbCfHzz3PD6i7M5Z7X/smjiZp9EcX55q8Y7/6K/o7tfku+kQbv37vQ/mvqjTlF/XPotvSQkBZcHOkkmXVJl5LQRoTwcJQEQszHJmWaIAIQ1QSzBEpJz/AgUkfFn5NbxNUBBazE40AitaCUmdURI4CD0nm4NBWOGfBROAkGQjB5F80yF6sA7Qat1MYAQbNJE3xS9Ra5Bd4RvlFm2Ao6HcqFLQMDJAv8UiomlH8cx57h/l/2r+yXpG+NzP+YLu9VFzlR4F+Gn9LlYL/EvkN+B/I+FQrtvv9JzfFnQaiuYQ94BsdRa2x1LBkJRqIldqB2WY2fSptBIwD9nNqV/4d35YAWZJs01bfc+19zXefbdu2bdu2bdt+v3kwe/OI/k8A/n21SkATiERSKRuzCFwFYi+PJIFAjuRwn/0DBgEEDhJBKRGzdfi5t8sgRoLDORbCwNHpj6PJCSaVG/FG5tfK3Mz78dQ4TYw4onUP3RgKy9g8OZ0dowl4iXZi7V8PSPddeDubH6HxARdi/k6D//Li6/nSMAAZFEE2gyYKkqvegZeL1UFQFLLuayx6Egm/7o6+58u1HgoIKcqtNRmJZ8pPa1vX03VnO1LvqvIKcnaIU/xfc31Dy+NNU130b3VxfmH2ts41uLSsorzx4bayBAA="/></svg>'
             slug: inclusionai
@@ -1016,6 +1062,9 @@ navigation:
           - page: "Hy3-preview"
             path: ../../guides/llm/hy3.mdx
             slug: recipes-e2e-examples/hy3-preview
+          - page: "Nemotron 3.5 Lightning: Text-to-SQL"
+            path: ../../guides/llm/nemotron-3-5-lightning-text-to-sql.mdx
+            slug: recipes-e2e-examples/nemotron-3-5-lightning-text-to-sql
           - page: "Nemotron-3-Ultra-550B"
             path: ../../guides/llm/nemotron-3-ultra.mdx
             slug: recipes-e2e-examples/nemotron-3-ultra
@@ -1079,6 +1128,9 @@ navigation:
       - page: "SFT & PEFT"
         path: ../../guides/llm/finetune.mdx
         slug: sft-peft
+      - page: "Orthogonal Subspace Fine-Tuning (OSFT)"
+        path: ../../guides/llm/osft.mdx
+        slug: osft
       - page: "Pretraining"
         path: ../../guides/llm/pretraining.mdx
         slug: pretraining
@@ -1115,6 +1167,9 @@ navigation:
           - page: "Train a DSpark Drafter for Speculative Decoding"
             path: ../../guides/speculative/dspark.mdx
             slug: dspark-speculative-decoding
+          - page: "Train a DFly2 Drafter for Speculative Decoding"
+            path: ../../guides/speculative/dfly2.mdx
+            slug: dfly2-speculative-decoding
           - page: "Finetune a Model's Native MTP Head for Speculative Decoding"
             path: ../../guides/speculative/mtp.mdx
             slug: mtp-speculative-decoding

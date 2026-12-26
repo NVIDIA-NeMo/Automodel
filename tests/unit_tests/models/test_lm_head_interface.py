@@ -18,10 +18,11 @@ The loader passes ``model.logits_dtype`` to the constructor of repo models witho
 argument, so each class is built on the meta device with it.
 """
 
+import gc
 import importlib
 import sys
 import typing
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import asdict
 
 import pytest
@@ -32,6 +33,8 @@ from transformers import Glm4MoeLiteConfig, MiniMaxM2Config, Mistral3Config, Nem
 from nemo_automodel._transformers.registry import _CUSTOM_CONFIG_REGISTRATIONS, MODEL_ARCH_MAPPING
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.hy_mt2.config import HyMT2Config
+
+pytestmark = pytest.mark.triton_autotune
 
 # Registered classes without a vocabulary head: embedding, decision and policy models.
 _NO_LM_HEAD = {
@@ -47,7 +50,6 @@ _NO_LM_HEAD = {
 
 # Construction needs an optional module.
 _NEEDS_MODULE = {
-    "BeamForCausalLM": "transformers.models.beam",
     "KimiK31ForConditionalGeneration": "fla",
     "KimiK3ForCausalLM": "fla",
     "KimiK3ForConditionalGeneration": "fla",
@@ -70,6 +72,13 @@ def _mistral_large4_vlm_config() -> PretrainedConfig:
         hidden_size=16, intermediate_size=24, num_hidden_layers=2, num_attention_heads=2, patch_size=2, image_size=16
     )
     return _helper("tests.unit_tests.models.mistral_large4.math_reference:tiny_config")(vision_config=asdict(vision))
+
+
+def _nemochonk_config() -> PretrainedConfig:
+    from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, config_dict_from_params
+
+    params = _helper("tests.unit_tests.models.nemochonk.test_nemochonk:tiny_params")()
+    return NemoChonkConfig(**config_dict_from_params(params))
 
 
 def _registry_config(model_type: str, **kwargs: object) -> PretrainedConfig:
@@ -112,6 +121,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
         vision_config=None,
         canvas_length=4,
     ),
+    "Ernie5_5MTPForCausalLM": lambda: _helper("tests.unit_tests.models.ernie5_5.test_mtp_training_local:config")(),
     "Ernie5_5_MoeForCausalLM": lambda: _helper("tests.unit_tests.models.ernie5_5.test_model:_tiny_config")(),
     "Gemma4DrafterForCausalLM": lambda: importlib.import_module(
         "transformers.models.gemma4_assistant.configuration_gemma4_assistant"
@@ -133,6 +143,10 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "Mistral3ForConditionalGeneration": lambda: Mistral3Config(text_config=_registry_config("mistral4").to_dict()),
     "Mistral4ForCausalLM": lambda: _registry_config("mistral4"),
     "MistralLarge4ForConditionalGeneration": _mistral_large4_vlm_config,
+    "Nemotron4ForConditionalGeneration": lambda: _registry_config(
+        "nemotron4", text_config=_helper("tests.unit_tests.models.nemotron_shortcut.test_nemotron4_model:tiny_text_config")()
+    ),
+    "NemoChonkForCausalLM": _nemochonk_config,
     "NemotronHForCausalLM": NemotronHConfig,
     "NemotronParseForConditionalGeneration": _nemotron_parse_config,
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: _helper(
@@ -140,15 +154,30 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     )(),
     "Step3p5ForCausalLM": lambda: _registry_config("step3p5", layer_types=["full_attention"] * 2, num_hidden_layers=2),
     "Step3p7ForConditionalGeneration": lambda: _helper("tests.unit_tests.models.step3p7.test_model:small_config")(),
+    "Y2kSwaForCausalLM": lambda: _helper("tests.unit_tests.models.relic_y2k.test_model:_tiny_config")(),
 }
 
 # Constructor arguments for classes whose defaults need a checkpoint.
 _BUILD_KWARGS: dict[str, Callable[[], dict[str, object]]] = {
     # ERNIE 5.5 implements the torch kernels only, and its default backend runs the DSA layers on cuDNN
     # kernels that need BF16 and the released dimensions.
+    "Ernie5_5MTPForCausalLM": lambda: {
+        "backend": BackendConfig(attn="eager", linear="torch", experts="torch", dispatcher="torch", rope_fusion=False)
+    },
     "Ernie5_5_MoeForCausalLM": lambda: {
         "backend": BackendConfig(attn="eager", linear="torch", experts="torch", dispatcher="torch", rope_fusion=False)
     },
+    # Ergo's experts run on the grouped GEMM kernels only; the default backend selects the per-expert loop.
+    "ErgoForCausalLM": lambda: {
+        "backend": BackendConfig(attn="sdpa", linear="torch", experts="torch_mm", dispatcher="torch", rope_fusion=False)
+    },
+    # TE linear initialization can allocate CUDA storage even inside torch.device("meta").
+    # These constructor-only checks must keep the released model sizes on meta.
+    "MiMoV2ForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    "MuseSpark1xOmniForCausalLM": lambda: {"backend": BackendConfig(linear="torch")},
+    # Nemotron Shortcut runs sparse attention on sdpa or fa4; the default backend on a GPU selects te.
+    "Nemotron4ForConditionalGeneration": lambda: {"backend": BackendConfig(attn="sdpa")},
+    "NemoChonkForCausalLM": lambda: {"backend": BackendConfig(attn="sdpa")},
     # The HF state-dict adapter expects the released checkpoint's single PLE layer.
     "Qwen3_8_FlashNextForConditionalGeneration": lambda: {"backend": BackendConfig(enable_hf_state_dict_adapter=False)},
 }
@@ -167,6 +196,19 @@ def _default_config(model_cls: type[nn.Module]) -> PretrainedConfig:
         hint = typing.get_type_hints(model_cls.__init__, globalns=vars(sys.modules[model_cls.__module__]))["config"]
         config_cls = next(arg for arg in (hint, *typing.get_args(hint)) if isinstance(arg, type))
     return config_cls()
+
+
+@pytest.fixture(autouse=True)
+def release_built_model() -> Iterator[None]:
+    """Collect the model of a case when the case ends.
+
+    Transformer Engine linears allocate their weights on CUDA even under the meta device, and a
+    dead model is freed only by a cyclic collection.
+    """
+    yield
+    if torch.cuda.is_available():
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 # Two modules may register classes of the same name, so each case is a (module, class name) pair.

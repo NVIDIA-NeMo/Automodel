@@ -67,8 +67,8 @@ def test_get_unpad_data_single_doc():
 
 
 @pytest.mark.parametrize("impl", ["flash_attention_2", "flash_attention_3", "flash_attention_4"])
-def test_collater_flash_emits_varlen_kwargs(impl):
-    """With flash_attention_2, the collater emits FlashAttentionKwargs and no mask."""
+def test_collater_flash_keeps_document_ids_for_model_entry(impl):
+    """Flash collation retains compact boundaries without a mask or flat offsets."""
     from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 
     batch = [
@@ -84,11 +84,65 @@ def test_collater_flash_emits_varlen_kwargs(impl):
     result = neat_packed_vlm_collater(batch, packing=get_packing_capabilities(impl))
     # No attention_mask so HF takes the varlen-kwargs branch.
     assert "attention_mask" not in result
+    assert "cu_seq_lens_q" not in result
+    flash = get_packing_capabilities(impl).prepare_attention_inputs(result["_packed_seq_ids"])
     # doc1 (2) + doc2 (3) span the 5 flattened tokens with no padding.
-    assert result["cu_seq_lens_q"].tolist() == [0, 2, 5]
-    assert result["max_length_q"] == 3
+    assert flash["cu_seq_lens_q"].tolist() == [0, 2, 5]
+    assert flash["max_length_q"] == 3
     # Per-document ids preserved for downstream consumers.
     assert result["_packed_seq_ids"][0].tolist() == [1, 1, 2, 2, 2]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("family", ["nas", "flash"])
+def test_legacy_nemotron_root_receives_collated_flash_metadata(family):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from nemo_automodel.components.datasets.utils import neat_packed_collater
+    from nemo_automodel.components.models.common.packing import configure_packing
+    from nemo_automodel.components.models.nemotron_flash import packing as flash_packing
+    from nemo_automodel.components.models.nemotron_nas import packing as nas_packing
+    from nemo_automodel.components.training.batch import move_batch_to_device
+    from nemo_automodel.components.utils.model_utils import filter_forward_kwargs
+
+    # Stand in for the remote checkpoint while running its real root adapter.
+    model = LlamaForCausalLM(
+        LlamaConfig(vocab_size=16, hidden_size=8, intermediate_size=16, num_attention_heads=2, num_hidden_layers=1)
+    )
+    if family == "nas":
+        model.model._update_causal_mask = lambda *args, **kwargs: None
+    else:
+        model.model._attn_implementation = "flash_attention_2"
+        model.config.layer_types = ["a"]
+    adapter = nas_packing if family == "nas" else flash_packing
+    parameter_names = set(model.state_dict())
+    adapter.apply_packing_adapters(model)
+    assert set(model.state_dict()) == parameter_names
+    model._nemo_unpacked_forward = lambda **kwargs: kwargs["attention_mask"]
+
+    contract = configure_packing("flash_attention_2", model=model)
+    batch = neat_packed_collater(
+        [
+            {
+                "input_ids": [1, 2, 3, 4, 5, 0],
+                "labels": [2, -100, 4, 5, -100, -100],
+                "position_ids": [0, 1, 0, 1, 2, 0],
+                "attention_mask": [1, 1, 2, 2, 2, 0],
+            }
+        ],
+        packing=contract,
+    )
+    batch.pop("labels")
+    batch = move_batch_to_device(batch, torch.device("cpu"))
+    metadata = model(**filter_forward_kwargs(model, batch))
+    if family == "nas":
+        assert metadata.cu_q.tolist() == metadata.cu_k.tolist() == [0, 2, 5, 6]
+        assert metadata.max_q == metadata.max_k == 3
+    else:
+        assert metadata.indices.tolist() == [[0, 1, 2, 3, 4, -1]]
+        assert metadata.cu.tolist() == [[0, 2, 5]]
+        assert metadata.maximum == 3
+    assert model(input_ids=batch["input_ids"]) is None
 
 
 def test_collater_sdpa_returns_4d_mask():

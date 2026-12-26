@@ -202,10 +202,13 @@ class MSDTrainerModule(nn.Module):
         )
 
         target_probs = torch.softmax(target_logits.float(), dim=-1).detach()
+        # predicted_logits are read again only in this forward (argmax below),
+        # so the backward may write the gradient over them.
         token_loss = masked_soft_cross_entropy(
             logits=predicted_logits,
             target_probs=target_probs,
             position_mask=valid_mask.unsqueeze(-1),
+            inplace=True,
         )
         loss = self.hidden_loss_weight * hidden_loss + self.token_loss_weight * token_loss
 

@@ -3,17 +3,23 @@
 
 """Contract tests for the Muse Spark Open training recipes."""
 
+from itertools import islice
 from pathlib import Path
 
 import yaml
 
+from nemo_automodel.components.datasets.llm.mock_iterable_dataset import MockIterableDatasetConfig
+from nemo_automodel.components.datasets.utils import default_collater
+
 _SFT_RECIPE = Path("examples/vlm_finetune/muse_spark/muse_spark_open_medpix_nonpacked4k_ep64_pp4_100steps.yaml")
 _LORA_RECIPE = Path("examples/vlm_finetune/muse_spark/muse_spark_open_medpix_nonpacked4k_lora_ep32.yaml")
 _PACKED_RECIPE = Path("examples/llm_finetune/muse_spark/muse_spark_open_tulu3_packed128k_ep32_pp2_cp32_magi.yaml")
+_PRETRAIN_RECIPE = Path("examples/llm_pretrain/muse_spark/muse_spark_open_ep64_pp4_h100.yaml")
 _MODEL_ID = "meta-models/Muse-Spark-open-816B-A42B"
 _OC_ENV = "$" + "{oc.env:"
 _MUSE_RECIPE_DIRS = (
     Path("examples/llm_finetune/muse_spark"),
+    Path("examples/llm_pretrain/muse_spark"),
     Path("examples/vlm_finetune/muse_spark"),
 )
 
@@ -138,6 +144,52 @@ def test_muse_spark_packed128k_magi_pp_recipe_contract() -> None:
     assert ci["release"]["dataloader.shuffle"] is True
     assert ci["env_vars"]["SBATCH_SEGMENT_SIZE"] == "16"
     assert ci["env_vars"]["RDZV_TIMEOUT"] == "900"
+
+
+def test_muse_spark_synthetic_pretrain_recipe_contract() -> None:
+    recipe = _load_recipe(_PRETRAIN_RECIPE)
+
+    assert recipe["recipe"] == "TrainFinetuneRecipeForNextTokenPrediction"
+    assert recipe["model"]["_target_"].endswith("NeMoAutoModelForCausalLM.from_config")
+    assert recipe["model"]["config"]["pretrained_model_name_or_path"] == _MODEL_ID
+
+    distributed = recipe["distributed"]
+    assert (distributed["tp_size"], distributed["ep_size"], distributed["cp_size"], distributed["pp_size"]) == (
+        1,
+        64,
+        1,
+        4,
+    )
+    assert distributed["pipeline"]["pp_schedule"] == "interleaved1f1b"
+    ci = recipe["ci"]
+    data_parallel = ci["nodes"] * ci["nproc_per_node"] // (distributed["pp_size"] * distributed["cp_size"])
+    scheduler = recipe["step_scheduler"]
+    # One gradient-accumulation step: each data-parallel replica contributes one local batch.
+    assert scheduler["global_batch_size"] == scheduler["local_batch_size"] * data_parallel == 1024
+    # The frozen towers stay sharded: a root FSDP unit would gather them on every microbatch.
+    assert distributed["multimodal"]["frozen_sharding"] == "per_layer"
+
+    assert recipe["dataset"]["seq_len"] == 4096
+    assert recipe["loss_fn"]["_target_"].endswith("FusedLinearCrossEntropy")
+    assert recipe["loss_fn"]["impl"] == "torch_compile"
+    assert recipe["loss_fn"]["logit_softcapping"] == 20.0
+    perf = ci["perf_testing"]
+    assert perf["fake_balanced_gate"] is True
+    assert perf["benchmark_static_routing"] is True
+
+
+def test_muse_spark_synthetic_pretrain_rows_contain_no_padding() -> None:
+    """Static routing dispatches the same rows every microbatch, so no mock token may read as padding."""
+    dataset = dict(_load_recipe(_PRETRAIN_RECIPE)["dataset"])
+    assert dataset.pop("_target_").endswith("MockIterableDatasetConfig")
+    # Eight ids make the collater's padding id appear in every unfiltered row.
+    small = {"vocab_size": 8, "seq_len": 512, "num_samples": 4}
+
+    rows = MockIterableDatasetConfig(**{**dataset, **small}).build()
+    assert not default_collater(list(islice(rows, 4)))["padding_mask"].any()
+
+    unfiltered = MockIterableDatasetConfig(**{**dataset, **small, "exclude_token_ids": None}).build()
+    assert default_collater(list(islice(unfiltered, 4)))["padding_mask"].any()
 
 
 def test_muse_spark_recipes_do_not_use_omegaconf_env_interpolation() -> None:

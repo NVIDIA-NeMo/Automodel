@@ -111,6 +111,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
                     "max_length": 128,
                     "pack_size": 128,
                     "packing_ratio": 0.9,
+                    "raw_image_token_budget": 500,
                     "collate_max_length": 128,
                     "packing_format": "thd",
                 },
@@ -129,6 +130,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
     assert config.inject_fake_images is False
     assert config.packing.pack_size == 128
     assert config.packing.packing_ratio == 0.9
+    assert config.packing.raw_image_token_budget == 500
     assert config.packing.collate_max_length == 128
     assert config.packing.packing_format == "thd"
 
@@ -763,6 +765,34 @@ def test_vlm_dataloader_neat_packing_uses_default_contract(monkeypatch):
     )
 
     assert result.dataloader.collate_fn.keywords["packing"] is DEFAULT_PACKED_SEQUENCE_CONTRACT
+
+
+@pytest.mark.parametrize("microbatches", [None, 2])
+def test_native_vlm_loader_keeps_flash_ids_with_or_without_pipeline(monkeypatch, microbatches):
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+
+    monkeypatch.setattr(PreTokenizedDatasetWrapperConfig, "build", lambda self, dataset, processor: dataset)
+    monkeypatch.setattr(NeatPackConfig, "build", lambda self, dataset, **kwargs: dataset)
+    config = VlmDataloaderConfig(
+        dataset_config=StaticDatasetConfig([]),
+        processor_config=VlmProcessorConfig(factory=DummyProcessor),
+        pretokenization=PreTokenizedDatasetWrapperConfig(),
+        packing=NeatPackConfig(),
+        num_workers=1,
+        shuffle=False,
+    )
+    result = config.build(
+        pretrained_model_name_or_path="unused",
+        dp_rank=0,
+        dp_world_size=1,
+        batch_size=2,
+        packing_contract=PackingCapabilities("flash_varlen"),
+        pp_n_microbatches=microbatches,
+    )
+    document = {"input_ids": [1, 2, 3], "labels": [2, 3, 4], "position_ids": [0, 1, 0], "attention_mask": [1, 1, 2]}
+    batch = result.dataloader.collate_fn([document, document])
+    assert "_packed_seq_ids" in batch
+    assert "cu_seq_lens_q" not in batch
 
 
 def test_vlm_dataloader_preserves_deprecated_python_packing_backend(monkeypatch):

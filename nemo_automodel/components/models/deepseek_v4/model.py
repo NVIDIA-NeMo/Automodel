@@ -103,7 +103,8 @@ from nemo_automodel.components.models.deepseek_v4.vision import (
 )
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.layers import Gate, MoE, sqrt_softplus_stable
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -202,6 +203,24 @@ def apply_deepseek_v4_image_visibility(
     return attention_mask.masked_fill(visible.unsqueeze(1), 0.0)
 
 
+def replace_moe_gate(moe: nn.Module, gate: nn.Module) -> None:
+    """Install ``gate`` as ``moe.gate`` and unregister the replaced gate's routing-replay handle.
+
+    ``MoE`` builds a generic ``Gate`` that registers a ``RouterReplay`` handle when routing replay is
+    enabled. Without unregistering it, the swapped-out gate would leave an extra handle that never
+    records, so ``RouterReplay.collect()`` raises and the per-layer replay tensors no longer line up
+    with the MoE layers.
+
+    Args:
+        moe: MoE module whose ``gate`` is replaced.
+        gate: Replacement gate; it registers its own handle when routing replay is enabled.
+    """
+    replaced = getattr(moe.gate, "router_replay", None)
+    if replaced is not None and replaced in RouterReplay.instances():
+        RouterReplay.instances().remove(replaced)
+    moe.gate = gate
+
+
 class DeepseekV4Block(nn.Module):
     """Single transformer block for DeepSeek V4.
 
@@ -233,14 +252,17 @@ class DeepseekV4Block(nn.Module):
         self.is_hash_routing_layer = layer_idx < int(getattr(config, "num_hash_layers", 0) or 0)
         self.is_vision_routing = int(getattr(config, "vision_n_layers", 0) or 0) > 0
         if self.is_vision_routing and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4VisionGate(
-                config,
-                moe_config,
-                gate_precision=backend.gate_precision,
-                hash_routing=self.is_hash_routing_layer,
+            replace_moe_gate(
+                self.mlp,
+                DeepseekV4VisionGate(
+                    config,
+                    moe_config,
+                    gate_precision=backend.gate_precision,
+                    hash_routing=self.is_hash_routing_layer,
+                ),
             )
         elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4HashGate(config, moe_config)
+            replace_moe_gate(self.mlp, DeepseekV4HashGate(config, moe_config))
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -431,6 +453,9 @@ class DeepseekV4HashGate(nn.Module):
         # Ephemeral per-forward input_ids set by the Block (not a parameter /
         # buffer; cleared after each forward to avoid holding references).
         self._pending_input_ids: torch.Tensor | None = None
+        # Rollout Routing Replay (R3): one handle per MoE layer, as for the generic Gate,
+        # so replay tensors line up with the layers and the score fallback can be replayed.
+        self.router_replay: RouterReplay | None = RouterReplay() if moe_config.enable_routing_replay else None
 
     def set_input_ids(self, input_ids: torch.Tensor | None) -> None:
         """Stash the current batch's input_ids for the next ``forward`` call."""
@@ -478,7 +503,7 @@ class DeepseekV4HashGate(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = F.linear(x.float(), self.weight.float())
         if self.score_func == "sqrtsoftplus":
-            scores = F.softplus(scores).sqrt()
+            scores = sqrt_softplus_stable(scores)
         elif self.score_func == "sigmoid":
             scores = scores.sigmoid()
         else:
@@ -490,6 +515,7 @@ class DeepseekV4HashGate(nn.Module):
             # Fallback to score-based topk — keeps the module usable in tests or
             # PP stages where input_ids is not threaded through.
             indices = scores.topk(self.topk, dim=-1)[1]
+        indices = replay_selection(self.router_replay, indices)
 
         weights = scores.gather(1, indices.long())
         if self.score_func != "softmax":
@@ -569,7 +595,7 @@ class DeepseekV4VisionGate(Gate):
         self._pending_input_ids = None
         self._pending_vision_token_types = None
 
-        original_scores = torch.sqrt(torch.nn.functional.softplus(scores.float()))
+        original_scores = sqrt_softplus_stable(scores)
         num_tokens = original_scores.shape[0]
         if vision_token_types is not None:
             vision_mask = vision_token_types.flatten() >= 0
@@ -601,6 +627,7 @@ class DeepseekV4VisionGate(Gate):
                 correction_bias = correction_bias.to(device=original_scores.device)
             selection_bias = torch.where(vision_mask.unsqueeze(-1), visual_bias, correction_bias)
             indices = (original_scores + selection_bias).topk(self.topk, dim=-1)[1]
+        indices = replay_selection(self.router_replay, indices)
 
         weights = original_scores.gather(1, indices.long())
         if self.norm_topk_prob and self.topk > 1:

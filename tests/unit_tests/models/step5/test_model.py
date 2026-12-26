@@ -188,6 +188,35 @@ def test_adapter_roundtrip_and_directly_loaded_model():
     torch.testing.assert_close(model(inputs).logits, other(inputs).logits, rtol=0, atol=0)
 
 
+def test_checkpoint_load_reads_experts_into_the_model_weights() -> None:
+    """Load destinations are the expert weights themselves, so a load holds no second copy of the experts."""
+    model = make_model()
+    adapter = model.state_dict_adapter
+    gate_and_up = model.get_parameter("model.layers.3.moe.experts.gate_and_up_projs")
+    down = model.get_parameter("model.layers.3.moe.experts.down_projs")
+    expected = {
+        "model.layers.3.moe.experts.gate_and_up_projs": gate_and_up.detach() + 1,
+        "model.layers.3.moe.experts.down_projs": down.detach() + 1,
+    }
+    checkpoint = adapter.to_hf(expected)
+
+    destinations = adapter.to_hf(model.state_dict(), for_checkpoint_load=True)
+    for name, weight in (
+        ("model.layers.3.moe.gate_proj.weight", gate_and_up),
+        ("model.layers.3.moe.up_proj.weight", gate_and_up),
+        ("model.layers.3.moe.down_proj.weight", down),
+    ):
+        assert destinations[name].untyped_storage().data_ptr() == weight.untyped_storage().data_ptr()
+        destinations[name].copy_(checkpoint[name])  # The write DCP makes into each destination.
+    restored = adapter.from_hf(destinations)
+    model.load_state_dict(restored, strict=True)
+
+    for name, weight in zip(expected, (gate_and_up, down)):
+        assert restored[name].data_ptr() == weight.data_ptr()
+        assert restored[name].stride() == weight.stride()
+        torch.testing.assert_close(weight.detach(), expected[name], rtol=0, atol=0)
+
+
 def test_sparse_selection_drops_history_and_breaks_ties():
     model = make_model()
     indexer = model.model.layers["3"].self_attn.indexer
@@ -986,3 +1015,61 @@ def test_live_microbatches_have_distinct_routes_and_release_records_after_backwa
     gc.collect()
     assert all(route() is None for route in routes)
     assert region_replay.current() is None
+
+
+def _replay_gates(model: Step5ForCausalLM) -> list:
+    return [layer.moe.gate for layer in model.model.layers.values() if layer.moe is not None]
+
+
+def test_moe_overrides_enable_routing_replay_on_every_moe_layer() -> None:
+    """``moe_overrides`` reaches every MoE gate, so Router Replay (R3) can record and replay routing."""
+    from nemo_automodel._transformers.model_init import _filter_kwargs_for_init
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    overrides = {"enable_routing_replay": True}
+    # The loader passes only declared constructor arguments; moe_overrides must survive the filter.
+    for model_cls in (Step5ForCausalLM, Step5ForConditionalGeneration):
+        assert _filter_kwargs_for_init(model_cls, {"moe_overrides": overrides}) == {"moe_overrides": overrides}
+    with pytest.raises(ValueError, match="both moe_config and moe_overrides"):
+        Step5ForCausalLM(tiny_config(), moe_config=make_model().model.moe_config, moe_overrides=overrides)
+
+    RouterReplay.clear_registry()
+    try:
+        plain = make_model(moe_layer_list=[1, 3])
+        assert all(gate.router_replay is None for gate in _replay_gates(plain))
+        assert RouterReplay.instances() == []
+
+        model = Step5ForCausalLM.from_config(
+            tiny_config(moe_layer_list=[1, 3]),
+            backend=BackendConfig(attn="sdpa", linear="torch", dispatcher="torch", experts="torch_mm"),
+            moe_overrides=overrides,
+        )
+        model.load_state_dict(plain.state_dict())
+        gates = _replay_gates(model)
+        assert len(gates) == 2
+        assert model.model.moe_config.enable_routing_replay
+        assert all(gate.router_replay is not None for gate in gates)
+        assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+
+        ids = torch.arange(16).unsqueeze(0)
+        top_k = model.model.moe_config.n_activated_experts
+        n_experts = model.model.moe_config.n_routed_experts
+        with torch.no_grad():
+            expected = plain(ids).logits
+            with RouterReplay.record():
+                recorded_logits = model(ids).logits
+            recorded = RouterReplay.collect()
+            assert [r.shape for r in recorded] == [(ids.numel(), top_k)] * len(gates)
+            torch.testing.assert_close(recorded_logits, expected, atol=0, rtol=0)
+
+            with RouterReplay.replay(recorded):
+                replayed_logits = model(ids).logits
+            torch.testing.assert_close(replayed_logits, expected, atol=0, rtol=0)
+
+            # Replaying experts the live router did not pick changes the routing.
+            swapped = [(r + 1) % n_experts for r in recorded]
+            with RouterReplay.replay(swapped):
+                forced_logits = model(ids).logits
+            assert not torch.equal(forced_logits, expected)
+    finally:
+        RouterReplay.clear_registry()

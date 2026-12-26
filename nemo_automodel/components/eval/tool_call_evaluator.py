@@ -402,7 +402,7 @@ class ToolCallAccuracyEvaluator:
             new_tokens = output[0, input_ids.shape[1] :].tolist()
             # one sequence in, so decode returns a single string
             decoded = cast(str, tokenizer.decode(new_tokens, skip_special_tokens=False))
-            pred_calls = parse_tool_calls(decoded)
+            pred_calls = parse_tool_calls(decoded, tools=sample.get("tools"))
             metrics = compute_sample_metrics(pred_calls, sample["gt_tool_calls"])
             for k in self.METRIC_KEYS:
                 sums[k] += metrics[k]

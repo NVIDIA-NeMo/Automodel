@@ -55,7 +55,24 @@ done
 [[ "$mergeable" == "true" ]] || warn "PR #$PR_NUMBER has no clean merge with $base_ref (mergeable=${mergeable:-pending})."
 [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || warn "PR #$PR_NUMBER has no test merge commit."
 
-git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/merge" || warn "Could not fetch refs/pull/$PR_NUMBER/merge."
+# The checkout does not persist its token, so authenticate this one fetch with
+# the job's read-only GH_TOKEN through the environment, never .git/config.
+# The empty first entry clears any persisted header, so git sends exactly one.
+fetch_merge() {
+  if [[ -z "${GH_TOKEN:-}" ]]; then
+    git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/merge"
+    return
+  fi
+  local basic
+  basic=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+  GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+    GIT_CONFIG_VALUE_0="" \
+    GIT_CONFIG_KEY_1="http.https://github.com/.extraheader" \
+    GIT_CONFIG_VALUE_1="AUTHORIZATION: basic $basic" \
+    git fetch --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/merge"
+}
+fetch_merge || warn "Could not fetch refs/pull/$PR_NUMBER/merge."
 fetched=$(git rev-parse FETCH_HEAD)
 [[ "$fetched" == "$merge_sha" ]] || warn "refs/pull/$PR_NUMBER/merge moved during lookup ($fetched != $merge_sha)."
 
