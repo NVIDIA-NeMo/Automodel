@@ -243,7 +243,10 @@ class GlmLoopTextModel(GlmMoeDsaModel):
                 prefix = []
                 for cycle, gate in enumerate(self.loop_damp_gates.values()):
                     cycle_input = h
-                    beta = torch.sigmoid(gate(F.rms_norm(cycle_input, (cycle_input.shape[-1],))))
+                    gate_in = F.rms_norm(cycle_input, (cycle_input.shape[-1],))
+                    if gate_in.dtype != gate.weight.dtype:
+                        gate_in = gate_in.to(gate.weight.dtype)
+                    beta = torch.sigmoid(gate(gate_in))
                     for offset, physical_idx in enumerate(range(start, stop)):
                         layer_topk, layer_kv = (topk, None) if cycle == 0 else prefix[offset]
                         h, selected, kv = self.layers[str(physical_idx)](
@@ -251,6 +254,7 @@ class GlmLoopTextModel(GlmMoeDsaModel):
                             prev_topk_indices=layer_topk,
                             loop_prefix_kv=layer_kv,
                             save_kv=cycle == 0,
+                            loop_visit=cycle,
                             **block_kwargs,
                         )
                         if cycle == 0:

@@ -18,8 +18,7 @@ from nemo_automodel.components.models.glm_loop.model import GlmLoopForConditiona
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.fixture
-def model() -> GlmLoopForConditionalGeneration:
+def _make_model(moe_overrides: dict | None = None) -> GlmLoopForConditionalGeneration:
     torch.manual_seed(182)
     text = GlmLoopTextConfig(
         dtype="float32",
@@ -71,9 +70,32 @@ def model() -> GlmLoopForConditionalGeneration:
         dispatcher="torch",
         rope_fusion=False,
     )
-    result = GlmLoopForConditionalGeneration(cfg, backend=backend)
+    result = GlmLoopForConditionalGeneration(cfg, backend=backend, moe_overrides=moe_overrides)
     result.model.init_weights(torch.device("cpu"))
     return result
+
+
+@pytest.fixture
+def model() -> GlmLoopForConditionalGeneration:
+    return _make_model()
+
+
+def test_loop_blocks_record_one_route_per_cycle():
+    # Router replay keeps one selection per run of a layer: both sparse layers sit in the recurrent block, so
+    # each gate records a leading visit dimension of loop_cycles (2).
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    RouterReplay.clear_registry()
+    replay_model = _make_model(moe_overrides={"enable_routing_replay": True})
+    ids = torch.arange(1, 13)[None]
+    with RouterReplay.record():
+        replay_model(ids)
+    handles = RouterReplay.instances()
+    assert len(handles) == 2
+    for handle in handles:
+        recorded = handle.recorded_indices
+        assert recorded is not None and tuple(recorded.shape) == (2, ids.shape[1], 2)
+    RouterReplay.clear_registry()
 
 
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):
