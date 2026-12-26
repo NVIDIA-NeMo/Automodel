@@ -247,6 +247,24 @@ def test_load_openai_messages_keeps_rows_with_unicode_line_separators(tmp_path):
     assert rows[0]["messages"][0]["content"] == "a\u2028b\u2029c\u0085d"
 
 
+@pytest.mark.parametrize(
+    ("split", "expected"),
+    [
+        (None, (None, None)),
+        ("train", ("train", None)),
+        ("train[:]", ("train", (None, None))),
+        ("train[1024:]", ("train", ("1024", None))),
+        ("validation[:-5%]", ("validation", (None, "-5%"))),
+        ("train[-10:90%]", ("train", ("-10", "90%"))),
+        ("train[bad:]", ("train[bad:]", None)),
+    ],
+)
+def test_parse_split_slice(
+    split: str | None, expected: tuple[str | None, tuple[str | None, str | None] | None]
+) -> None:
+    assert tcd._parse_split_slice(split) == expected
+
+
 @pytest.mark.parametrize("suffix", [".jsonl", ".json"])
 def test_load_openai_messages_local_applies_split_slice(tmp_path, suffix):
     data = [{"messages": [{"role": "user", "content": f"q{i}"}]} for i in range(10)]
