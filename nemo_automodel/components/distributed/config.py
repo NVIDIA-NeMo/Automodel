@@ -227,7 +227,9 @@ class MultimodalDistributedConfig:
 
     Attributes:
         frozen_sharding: Controls fully frozen multimodal modules such as
-            vision/audio towers and projectors. ``"root"`` (default) keeps
+            vision/audio towers and projectors. ``"tower"`` (default) shards each
+            registered vision tower as a single FSDP unit. Other frozen modules
+            stay with their enclosing root. ``"root"`` keeps
             their parameters in an always-run outer FSDP root, which is safe
             when modality execution differs across ranks. ``"per_layer"``
             uses normal layer/container FSDP units and requires every rank in
@@ -239,7 +241,7 @@ class MultimodalDistributedConfig:
         vision: Policies that apply specifically to resolved vision modules.
     """
 
-    frozen_sharding: FrozenMultimodalSharding = "root"
+    frozen_sharding: FrozenMultimodalSharding = "tower"
     vision: MultimodalVisionConfig = field(default_factory=MultimodalVisionConfig)
 
     def __post_init__(self) -> None:
@@ -453,9 +455,10 @@ class DDPConfig:
             ``"language"``, ``"vision"``, and ``"multimodal"`` are filtered
             to trainable layers before generic wrapping.
         broadcast_buffers (bool): Synchronize module buffers before each forward.
-        find_unused_parameters (bool): Forwarded to PyTorch DDP for models with
-            conditionally unused trainable parameters.
+        find_unused_parameters (bool): Detect trainable parameters skipped during forward.
+            Automatically enabled for registered trainable media modules.
         static_graph (bool): Tell DDP the used/unused parameter set is stable.
+            Disabled for registered trainable media modules since a batch can be text-only.
         bucket_cap_mb (Optional[float]): DDP gradient bucket size in MiB. ``None`` uses PyTorch's default.
         gradient_as_bucket_view (bool): Make gradients views into DDP buckets after the first iteration.
         autocast_dtype (Optional[torch.dtype]): If set, recipes can wrap the forward pass in

@@ -2012,7 +2012,7 @@ class TestForwardBackwardStepPP:
             model = pp_recipe.model_parts[0]
             captured_chunks["pixel_values"] = [chunk.clone() for chunk in model._vlm_pixel_values_chunks]
             captured_chunks["image_grid"] = [chunk.clone() for chunk in model._vlm_image_grid_hws_chunks]
-            captured_chunks["chunk_idx"] = model._vlm_chunk_idx
+            captured_chunks["ids"] = kwargs["_vlm_microbatch_id"]
             for _ in range(2):
                 kwargs["losses"].append(torch.tensor(0.5))
 
@@ -2029,7 +2029,7 @@ class TestForwardBackwardStepPP:
 
         # Verify chunking happened correctly
         model = pp_recipe.model_parts[0]
-        assert captured_chunks["chunk_idx"] == 0
+        assert captured_chunks["ids"].tolist() == [0, 1]
         assert torch.equal(captured_chunks["pixel_values"][0], pixel_values[:13])
         assert torch.equal(captured_chunks["pixel_values"][1], pixel_values[13:])
         assert torch.equal(captured_chunks["image_grid"][0], image_grid_hws[:2])
@@ -2040,7 +2040,7 @@ class TestForwardBackwardStepPP:
 
         # Verify schedule.step was called
         pp_recipe.pp.info.schedule.step.assert_called_once()
-        assert pp_recipe.pp.step_batches == [{}]
+        assert pp_recipe.pp.step_batches[0].keys() == {"_vlm_microbatch_id"}
 
         # Verify loss was computed
         assert len(loss_buffer) == 1
@@ -2130,7 +2130,7 @@ class TestForwardBackwardStepPP:
 
     def test_pp_vlm_chunking_image_and_video_mixed(self, pp_recipe, monkeypatch):
         """When a batch carries both images and videos, both streams chunk independently
-        but share a single _vlm_chunk_idx initialized once at 0; both clean up to None."""
+        and use the same scheduled microbatch IDs. Both clean up to None."""
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
@@ -2175,8 +2175,7 @@ class TestForwardBackwardStepPP:
             assert model._vlm_pixel_values_videos_chunks[0].shape[0] == 4
             assert model._vlm_pixel_values_videos_chunks[1].shape[0] == 9 + 6 + 16
 
-            # Single shared cursor: image-branch sets it to 0 first, video branch resets to 0 again.
-            assert model._vlm_chunk_idx == 0
+            assert kwargs["_vlm_microbatch_id"].tolist() == [0, 1]
 
             for _ in range(2):
                 kwargs["losses"].append(torch.tensor(0.5))
@@ -3685,7 +3684,7 @@ class TestChunkVlmMedia:
             chunk_step3_media(pixel_values, batch_size=3, n_microbatches=2, num_patches=torch.tensor([1, 2]))
 
     def test_prepare_step3_media_without_image_grid_and_stage_cleanup(self):
-        model = SimpleNamespace()
+        model = nn.Module()
         pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
         batch = {
             "input_ids": torch.ones(4, 3, dtype=torch.long),
@@ -3708,7 +3707,7 @@ class TestChunkVlmMedia:
             assert len(model._vlm_patch_pixel_values_chunks) == 2
             assert len(model._vlm_num_patches_chunks) == 2
             assert len(model._vlm_patch_newline_mask_chunks) == 2
-            assert model._vlm_chunk_idx == 0
+            assert prepared["_vlm_microbatch_id"].tolist() == [0, 1]
 
         assert model._vlm_pixel_values_chunks is None
         assert model._vlm_patch_pixel_values_chunks is None
@@ -3716,99 +3715,65 @@ class TestChunkVlmMedia:
         assert model._vlm_patch_newline_mask_chunks is None
         assert model._vlm_chunk_idx is None
 
-    @pytest.mark.parametrize("schedule_flag", ["_stage_forward_initialized", "_stages_forward_initialized"])
-    def test_stage_media_replays_first_chunk_after_dynamic_metadata_forward(self, schedule_flag):
-        class MediaConsumer(nn.Module):
-            def forward(self):
+    @pytest.mark.parametrize("order", [(0, 1, 2), (0, 0, 1, 2), (0, 0, 0, 2, 1)])
+    @pytest.mark.parametrize("local_pixels", [True, False])
+    def test_pp_indexes_media_and_plans_by_split_kwargs(self, order, local_pixels):
+        from torch.distributed.pipelining.microbatch import split_args_kwargs_into_chunks
+
+        from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
+
+        class First(nn.Module):
+            def forward(self, tokens, *, vision_batch):
+                if not local_pixels:
+                    return None, vision_batch
                 chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
                 self._vlm_chunk_idx += 1
-                return chunk
+                return chunk, vision_batch
 
-        model = MediaConsumer()
-        schedule = SimpleNamespace(**{schedule_flag: False})
-        stage = SimpleNamespace(is_first=True)
-        pp = SimpleNamespace(
-            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
-        )
-        first_chunk = torch.tensor([1.0])
-        second_chunk = torch.tensor([2.0])
-        batch = {
-            VLM_PP_MEDIA_KEY: {
-                "pixel_values": [first_chunk, second_chunk],
-                "image_grid_hws": [torch.ones(1), torch.ones(1)],
-            }
-        }
+        first, later = First(), nn.Identity()
+        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
+        images = [torch.ones(2), torch.empty(0), torch.full((4,), 3.0)]
+        plans = vision_batches([1, 0, 0, 1, 1, 1], pipeline=True)
+        batch = {VLM_PP_MEDIA_KEY: {"pixel_values": images}} if local_pixels else {}
+        tokens = torch.arange(12).reshape(6, 2)
+        batch.setdefault(VLM_PP_MEDIA_KEY, {})["vision_batch"] = plans
+        from nemo_automodel.components.training.batch import move_batch_to_device
 
-        with stage_vlm_media_for_pp(pp, [model], batch):
-            metadata_output = model()
-            first_microbatch_output = model()
-            second_microbatch_output = model()
+        batch = move_batch_to_device(batch, torch.device("cpu"))
+        with stage_vlm_media_for_pp(pp, [first, later], batch):
+            inputs, kwargs = split_args_kwargs_into_chunks((tokens,), batch, 3)
+            for i in order:
+                chunk, plan = first(*inputs[i], **kwargs[i])
+                assert chunk is (images[i] if local_pixels else None)
+                assert plan is plans[i]
+                # Another virtual stage on this rank sees only its own inputs.
+                assert later(*inputs[i], **kwargs[i]) is inputs[i][0]
+        assert not batch
+        assert later(tokens) is tokens
+        if local_pixels:
+            assert first._vlm_chunk_idx is None
+        else:
+            assert first(tokens, vision_batch=None) == (None, None)
 
-            assert torch.equal(metadata_output, first_chunk)
-            assert torch.equal(first_microbatch_output, first_chunk)
-            assert torch.equal(second_microbatch_output, second_chunk)
-            assert model._vlm_chunk_idx == 2
-
-    @pytest.mark.parametrize("analytical_metadata,forward_initialized", [(True, False), (False, True)])
-    def test_stage_media_does_not_replay_without_dynamic_metadata_forward(
-        self, analytical_metadata, forward_initialized
-    ):
-        class MediaConsumer(nn.Module):
-            def forward(self):
-                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
-                self._vlm_chunk_idx += 1
-                return chunk
-
-        model = MediaConsumer()
-        schedule = SimpleNamespace(_stage_forward_initialized=forward_initialized)
-        stage = SimpleNamespace(is_first=True)
-        if analytical_metadata:
-            stage._configure_outputs_meta = lambda *_args: None
-        pp = SimpleNamespace(
-            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
-        )
-        first_chunk = torch.tensor([1.0])
-        batch = {
-            VLM_PP_MEDIA_KEY: {
-                "pixel_values": [first_chunk],
-                "image_grid_hws": [torch.ones(1)],
-            }
-        }
-
-        with stage_vlm_media_for_pp(pp, [model], batch):
-            assert torch.equal(model(), first_chunk)
-            assert model._vlm_chunk_idx == 1
-
-    @pytest.mark.parametrize("schedule_flag", ["_stage_forward_initialized", "_stages_forward_initialized"])
-    def test_stage_media_does_not_replay_with_static_user_metadata(self, schedule_flag):
-        class MediaConsumer(nn.Module):
-            def forward(self):
-                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
-                self._vlm_chunk_idx += 1
-                return chunk
-
-        model = MediaConsumer()
-        schedule = SimpleNamespace(**{schedule_flag: False})
-        stage = SimpleNamespace(
-            is_first=True,
-            _user_meta=SimpleNamespace(inputs=(object(),), outputs=(object(),)),
-        )
-        pp = SimpleNamespace(
-            info=SimpleNamespace(has_first_stage=True, schedule=schedule, stages=[stage]),
-        )
-        first_chunk = torch.tensor([1.0])
-        second_chunk = torch.tensor([2.0, 3.0])
-        batch = {
-            VLM_PP_MEDIA_KEY: {
-                "pixel_values": [first_chunk, second_chunk],
-                "image_grid_hws": [torch.ones(1), torch.ones(2)],
-            }
-        }
-
-        with stage_vlm_media_for_pp(pp, [model], batch):
-            assert torch.equal(model(), first_chunk)
-            assert torch.equal(model(), second_chunk)
-            assert model._vlm_chunk_idx == 2
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({}, "Expected one CPU"),
+            ({"_vlm_microbatch_id": torch.tensor([0, 1])}, "Expected one CPU"),
+            ({"_vlm_microbatch_id": torch.tensor([-1])}, "Invalid PP media index"),
+        ],
+    )
+    def test_pp_media_invalid_index_cleans_up_after_failure(self, kwargs, message):
+        model = nn.Identity()
+        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
+        batch = {VLM_PP_MEDIA_KEY: {"pixel_values": [torch.ones(1)]}}
+        with pytest.raises(ValueError, match=message):
+            with stage_vlm_media_for_pp(pp, [model], batch):
+                model(torch.ones(1), **kwargs)
+        assert not batch
+        assert model._vlm_pixel_values_chunks is None
+        assert model._vlm_chunk_idx is None
+        assert model(3) == 3
 
     def test_prepare_flat_patches_without_image_grid(self):
         pixel_values = torch.arange(5 * 2 * 2 * 2 * 3).reshape(5, 2, 2, 2, 3)
@@ -4048,22 +4013,18 @@ def _run_build_dataloader_capturing_wrapper(dataset_cfg):
     return wrapper_mock
 
 
-def test_build_dataloader_leaves_fake_images_to_the_loader():
-    """The pretokenized wrapper is built without a fake-image switch of its own."""
+def test_build_dataloader_inject_fake_images_defaults_true():
+    """When dataset cfg omits inject_fake_images, the wrapper defaults to True."""
     wrapper_mock = _run_build_dataloader_capturing_wrapper(_make_dataset_cfg())
-    assert "inject_fake_images" not in wrapper_mock.call_args.kwargs
+    assert wrapper_mock.call_args.kwargs["inject_fake_images"] is True
 
 
-@pytest.mark.parametrize("switch", [None, True, False])
-def test_dataset_inject_fake_images_reaches_the_loader_config(switch):
-    """dataset.inject_fake_images is automatic (None) when omitted and kept when written."""
-    from nemo_automodel.recipes._typed_config import RecipeConfig
+def test_build_dataloader_forwards_inject_fake_images_false():
+    """inject_fake_images=False in dataset cfg must reach PreTokenizedDatasetWrapper."""
+    cfg = ConfigNode({"_target_": _test_vlm_dataset, "truncate": True, "inject_fake_images": False})
 
-    dataset = {"_target_": _test_vlm_dataset, "truncate": True}
-    if switch is not None:
-        dataset["inject_fake_images"] = switch
-    config = RecipeConfig.resolve_vlm_dataloader(ConfigNode(dataset), _vlm_dataloader_cfg())
-    assert config.inject_fake_images is switch
+    wrapper_mock = _run_build_dataloader_capturing_wrapper(cfg)
+    assert wrapper_mock.call_args.kwargs["inject_fake_images"] is False
 
 
 @pytest.mark.parametrize("pixel_shape", [(2, 4, 6), (2, 3, 4, 4)])
@@ -4076,3 +4037,40 @@ def test_pipeline_image_counts_override_accidental_batch_size_match(pixel_shape)
     torch.testing.assert_close(pixel_chunks[0], pixels)
     torch.testing.assert_close(grid_chunks[0], grids)
     assert pixel_chunks[1].shape[0] == grid_chunks[1].shape[0] == 0
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_media_plan_is_batch_metadata(pipeline):
+    """Model metadata follows the batch through device transfer without changing the shared step."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY
+    from nemo_automodel.components.training.batch import move_batch_to_device
+    from nemo_automodel.recipes.vlm.finetune import FinetuneRecipeForVLM
+
+    recipe = object.__new__(FinetuneRecipeForVLM)
+    recipe._plan_vision = True
+    recipe.pp_enabled = pipeline
+    recipe.pp = SimpleNamespace(pp_batch_size=2, pp_microbatch_size=1) if pipeline else None
+    recipe._dp_allreduce = MagicMock(side_effect=lambda counts: counts)
+    pixels = torch.ones(1, 4)
+    batches = [{"labels": torch.tensor([[1, 2]])} for _ in range(2)]
+    if pipeline:
+        batches[0][VLM_PP_MEDIA_KEY] = {"pixel_values": [None, pixels]}
+    else:
+        batches[0]["pixel_values"] = pixels
+    prepared, labels, _, _ = recipe._prepare_train_batches(batches)
+    assert labels == 4
+    recipe._dp_allreduce.assert_called_once()
+    first, last = (move_batch_to_device(b, torch.device("cpu")) for b in prepared)
+    if pipeline:
+        assert [p.image for p in first[VLM_PP_MEDIA_KEY]["vision_batch"]] == [False, True]
+        assert not any(p.image for p in last[VLM_PP_MEDIA_KEY]["vision_batch"])
+        assert "vision_batch" not in batches[0][VLM_PP_MEDIA_KEY]
+        assert VLM_PP_MEDIA_KEY not in batches[1]
+    else:
+        assert first["vision_batch"].image and first["vision_batch"].final
+        assert not last["vision_batch"].image and not last["vision_batch"].final
+        assert first["pixel_values"] is pixels
+    assert all("vision_batch" not in b for b in batches)

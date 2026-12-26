@@ -500,6 +500,7 @@ def _patch_pp_setup_minimals(monkeypatch, *, cp_size, stage0, dataloader_calls):
         return SimpleNamespace(dataloader="dl", processor="processor")
 
     loader_config = SimpleNamespace(
+        pretokenization=None,
         packing=None,
         is_packed=False,
         output_format="batched",

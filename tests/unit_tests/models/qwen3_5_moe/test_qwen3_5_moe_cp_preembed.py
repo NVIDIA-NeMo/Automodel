@@ -214,17 +214,14 @@ class TestEmbedAndSpliceForCP:
 
     def test_image_features_scattered_into_embeds(self):
         model = _build_model(image_token_id=99)
-        model.model.visual = types.SimpleNamespace(rotary_pos_emb=types.SimpleNamespace(to=lambda dev: None))
-        feat = torch.full((1, 4), 8.0)
-        model.model.get_image_features = lambda pixel_values, image_grid_thw=None, return_dict=True: (
-            types.SimpleNamespace(pooler_output=[feat])
-        )
 
-        def _mask(input_ids, *, inputs_embeds=None, image_features=None, video_features=None):
-            image_mask = (input_ids == 99).unsqueeze(-1).expand_as(inputs_embeds)
-            return image_mask, torch.zeros_like(image_mask)
+        class Tower(nn.Module):
+            dtype = torch.float32
 
-        model.model.get_placeholder_mask = _mask
+            def forward(self, pixel_values, grid_thw, return_dict):
+                return types.SimpleNamespace(pooler_output=torch.full((1, 4), 8.0))
+
+        model.model.visual = Tower()
         emb = model._embed_and_splice_for_cp(
             torch.tensor([[5, 99, 7]]),
             pixel_values=torch.zeros(1, 3, 2, 2),
@@ -236,24 +233,27 @@ class TestEmbedAndSpliceForCP:
         assert torch.allclose(emb[0, 0], torch.full((4,), 5.0))  # text token untouched
 
     def test_image_features_use_frame_sharding_when_active(self, monkeypatch):
-        from nemo_automodel.components.models.qwen3_5_moe import model as model_module
+        from nemo_automodel.components.distributed import cp_vision_frame_shard
 
         model = _build_model(image_token_id=99)
         model.model.visual = types.SimpleNamespace(dtype=torch.bfloat16)
-        feat = torch.full((1, 4), 8.0)
         calls = []
+        feat = torch.randn(1, 4)
 
-        def _distribute(visual, pixel_values, grid_thw):
-            calls.append((visual, pixel_values, grid_thw))
+        def _distribute(visual, pixels, grid):
+            calls.append((visual, pixels, grid))
             return types.SimpleNamespace(pooler_output=feat)
 
-        monkeypatch.setattr(model_module, "cp_vision_frame_sharding_active", lambda: True)
-        monkeypatch.setattr(model_module, "maybe_distribute_visual", _distribute)
-
+        monkeypatch.setattr(cp_vision_frame_shard, "maybe_distribute_visual", _distribute)
         grid = torch.tensor([[1, 2, 2]])
-        got = model._encode_vision_for_cp(torch.zeros(1, 3, 2, 2), grid, is_video=False)
-
-        assert got is feat
+        got = model._embed_and_splice_for_cp(
+            torch.tensor([[99]]),
+            pixel_values=torch.zeros(1, 3, 2, 2),
+            image_grid_thw=grid,
+            pixel_values_videos=None,
+            video_grid_thw=None,
+        )
+        torch.testing.assert_close(got[0], feat)
         assert len(calls) == 1
         assert calls[0][0] is model.model.visual
         assert calls[0][1].dtype == torch.bfloat16

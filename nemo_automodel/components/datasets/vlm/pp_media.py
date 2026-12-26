@@ -14,13 +14,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
 
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
@@ -388,87 +391,85 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def _will_run_forward_metadata_inference(pp: Any) -> bool:
-    """Return whether the next schedule step will probe stage 0 with a real forward.
-
-    Both the legacy ``_configure_outputs_meta`` API and the newer populated
-    ``_user_meta`` API provide analytical stage metadata, so neither needs a
-    forward probe. An unpopulated ``_user_meta`` still uses dynamic inference.
-    """
-    schedule = getattr(pp.info, "schedule", None)
-    stages = getattr(pp.info, "stages", None)
-    if schedule is None or not stages:
-        return False
-
-    first_stage = next((stage for stage in stages if getattr(stage, "is_first", False)), None)
-    if first_stage is None or hasattr(first_stage, "_configure_outputs_meta"):
-        return False
-
-    user_meta = getattr(first_stage, "_user_meta", None)
-    if (
-        user_meta is not None
-        and getattr(user_meta, "inputs", None) is not None
-        and getattr(user_meta, "outputs", None) is not None
-    ):
-        return False
-
-    if hasattr(schedule, "_stage_forward_initialized"):
-        return not schedule._stage_forward_initialized
-    if hasattr(schedule, "_stages_forward_initialized"):
-        return not schedule._stages_forward_initialized
-    return False
+def pp_vision_slot_counts(
+    chunks: Mapping[str, Sequence[torch.Tensor | list[torch.Tensor] | None]], n_microbatches: int
+) -> list[int]:
+    """Return image/video presence in schedule order, including locally empty slices."""
+    absent = (None,) * n_microbatches
+    images = chunks.get("pixel_values", absent)
+    videos = chunks.get("pixel_values_videos", absent)
+    if len(images) != n_microbatches or len(videos) != n_microbatches:
+        raise ValueError("PP media chunk counts must match the scheduled microbatches")
+    return [int(pixels is not None and len(pixels) > 0) for pair in zip(images, videos, strict=True) for pixels in pair]
 
 
 @contextmanager
-def stage_vlm_media_for_pp(pp: Any, model_parts: list[torch.nn.Module], batch: MutableMapping[str, Any]):
-    """Attach dataloader-prepared VLM media chunks to PP stage 0 for one schedule call."""
-    pp_media = batch.pop(VLM_PP_MEDIA_KEY, None)
-    stage0_model = model_parts[0] if pp_media and getattr(pp.info, "has_first_stage", False) else None
-    staged = False
-    metadata_forward_hook = None
+def stage_vlm_media_for_pp(
+    pp: AutoPipeline,
+    model_parts: list[torch.nn.Module],
+    batch: MutableMapping[str, Any],
+) -> Iterator[None]:
+    """Pair the first stage's local media and cross-replica plan by microbatch ID.
 
-    if stage0_model is not None:
-        if "pixel_values" in pp_media:
-            stage0_model._vlm_pixel_values_chunks = pp_media["pixel_values"]
-            stage0_model._vlm_image_grid_hws_chunks = pp_media.get("image_grid_hws")
-            stage0_model._vlm_num_patches_chunks = pp_media.get("num_patches")
-            stage0_model._vlm_patch_pixel_values_chunks = pp_media.get("patch_pixel_values")
-            stage0_model._vlm_patch_newline_mask_chunks = pp_media.get("patch_newline_mask")
-            staged = True
-        if "pixel_values_videos" in pp_media:
-            stage0_model._vlm_pixel_values_videos_chunks = pp_media["pixel_values_videos"]
-            stage0_model._vlm_video_grid_thw_chunks = pp_media.get("video_grid_thw")
-            staged = True
-        if staged:
-            stage0_model._vlm_chunk_idx = 0
-            if _will_run_forward_metadata_inference(pp):
+    Pass the updated batch to ``pp.step(..., **batch)`` inside this context.
+    The schedule splits the CPU index tensor into one ID per microbatch.
+    A shape probe receives the first microbatch's kwargs, so replaying a
+    forward selects the same inputs without advancing any schedule state.
+    """
+    media = batch.pop(VLM_PP_MEDIA_KEY, {})
+    media_plans = media.pop("vision_batch", ())
+    if not (media or media_plans) or not pp.info.has_first_stage:
+        yield
+        return
 
-                def reset_media_cursor_after_metadata_forward(_module, _args, _output):
-                    stage0_model._vlm_chunk_idx = 0
-                    metadata_forward_hook.remove()
+    count = len(media_plans) if media_plans else len(next(iter(media.values())))
+    if any(len(chunks) != count for chunks in media.values()):
+        raise ValueError("PP media and vision plans must have the same number of microbatches")
+    first = model_parts[0]
 
-                metadata_forward_hook = stage0_model.register_forward_hook(reset_media_cursor_after_metadata_forward)
+    def select_microbatch(module, args, kwargs):
+        # All local virtual stages receive the same keyword inputs. Only
+        # stage zero owns pixels, and no model should see the scheduler ID.
+        index = kwargs.pop("_vlm_microbatch_id", None)
+        if module is first:
+            if index is None or index.device.type != "cpu" or index.dtype != torch.long or index.numel() != 1:
+                raise ValueError(
+                    "Expected one CPU _vlm_microbatch_id per microbatch. Pass the staged batch to pp.step."
+                )
+            i = int(index.item())
+            if not 0 <= i < count:
+                raise ValueError(f"Invalid PP media index {i} for {count} microbatches")
+            if media:
+                # Older wrappers read this field and increment it. Every
+                # forward overwrites it, including repeats and empty slices.
+                first._vlm_chunk_idx = i
+            if media_plans:
+                kwargs["vision_batch"] = media_plans[i]
+        return args, kwargs
 
+    hooks = []
     try:
+        batch["_vlm_microbatch_id"] = torch.arange(count, device="cpu")
+        for key, chunks in media.items():
+            setattr(first, f"_vlm_{key}_chunks", chunks)
+        for part in model_parts:
+            hooks.append(part.register_forward_pre_hook(select_microbatch, with_kwargs=True, prepend=True))
         yield
     finally:
-        if metadata_forward_hook is not None:
-            metadata_forward_hook.remove()
-        if staged and stage0_model is not None:
-            stage0_model._vlm_pixel_values_chunks = None
-            stage0_model._vlm_image_grid_hws_chunks = None
-            stage0_model._vlm_num_patches_chunks = None
-            stage0_model._vlm_patch_pixel_values_chunks = None
-            stage0_model._vlm_patch_newline_mask_chunks = None
-            stage0_model._vlm_pixel_values_videos_chunks = None
-            stage0_model._vlm_video_grid_thw_chunks = None
-            stage0_model._vlm_chunk_idx = None
+        for hook in hooks:
+            hook.remove()
+        batch.pop("_vlm_microbatch_id", None)
+        for key in media:
+            setattr(first, f"_vlm_{key}_chunks", None)
+        if media:
+            first._vlm_chunk_idx = None
 
 
 __all__ = [
     "VLM_PP_MEDIA_KEY",
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",
+    "pp_vision_slot_counts",
     "stage_vlm_media_for_pp",
     "wrap_vlm_collate_for_pp",
 ]

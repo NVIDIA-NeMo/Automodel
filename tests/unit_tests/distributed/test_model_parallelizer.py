@@ -214,14 +214,15 @@ def test_sidecar_apply_unsharded_hook_replaces_single_rank_flow(monkeypatch):
     unsharded.assert_not_called()
 
 
-def test_moe_executor_uses_generic_sharding_by_default(monkeypatch):
+@pytest.mark.parametrize("strategy_config", [FSDP2Config(), None])
+def test_moe_executor_uses_generic_sharding_by_default(monkeypatch, strategy_config):
     parallelizer = ModelParallelizer()
     model = nn.Linear(2, 2)
     context = SimpleNamespace(
         ep_size=2,
         device_mesh=object(),
         moe_mesh=object(),
-        strategy_config=FSDP2Config(),
+        strategy_config=strategy_config,
         moe_parallel_config=None,
         activation_checkpointing=False,
         reapply_trainability=None,
@@ -232,6 +233,7 @@ def test_moe_executor_uses_generic_sharding_by_default(monkeypatch):
 
     assert _parallelize_moe(model, context, parallelizer=parallelizer) is model
     assert executor.call_args.kwargs["model_parallelizer"] is None
+    assert executor.call_args.kwargs["frozen_multimodal_sharding"] == "tower"
 
 
 def test_moe_executor_receives_opted_in_model_parallelizer(monkeypatch):

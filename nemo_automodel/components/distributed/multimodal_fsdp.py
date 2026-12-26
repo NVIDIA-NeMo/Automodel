@@ -15,11 +15,15 @@
 """FSDP policy helpers for multimodal submodules."""
 
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from functools import partial
 from typing import Literal, cast
 
+import torch
 import torch.nn as nn
+from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
 
-FrozenMultimodalSharding = Literal["root", "per_layer", "replicate"]
+FrozenMultimodalSharding = Literal["tower", "root", "per_layer", "replicate"]
 
 # Multimodal submodule names, split by role because the two groups have
 # different consumers: ``_has_trainable_multimodal_tower`` in
@@ -57,9 +61,19 @@ MULTIMODAL_PROJECTOR_NAMES = (
 
 MULTIMODAL_MODULE_NAMES = MULTIMODAL_TOWER_NAMES + MULTIMODAL_PROJECTOR_NAMES
 
-VALID_FROZEN_MULTIMODAL_SHARDING: tuple[FrozenMultimodalSharding, ...] = ("root", "per_layer", "replicate")
+VALID_FROZEN_MULTIMODAL_SHARDING: tuple[FrozenMultimodalSharding, ...] = ("tower", "root", "per_layer", "replicate")
 
 __all__ = [
+    "configure_vision_fsdp",
+    "register_vision_tower",
+    "is_empty_forward_bound_to_fsdp",
+    "supports_empty_forward",
+    "apply_vision",
+    "merge_vision_features",
+    "VisionBatch",
+    "configure_vision_schedule",
+    "skip_vision",
+    "vision_batches",
     "FrozenMultimodalSharding",
     "MULTIMODAL_MODULE_NAMES",
     "MULTIMODAL_PROJECTOR_NAMES",
@@ -197,3 +211,272 @@ def ignored_params_for_root(root: nn.Module, ignored_params: set[nn.Parameter]) 
     root_params = set(module_parameters(root))
     ignored_in_root = root_params & ignored_params
     return ignored_in_root or None
+
+
+@dataclass(frozen=True)
+class VisionBatch:
+    """Media slots used across data replicas for one pre-CP microbatch."""
+
+    image: bool
+    video: bool
+    final: bool
+    pipeline_reduce_unused: bool | None = None
+
+
+def vision_batches(counts: list[int], *, pipeline: bool = False) -> list[VisionBatch]:
+    """Identify the last active backward even when a text-only tail follows it."""
+    pairs = list(zip(counts[::2], counts[1::2], strict=True))
+    last = max((i for i, pair in enumerate(pairs) if any(pair)), default=-1)
+    if pipeline:
+        # PP forwards can run ahead of backwards. The scheduler owns sync and
+        # flushes pending gradients even when its last forward was text-only.
+        return [VisionBatch(images > 0, videos > 0, False, last >= 0) for images, videos in pairs]
+    return [VisionBatch(images > 0, videos > 0, i == last) for i, (images, videos) in enumerate(pairs)]
+
+
+def _empty_frozen_layer() -> None:
+    """Enter one frozen block's FSDP hooks without invoking its attention or MLP."""
+
+
+@dataclass
+class _VisionState:
+    """Runtime state of a tower whose real and empty calls share an FSDP boundary."""
+
+    trainable: bool | None = None
+    frozen_layers: tuple[FSDPModule, ...] = ()
+    restore_unused: bool = False
+
+
+def _empty_vision_forward(state: _VisionState, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Run the tower's FSDP hooks without fake pixels or vision compute."""
+    for layer in state.frozen_layers:
+        layer.empty_vision_forward()
+    # A non-leaf lets FSDP attach its backward hook even on an empty rank.
+    return torch.empty(0, device=device, dtype=dtype, requires_grad=bool(state.trainable)).clone()
+
+
+def register_vision_tower(visual: nn.Module) -> None:
+    """Install an empty call on a tower used through the shared vision entry point.
+
+    Call once during construction. This preserves the original class, module
+    hierarchy, parameter identities and checkpoint keys. The parallelizer binds
+    the method to FSDP after trainability and sharding are final.
+
+    Args:
+        visual: Encoder called in the same logical slots on every rank.
+    """
+    if supports_empty_forward(visual):
+        return
+    visual._vision_state = _VisionState()
+    visual.empty_vision_forward = partial(_empty_vision_forward, visual._vision_state)
+
+
+def supports_empty_forward(module: nn.Module) -> bool:
+    """Return whether the module has registered the shared empty forward."""
+    return isinstance(getattr(module, "_vision_state", None), _VisionState)
+
+
+def is_empty_forward_bound_to_fsdp(visual: nn.Module) -> bool:
+    """Return whether the module or its frozen layers use FSDP hooks for the empty forward."""
+    return supports_empty_forward(visual) and visual._vision_state.trainable is not None
+
+
+def configure_vision_fsdp(visual: nn.Module) -> None:
+    """Bind the empty call after wrapping the entire tower or its frozen layers.
+
+    Args:
+        visual: A registered vision tower after FSDP partitioning.
+    """
+    state = visual._vision_state
+    if state.trainable is not None:
+        return
+    if not isinstance(visual, FSDPModule):
+        state.frozen_layers = tuple(m for m in visual.modules() if isinstance(m, FSDPModule))
+        if not state.frozen_layers:
+            return
+        state.trainable = False
+        for layer in state.frozen_layers:
+            layer.empty_vision_forward = _empty_frozen_layer
+            register_fsdp_forward_method(layer, "empty_vision_forward")
+        return
+
+    state.trainable = not module_is_fully_frozen(visual)
+    register_fsdp_forward_method(visual, "empty_vision_forward")
+    if state.trainable:
+        if hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+            visual.set_reduce_scatter_unused_params(True, recurse=False)
+        else:
+            _restore_unused_grads(visual)
+
+
+def _restore_unused_grads(visual: nn.Module) -> None:
+    """Preserve grad=None for parameters unused by every peer, including optional projectors."""
+    if not visual._vision_state.restore_unused:
+        from nemo_automodel.components.distributed.parallelizer_utils import configure_fsdp_unused_param_reduction
+
+        configure_fsdp_unused_param_reduction(visual)
+        visual._vision_state.restore_unused = True
+
+
+def configure_vision_schedule(model: nn.Module) -> bool:
+    """Select the standalone path and bypass backward prefetch of a frozen tower."""
+    from nemo_automodel.components.distributed.pipelining.hf_utils import get_text_module
+
+    for visual in model.modules():
+        if is_empty_forward_bound_to_fsdp(visual):
+            if not visual._vision_state.trainable:
+                # FSDP's implicit reverse-order prefetch would gather the frozen
+                # tower again after the first decoder block, with no consumer.
+                # Some models expose the decoder via a non-module proxy.
+                text = get_text_module(getattr(model, "model", model))
+                layers = text._modules.get("layers")
+                first_layer = next(layers.children(), None) if layers is not None else None
+                if isinstance(first_layer, FSDPModule) and isinstance(text._modules.get("embed_tokens"), FSDPModule):
+                    # With EP the experts may be nested FSDP units. They finish
+                    # forward before their parent, immediately after the ViT.
+                    first_unit = next(
+                        unit for unit in reversed(list(first_layer.modules())) if isinstance(unit, FSDPModule)
+                    )
+                    first_unit.set_modules_to_backward_prefetch([text.embed_tokens])
+            return True
+    return False
+
+
+def _prepare_vision_batch(visual: nn.Module, plan: VisionBatch | None) -> tuple[bool, bool]:
+    """Return which media slots must enter the tower, including empty peers."""
+    if not is_empty_forward_bound_to_fsdp(visual):
+        return False, False
+    if plan is None:
+        # Outside a recipe no plan tells us whether a reduced zero represents
+        # actual use. Preserve None for AdamW through the native usage check.
+        if visual._vision_state.trainable and torch.is_grad_enabled():
+            _restore_unused_grads(visual)
+        # A prior planned text step may have disabled zero filling.
+        if visual._vision_state.trainable and hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+            visual.set_reduce_scatter_unused_params(True, recurse=False)
+        return True, True
+    if visual._vision_state.trainable:
+        # A previously materialized FSDP unit can zero-fill even without a forward.
+        # Never generate a gradient for a globally absent slot. Flush accumulated
+        # vision gradients on the last real slot, before any trailing text.
+        if hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+            reduce_unused = plan.pipeline_reduce_unused
+            visual.set_reduce_scatter_unused_params(
+                plan.image or plan.video if reduce_unused is None else reduce_unused, recurse=False
+            )
+        if plan.final:
+            visual.set_requires_gradient_sync(True, recurse=False)
+    return plan.image, plan.video
+
+
+class _AttachVision(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, embeddings, empty):
+        return embeddings
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, grad.new_empty(0)
+
+
+def skip_vision(visual: nn.Module, embeddings: torch.Tensor) -> torch.Tensor:
+    """Match a peer's FSDP call without allocating fake pixels or copying embeddings."""
+    empty = visual.empty_vision_forward(embeddings.device, embeddings.dtype)
+    if empty.requires_grad:
+        return _AttachVision.apply(embeddings, empty)
+    # If a stage returns this embedding directly, its backward hook must fire
+    # before the embedding unit's hook, just as on a peer that merged features.
+    return embeddings.view_as(embeddings)
+
+
+def _empty_slot(visual: nn.Module, embeddings: torch.Tensor, required: bool) -> torch.Tensor:
+    if required:
+        return skip_vision(visual, embeddings)
+    if (
+        is_empty_forward_bound_to_fsdp(visual)
+        and visual._vision_state.trainable
+        and not embeddings.requires_grad
+        and torch.is_grad_enabled()
+    ):
+        # Trainable vision with a frozen decoder needs a backward leaf on text-only steps.
+        return embeddings.detach().requires_grad_()
+    return embeddings
+
+
+def merge_vision_features(
+    embeddings: torch.Tensor, features: torch.Tensor, feature_index: torch.Tensor, modality: str = "Image"
+) -> torch.Tensor:
+    """Replace image placeholders, preserving the CP gather's backward edge on empty slices.
+
+    Args:
+        embeddings: Token embeddings with hidden dimension last.
+        features: Flat merged visual features in global media order.
+        feature_index: Boolean placeholder mask before cutting the sequence, or
+            global feature rows sliced with the tokens (-1 for ordinary text).
+        modality: Label for a placeholder count diagnostic.
+
+    Returns:
+        Token embeddings with the selected rows replaced.
+    """
+    if feature_index.shape != embeddings.shape[:-1] or features.ndim != 2 or features.shape[1] != embeddings.shape[-1]:
+        raise ValueError("Vision indices, merged features and token embedding shapes disagree")
+    features = features.to(embeddings)
+    if feature_index.dtype == torch.bool:
+        from transformers.utils import torch_compilable_check
+
+        count = feature_index.sum()
+        rows = features.size(0)
+        torch_compilable_check(
+            count.eq(rows),
+            lambda: (f"{modality} features and placeholder tokens do not match, tokens: {count}, features: {rows}"),
+        )
+        # The output size is known. Avoid the dynamic masked_select in masked_scatter backward.
+        positions = torch.nonzero_static(feature_index.flatten(), size=rows).squeeze(-1)
+        return embeddings.reshape(-1, embeddings.shape[-1]).index_copy(0, positions, features).view_as(embeddings)
+    if feature_index.dtype != torch.long:
+        raise TypeError("Expected a boolean placeholder mask or int64 feature indices")
+    # A rank may consume none of the gathered features. Keep the zero gradient
+    # path through the gather so that its peers can reduce-scatter in backward.
+    selected = features.index_select(0, feature_index.flatten().clamp_min(0)).view_as(embeddings)
+    return torch.where((feature_index >= 0).unsqueeze(-1), selected, embeddings)
+
+
+def apply_vision(
+    visual: nn.Module,
+    embeddings: torch.Tensor,
+    pixel_values: torch.Tensor | None,
+    grid_thw: torch.Tensor | None,
+    feature_index: torch.Tensor | None,
+    *,
+    vision_batch: VisionBatch | None = None,
+    cp_mesh: torch.distributed.DeviceMesh | None = None,
+    is_video: bool = False,
+) -> torch.Tensor:
+    """Run one ordered media call, including participation by peers with no pixels.
+
+    Args:
+        visual: Vision tower returning merged tokens in pooler_output.
+        embeddings: Language embeddings, computed once before any vision work.
+        pixel_values: Local batch's patches before frame sharding, or None.
+        grid_thw: Temporal and spatial patch grids for the real entries.
+        feature_index: Full placeholder mask or CP-local indices for the current modality.
+        vision_batch: Cross-replica media plan for this microbatch, if scheduled.
+        cp_mesh: Text CP mesh whose ring dispatcher must be suspended for the tower.
+        is_video: Select the second call when image and video share one tower.
+
+    Returns:
+        Embeddings with real visual features inserted. Empty peers keep the
+        original values and participate only in required FSDP collectives.
+    """
+    from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
+    from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
+
+    need_image, need_video = _prepare_vision_batch(visual, vision_batch)
+    required = need_video if is_video else need_image
+    if pixel_values is None or not pixel_values.numel():
+        return _empty_slot(visual, embeddings, required)
+    if grid_thw is None or feature_index is None:
+        raise ValueError("Vision patches require a grid and placeholder positions")
+    with cp_dispatcher_suspended(cp_mesh):
+        features = maybe_distribute_visual(visual, pixel_values.to(visual.dtype), grid_thw).pooler_output
+    return merge_vision_features(embeddings, features, feature_index, "Video" if is_video else "Image")

@@ -29,6 +29,7 @@ import logging
 import pathlib
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from nemo_automodel.components.training.batch import move_batch_to_device
@@ -53,7 +54,12 @@ from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.datasets.loader import close_dataloader
 from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT
-from nemo_automodel.components.datasets.vlm.pp_media import stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    pp_vision_slot_counts,
+    stage_vlm_media_for_pp,
+)
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.context_parallel.magi import MagiState, setup_magi
@@ -63,6 +69,11 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     set_cp_vision_group,
 )
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
+from nemo_automodel.components.distributed.multimodal_fsdp import (
+    configure_vision_schedule,
+    supports_empty_forward,
+    vision_batches,
+)
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import FirstRankPerNode, get_sync_ctx
@@ -459,6 +470,13 @@ def build_dataloader(
 # ---------------------------------------------------------------------------
 
 
+def _without_fake_images(config: VlmDataloaderConfig) -> VlmDataloaderConfig:
+    """Skip pretokenization placeholders when FSDP can handle absent media."""
+    if config.pretokenization is None:
+        return config
+    return replace(config, pretokenization=replace(config.pretokenization, inject_fake_images=False))
+
+
 class FinetuneRecipeForVLM(BaseRecipe):
     """Recipe for fine-tuning a VLM model."""
 
@@ -468,6 +486,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
     magi = MagiState()
     # Tokens per pack when sequence packing is on; setup() sets it.
     pack_size = None
+    _plan_vision = False
 
     def __init__(self, cfg):
         """Initialize the recipe with configuration.
@@ -678,6 +697,22 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 ),
                 pp_mesh=(self.device_mesh["pp"] if self.pp_enabled and self.device_mesh is not None else None),
             )
+
+        self._plan_vision = configure_vision_schedule(self.model_parts[0])
+        # All stages build the same dataset, including ranks without a tower.
+        # Replicated and root-owned frozen towers also accept real text-only rows.
+        native_media = any(supports_empty_forward(module) for module in self.model_parts[0].modules())
+        if self.pp_enabled and (
+            dataloader_config.pretokenization is not None
+            or (validation_config is not None and validation_config.pretokenization is not None)
+        ):
+            policy = torch.tensor(native_media, device=self.dist_env.device)
+            torch.distributed.broadcast(policy, group=self._get_pp_group(), group_src=0)
+            native_media = bool(policy.item())
+        if native_media:
+            dataloader_config = _without_fake_images(dataloader_config)
+            if validation_config is not None:
+                validation_config = _without_fake_images(validation_config)
 
         # Extract mRoPE position-id builder from the model so VLM neat packing can
         # produce 3D position_ids per sample, and the PP collate for every batch
@@ -1231,6 +1266,53 @@ class FinetuneRecipeForVLM(BaseRecipe):
             grad_reduce_group=self._get_dp_group(include_cp=True),
         )
 
+    def _prepare_train_batches(self, batches: list[dict[str, object]]) -> tuple[list[dict[str, object]], int, int, int]:
+        """Reduce token counts and attach media metadata before the shared training loop.
+
+        Keep dataloader batches intact. Only the outer mappings are copied, so
+        pixel tensors and token storage are shared with the original batches.
+        """
+        ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
+        # The counts are needed as Python integers. Reduce and read them in one
+        # transfer so each additional count does not introduce another device sync.
+        # CP ranks share the original, unpartitioned media. Piggyback both slot
+        # flags on the existing DP sum, before sequence or frame partitioning.
+        media = []
+        pp_chunks = 1
+        if self._plan_vision and self.pp_enabled:
+            pp_chunks = self.pp.pp_batch_size // self.pp.pp_microbatch_size
+            for batch in batches:
+                media.extend(pp_vision_slot_counts(batch.get(VLM_PP_MEDIA_KEY, {}), pp_chunks))
+        elif self._plan_vision:
+            media = [
+                int(isinstance(pixels, torch.Tensor) and pixels.numel() > 0)
+                for batch in batches
+                for pixels in (batch.get("pixel_values"), batch.get("pixel_values_videos"))
+            ]
+        token_counts = torch.tensor(
+            [
+                sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
+                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
+                sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
+                *media,
+            ],
+            dtype=torch.long,
+        )
+        num_label_tokens, num_tokens_in_batch, num_packs, *slots = self._dp_allreduce(token_counts).tolist()
+        plans = vision_batches(slots, pipeline=self.pp_enabled)
+
+        if plans:
+            if self.pp_enabled:
+                prepared = []
+                for i, batch in enumerate(batches):
+                    start = i * pp_chunks
+                    chunks = {**batch.get(VLM_PP_MEDIA_KEY, {}), "vision_batch": plans[start : start + pp_chunks]}
+                    prepared.append({**batch, VLM_PP_MEDIA_KEY: chunks})
+                batches = prepared
+            else:
+                batches = [{**batch, "vision_batch": plan} for batch, plan in zip(batches, plans, strict=True)]
+        return batches, num_label_tokens, num_tokens_in_batch, num_packs
+
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):
         """Execute a single training step.
 
@@ -1239,19 +1321,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 right-padded with -100; with sequence packing each row is one pack.
             max_grad_norm: Gradient clipping norm. Optional, if None will not clip gradients.
         """
-        ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
-        # The counts are needed as Python integers. Reduce and read them in one
-        # transfer so each additional count does not introduce another device sync.
-        token_counts = torch.tensor(
-            [
-                sum(_count_label_tokens(batch["labels"], ignore_index) for batch in batches),
-                sum(batch["labels"].numel() - count_tail_padding(batch["labels"]) for batch in batches),
-                sum(batch["labels"].shape[0] for batch in batches) if self.pack_size else 0,
-            ],
-            dtype=torch.long,
-        )
-        num_label_tokens, num_tokens_in_batch, num_packs = self._dp_allreduce(token_counts).tolist()
-
+        batches, num_label_tokens, num_tokens_in_batch, num_packs = self._prepare_train_batches(batches)
         num_batches = len(batches)
         self._set_moe_aux_loss_backward_scale(num_batches=num_batches, num_label_tokens=num_label_tokens)
 
@@ -1264,7 +1334,11 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 prepare_for_final_backward(self.model_parts, pp_enabled=self.pp_enabled)
 
             self._forward_backward_step(
-                i, batch, loss_buffer=loss_buffer, num_label_tokens=num_label_tokens, num_batches=num_batches
+                i,
+                batch,
+                loss_buffer=loss_buffer,
+                num_label_tokens=num_label_tokens,
+                num_batches=num_batches,
             )
 
             if i == 0:
