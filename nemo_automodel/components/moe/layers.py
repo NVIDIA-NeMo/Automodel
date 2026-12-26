@@ -255,6 +255,24 @@ class FakeBalancedGate(nn.Module):
         self.apply(partial(_init_weights, buffer_device=buffer_device, init_std=init_std))
 
 
+def _mask_unselected_groups(scores_for_choice: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
+    """Mask experts outside the selected routing groups with ``-inf``.
+
+    Args:
+        scores_for_choice: Grouped selection scores of shape ``[tokens, n_groups, experts_per_group]``.
+        group_idx: Integer tensor of shape ``[tokens, topk_groups]`` containing selected group IDs.
+
+    Returns:
+        Flattened selection scores of shape ``[tokens, n_experts]`` with unselected groups set to
+        ``-inf``, without mutating ``scores_for_choice``.
+    """
+    unselected = scores_for_choice.new_ones(
+        scores_for_choice.shape[:2],
+        dtype=torch.bool,
+    ).scatter_(1, group_idx, False)
+    return scores_for_choice.masked_fill(unselected.unsqueeze(-1), float("-inf")).flatten(1)
+
+
 class _GateRoutingCore(nn.Module):
     """Parameterless, fixed-shape portion of a learned MoE router.
 
@@ -459,7 +477,6 @@ class Gate(nn.Module):
             expert indices of shape [tokens, activated_experts], and optional
             original routing scores of shape [tokens, experts].
         """
-        num_tokens = scores.size(0)
         correction_bias = self._local_score_correction_bias()
 
         if self.score_func == "softmax":
@@ -494,12 +511,10 @@ class Gate(nn.Module):
                 scores_for_choice = scores
 
             if self.n_groups > 1:
-                scores_for_choice = scores_for_choice.view(num_tokens, self.n_groups, -1)
+                scores_for_choice = scores_for_choice.unflatten(-1, (self.n_groups, -1))
                 group_scores = scores_for_choice.topk(2, dim=-1)[0].sum(dim=-1)
-
                 group_idx = group_scores.topk(self.topk_groups, dim=-1)[1]
-                mask = torch.zeros_like(scores_for_choice[..., 0]).scatter_(1, group_idx, True)
-                scores_for_choice = (scores_for_choice * mask.unsqueeze(-1)).flatten(1)
+                scores_for_choice = _mask_unselected_groups(scores_for_choice, group_idx)
 
             indices = torch.topk(scores_for_choice, self.topk, dim=-1)[1]
             indices = replay_selection(self.router_replay, indices)
@@ -529,14 +544,10 @@ class Gate(nn.Module):
                 scores_for_choice = scores_for_choice + correction_bias
 
             if self.n_groups > 1:
-                scores_for_choice = scores_for_choice.view(num_tokens, self.n_groups, -1)
+                scores_for_choice = scores_for_choice.unflatten(-1, (self.n_groups, -1))
                 group_scores = scores_for_choice.topk(2, dim=-1)[0].sum(dim=-1)
                 group_idx = torch.topk(group_scores, k=self.topk_groups, dim=-1, sorted=False)[1]
-                group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
-                score_mask = group_mask.unsqueeze(-1).expand_as(scores_for_choice).reshape(num_tokens, -1)
-                scores_for_choice = scores_for_choice.reshape(num_tokens, -1).masked_fill(
-                    ~score_mask.bool(), float("-inf")
-                )
+                scores_for_choice = _mask_unselected_groups(scores_for_choice, group_idx)
 
             indices = torch.topk(scores_for_choice, k=self.topk, dim=-1, sorted=False)[1]
             indices = replay_selection(self.router_replay, indices)
@@ -553,15 +564,14 @@ class Gate(nn.Module):
                     original_scores = scores
 
             if self.n_groups > 1:
-                scores = scores.view(num_tokens, self.n_groups, -1)
+                scores = scores.unflatten(-1, (self.n_groups, -1))
                 if correction_bias is None:
                     group_scores = scores.amax(dim=-1)
                 else:
                     group_scores = scores.topk(2, dim=-1)[0].sum(dim=-1)
 
-                indices = group_scores.topk(self.topk_groups, dim=-1)[1]
-                mask = torch.zeros_like(scores[..., 0]).scatter_(1, indices, True)
-                scores = (scores * mask.unsqueeze(-1)).flatten(1)
+                group_idx = group_scores.topk(self.topk_groups, dim=-1)[1]
+                scores = _mask_unselected_groups(scores, group_idx)
 
             indices = torch.topk(scores, self.topk, dim=-1)[1]
             indices = replay_selection(self.router_replay, indices)
