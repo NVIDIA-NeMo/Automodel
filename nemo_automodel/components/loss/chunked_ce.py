@@ -143,18 +143,23 @@ class _ChunkedLinearCE(torch.autograd.Function):
             grad_out: Upstream loss gradients shaped [tokens].
 
         Returns:
-            Hidden-state and weight gradients matching the original shapes and
-            dtypes, followed by five None entries. No input is mutated.
+            Hidden-state gradients shaped [tokens, hidden] (or None) and weight
+            gradients shaped [vocab, hidden] (or None) matching the original
+            shapes and dtypes, followed by five None entries. No input is mutated.
         """
         hidden, weight, labels = ctx.saved_tensors
         need_hidden, need_weight = ctx.needs_input_grad[:2]
+        total_tokens = hidden.shape[0]
+        single_chunk = total_tokens <= ctx.chunk_len
         grad_hidden = torch.empty_like(hidden) if need_hidden else None
-        # Accumulate across chunks in fp32, avoiding repeated bf16 rounding.
+        # Accumulate across multiple chunks in fp32, avoiding repeated bf16 rounding.
+        # Lazily materialize grad_weight from the first chunk to avoid a full
+        # [vocab, hidden] fp32 zeros_like allocation and zero-fill kernel.
         accum_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
-        grad_weight = torch.zeros_like(weight, dtype=accum_dtype) if need_weight else None
+        grad_weight: torch.Tensor | None = None
         with torch.enable_grad():
             local_weight = weight.detach().requires_grad_(need_weight)
-            for start in range(0, hidden.shape[0], ctx.chunk_len):
+            for start in range(0, total_tokens, ctx.chunk_len):
                 end = start + ctx.chunk_len
                 local_hidden = hidden[start:end].detach().requires_grad_(need_hidden)
                 inputs = [x for x in (local_hidden, local_weight) if x.requires_grad]
@@ -165,9 +170,20 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 if need_hidden:
                     grad_hidden[start:end] = grads[0]
                 if need_weight:
-                    grad_weight.add_(grads[-1])
+                    if single_chunk:
+                        grad_weight = grads[-1].to(weight.dtype)
+                    elif grad_weight is None:
+                        # copy=True prevents aliasing an expanded zero tensor when weight.dtype == accum_dtype.
+                        grad_weight = grads[-1].to(accum_dtype, copy=True)
+                    else:
+                        grad_weight.add_(grads[-1])
                 del loss, grads
-        return grad_hidden, grad_weight.to(weight.dtype) if need_weight else None, None, None, None, None, None
+        if need_weight:
+            if grad_weight is None:
+                grad_weight = torch.zeros_like(weight)
+            elif not single_chunk:
+                grad_weight = grad_weight.to(weight.dtype)
+        return grad_hidden, grad_weight, None, None, None, None, None
 
 
 class ChunkedCrossEntropy(LinearCrossEntropy):

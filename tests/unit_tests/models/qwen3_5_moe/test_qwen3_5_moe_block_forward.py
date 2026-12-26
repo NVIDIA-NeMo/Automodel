@@ -10,6 +10,8 @@ submodules so the packing-kwarg threading path is exercised on any host.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn as nn
@@ -36,6 +38,8 @@ def _build_block(layer_type: str) -> tuple[Qwen3_5MoeBlock, dict]:
             return kwargs["hidden_states"]
 
     class _RecorderSelfAttn(nn.Module):
+        backend = SimpleNamespace(attn="sdpa")
+
         def forward(self, **kwargs):
             recorded["self_attn_kwargs"] = kwargs
             return kwargs["hidden_states"]
