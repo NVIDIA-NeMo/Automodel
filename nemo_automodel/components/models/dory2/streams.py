@@ -134,6 +134,17 @@ class Dory2Cache(DoryCache):
         """
         return self.tokens
 
+    def reorder_cache(self, beam_idx: torch.LongTensor) -> None:
+        """Reorder the rows of every slot for beam search: keys, values, convolution and recurrent states.
+
+        Args:
+            beam_idx: Int64 tensor of shape [rows]; the old row that each new row continues.
+        """
+        super().reorder_cache(beam_idx)
+        for states in (self.conv_states, self.recurrent_states):
+            for slot, state in states.items():
+                states[slot] = state.index_select(0, beam_idx.to(state.device))
+
 
 def _shard_batch_for_cp(
     cp_mesh: DeviceMesh,
