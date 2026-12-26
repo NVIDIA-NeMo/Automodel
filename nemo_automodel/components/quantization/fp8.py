@@ -109,6 +109,9 @@ class FP8Config:
     emulate: bool = False
     """If True, emulation is used instead of hardware accelerated gemm. This is for test purpose only"""
 
+    pad_inner_dim: bool = False
+    """Zero-pad the FP8 GEMM reduction dimension for variable token counts."""
+
     def __init__(
         self,
         enabled: bool = False,
@@ -118,6 +121,8 @@ class FP8Config:
         force_recompute_fp8_weight_in_bwd: bool = False,
         filter_fqns: list[str] | None = None,
         emulate: bool = False,
+        *,
+        pad_inner_dim: bool = False,
     ) -> None:
         self.enabled = enabled
         self.recipe_name = recipe_name
@@ -126,6 +131,7 @@ class FP8Config:
         self.force_recompute_fp8_weight_in_bwd = force_recompute_fp8_weight_in_bwd
         self.filter_fqns = filter_fqns or []
         self.emulate = emulate
+        self.pad_inner_dim = pad_inner_dim
 
     def to_dict(self) -> _FP8ConfigDict:
         return {
@@ -288,9 +294,7 @@ def apply_fp8_to_model(
     # Handle config creation or recipe-based configuration
     if fp8_config.recipe_name is not None and fp8_config.recipe_name != "tensorwise":
         torchao_config = Float8LinearConfig.from_recipe_name(fp8_config.recipe_name)
-        # from_recipe_name does not take emulate, so carry the user's flag over
-        if fp8_config.emulate:
-            torchao_config = replace(torchao_config, emulate=True)
+        torchao_config = replace(torchao_config, emulate=fp8_config.emulate, pad_inner_dim=fp8_config.pad_inner_dim)
         logger.info(f"Using FP8 recipe: {fp8_config.recipe_name}")
 
         # Enable inductor precision cast emulation for rowwise recipe
@@ -303,6 +307,7 @@ def apply_fp8_to_model(
             enable_fsdp_float8_all_gather=fp8_config.enable_fsdp_float8_all_gather,
             force_recompute_fp8_weight_in_bwd=fp8_config.force_recompute_fp8_weight_in_bwd,
             emulate=fp8_config.emulate,
+            pad_inner_dim=fp8_config.pad_inner_dim,
         )
         logger.info("Using FP8 tensorwise scaling")
 
