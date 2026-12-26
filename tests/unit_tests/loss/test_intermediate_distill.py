@@ -307,3 +307,24 @@ def test_intermediate_distill_module_normalizes_pair_types():
     module = IntermediateDistillLoss(layer_pairs=[[0, 1], [2, 3]])
 
     assert module.layer_pairs == [(0, 1), (2, 3)]
+
+
+@pytest.mark.parametrize("pair", [[0], [0, 1, 2]])
+def test_intermediate_distill_module_rejects_pairs_of_wrong_length(pair):
+    with pytest.raises(ValueError, match="layer pair"):
+        IntermediateDistillLoss(layer_pairs=[pair])
+
+
+def test_intermediate_loss_pair_forwards_loss_options():
+    s_q = [torch.randn(2, 3, 4), torch.randn(2, 3, 4)]
+    t_q = [torch.randn(2, 3, 4), torch.randn(2, 3, 4)]
+    s_d = [torch.randn(2, 3, 4), torch.randn(2, 3, 4)]
+    t_d = [torch.randn(2, 3, 4), torch.randn(2, 3, 4)]
+    pairs = [(0, 0), (1, 1)]
+    options = dict(loss_type="cosine", normalize=True, layer_weights=[0.25, 2.0], reduction="sum")
+
+    total = intermediate_loss_pair(s_q, t_q, s_d, t_d, layer_pairs=pairs, **options)
+    loss_q = intermediate_loss_function(s_q, t_q, layer_pairs=pairs, **options)
+    loss_d = intermediate_loss_function(s_d, t_d, layer_pairs=pairs, **options)
+
+    assert torch.allclose(total, loss_q + loss_d, atol=ATOL)
