@@ -1,0 +1,497 @@
+{
+  "lafa-hf/lafa-0.5B": {
+    "revision": "fc596d815eb9a7ed12c9908a99acb818248d85b0",
+    "num_layers": 24,
+    "num_adaln": 24,
+    "num_tensors": 346,
+    "tensors": {
+      "_embed_init_norm": [
+        "BF16",
+        [
+          151936,
+          1
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.bias": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.weight": [
+        "BF16",
+        [
+          3584,
+          896
+        ]
+      ],
+      "backbone.lm_head.weight": [
+        "BF16",
+        [
+          151936,
+          896
+        ]
+      ],
+      "backbone.model.embed_tokens.weight": [
+        "BF16",
+        [
+          151936,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.input_layernorm.weight": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.down_proj.weight": [
+        "BF16",
+        [
+          896,
+          4864
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.gate_proj.weight": [
+        "BF16",
+        [
+          4864,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.up_proj.weight": [
+        "BF16",
+        [
+          4864,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.post_attention_layernorm.weight": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_proj.bias": [
+        "BF16",
+        [
+          128
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_proj.weight": [
+        "BF16",
+        [
+          128,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.o_proj.weight": [
+        "BF16",
+        [
+          896,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_proj.bias": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_proj.weight": [
+        "BF16",
+        [
+          896,
+          896
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.v_proj.bias": [
+        "BF16",
+        [
+          128
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.v_proj.weight": [
+        "BF16",
+        [
+          128,
+          896
+        ]
+      ],
+      "backbone.model.norm.weight": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "sc_lin_a.weight": [
+        "BF16",
+        [
+          896,
+          896
+        ]
+      ],
+      "sc_lin_b.weight": [
+        "BF16",
+        [
+          896,
+          896
+        ]
+      ],
+      "time_embed.mlp.0.bias": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "time_embed.mlp.0.weight": [
+        "BF16",
+        [
+          896,
+          256
+        ]
+      ],
+      "time_embed.mlp.2.bias": [
+        "BF16",
+        [
+          896
+        ]
+      ],
+      "time_embed.mlp.2.weight": [
+        "BF16",
+        [
+          896,
+          896
+        ]
+      ]
+    }
+  },
+  "lafa-hf/lafa-7B": {
+    "revision": "881387f10243ff659b2b1b6765300e2287ed94f1",
+    "num_layers": 28,
+    "num_adaln": 1,
+    "num_tensors": 348,
+    "tensors": {
+      "_embed_init_norm": [
+        "BF16",
+        [
+          152064,
+          1
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.bias": [
+        "BF16",
+        [
+          14336
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.weight": [
+        "BF16",
+        [
+          14336,
+          3584
+        ]
+      ],
+      "backbone.lm_head.weight": [
+        "BF16",
+        [
+          152064,
+          3584
+        ]
+      ],
+      "backbone.model.embed_tokens.weight": [
+        "BF16",
+        [
+          152064,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.input_layernorm.weight": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.down_proj.weight": [
+        "BF16",
+        [
+          3584,
+          18944
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.gate_proj.weight": [
+        "BF16",
+        [
+          18944,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.up_proj.weight": [
+        "BF16",
+        [
+          18944,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.post_attention_layernorm.weight": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_proj.bias": [
+        "BF16",
+        [
+          512
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_proj.weight": [
+        "BF16",
+        [
+          512,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.o_proj.weight": [
+        "BF16",
+        [
+          3584,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_proj.bias": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_proj.weight": [
+        "BF16",
+        [
+          3584,
+          3584
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.v_proj.bias": [
+        "BF16",
+        [
+          512
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.v_proj.weight": [
+        "BF16",
+        [
+          512,
+          3584
+        ]
+      ],
+      "backbone.model.norm.weight": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "sc_lin_a.weight": [
+        "BF16",
+        [
+          3584,
+          3584
+        ]
+      ],
+      "sc_lin_b.weight": [
+        "BF16",
+        [
+          3584,
+          3584
+        ]
+      ],
+      "time_embed.mlp.0.bias": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "time_embed.mlp.0.weight": [
+        "BF16",
+        [
+          3584,
+          256
+        ]
+      ],
+      "time_embed.mlp.2.bias": [
+        "BF16",
+        [
+          3584
+        ]
+      ],
+      "time_embed.mlp.2.weight": [
+        "BF16",
+        [
+          3584,
+          3584
+        ]
+      ]
+    }
+  },
+  "lafa-hf/lafa-8B": {
+    "revision": "d45cd7e9950cd9ae910f034283aa3c4d60ba322c",
+    "num_layers": 36,
+    "num_adaln": 1,
+    "num_tensors": 408,
+    "tensors": {
+      "_embed_init_norm": [
+        "BF16",
+        [
+          151936,
+          1
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.bias": [
+        "BF16",
+        [
+          16384
+        ]
+      ],
+      "adaln_layers.{i}.adaLN_modulation.1.weight": [
+        "BF16",
+        [
+          16384,
+          4096
+        ]
+      ],
+      "backbone.lm_head.weight": [
+        "BF16",
+        [
+          151936,
+          4096
+        ]
+      ],
+      "backbone.model.embed_tokens.weight": [
+        "BF16",
+        [
+          151936,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.input_layernorm.weight": [
+        "BF16",
+        [
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.down_proj.weight": [
+        "BF16",
+        [
+          4096,
+          12288
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.gate_proj.weight": [
+        "BF16",
+        [
+          12288,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.mlp.up_proj.weight": [
+        "BF16",
+        [
+          12288,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.post_attention_layernorm.weight": [
+        "BF16",
+        [
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_norm.weight": [
+        "BF16",
+        [
+          128
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.k_proj.weight": [
+        "BF16",
+        [
+          1024,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.o_proj.weight": [
+        "BF16",
+        [
+          4096,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_norm.weight": [
+        "BF16",
+        [
+          128
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.q_proj.weight": [
+        "BF16",
+        [
+          4096,
+          4096
+        ]
+      ],
+      "backbone.model.layers.{i}.self_attn.v_proj.weight": [
+        "BF16",
+        [
+          1024,
+          4096
+        ]
+      ],
+      "backbone.model.norm.weight": [
+        "BF16",
+        [
+          4096
+        ]
+      ],
+      "sc_lin_a.weight": [
+        "BF16",
+        [
+          4096,
+          4096
+        ]
+      ],
+      "sc_lin_b.weight": [
+        "BF16",
+        [
+          4096,
+          4096
+        ]
+      ],
+      "time_embed.mlp.0.bias": [
+        "BF16",
+        [
+          4096
+        ]
+      ],
+      "time_embed.mlp.0.weight": [
+        "BF16",
+        [
+          4096,
+          256
+        ]
+      ],
+      "time_embed.mlp.2.bias": [
+        "BF16",
+        [
+          4096
+        ]
+      ],
+      "time_embed.mlp.2.weight": [
+        "BF16",
+        [
+          4096,
+          4096
+        ]
+      ]
+    }
+  }
+}

@@ -138,6 +138,7 @@ _CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     "KimiK3ForConditionalGeneration": lambda: _eager_vision(_registry_config("kimi_k3")),
     "KimiLinear48BForCausalLM": lambda: _helper("tests.unit_tests.models.kimi_linear.test_model:_tiny_kimi_config")(),
     "KimiVLForConditionalGeneration": lambda: _registry_config("kimi_vl"),
+    "LafaForCausalLM": lambda: _helper("tests.unit_tests.models.lafa.test_lafa_model:reference_config")(),
     "MiniMaxM2ForCausalLM": MiniMaxM2Config,
     "MiniMaxM3SparseForConditionalGeneration": lambda: _registry_config("minimax_m3_vl"),
     "Mistral3ForConditionalGeneration": lambda: Mistral3Config(text_config=_registry_config("mistral4").to_dict()),
