@@ -250,8 +250,18 @@ class _KwargsChunkSchedule:
         self.kwargs_split = None
         self.return_outputs_during_step = None
 
-    def step(self, *args, target=None, losses=None, return_outputs=True, **kwargs):
-        """Split schedule inputs using the chunk spec active during the call.
+    def step(
+        self,
+        *args,
+        target=None,
+        losses=None,
+        return_outputs=True,
+        arg_mbs=None,
+        kwarg_mbs=None,
+        target_mbs=None,
+        **kwargs,
+    ):
+        """Accept pre-split inputs or split a whole batch with the active chunk spec.
 
         Args:
             *args: Positional schedule inputs. Tensor values have arbitrary
@@ -261,14 +271,23 @@ class _KwargsChunkSchedule:
             losses: Optional mutable list populated with scalar loss tensors.
             return_outputs: Schedule option recorded for assertions; it defaults
                 to ``True`` like PyTorch's schedules.
+            arg_mbs: Positional inputs per microbatch, each tensor [batch, sequence].
+            kwarg_mbs: Keyword inputs with model-specific layouts per microbatch.
+            target_mbs: Optional list of [batch, sequence] labels per microbatch.
             **kwargs: Keyword schedule inputs. Tensor values have arbitrary
                 model-defined layouts.
 
         Returns:
             A sentinel string identifying the schedule result.
         """
-        del target, losses
         self.return_outputs_during_step = return_outputs
+        if kwarg_mbs is not None:
+            assert not args and not kwargs and target is None
+            self.args_split = arg_mbs
+            self.kwargs_split = kwarg_mbs
+            self.targets_split = target_mbs
+            self.losses = losses
+            return "schedule-result"
         self.args_during_step = args
         self.kwargs_chunk_spec_during_step = self._kwargs_chunk_spec
         if self.fail_on_step:
@@ -299,6 +318,7 @@ class TestAutoPipelineKwargsChunkSpec:
 
     def test_first_stage_receives_presplit_inputs_on_replay_and_interleaved_stages(self, monkeypatch):
         """Use the real PyTorch splitter and replay row zero just as a dynamic shape probe does."""
+
         class Stage(_KwargsChunkHookPart):
             def forward(self, *, position_ids, **media):
                 return position_ids, media
@@ -321,7 +341,7 @@ class TestAutoPipelineKwargsChunkSpec:
         for i in (0, 0, 1, 0):
             split = schedule.kwargs_split[i]
             pos, media = first(**split)
-            torch.testing.assert_close(pos, positions[:, i:i+1])
+            torch.testing.assert_close(pos, positions[:, i : i + 1])
             if i == 0:
                 assert media["pixel_values"] is pixels
                 assert media["image_sizes"] is grid
@@ -331,6 +351,33 @@ class TestAutoPipelineKwargsChunkSpec:
 
         ap.step(ids, position_ids=positions)
         assert first(**schedule.kwargs_split[0])[1] == {}
+
+    def test_native_step_pairs_ragged_media_with_split_inputs_and_targets(self):
+        ap = self._pipeline_with_parts(_KwargsChunkHookPart({"position_ids": 1}))
+        ap.pp_batch_size = 4
+        ap.pp_microbatch_size = 2
+        ap.info.has_last_stage = True
+        ids = torch.arange(20).reshape(4, 5)
+        positions = torch.arange(60).reshape(3, 4, 5)
+        labels = ids + 100
+        pixels = torch.arange(36).reshape(12, 3)
+        rows = [{"pixel_values": pixels[:4]}, {"pixel_values": pixels[4:]}]
+        losses = []
+        result = ap.step(
+            ids, target=labels, losses=losses, return_outputs=True, position_ids=positions, microbatch_kwargs=rows
+        )
+        schedule = ap.info.schedule
+        assert result == "schedule-result"
+        assert schedule.losses is losses
+        assert schedule.return_outputs_during_step is True
+        for i, samples in enumerate((slice(0, 2), slice(2, 4))):
+            (input_chunk,) = schedule.args_split[i]
+            torch.testing.assert_close(input_chunk, ids[samples])
+            torch.testing.assert_close(schedule.targets_split[i], labels[samples])
+            split = schedule.kwargs_split[i]
+            torch.testing.assert_close(split["position_ids"], positions[:, samples])
+            assert split["pixel_values"] is rows[i]["pixel_values"]
+            assert set(split) == {"position_ids", "pixel_values"}
 
     def test_presplit_kwargs_validate_count_and_key_ownership(self):
         ap = self._pipeline_with_parts(nn.Identity())

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -22,7 +23,7 @@ from typing import Any, Callable, Literal
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.pipelining.microbatch import BlockMask, TensorChunkSpec
+from torch.distributed.pipelining.microbatch import BlockMask, TensorChunkSpec, split_args_kwargs_into_chunks
 from torch.distributed.pipelining.microbatch import _Replicate as ReplicateChunkSpec
 from torch.distributed.pipelining.schedules import _PipelineSchedule
 from torch.distributed.pipelining.stage import PipelineStage
@@ -78,29 +79,21 @@ def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
     return dist_config.patch(pipeline_per_edge_p2p=True)
 
 
-@dataclass(frozen=True)
-class _MicrobatchKwargs:
-    """One step's pre-split first-stage arguments, opaque to PyTorch's pytree splitter."""
-
-    rows: tuple[Mapping[str, object], ...]
-
-
-def _select_microbatch_kwargs(
+def _route_first_stage_kwargs(
     module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object], *, first: bool
 ) -> None:
-    """Resolve a row before FSDP moves the CPU index. A metadata replay selects the same row."""
-    table = kwargs.pop("_pp_microbatch_kwargs", None)
-    if table is None:
-        return
-    index = kwargs.pop("_pp_microbatch_index")
-    # Interleaved stages on the same rank receive the same schedule kwargs.
-    if not first:
-        return
-    if not isinstance(table, _MicrobatchKwargs) or not isinstance(index, torch.Tensor):
-        raise TypeError("Expected pre-split microbatch arguments and a tensor index")
-    if index.device.type != "cpu" or index.numel() != 1:
-        raise ValueError("Expected one CPU index per pipeline microbatch")
-    kwargs.update(table.rows[int(index.item())])
+    """Unpack first-stage inputs only on stage zero of an interleaved pipeline.
+
+    Args:
+        module: Local pipeline stage module.
+        args: Positional inputs with the stage's activation layout.
+        kwargs: Shared microbatch inputs. First-stage tensors already have their
+            model-specific layouts, including ragged [patches, features] images.
+        first: Whether this module owns the first pipeline stage.
+    """
+    row = kwargs.pop("_pp_first_stage_kwargs", None)
+    if first and row is not None:
+        kwargs.update(row)
 
 
 @dataclass
@@ -277,11 +270,11 @@ class AutoPipeline:
         self._info.model_parts = model_parts
         self._info.stages = stages
 
-        if pp_has_first_stage:
-            # Install once, after parallelization. No batch or cursor lives on a module.
+        if pp_has_first_stage and len(model_parts) > 1:
+            # Interleaved schedules reuse each kwarg_mbs entry on all local stages.
             for i, part in enumerate(model_parts):
                 part.register_forward_pre_hook(
-                    partial(_select_microbatch_kwargs, first=i == 0), with_kwargs=True, prepend=True
+                    partial(_route_first_stage_kwargs, first=i == 0), with_kwargs=True, prepend=True
                 )
 
         self._runtime_initializers = collect_pipeline_runtime_initializers(model_parts)
@@ -391,8 +384,8 @@ class AutoPipeline:
         Args:
             model_input: Tensor of shape [batch, ...] containing the first
                 pipeline stage's input. Ignored on ranks without the first stage.
-            target: Tensor with a model-defined target layout, or ``None`` on
-                ranks without the last pipeline stage.
+            target: Tensor of shape [batch, ...] with model-defined trailing
+                dimensions, or ``None`` on ranks without the last pipeline stage.
             losses: Mutable list populated with scalar loss tensors, or ``None``
                 on ranks without the last pipeline stage.
             return_outputs: Whether the last stage keeps every microbatch's output
@@ -401,7 +394,8 @@ class AutoPipeline:
                 caller reads it.
             microbatch_kwargs: One mapping per scheduled microbatch for stage zero.
                 Use this for already partitioned inputs, such as ragged image patches.
-                Keys must be disjoint from the regular schedule inputs.
+                Keys must be disjoint from the regular schedule inputs. Requires
+                a PyTorch schedule with native pre-split input support (2.14+).
             **kwargs: Keyword schedule inputs. Tensor values may have arbitrary
                 model-defined layouts; model-owned metadata identifies any
                 nonstandard batch axis.
@@ -417,19 +411,40 @@ class AutoPipeline:
             raise RuntimeError("AutoPipeline.build() must be called before running a PP schedule step")
 
         schedule_args = (model_input,) if self._info.has_first_stage else ()
-        if microbatch_kwargs is not None and self._info.has_first_stage:
+        kwargs_chunk_spec = self._get_schedule_kwargs_chunk_spec(kwargs)
+        if microbatch_kwargs is not None:
             count = self.pp_batch_size // self.pp_microbatch_size
             if len(microbatch_kwargs) != count:
                 raise ValueError(f"Expected {count} microbatch kwargs, got {len(microbatch_kwargs)}")
-            for row in microbatch_kwargs:
-                if overlap := kwargs.keys() & row.keys():
-                    raise ValueError(f"Duplicate pipeline input keys: {sorted(overlap)}")
-            # PyTorch splits this CPU tensor in the same order as the input batch.
-            # Each split shares the table by reference, including during shape inference.
-            kwargs["_pp_microbatch_kwargs"] = _MicrobatchKwargs(tuple(microbatch_kwargs))
-            kwargs["_pp_microbatch_index"] = torch.arange(count, device="cpu")
+            if "kwarg_mbs" not in inspect.signature(schedule.step).parameters:
+                raise RuntimeError("Pre-split pipeline inputs require PyTorch 2.14 or newer with kwarg_mbs support")
 
-        kwargs_chunk_spec = self._get_schedule_kwargs_chunk_spec(kwargs)
+            # Split targets alongside model inputs so PyTorch preserves DTensor placements.
+            inputs = (*schedule_args, target) if target is not None else schedule_args
+            arg_mbs, kwarg_mbs = split_args_kwargs_into_chunks(
+                inputs, kwargs, count, kwargs_chunk_spec=kwargs_chunk_spec
+            )
+            target_mbs = None
+            if target is not None:
+                target_mbs = [args[-1] for args in arg_mbs]
+                arg_mbs = [args[:-1] for args in arg_mbs]
+
+            if self._info.has_first_stage:
+                for split, row in zip(kwarg_mbs, microbatch_kwargs, strict=True):
+                    if overlap := split.keys() & row.keys():
+                        raise ValueError(f"Duplicate pipeline input keys: {sorted(overlap)}")
+                    if len(self.parts) > 1:
+                        split["_pp_first_stage_kwargs"] = row
+                    else:
+                        split.update(row)
+            return schedule.step(
+                arg_mbs=arg_mbs,
+                kwarg_mbs=kwarg_mbs,
+                target_mbs=target_mbs,
+                losses=losses,
+                return_outputs=return_outputs,
+            )
+
         if kwargs_chunk_spec is None:
             return schedule.step(*schedule_args, target=target, losses=losses, return_outputs=return_outputs, **kwargs)
 
