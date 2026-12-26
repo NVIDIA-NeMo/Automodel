@@ -125,6 +125,7 @@ class SftJSONLIterableDataset(DistributedIterableDataset):
 
     def change_format(self, data, num_images):
         elements = []
+        images_left = num_images
         for conversation in data["conversations"]:
             if conversation["from"] == "human":
                 if "<image>" not in conversation["value"]:
@@ -134,8 +135,9 @@ class SftJSONLIterableDataset(DistributedIterableDataset):
                     for idx, text in enumerate(text_list):
                         if text.strip() != "":
                             elements.append({"type": "text", "has_loss": 0, "text": text.strip()})
-                        if (idx != len(text_list) - 1) and (idx < num_images):
+                        if (idx != len(text_list) - 1) and images_left > 0:
                             elements.append({"type": "image"})
+                            images_left -= 1
             elif conversation["from"] == "gpt":
                 elements.append({"type": "text", "has_loss": 1, "text": conversation["value"]})
         return elements
