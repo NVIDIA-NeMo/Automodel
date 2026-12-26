@@ -370,6 +370,7 @@ class TextToVideoDataloaderConfig:
     num_workers: int = 2
     pin_memory: bool = True
     prefetch_factor: int = 2
+    processor: str | None = None
 
     def build(self, *, dp_rank: int, dp_world_size: int, batch_size: int) -> DiffusionDataloaderBuild:
         """Build the configured text-to-video dataset, sampler, and dataloader."""
@@ -379,6 +380,7 @@ class TextToVideoDataloaderConfig:
             device=self.device,
             # A batch of one sample cannot mix clip lengths: one bucket per resolution is enough there.
             bucket_by_num_frames=batch_size > 1 or self.dynamic_batch_size,
+            processor=self.processor,
         ).build()
         collate = functools.partial(collate_fn_video, model_type=self.model_type)
         dataloader, sampler = _build_multiresolution_dataloader_core(
@@ -414,6 +416,7 @@ def build_video_multiresolution_dataloader(
     num_workers: int = 2,
     pin_memory: bool = True,
     prefetch_factor: int = 2,
+    processor: str | None = None,
 ) -> Tuple[StatefulDataLoader, SequentialBucketSampler]:
     """
     Build a multiresolution video dataloader for TrainDiffusionRecipe.
@@ -435,9 +438,14 @@ def build_video_multiresolution_dataloader(
         num_workers: DataLoader workers
         pin_memory: Pin memory for GPU transfer
         prefetch_factor: Prefetch batches per worker
+        processor: ``--processor`` the cache must have been preprocessed with, as metadata.json
+            records it. None skips the check.
 
     Returns:
         Tuple of (DataLoader, SequentialBucketSampler)
+
+    Raises:
+        ValueError: If ``processor`` is set and the cache was preprocessed with a different one.
     """
     result = TextToVideoDataloaderConfig(
         cache_dir=cache_dir,
@@ -450,6 +458,7 @@ def build_video_multiresolution_dataloader(
         num_workers=num_workers,
         pin_memory=pin_memory,
         prefetch_factor=prefetch_factor,
+        processor=processor,
     ).build(
         batch_size=batch_size,
         dp_rank=dp_rank,

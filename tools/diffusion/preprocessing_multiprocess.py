@@ -140,6 +140,28 @@ def _save_metadata_shards(
         json.dump(metadata, f, indent=2)
 
 
+def _check_cache_processor(output_dir: Path, processor_name: str) -> None:
+    """Refuse to write into a cache that another processor made.
+
+    Clip files are named without the processor and metadata.json is written last, so an interrupted
+    run would leave clips of both processors under the other processor's metadata.
+    """
+    try:
+        found = json.loads((output_dir / "metadata.json").read_text()).get("processor")
+    except (FileNotFoundError, json.JSONDecodeError):
+        # No finished cache. An interrupted write leaves a file that no loader can read.
+        return
+    if found is None or found == processor_name:
+        return
+    # One processor can have several names, such as wan and wan2.1.
+    known = found in ProcessorRegistry.list_available()
+    if not known or ProcessorRegistry.get_class(found) is not ProcessorRegistry.get_class(processor_name):
+        raise ValueError(
+            f"{output_dir} holds a cache made with --processor {found!r}. "
+            f"Use a different --output_dir for --processor {processor_name!r}."
+        )
+
+
 def _print_bucket_distribution(all_metadata: List[Dict]) -> None:
     """Print bucket resolution distribution."""
     bucket_counts: Dict[str, int] = {}
@@ -952,6 +974,7 @@ def preprocess_video_dataset(
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    _check_cache_processor(output_dir, processor_name)
 
     if dataset_name:
         if video_dir is not None:
@@ -1370,7 +1393,7 @@ Examples:
         "--processor",
         type=str,
         required=True,
-        choices=["wan", "wan2.1", "wan2.2", "hunyuan", "hunyuanvideo", "hunyuanvideo-1.5", "ltx2"],
+        choices=["wan", "wan2.1", "wan2.2", "hunyuan", "hunyuanvideo", "hunyuanvideo-1.5", "ltx2", "ltx2.5"],
     )
     video_parser.add_argument("--model_name", type=str, default=None, help="Model name (uses processor default)")
     video_parser.add_argument("--mode", type=str, default="video", choices=["video", "frames"], help="Processing mode")

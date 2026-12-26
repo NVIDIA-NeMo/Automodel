@@ -1110,6 +1110,12 @@ def _extract_model_signature(cfg: dict) -> dict:
     )
     sig = {k: model_cfg.get(k, None) for k in keys}
 
+    # LTX-2.5 keeps two transformers under one model path. Only a non-default folder is recorded, so other
+    # models keep their signature and directory name.
+    transformer_subfolder = model_cfg.get("transformer_subfolder") or "transformer"
+    if transformer_subfolder != "transformer":
+        sig["transformer_subfolder"] = transformer_subfolder
+
     # PEFT presence affects checkpoint format (adapter-only vs full model).
     # A PEFT checkpoint is NOT loadable into a non-PEFT model and vice-versa.
     peft_cfg = cfg.get("peft", None)
@@ -1181,7 +1187,7 @@ def _normalize_signature_value(v):
 
 def _normalize_model_signature(signature: dict) -> dict:
     """Use the same canonical values for compatibility and directory naming."""
-    text_keys = {"pretrained_model_name_or_path", "target_model_name_or_path", "draft_recipe"}
+    text_keys = {"pretrained_model_name_or_path", "transformer_subfolder", "target_model_name_or_path", "draft_recipe"}
     return {
         key: value if key in text_keys or key == "_has_peft" else _normalize_signature_value(value)
         for key, value in signature.items()
