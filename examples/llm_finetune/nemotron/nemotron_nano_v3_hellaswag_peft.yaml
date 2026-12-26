@@ -58,6 +58,7 @@ checkpoint:
   checkpoint_dir: checkpoints/
   model_save_format: safetensors
   save_consolidated: final
+  v4_compatible: true
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
@@ -71,7 +72,7 @@ distributed:
   dp_size: none
   tp_size: 1
   cp_size: 1
-  ep_size: 4
+  ep_size: 8
 
   sequence_parallel: false
 
@@ -98,7 +99,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 1024
+  limit_dataset_samples: 500
   padding: false
 
 validation_dataloader:
@@ -129,11 +130,7 @@ ci:
     experts_implementation: grouped_mm
     # Pair the remote-code HF receiver with the legacy adapter export.
     trust_remote_code: true
-    checkpoint.v4_compatible: true
     tokenizer_name: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
-    distributed.ep_size: 8
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
 
 # wandb:
 #   project: <your_wandb_project>

@@ -55,6 +55,7 @@ dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: train
+  limit_dataset_samples: 500
 
 packed_sequence:
   packed_sequence_size: 0
@@ -69,7 +70,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -97,5 +98,3 @@ ci:
   # FSDP2 only, though its dense export is TP-agnostic.
   checkpoint_robustness:
     tokenizer_name: Qwen/Qwen3-8B
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500

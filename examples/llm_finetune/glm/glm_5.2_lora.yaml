@@ -121,6 +121,7 @@ validation_dataset:
 
 packed_sequence:
   packed_sequence_size: 4096
+  max_packs: 2560
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -167,4 +168,3 @@ ci:
   time: "00:25:00"
   release:
     step_scheduler.max_steps: 20
-    packed_sequence.max_packs: 2560

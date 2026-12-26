@@ -113,7 +113,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
 
   padding: false
 validation_dataloader:
@@ -158,8 +158,6 @@ ci:
     parity_tolerance_profile_overrides:
       source_load: relaxed
       hf_reload: relaxed
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
   perf_testing:
     fake_balanced_gate: true
     schedule: nightly

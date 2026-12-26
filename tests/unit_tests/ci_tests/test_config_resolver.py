@@ -241,6 +241,33 @@ def _run_resolver(args: list[str], env: dict | None = None) -> subprocess.Comple
     )
 
 
+@pytest.mark.parametrize("phase", ["nightly", "release", "convergence", "performance", "checkpoint_robustness"])
+@pytest.mark.parametrize("env_overrides", [False, True])
+def test_all_phases_preserve_recipe_workload(tmp_path: Path, phase: str, env_overrides: bool) -> None:
+    recipe = {
+        "step_scheduler": {"global_batch_size": 64, "local_batch_size": 8},
+        "dataset": {"path_or_dataset_id": "org/training", "split": "train"},
+        "validation_dataset": {"split": "validation", "limit_dataset_samples": 64},
+        "packed_sequence": {"prepacked": True, "packed_sequence_size": 4096},
+        "dataloader": {"batch_size": None, "shuffle": False},
+        "distributed": {"ep_size": 8, "tp_size": 1},
+        "ci": {phase: {"step_scheduler.max_steps": 3}},
+    }
+    base = tmp_path / "workload.yaml"
+    base.write_text(pyyaml.safe_dump(recipe))
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "workload"}
+    if env_overrides:
+        env.update(LOCAL_BATCH_SIZE="1", EP_SIZE="1")
+    _run_resolver(["--base", str(base), "--phase", phase, "--output", str(out)], env=env)
+    resolved = pyyaml.safe_load(out.read_text())
+    assert resolved["step_scheduler"]["max_steps"] == 3
+    assert resolved["step_scheduler"]["global_batch_size"] == 64
+    assert resolved["step_scheduler"]["local_batch_size"] == 8
+    for section in ("dataset", "validation_dataset", "packed_sequence", "dataloader", "distributed"):
+        assert resolved[section] == recipe[section]
+
+
 def test_end_to_end_phase_defaults_and_ci_section(tmp_path, synthetic_recipe):
     """Phase defaults apply; recipe ci.<phase> overrides them; ci: block preserved for downstream consumers."""
     out = tmp_path / "resolved.yaml"
@@ -290,6 +317,7 @@ def test_glm51_lora_saves_within_each_ci_run(tmp_path: Path, phase: str) -> None
     assert resolved["step_scheduler"]["ckpt_every_steps"] <= resolved["step_scheduler"]["max_steps"] == 2
     assert resolved["step_scheduler"]["global_batch_size"] == 512
     assert resolved["step_scheduler"]["local_batch_size"] == 8
+    assert resolved["dataset"]["limit_dataset_samples"] == 4096
     assert resolved["model"]["moe_overrides"]["gate_bias_update_factor"] == 0.0
     assert resolved["peft"]["use_triton"] is True
     assert resolved["ci"]["checkpoint_robustness"]["tokenizer_name"] == "zai-org/GLM-5.1"
@@ -311,16 +339,19 @@ def test_end_to_end_customizer_chat_path_wins(tmp_path):
     )
 
 
-def test_end_to_end_robustness_peft_disables_triton(tmp_path):
-    """A robustness-phase peft recipe gets peft.use_triton: false applied."""
+@pytest.mark.parametrize("use_triton", [False, True])
+def test_end_to_end_robustness_preserves_peft_triton(tmp_path: Path, use_triton: bool) -> None:
+    """Robustness uses the same LoRA backend as the recipe."""
     recipe = tmp_path / "llama_peft.yaml"
-    recipe.write_text("step_scheduler: {global_batch_size: 8}\nci: {recipe_owner: t}\n")
+    recipe.write_text(
+        f"step_scheduler: {{global_batch_size: 8}}\npeft: {{use_triton: {str(use_triton).lower()}}}\nci: {{recipe_owner: t}}\n"
+    )
     out = tmp_path / "resolved.yaml"
     env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "t1"}
     _run_resolver(["--base", str(recipe), "--phase", "checkpoint_robustness", "--output", str(out)], env=env)
 
     resolved = yaml.load(out.open())
-    assert resolved["peft"]["use_triton"] is False
+    assert resolved["peft"]["use_triton"] is use_triton
 
 
 def test_nemotron_flash_peft_robustness_keeps_supported_tp_topology(tmp_path):
@@ -585,15 +616,19 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
         "    parity_tolerance_profile_overrides:         # fixture arg, must NOT become top-level\n"
         "      hf_reload: relaxed\n"
         "    tokenizer_name: nvidia/Test                 # fixture arg, must NOT become top-level\n"
-        "    dataset.limit_dataset_samples: 500          # dotted -> applied as override\n"
+        "    step_scheduler.max_steps: 3                # allowed scheduling override\n"
+        "    hf_reference_compute_fp32: true            # fixture arg, must NOT become top-level\n"
+        "    vllm_merge_lora: true                       # fixture arg, must NOT become top-level\n"
     )
     out = tmp_path / "resolved.yaml"
     env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "t1"}
     _run_resolver(["--base", str(recipe), "--phase", "checkpoint_robustness", "--output", str(out)], env=env)
 
     resolved = yaml.load(out.open())
-    # Dotted key applied as a normal override
-    assert resolved["dataset"]["limit_dataset_samples"] == 500
+    # Allowed dotted scheduling key is applied as a normal override.
+    assert resolved["step_scheduler"]["max_steps"] == 3
+    assert "hf_reference_compute_fp32" not in resolved
+    assert "vllm_merge_lora" not in resolved
     # Fixture args stay under ci.checkpoint_robustness for the consumer (pytest) to read,
     # and do NOT pollute the top level.
     assert "parity_threshold_overrides" not in resolved
