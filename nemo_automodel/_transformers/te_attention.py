@@ -44,8 +44,9 @@ Mask handling
 - A 4D ``attn_mask`` matching HF's canonical causal or causal+sliding pattern
   is detected by :func:`_detect_causal_mask` in O(S) and converted to
   ``("causal", window_size)``, so HF's always-present mask doesn't force a
-  fallback. Per-sample padded batches or non-canonical mask patterns still
-  fall back to native SDPA.
+  fallback. Per-sample padded batches, masks with a bidirectional block (e.g.
+  same-image attention) or other non-canonical mask patterns still fall back
+  to native SDPA.
 
 Sliding window
 --------------
@@ -93,6 +94,11 @@ _STATS_LOG_EVERY = int(os.environ.get("AUTOMODEL_TE_STATS_EVERY", "500"))
 # One-shot flag so we warn at most once when the runtime ``scale`` disagrees
 # with the ``softmax_scale`` captured at TE-module creation time.
 _SCALE_MISMATCH_WARNED = False
+
+# One-shot flag so we warn at most once when a mask is rejected only because a
+# token attends to the token after it (a non-causal block), i.e. when a model
+# quietly loses TE on those layers.
+_NON_CAUSAL_BLOCK_WARNED = False
 
 
 def get_te_attention_stats() -> dict[str, int]:
@@ -254,15 +260,30 @@ def _detect_causal_mask(
     per-sample padding, has an unexpected shape, or is not a float additive mask.
     The caller should fall back to native SDPA in that case.
 
-    Detection is O(S) per call (two row reductions of length S_k) and transfers
-    one combined validation result to the host:
+    Detection is O(S) per call (two row reductions and one diagonal reduction of
+    length S_k) and transfers one combined validation result to the host:
     1. Upper-right corner scalar check: must be < -1e4 (causal-like).
     2. First-row visible-key count across all batch items must equal 1
        (each first query token can only attend to itself).
     3. Last-row visible-key count across all batch items must equal ``S``
        (full causal) or ``min(S, window_size[0]+1)`` (sliding window).
-    Any deviation indicates padding or a non-standard mask structure.
+    4. The first superdiagonal must be masked in every batch item: no token may
+       attend to the token right after it.  A contiguous bidirectional block of
+       two or more tokens (e.g. same-image attention) violates this.
+    Any deviation indicates padding or a non-standard mask structure.  These are
+    necessary conditions, not an exact comparison: a mask that deviates only by
+    a non-adjacent future edge or a missing interior past edge still converts.
+
+    Args:
+        attn_mask: Tensor of shape [batch, heads or 1, query_sequence, key_sequence];
+            bool (True = visible) or float additive (0 = visible, large negative = masked).
+        window_size: TE ``(left_tokens, right_tokens)`` window of the layer; ``(-1, 0)`` is unbounded.
+
+    Returns:
+        ``("causal", window_size)`` when the mask converts, else ``None``.
     """
+    global _NON_CAUSAL_BLOCK_WARNED
+
     logger.debug(
         "_detect_causal_mask: dtype=%s shape=%s",
         attn_mask.dtype,
@@ -291,12 +312,15 @@ def _detect_causal_mask(
     # bool: True = visible; float: > -1e4 = visible.
     first_row = attn_mask[:, 0, 0, :]
     last_row = attn_mask[:, 0, -1, :]
+    next_token = torch.diagonal(attn_mask[:, 0], offset=1, dim1=-2, dim2=-1)
     if is_bool:
         visible_first = first_row.sum(dim=-1)
         visible_last = last_row.sum(dim=-1)
+        next_token_masked = ~next_token.any()
     else:
         visible_first = (first_row > -1e4).sum(dim=-1)
         visible_last = (last_row > -1e4).sum(dim=-1)
+        next_token_masked = ~(next_token > -1e4).any()
 
     expected_last = S if window_size[0] < 0 else min(S, window_size[0] + 1)
     corner = attn_mask[0, 0, 0, -1]
@@ -309,7 +333,7 @@ def _detect_causal_mask(
         diag_visible = diag > -1e4
     first_valid = (visible_first == 1).all()
     last_valid = (visible_last == expected_last).all()
-    mask_valid = corner_masked & diag_visible & first_valid & last_valid
+    rows_valid = corner_masked & diag_visible & first_valid & last_valid
 
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(
@@ -320,7 +344,15 @@ def _detect_causal_mask(
             window_size,
         )
 
-    if not mask_valid.item():
+    rows_valid, next_token_masked = torch.stack((rows_valid, next_token_masked)).tolist()
+    if not (rows_valid and next_token_masked):
+        if rows_valid and not _NON_CAUSAL_BLOCK_WARNED:
+            logger.warning(
+                "te_sdpa: attn_mask has a non-causal block (a token attends to the token after it, e.g. "
+                "same-image bidirectional attention); this layer runs on native SDPA instead of TE. "
+                "(This warning is emitted once.)"
+            )
+            _NON_CAUSAL_BLOCK_WARNED = True
         logger.debug("_detect_causal_mask: structural validation failed → None")
         return None
 
