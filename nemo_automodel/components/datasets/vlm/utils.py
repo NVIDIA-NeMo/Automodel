@@ -14,6 +14,10 @@
 
 import io
 import logging
+import os
+import re
+import threading
+from collections import OrderedDict
 from typing import Iterable
 
 import torch
@@ -52,6 +56,52 @@ def _resolve_lmdb_image(path):
         data = txn.get(key.encode())
     if data is None:
         raise KeyError(f"Key '{key}' not found in LMDB database '{lmdb_path}'")
+    return Image.open(io.BytesIO(data)).convert("RGB")
+
+
+# Energon's ``ByteRangeStore`` key format: ``<path>#bytes=<offset>:<size>``.
+_BYTE_RANGE_RE = re.compile(r"^(?P<path>.+)#bytes=(?P<offset>\d+):(?P<size>\d+)$")
+_BYTE_RANGE_MAX_OPEN_FILES = 64
+_byte_range_fd_cache: OrderedDict[str, int] = OrderedDict()
+_byte_range_fd_lock = threading.Lock()
+
+
+def _resolve_byte_range_image(path: str) -> Image.Image:
+    """Read an image stored as a byte range of a larger file.
+
+    Paths use Energon's ``ByteRangeStore`` key format ``<file>#bytes=<offset>:<size>``,
+    e.g. ``/data/shard_00007.tar#bytes=1536:48213`` for an image held uncompressed in a
+    tar shard, its content starting 1536 bytes into the file. Only those bytes are read
+    (``os.pread``); the file is not parsed. Each process keeps up to
+    ``_BYTE_RANGE_MAX_OPEN_FILES`` files open, closing the least recently used first, so
+    images from the same shard share one open.
+
+    Args:
+        path: Image path in the format above.
+
+    Returns:
+        The decoded RGB image.
+    """
+    match = _BYTE_RANGE_RE.match(path)
+    if match is None:
+        raise ValueError(f"Not a byte-range image path: {path!r}")
+    file_path, offset, size = match["path"], int(match["offset"]), int(match["size"])
+    with _byte_range_fd_lock:
+        fd = _byte_range_fd_cache.pop(file_path, None)
+        if fd is None:
+            fd = os.open(file_path, os.O_RDONLY)
+            while len(_byte_range_fd_cache) >= _BYTE_RANGE_MAX_OPEN_FILES:
+                os.close(_byte_range_fd_cache.popitem(last=False)[1])
+        _byte_range_fd_cache[file_path] = fd
+        # Read through a duplicate, so a cached descriptor that another thread evicts (and the
+        # OS hands out again) is never read here.
+        fd = os.dup(fd)
+    try:
+        data = os.pread(fd, size, offset)
+    finally:
+        os.close(fd)
+    if len(data) != size:
+        raise ValueError(f"'{file_path}' holds {len(data)} of the {size} bytes at offset {offset}")
     return Image.open(io.BytesIO(data)).convert("RGB")
 
 
@@ -191,6 +241,8 @@ def _preload_media(example, processor=None, preserve_video_metadata=False):
                 if isinstance(img, str):
                     if "::" in img:
                         item["image"] = _resolve_lmdb_image(img)
+                    elif _BYTE_RANGE_RE.match(img):
+                        item["image"] = _resolve_byte_range_image(img)
                     else:
                         item["image"] = Image.open(img).convert("RGB")
                 elif isinstance(img, Image.Image):
