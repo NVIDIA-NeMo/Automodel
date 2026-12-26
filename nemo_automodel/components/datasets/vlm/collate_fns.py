@@ -563,8 +563,89 @@ def build_labels_from_template(
     return build_labels(input_ids_batch, conversations, processor)
 
 
+def _label_span_starts(labels: torch.Tensor) -> list[int]:
+    """Return the start index of each contiguous supervised span of one sample.
+
+    Args:
+        labels: Tensor of shape [sequence] with -100 at unsupervised positions.
+    """
+    supervised = labels != -100
+    starts = (torch.nonzero(supervised[1:] & ~supervised[:-1], as_tuple=True)[0] + 1).tolist()
+    if supervised.numel() and bool(supervised[0]):
+        starts.insert(0, 0)
+    return starts
+
+
+def _count_assistant_turns(conversation: Sequence[Dict[str, Any]]) -> int:
+    """Return the number of assistant messages in one conversation."""
+    return sum(message["role"] == "assistant" for message in conversation)
+
+
+def mask_labels_to_last_assistant_turn(
+    labels: torch.Tensor,
+    conversation: Sequence[Dict[str, Any]],
+    truncation_side: str | None = None,
+) -> torch.Tensor:
+    """Keep loss only on the final assistant turn of one sample, in place.
+
+    Earlier assistant turns stay in the input as context and get label -100. This is
+    ``mask_history`` for VLM samples, and matches NeMo-RL's
+    ``train_only_on_last_assistant_turn``.
+
+    Each assistant turn must label as one contiguous span, as it does when the chat
+    template supervises the whole turn (for example Inkling2, whose turns hold one text
+    item). The spans are matched to the conversation's assistant turns:
+
+    * As many spans as turns: the last span is the final turn.
+    * Fewer spans in a sample that truncation cut: right truncation removed the final
+      turn, so nothing is supervised; left truncation removed early turns, so the last
+      span is still the final turn.
+    * Fewer spans in a sample that was not cut, or more spans than turns: the template
+      or the label builder does not give each turn its own span (two assistant messages
+      under one header, say), so the final turn cannot be found and a ``ValueError`` is
+      raised.
+
+    Args:
+        labels: Tensor of shape [sequence] holding one sample's target token IDs, with
+            -100 at unsupervised positions. Modified in place.
+        conversation: The sample's messages, used to count its assistant turns.
+        truncation_side: The side the tokenizer truncated this sample from, "right" or
+            "left"; None when the sample was not truncated.
+
+    Returns:
+        Tensor of shape [sequence]: the same ``labels`` tensor, modified in place.
+    """
+    starts = _label_span_starts(labels)
+    num_turns = _count_assistant_turns(conversation)
+    if len(starts) > num_turns or (len(starts) < num_turns and truncation_side is None):
+        raise ValueError(
+            f"train_on_last_turn_only needs one labelled span per assistant turn, "
+            f"got {len(starts)} spans for {num_turns} turns"
+        )
+    if not starts or (len(starts) < num_turns and truncation_side == "right"):
+        labels.fill_(-100)
+    else:
+        labels[: starts[-1]] = -100
+    return labels
+
+
+def _refuse_train_on_last_turn_only(examples: Sequence[Dict[str, Any]], collate_name: str) -> None:
+    """Raise for samples flagged ``train_on_last_turn_only`` in a collate function that does not apply it.
+
+    Args:
+        examples: The batch's samples.
+        collate_name: Name of the calling collate function, for the error message.
+    """
+    if any(example.get("train_on_last_turn_only") for example in examples):
+        raise ValueError(
+            f"{collate_name} does not apply train_on_last_turn_only; use default_collate_fn or a "
+            "pretokenized dataset for sources that set it"
+        )
+
+
 def phi4_mm_collate_fn(examples, processor):
     """Collate function for Phi-4 MM model audio input"""
+    _refuse_train_on_last_turn_only(examples, "phi4_mm_collate_fn")
 
     # Extract conversations and audio data
     conversations = [example["conversation"] for example in examples]
@@ -672,6 +753,7 @@ def _count_media_per_sample(conversations):
 
 def qwen2_5_collate_fn(examples: list, processor) -> dict[str, torch.Tensor]:
     """Collate function for Qwen2.5 VL model."""
+    _refuse_train_on_last_turn_only(examples, "qwen2_5_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     texts = [processor.apply_chat_template(conversation, tokenize=False) for conversation in conversations]
@@ -719,6 +801,7 @@ def qwen3_omni_collate_fn(
     use_audio_in_video: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Collate function for Qwen3 Omni processors."""
+    _refuse_train_on_last_turn_only(examples, "qwen3_omni_collate_fn")
     if not HAVE_QWEN_OMNI_UTILS:
         raise ImportError(
             "qwen_omni_utils is required for qwen3_omni_collate_fn. Install it with: pip install nemo-automodel[vlm-media]"
@@ -809,6 +892,7 @@ def kimi_vl_collate_fn(
     max_length: int | None = None,
 ) -> Dict[str, torch.Tensor]:
     """Collate function for KimiVL processors."""
+    _refuse_train_on_last_turn_only(examples, "kimi_vl_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     # Drop overlong samples before processing
@@ -952,6 +1036,7 @@ def kimi_k25_vl_collate_fn(
     3. Pads all sequences to fixed max_length
     This ensures the model forward pass doesn't change sequence length dynamically.
     """
+    _refuse_train_on_last_turn_only(examples, "kimi_k25_vl_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     # Optionally drop overlong samples before processing
@@ -1140,6 +1225,7 @@ def nemotron_parse_collate_fn(
     prompt + answer string manually, mask the prompt tokens, and keep the
     image preprocessing handled by the processor.
     """
+    _refuse_train_on_last_turn_only(examples, "nemotron_parse_collate_fn")
 
     conversations = [example["conversation"] for example in examples]
 
@@ -1382,6 +1468,7 @@ def default_collate_fn(
             ``build_labels``.  Used by model-specific collate wrappers
             (e.g. Gemma4 thinking-channel injection) to transform the
             tokenized batch and the prefix tokens without duplicating the rest of the pipeline.
+            A batch it grows past ``max_length`` is cut back to ``max_length`` afterwards.
 
     Returns:
         Batch mapping containing ``input_ids``, ``attention_mask``, and ``labels``
@@ -1413,17 +1500,15 @@ def default_collate_fn(
         chat_template = chat_template.get("default")
     template_has_generation_kwd = bool(chat_template and GENERATION_REGEX.search(chat_template))
     template_kwargs = {"return_assistant_tokens_mask": True} if template_has_generation_kwd else {}
-    batch = processor.apply_chat_template(
-        conversations,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-        processor_kwargs=processing_kwargs,
-        **template_kwargs,
+    render = partial(
+        processor.apply_chat_template, tokenize=True, return_dict=True, return_tensors="pt", **template_kwargs
     )
+    batch = render(conversations, processor_kwargs=processing_kwargs)
 
     if _post_tokenize_hook is not None:
         batch = _post_tokenize_hook(batch, processor)
+        if max_length is not None and batch["input_ids"].size(1) > max_length:
+            _truncate_token_axis(batch, max_length)
 
     # NOTE: Do NOT generate fallback position_ids here. Models with mrope
     # (e.g. Qwen3-VL) need 3D position_ids [3, batch, seq_len] generated by
@@ -1453,6 +1538,27 @@ def default_collate_fn(
         labels = batch["input_ids"].masked_fill(batch.pop("assistant_masks") == 0, -100)
     else:
         labels = build_labels_from_template(batch["input_ids"], conversations, processor)
+    truncation_side = getattr(getattr(processor, "tokenizer", processor), "truncation_side", "right")
+
+    def untruncated_length(conversation: Sequence[Dict[str, Any]]) -> int:
+        """Return how many tokens one conversation renders to when nothing cuts it."""
+        uncut = render([conversation], processor_kwargs={"padding": False, "truncation": False})
+        if _post_tokenize_hook is not None:
+            uncut = _post_tokenize_hook(uncut, processor)
+        return uncut["input_ids"].shape[1]
+
+    for row, (example, conversation) in enumerate(zip(examples, conversations)):
+        if example.get("train_on_last_turn_only"):
+            # Missing spans are fine only if truncation removed them. The tokenizer truncates to its own
+            # limit even without max_length, and an uncut row may fill the limit exactly, so a full row
+            # that misses spans is rendered again without truncation and compared.
+            was_cut = (
+                processing_kwargs["truncation"]
+                and len(_label_span_starts(labels[row])) < _count_assistant_turns(conversation)
+                and bool(batch["attention_mask"][row].all())
+                and untruncated_length(conversation) > labels.shape[1]
+            )
+            mask_labels_to_last_assistant_turn(labels[row], conversation, truncation_side if was_cut else None)
     batch["labels"] = labels[:, 1:]
 
     input_shape = batch["input_ids"].shape
@@ -1998,6 +2104,7 @@ def nemotron_omni_collate_fn(
     the collate only gathers media into processor kwargs, pads, builds labels, and
     stacks tensors.
     """
+    _refuse_train_on_last_turn_only(examples, "nemotron_omni_collate_fn")
     import numpy as np
     from transformers.video_utils import VideoMetadata
 
@@ -2457,14 +2564,7 @@ def gemma4_prefix_collate_fn(
     then sees its expected thinking prefix.  The injected tokens are supervised
     like the answer that follows them; see :func:`gemma4_inject_thinking_prefix`.
     """
-
-    def _inject(batch, proc):
-        batch = gemma4_inject_thinking_prefix(batch, proc)
-        if max_length is not None and batch["input_ids"].size(1) > max_length:
-            _truncate_token_axis(batch, max_length)
-        return batch
-
-    return default_collate_fn(examples, processor, max_length, _post_tokenize_hook=_inject)
+    return default_collate_fn(examples, processor, max_length, _post_tokenize_hook=gemma4_inject_thinking_prefix)
 
 
 def llava_onevision_collate_fn(
@@ -2476,6 +2576,7 @@ def llava_onevision_collate_fn(
     Handles image and video inputs using the Qwen-style chat template and
     qwen_vl_utils for vision info processing.
     """
+    _refuse_train_on_last_turn_only(examples, "llava_onevision_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     texts = [processor.apply_chat_template(conversation, tokenize=False) for conversation in conversations]
