@@ -20,6 +20,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
+from nemo_automodel.components.models.common.packing import is_indexed_packed_mask
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.kimi_k3.config import KimiK3Config, KimiK31Config
 from nemo_automodel.components.models.kimi_k3.cp import doc_ids_from_cu_seqlens, shard_batch_for_kimi_vlm_cp
@@ -82,6 +83,38 @@ def _positions_within_documents(attention_mask: torch.Tensor) -> torch.Tensor:
     counts = valid.long().cumsum(dim=-1)
     offsets = ((counts - 1) * starts).cummax(dim=-1).values
     return (counts - 1 - offsets).masked_fill(~valid, 1)
+
+
+def _packed_loss_doc_ids(
+    length: int,
+    boundaries: torch.Tensor,
+    padded: torch.Tensor | None,
+    indices: torch.Tensor | None,
+    padding: torch.Tensor | None,
+) -> torch.Tensor:
+    """Map compact document boundaries to physical label columns in a single row.
+
+    Args:
+        length: Number of physical columns.
+        boundaries: Cumulative token counts [documents + 1] or [1, documents + 1].
+        padded: Optional THD slot boundaries with the same shape as boundaries.
+        indices: Optional row-local token columns [1, sequence] with -1 at padding.
+        padding: Optional padding mask [sequence] or [1, sequence], true at padding.
+
+    Returns:
+        Document IDs [1, sequence], zero at padding.
+    """
+    layout = padded if padded is not None else boundaries
+    docs = doc_ids_from_cu_seqlens(layout.flatten(), length)
+    if indices is not None:
+        live = indices[indices >= 0].long()
+        docs = torch.zeros_like(docs).scatter_(1, live[None], docs[:, : live.numel()])
+    elif padded is not None and padding is None:
+        # Only the first unpadded length of each THD slot holds tokens.
+        ends = padded.flatten()[:-1] + boundaries.flatten().diff()
+        positions = torch.arange(length, device=docs.device)
+        padding = positions >= ends[(docs - 1).clamp_min(0)]
+    return docs.masked_fill(padding, 0) if padding is not None else docs
 
 
 def _next_token_labels(labels: torch.Tensor, doc_ids: torch.Tensor | None, ignore_index: int) -> torch.Tensor:
@@ -227,7 +260,8 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         labels: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        loss_doc_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor | None]:
         """Merge compact HF placeholders or pre-expanded training image tokens.
 
         Args:
@@ -238,11 +272,12 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 placeholder per image or one per projected image token.
             attention_mask: Binary or indexed document mask of shape [batch, sequence].
             labels: Optional unshifted targets of shape [batch, sequence].
+            loss_doc_ids: Optional target document IDs [batch, sequence] distinct from decoder attention.
 
         Returns:
             Embeddings [batch, expanded_sequence, hidden], binary or indexed document mask,
-            optional labels, and position IDs [batch, expanded_sequence]. Already
-            expanded inputs retain their sequence length. Inputs are not mutated.
+            optional labels, position IDs and optional target document IDs [batch, expanded_sequence].
+            Pre-expanded inputs reuse both masks. Inputs are not mutated.
         """
         _, embed_dim = image_features[0].shape
         feature_lengths = torch.tensor(
@@ -264,10 +299,14 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
             offset = 0
             for features in image_features:
                 span = locations[offset : offset + features.shape[0]]
-                owner = attention_mask[span[:, 0], span[:, 1]]
+                same_owner = True
+                for mask in (attention_mask, loss_doc_ids):
+                    if mask is not None:
+                        owner = mask[span[:, 0], span[:, 1]]
+                        same_owner = same_owner and bool((owner == owner[0]).all())
                 if (
                     not bool((span[:, 0] == span[0, 0]).all())
-                    or not bool((owner == owner[0]).all())
+                    or not same_owner
                     or not bool((span[1:, 1] - span[:-1, 1] == 1).all())
                 ):
                     raise ValueError("A K3 image token span crosses a document, row, padding, or text boundary.")
@@ -280,7 +319,7 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 labels.masked_fill(placeholder_mask, self.config.ignore_index) if labels is not None else None
             )
             position_ids = _positions_within_documents(attention_mask)
-            return final_embeddings, attention_mask, final_labels, position_ids
+            return final_embeddings, attention_mask, final_labels, position_ids, loss_doc_ids
         if int(placeholder_mask.sum()) != len(feature_lengths):
             raise ValueError(
                 f"Received {int(placeholder_mask.sum())} image placeholders for "
@@ -298,14 +337,12 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         text_positions = positions[batch_indices, text_indices]
 
         final_embeddings = inputs_embeds.new_zeros(input_ids.shape[0], max_length, embed_dim)
-        final_attention_mask = attention_mask.new_zeros(input_ids.shape[0], max_length)
         final_labels = (
             input_ids.new_full((input_ids.shape[0], max_length), self.config.ignore_index)
             if labels is not None
             else None
         )
         final_embeddings[batch_indices, text_positions] = inputs_embeds[batch_indices, text_indices]
-        final_attention_mask[batch_indices, text_positions] = attention_mask[batch_indices, text_indices]
         if final_labels is not None:
             final_labels[batch_indices, text_positions] = labels[batch_indices, text_indices]
 
@@ -327,14 +364,29 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 f"but the vision tower returned {image_features_tensor.shape[0]} tokens."
             )
         final_embeddings[image_positions] = image_features_tensor.reshape(-1, embed_dim).to(final_embeddings.device)
-        final_attention_mask[image_positions] = torch.repeat_interleave(
-            attention_mask[placeholder_mask], feature_lengths
-        )
+
+        def expand_mask(mask: torch.Tensor) -> torch.Tensor:
+            """Repeat each placeholder's mask value across its image tokens.
+
+            Args:
+                mask: Document IDs or visibility [batch, sequence].
+
+            Returns:
+                Mask [batch, expanded_sequence] with zero at added padding.
+            """
+            expanded = mask.new_zeros(input_ids.shape[0], max_length)
+            expanded[batch_indices, text_positions] = mask[batch_indices, text_indices]
+            expanded[image_positions] = torch.repeat_interleave(mask[placeholder_mask], feature_lengths)
+            return expanded
+
+        final_attention_mask = expand_mask(attention_mask)
+        if loss_doc_ids is not None:
+            loss_doc_ids = expand_mask(loss_doc_ids)
         position_ids = _positions_within_documents(final_attention_mask)
 
         pad_batch, pad_indices = torch.where(input_ids == pad_token_id)
         final_embeddings[pad_batch, positions[pad_batch, pad_indices]] = 0
-        return final_embeddings, final_attention_mask, final_labels, position_ids
+        return final_embeddings, final_attention_mask, final_labels, position_ids, loss_doc_ids
 
     def _extract_image_features(
         self,
@@ -414,23 +466,29 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 loss_doc_ids = kwargs.get("_packed_seq_ids")
             boundaries = kwargs.get("cu_seqlens")
             thd = kwargs.get("qkv_format") == "thd"
-            packed_layout = (
-                thd
-                or loss_doc_ids is not None
-                or boundaries is not None
-                or kwargs.get("packed_token_indices") is not None
-            )
-            if loss_doc_ids is None and not thd and attention_mask is not None and attention_mask.ndim == 2:
-                loss_doc_ids = attention_mask
+            indices = kwargs.get("packed_token_indices")
+            packed_layout = thd or loss_doc_ids is not None or boundaries is not None or indices is not None
+            padding = kwargs.get("padding_mask")
+            use_attention = not thd and attention_mask is not None and attention_mask.ndim == 2
             if loss_doc_ids is None and boundaries is not None:
-                if labels.shape[0] != 1 or (boundaries.ndim == 2 and boundaries.shape[0] != 1):
-                    raise ValueError(
-                        "Kimi K3 labels with cu_seqlens alone require a single row. Pass document IDs for batched inputs."
+                if thd or not is_indexed_packed_mask(attention_mask):
+                    if labels.shape[0] != 1 or (boundaries.ndim == 2 and boundaries.shape[0] != 1):
+                        raise ValueError(
+                            "Kimi K3 labels with cu_seqlens alone require a single row. Pass document IDs for batched inputs."
+                        )
+                    if indices is None and use_attention:
+                        indices = attention_mask.nonzero(as_tuple=True)[1].unsqueeze(0)
+                    loss_doc_ids = _packed_loss_doc_ids(
+                        labels.shape[1],
+                        boundaries,
+                        kwargs.get("cu_seqlens_padded") if thd else None,
+                        None if thd else indices,
+                        padding,
                     )
-                loss_doc_ids = doc_ids_from_cu_seqlens(boundaries.flatten(), labels.shape[1])
-            if loss_doc_ids is None and kwargs.get("padding_mask") is not None:
-                loss_doc_ids = kwargs.pop("padding_mask").logical_not()
-                attention_mask = loss_doc_ids
+                    if use_attention:
+                        loss_doc_ids = loss_doc_ids.masked_fill(attention_mask == 0, 0)
+            elif loss_doc_ids is None and not use_attention and padding is not None:
+                loss_doc_ids = padding.logical_not()
 
         if pixel_values is None and input_ids is not None and not torch.is_floating_point(input_ids):
             media = next_vlm_media_chunk(self)
@@ -470,22 +528,21 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 raise ValueError("K3 multimodal forward requires grid_thws.")
             if inputs_embeds is None:
                 inputs_embeds = self.get_input_embeddings()(input_ids)
-            if labels is not None:
-                attention_mask = loss_doc_ids
             if attention_mask is None:
                 attention_mask = torch.ones_like(input_ids)
             image_features = self._extract_image_features(pixel_values, grid_thws)
-            inputs_embeds, attention_mask, labels, merged_positions = self._merge_input_ids_with_image_features(
-                image_features,
-                inputs_embeds.to(image_features[0].dtype),
-                input_ids,
-                attention_mask,
-                labels,
+            inputs_embeds, attention_mask, labels, merged_positions, loss_doc_ids = (
+                self._merge_input_ids_with_image_features(
+                    image_features,
+                    inputs_embeds.to(image_features[0].dtype),
+                    input_ids,
+                    attention_mask,
+                    labels,
+                    loss_doc_ids,
+                )
             )
-            if labels is not None:
-                if packed_layout and inputs_embeds.shape[1] != input_ids.shape[1]:
-                    raise ValueError("Kimi K3 labels with packed metadata require pre-expanded image placeholders.")
-                loss_doc_ids = attention_mask
+            if packed_layout and inputs_embeds.shape[1] != input_ids.shape[1]:
+                raise ValueError("Kimi K3 labels with packed metadata require pre-expanded image placeholders.")
             if position_ids is None:
                 position_ids = merged_positions
             elif not full_primary and position_ids.shape != merged_positions.shape:
@@ -508,6 +565,9 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
             ].contiguous()
             input_ids = None
             attention_mask = None
+
+        if labels is not None and loss_doc_ids is None and attention_mask is not None and attention_mask.ndim == 2:
+            loss_doc_ids = attention_mask
 
         output = super().forward(
             input_ids,
