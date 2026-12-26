@@ -41,10 +41,8 @@ if _HAS_DION:
 
 _MuonBase = _dion.Muon if _HAS_DION else Optimizer
 
-# Muown overrides these private ``dion.Muon`` hooks and relies on ``dion.Muon.step`` to call them. They match the
-# Dion revision pinned in pyproject.toml; later Dion releases rebuilt Muon on ``DistributedOrthoBase`` without them,
-# where Muown would either fail or silently run plain Muon.
-_DION_MUON_HOOKS = ("_create_muon_tasks", "_create_adamw_tasks", "_get_or_initialize_state")
+# Check Dion's private dispatch hooks before training. A renamed hook could silently run plain Muon.
+_DION_MUON_HOOKS = ("_create_ortho_tasks", "_create_adamw_tasks", "_live_hyperparams", "_restore_step_tensor")
 
 
 def _row_sum(value: Tensor, axis: int) -> Tensor:
@@ -287,14 +285,12 @@ class Muown(_MuonBase):
         use_triton: bool = False,
     ) -> None:
         if not _HAS_DION:
-            raise ImportError(
-                "Muown requires the optional Dion dependency. Install the existing optional dependency with uv sync --extra dev."
-            )
+            raise ImportError("Muown requires the optional Dion dependency. Install it with uv sync --group dev.")
         missing_hooks = [name for name in _DION_MUON_HOOKS if not hasattr(_MuonBase, name)]
         if missing_hooks:
             raise ImportError(
                 f"Muown requires the Dion revision pinned in pyproject.toml; the installed dion.Muon lacks "
-                f"{', '.join(missing_hooks)}. Reinstall with uv sync so uv.lock pins Dion."
+                f"{', '.join(missing_hooks)}. Reinstall with uv sync --group dev."
             )
         if use_triton and not muown_triton.HAVE_TRITON:
             raise ImportError("use_triton=True requires Triton.")
@@ -348,9 +344,10 @@ class Muown(_MuonBase):
             for group in self.param_groups:
                 axis = -2 if group["matrix_transposed"] else -1
                 for param in group["params"]:
-                    state = self._get_or_initialize_state(param, group["algorithm"])
-                    if group["algorithm"] == "adamw":
-                        state["step"] = torch.zeros((), device=param.device, dtype=torch.float32)
+                    state = self.state[param]
+                    if group["algorithm"] == "adamw" and not group["cautious_wd"]:
+                        # Reuse Dion's preallocated counter under Muown's existing PyTorch checkpoint key.
+                        state["step"] = state.pop("step_dev")
                     if group["algorithm"] == "muon":
                         magnitude = _row_norm(param, axis, group["epsilon"])
                         state.update(
@@ -361,23 +358,33 @@ class Muown(_MuonBase):
                             muown_step=0,
                         )
 
-    def _create_adamw_tasks(
-        self, param_groups: list[dict[str, Any]], algo_name: str = "adamw"
-    ) -> Generator[AsyncTask, None, None]:
+    def _live_hyperparams(self, index: int) -> tuple[str, ...]:
+        # Keep Python scalar LRs for Muown's add_(alpha=...), Triton kernel and fused torch AdamW.
+        # Only the scalar updates delegated to Dion need its persistent device tensors.
+        group = self.param_groups[index]
+        if group["algorithm"] == "muon" or (group["algorithm"] == "adamw" and not group["cautious_wd"]):
+            return ()
+        return super()._live_hyperparams(index)
+
+    def _restore_step_tensor(self, state: dict, param: Tensor, group: dict) -> None:
+        # PyTorch restores fused AdamW's "step" itself. Only Dion's cautious AdamW uses "step_dev".
+        if group["cautious_wd"]:
+            super()._restore_step_tensor(state, param, group)
+
+    def _create_adamw_tasks(self, param_groups: list[dict[str, Any]]) -> Generator[AsyncTask, None, None]:
         """Schedule PyTorch AdamW for the non-matrix parameter groups.
 
         Args:
             param_groups: Dion groups of arbitrary-shaped floating-point
                 parameters. DTensors and their gradients/states share the same
                 placements; each local shard is updated independently.
-            algo_name: Dion's scalar-algorithm name.
 
         Yields:
             Tasks that update parameters and Adam moments in place.
         """
         for group in param_groups:
             if group["cautious_wd"]:
-                yield from super()._create_adamw_tasks([group], algo_name)
+                yield from super()._create_adamw_tasks([group])
             else:
                 yield AsyncTask(self._update_adamw_group(group))
 
@@ -431,15 +438,12 @@ class Muown(_MuonBase):
         )
         yield
 
-    def _create_muon_tasks(
-        self, param_groups: list[dict[str, Any]], algo_name: str = "muon"
-    ) -> Generator[AsyncTask, None, None]:
+    def _create_ortho_tasks(self, param_groups: list[dict[str, Any]]) -> Generator[AsyncTask, None, None]:
         """Schedule groups with matrix layouts and ownership documented by Muown.
 
         Args:
             param_groups: Dion group dictionaries containing matrix parameters
                 of global shape [..., rows, columns] and Muown hyperparameters.
-            algo_name: Dion's matrix-algorithm name.
 
         Yields:
             Async tasks that update parameters and their optimizer state.

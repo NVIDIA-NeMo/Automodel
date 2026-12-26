@@ -285,7 +285,7 @@ test = [
 dev = [
     "cut-cross-entropy",
     "liger-kernel; (platform_machine == 'x86_64' and platform_system != 'Darwin')",
-    "dion @ git+https://github.com/microsoft/dion.git@7452a5823cf9655b93c3f1d8020b4ebb2535239b; platform_machine == 'x86_64' and platform_system != 'Darwin'",
+    "dion @ git+https://github.com/microsoft/dion.git@e730c6090ed3c114841a3c0c5362d8608560a704 ; (platform_machine == 'x86_64' and platform_system != 'Darwin') or (platform_machine == 'aarch64' and platform_system == 'Linux')",
 ]
 magi = [
     "magi_attention",
