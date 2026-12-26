@@ -759,6 +759,9 @@ def _apply_per_expert_output(
     return per_expert_output(values, tokens_per_expert)
 
 
+_MOE_LOOP_EXPERT_CHUNK_TOKENS = 4096
+
+
 class GroupedExperts(TransposedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
@@ -1044,7 +1047,26 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         experts_end_idx,
         post_expert_output,
     ):
-        """Per-expert loop forward path using gather/scatter."""
+        """Project routed rows and scatter results into the token accumulator.
+
+        Args:
+            x: Input tensor of shape [tokens, hidden].
+            weights: Router weights of shape [tokens, top_k].
+            indices: Expert IDs of shape [tokens, top_k].
+            token_mask: Valid-token mask of shape [tokens].
+            gate_and_up_projs: Weights of shape [local_experts, hidden, up_width].
+            down_projs: Weights of shape [local_experts, intermediate, hidden].
+            gate_up_proj_bias: Optional biases of shape [local_experts, up_width].
+            down_proj_bias: Optional biases of shape [local_experts, hidden].
+            n_local_experts: Number of local experts.
+            experts_start_idx: First local expert ID.
+            experts_end_idx: Exclusive upper bound of local expert IDs.
+            post_expert_output: Optional transform of the full [routed_tokens, hidden] expert output.
+
+        Returns:
+            Tensor of shape [tokens, hidden], or [tokens, top_k, hidden] when
+            routing weights are applied after down projection.
+        """
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
@@ -1063,40 +1085,51 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             down_proj = down_projs[local_idx]
             expert_down_proj_bias = down_proj_bias[local_idx] if down_proj_bias is not None else None
 
-            idx_b = idx[:, None].expand(-1, x.size(1))
-            x_idx = x.gather(dim=0, index=idx_b)
+            # Autograd retains chunk activations, and custom callbacks may depend on all routed rows.
+            chunk_size = (
+                idx.numel()
+                if torch.is_grad_enabled() or post_expert_output is not None
+                else _MOE_LOOP_EXPERT_CHUNK_TOKENS
+            )
+            for start in range(0, idx.numel(), chunk_size):
+                rows = idx[start : start + chunk_size]
+                slots = top[start : start + chunk_size]
+                idx_b = rows[:, None].expand(-1, x.size(1))
+                x_idx = x.gather(dim=0, index=idx_b)
 
-            gate_and_up_proj = gate_and_up_projs[local_idx]
-            expert_gate_up_proj_bias = gate_up_proj_bias[local_idx] if gate_up_proj_bias is not None else None
+                gate_and_up_proj = gate_and_up_projs[local_idx]
+                expert_gate_up_proj_bias = gate_up_proj_bias[local_idx] if gate_up_proj_bias is not None else None
 
-            # Up projection (separate from activation, matching DeepEP pattern)
-            gate_and_up_out = x_idx @ gate_and_up_proj
-            if expert_gate_up_proj_bias is not None:
-                gate_and_up_out = gate_and_up_out + expert_gate_up_proj_bias
+                # Up projection (separate from activation, matching DeepEP pattern)
+                gate_and_up_out = x_idx @ gate_and_up_proj
+                if expert_gate_up_proj_bias is not None:
+                    gate_and_up_out = gate_and_up_out + expert_gate_up_proj_bias
 
-            # Weighted activation (routing weight applied BETWEEN up and down projections)
-            # Uses WeightedSwiGLUFunction with float32 backward precision
-            w = weights[idx, top, None]
-            activation_weight = torch.ones_like(w) if self.config.apply_router_weight_after_down else w
-            activated = self.expert_activation_grouped(gate_and_up_out, activation_weight)
+                # Weighted activation (routing weight applied BETWEEN up and down projections)
+                # Uses WeightedSwiGLUFunction with float32 backward precision
+                w = weights[rows, slots, None]
+                activation_weight = torch.ones_like(w) if self.config.apply_router_weight_after_down else w
+                activated = self.expert_activation_grouped(gate_and_up_out, activation_weight)
 
-            # Down projection
-            expert_out = activated @ down_proj
-            if expert_down_proj_bias is not None:
-                expert_out = expert_out + (
-                    expert_down_proj_bias if self.config.apply_router_weight_after_down else expert_down_proj_bias * w
-                )
+                # Down projection
+                expert_out = activated @ down_proj
+                if expert_down_proj_bias is not None:
+                    expert_out = expert_out + (
+                        expert_down_proj_bias
+                        if self.config.apply_router_weight_after_down
+                        else expert_down_proj_bias * w
+                    )
 
-            if post_expert_output is not None:
-                expert_out = post_expert_output(expert_out)
+                if post_expert_output is not None:
+                    expert_out = post_expert_output(expert_out)
 
-            if self.config.apply_router_weight_after_down:
-                expert_out = expert_out.float() * w.float()
-                slot_ids = idx * weights.shape[1] + top
-                slot_ids_b = slot_ids[:, None].expand(-1, x.size(1))
-                y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out.float())
-            else:
-                y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
+                if self.config.apply_router_weight_after_down:
+                    expert_out = expert_out.float() * w.float()
+                    slot_ids = rows * weights.shape[1] + slots
+                    slot_ids_b = slot_ids[:, None].expand(-1, x.size(1))
+                    y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out.float())
+                else:
+                    y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
 
         # Dummy computation for gradient flow when no tokens routed locally
         if active_local_experts == 0:
