@@ -120,12 +120,14 @@ class ChunkedCEConfig(LossConfig):
         compile: Compile each chunk's projection and CE.
         ignore_index: Ignored target value.
         reduction: Reduction across all tokens.
+        precompute_grads: Compute unweighted summed-loss gradients during forward on supervised rows.
     """
 
     chunk_len: int = 512
     compile: bool = True
     ignore_index: int = -100
     reduction: str = "sum"
+    precompute_grads: bool = False
 
     def build(self) -> nn.Module:
         from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
@@ -135,6 +137,7 @@ class ChunkedCEConfig(LossConfig):
             compile=self.compile,
             ignore_index=self.ignore_index,
             reduction=self.reduction,
+            precompute_grads=self.precompute_grads,
         )
 
 
