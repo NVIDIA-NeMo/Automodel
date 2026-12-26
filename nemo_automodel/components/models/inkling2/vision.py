@@ -24,6 +24,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from .config import Inkling2VisionConfig
 
@@ -220,6 +221,10 @@ class Inkling2VisionEncoder(nn.Module):
     _clip_mean: torch.Tensor
     _clip_std: torch.Tensor
 
+    # The shared frame sharder counts input rows per output token. Each row here is
+    # already one merged patch, and the projector returns one feature for it.
+    spatial_merge_size: int = 1
+
     def __init__(self, config: Inkling2VisionConfig, text_hidden_size: int, *, dtype: torch.dtype) -> None:
         super().__init__()
         self.image_cp_mesh: DeviceMesh | None = None
@@ -257,17 +262,21 @@ class Inkling2VisionEncoder(nn.Module):
         self._clip_mean.copy_(self._clip_mean.new_tensor((0.48145466, 0.4578275, 0.40821073)))
         self._clip_std.copy_(self._clip_std.new_tensor((0.26862954, 0.26130258, 0.27577711)))
 
-    def forward(self, vision_patches_bthwc: torch.Tensor, vision_grid_thw: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, vision_patches_bthwc: torch.Tensor, grid_thw: torch.Tensor, *, return_dict: bool = False
+    ) -> torch.Tensor | BaseModelOutputWithPooling:
         """Project independent images into text embeddings.
 
         Args:
             vision_patches_bthwc: BF16 normalized patches [patches, temporal, side, side, 3],
                 where side = native_patch_size * adapter_merge_size. Input is unchanged.
-            vision_grid_thw: Integer [images, 3] grid metadata (1, rows, columns).
+            grid_thw: Integer [images, 3] grid metadata (1, rows, columns).
                 Grids and patches follow the same image order; metadata may be on CPU or GPU.
+            return_dict: Return the pooler-output contract used by frame sharding.
 
         Returns:
-            Compute-dtype [patches, text_hidden] features, in row-major merged-patch order.
+            Compute-dtype [patches, text_hidden] features, in row-major merged-patch order, or a
+            ModelOutput containing that tensor as pooler_output.
         """
         cfg = self.config
         m, p = cfg.adapter_merge_size, cfg.native_patch_size
@@ -277,13 +286,9 @@ class Inkling2VisionEncoder(nn.Module):
             or tuple(vision_patches_bthwc.shape[1:]) != (cfg.temporal_patch_size, m * p, m * p, 3)
         ):
             raise ValueError("Inkling2 patches must be BF16 [patches, temporal, side, side, 3]")
-        if (
-            vision_grid_thw.ndim != 2
-            or vision_grid_thw.shape[1] != 3
-            or vision_grid_thw.dtype not in (torch.int32, torch.int64)
-        ):
+        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3 or grid_thw.dtype not in (torch.int32, torch.int64):
             raise ValueError("Inkling2 image grids must be integer [images, 3]")
-        grid = vision_grid_thw.tolist()
+        grid = grid_thw.tolist()
         if (
             any(t != 1 or h <= 0 or w <= 0 for t, h, w in grid)
             or sum(h * w for _, h, w in grid) != vision_patches_bthwc.shape[0]
@@ -297,7 +302,8 @@ class Inkling2VisionEncoder(nn.Module):
             dist.all_reduce(count, op=dist.ReduceOp.MAX, group=self.image_cp_mesh.get_group())
             image_count = max(1, int(count))
         elif not grid:
-            return self.proj_out.weight.new_empty((0, self.text_hidden_size))
+            features = self.proj_out.weight.new_empty((0, self.text_hidden_size))
+            return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features
         # Preserve the release's BF16 input renormalization before projection.
         pixels = (
             2
@@ -326,4 +332,5 @@ class Inkling2VisionEncoder(nn.Module):
                 .reshape(h * w, m * m * cfg.hidden_size)
             )
             pooled.append(merged if real else merged[:0])
-        return self.proj_out(F.gelu(self.proj_in(torch.cat(pooled))))
+        features = self.proj_out(F.gelu(self.proj_in(torch.cat(pooled))))
+        return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features
