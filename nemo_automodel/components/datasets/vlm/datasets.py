@@ -36,7 +36,13 @@ from PIL import Image
 from transformers import ProcessorMixin
 
 from nemo_automodel.components.datasets.llm.formatting_utils import GENERATION_REGEX
-from nemo_automodel.components.datasets.vlm.conversation import ConversationMessage, ConversationSample, MediaValue
+from nemo_automodel.components.datasets.vlm.conversation import (
+    ConversationMessage,
+    ConversationSample,
+    MediaValue,
+    has_loss_flags,
+    validate_loss_flags,
+)
 from nemo_automodel.components.datasets.vlm.utils import (
     _build_video_metadata,
     _lmdb_env_cache,
@@ -935,7 +941,8 @@ def _convert_conversation_record(
 
     Raises:
         ValueError: The conversation is not a non-empty list of messages with a role and
-            content, or ``chat_template_kwargs`` is not an object.
+            content, its ``train_on_message`` flags are inconsistent, or
+            ``chat_template_kwargs`` is not an object.
     """
     messages = example["conversation"]
     if not isinstance(messages, list) or not messages:
@@ -958,6 +965,10 @@ def _convert_conversation_record(
                 items.append(item)
             message = {**message, "content": items}
         conversation.append(message)
+    try:
+        validate_loss_flags(conversation)
+    except ValueError as error:
+        raise ValueError(f"Dataset '{source}': {error}") from error
     result = ConversationSample(conversation=conversation)
     if "mm_inputs_meta" in example:
         result["mm_inputs_meta"] = example["mm_inputs_meta"]
@@ -967,6 +978,97 @@ def _convert_conversation_record(
         options = example["chat_template_kwargs"]
         if not isinstance(options, dict):
             raise ValueError(f"Dataset '{source}': a record's 'chat_template_kwargs' must be an object")
+        result["chat_template_kwargs"] = options
+    return result
+
+
+# Message fields an OpenAI chat record keeps; metadata and other fields are not rendered.
+_OPENAI_MESSAGE_KEYS = ("reasoning_content", "name", "tool_call_id", "train_on_message")
+
+
+def _openai_text(content: MediaValue) -> str:
+    """Return an OpenAI message's text content as one string."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list) or not all(
+        isinstance(part, dict) and part.get("type") in ("text", "input_text") and isinstance(part.get("text"), str)
+        for part in content
+    ):
+        raise ValueError("content must be text; store records with images as 'conversation' records")
+    return "".join(part["text"] for part in content)
+
+
+def _openai_tool_call(call: MediaValue) -> dict[str, MediaValue]:
+    """Return a tool call with its arguments as an object, parsing them if they are a JSON string."""
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+        raise ValueError("each tool call needs a 'function' object with a name")
+    arguments = function.get("arguments")
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments)
+    if arguments is not None and not isinstance(arguments, dict):
+        raise ValueError(f"the arguments of tool call {function['name']!r} must be an object")
+    return {**call, "function": {**function, "arguments": arguments or {}}}
+
+
+def _convert_openai_record(example: _JsonRecord, source: str = "") -> ConversationSample:
+    """Convert a text chat record in OpenAI's format, as NeMo-RL's native cooker reads it.
+
+    The record holds ``messages`` (string content, ``reasoning_content``, ``tool_calls``,
+    ``tool`` messages and ``train_on_message`` loss flags), an optional ``tools`` list and
+    optional ``chat_template_kwargs``. Its tools and effort level become the sample's chat
+    template options. The level is ``chat_template_kwargs.reasoning_effort`` if present,
+    then the record's own ``reasoning_effort``, then "none" if ``enable_thinking`` is
+    false. ``metadata`` is dropped.
+
+    Args:
+        example: One record.
+        source: Dataset name for error messages.
+
+    Returns:
+        ``{"conversation": [...]}`` plus ``chat_template_kwargs`` when the record has any.
+
+    Raises:
+        ValueError: The record has no messages, content other than text, malformed tool
+            calls or tools, or inconsistent ``train_on_message`` flags.
+    """
+    try:
+        messages = example.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("'messages' must be a non-empty list")
+        conversation: list[ConversationMessage] = []
+        for message in messages:
+            if not isinstance(message, dict) or not isinstance(message.get("role"), str):
+                raise ValueError("each message must be an object with a 'role'")
+            converted = ConversationMessage(role=message["role"], content=_openai_text(message.get("content")))
+            for key in _OPENAI_MESSAGE_KEYS:
+                if message.get(key) is not None:
+                    converted[key] = message[key]
+            if message.get("tool_calls"):
+                converted["tool_calls"] = [_openai_tool_call(call) for call in message["tool_calls"]]
+            conversation.append(converted)
+        validate_loss_flags(conversation)
+
+        options = example.get("chat_template_kwargs") or {}
+        tools = example.get("tools") or []
+        if not isinstance(options, dict) or not isinstance(tools, list):
+            raise ValueError("'chat_template_kwargs' must be an object and 'tools' a list")
+        options = dict(options)
+        if options.get("reasoning_effort") is None:
+            effort = example.get("reasoning_effort")
+            if effort is None and example.get("enable_thinking") is False:
+                effort = "none"
+            options.pop("reasoning_effort", None)
+            if effort is not None:
+                options["reasoning_effort"] = effort
+        if tools:
+            options["tools"] = tools
+    except ValueError as error:
+        raise ValueError(f"Dataset '{source}': OpenAI chat record: {error}") from error
+    result = ConversationSample(conversation=conversation)
+    if options:
         result["chat_template_kwargs"] = options
     return result
 
@@ -1354,6 +1456,7 @@ def make_meta_dataset(
     The meta JSON file maps dataset names to their configurations. Each configuration can have:
         - file_name (str): Path to the data file (JSON/JSONL). Relative paths are resolved
           against the meta file's directory.
+        - format (str): Set to "openai" for text chat records in OpenAI's format (see below).
         - columns (dict): Column name mapping (messages, images, videos).
         - tags (dict): Tag mapping (role_tag, content_tag, user_tag, assistant_tag, system_tag).
         - media_dir (str): Directory prefix for media files.
@@ -1379,13 +1482,21 @@ def make_meta_dataset(
     ``image`` and ``video`` paths are joined to ``media_dir``; an image item may state
     ``height`` and ``width`` as above. Such a record may also carry ``chat_template_kwargs``,
     extra keyword arguments for its own chat template (for example a conversation's ``tools``
-    or ``reasoning_effort``). For example::
+    or ``reasoning_effort``). Its assistant messages may each set ``train_on_message``:
+    those set to false stay in the input as context and get no loss. If one message has the
+    flag, every assistant message needs it. For example::
 
         {"conversation": [
             {"role": "user", "content": [
                 {"type": "image", "image": "charts/0.png", "height": 400, "width": 776},
                 {"type": "text", "text": "Is Pale Green the minimum?"}]},
             {"role": "assistant", "content": [{"type": "text", "text": "No"}]}]}
+
+    A source with ``"format": "openai"`` holds text chat records as OpenAI's API writes
+    them: ``messages`` with ``reasoning_content``, ``tool_calls`` and ``tool`` turns, plus
+    top-level ``tools`` and ``chat_template_kwargs`` or ``reasoning_effort``. Messages may
+    set ``train_on_message`` as above. Without the option such a record is read as
+    ShareGPT, which has none of these fields.
 
     When ``shard_data=True``, each rank loads only its ``1/world_size`` slice of
     every dataset file. For a JSONL file that is the lines starting in the rank's
@@ -1478,6 +1589,9 @@ def make_meta_dataset(
         train_on_last_turn_only = ds_config.get("train_on_last_turn_only", False)
         if not isinstance(train_on_last_turn_only, bool):
             raise ValueError(f"Dataset '{ds_name}': 'train_on_last_turn_only' must be a boolean")
+        record_format = ds_config.get("format")
+        if record_format not in (None, "openai"):
+            raise ValueError(f"Dataset '{ds_name}': unknown 'format' {record_format!r}; expected \"openai\"")
 
         is_jsonl = file_name.endswith(".jsonl")
         do_shard = shard_data and world_size > 1
@@ -1540,12 +1654,22 @@ def make_meta_dataset(
         t_convert_start = time.monotonic()
         # Records already in Automodel's format keep their messages as written.
         takes_conversation_records = columns.get("messages", "messages") != "conversation"
-        examples = [
-            _convert_conversation_record(example, media_dir=media_dir, source=ds_name)
-            if takes_conversation_records and "conversation" in example
-            else _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
-            for example in raw_data
-        ]
+
+        def convert(example: _JsonRecord) -> ConversationSample:
+            if record_format == "openai":
+                return _convert_openai_record(example, source=ds_name)
+            if takes_conversation_records and "conversation" in example:
+                return _convert_conversation_record(example, media_dir=media_dir, source=ds_name)
+            messages = example.get(columns.get("messages", "messages"))
+            if isinstance(messages, list) and all(isinstance(m, dict) for m in messages) and has_loss_flags(messages):
+                # ShareGPT conversion would drop the flags and train the turns they mask.
+                raise ValueError(
+                    f"Dataset '{ds_name}': messages have 'train_on_message', which ShareGPT records do not "
+                    'support; set "format": "openai" for OpenAI chat records'
+                )
+            return _convert_sharegpt_to_conversation(example, columns=columns, tags=tags, media_dir=media_dir)
+
+        examples = [convert(example) for example in raw_data]
         if data_augment:
             for example in examples:
                 example["data_augment"] = True
@@ -1805,9 +1929,11 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         rng = _replacement_rng(idx)
         from nemo_automodel.components.datasets.vlm.collate_fns import (
+            UnsupportedTurnSelectionError,
             _extract_media_from_conversations,
             build_labels_from_template,
             mask_labels_to_last_assistant_turn,
+            select_trained_turns,
         )
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
@@ -1855,6 +1981,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 chat_template = self.processor.chat_template if isinstance(self.processor, ProcessorMixin) else None
                 if isinstance(chat_template, dict):
                     chat_template = chat_template.get("default")
+                conversation, mask_to_last_turn = select_trained_turns(example, conversation, chat_template)
                 template_has_generation_kwd = bool(chat_template and GENERATION_REGEX.search(chat_template))
                 if template_has_generation_kwd:
                     result = self.processor.apply_chat_template(
@@ -1910,7 +2037,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                     labels = result["input_ids"].masked_fill(result.pop("assistant_masks") == 0, -100)[0]
                 else:
                     labels = build_labels_from_template(result["input_ids"], [conversation], self.processor)[0]
-                if example.get("train_on_last_turn_only"):
+                if mask_to_last_turn:
                     mask_labels_to_last_assistant_turn(labels, conversation)
 
                 # Now truncate if needed (after labels are built)
@@ -1968,6 +2095,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
 
                 return output
 
+            except UnsupportedTurnSelectionError:
+                raise
             except Exception as e:
                 logger.warning(
                     "Error processing sample %d (attempt %d/%d): %s",

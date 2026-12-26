@@ -80,7 +80,7 @@ line, an assistant message's `reasoning_content` renders as a thinking block, to
 and tool turns render as published, and loss covers whole assistant messages, headers included.
 Images are accepted in user and tool messages. Only the image part changes: it writes one token
 per 40-pixel patch, the expansion that serving applies to the template's single image
-placeholder.
+placeholder. `train_on_message` flags, described below, choose which messages get loss.
 
 `reasoning_effort` sets the effort level for every conversation, by name (such as `high`) or as
 a number from 0 to 0.99; unset, the template's default of 0.9 applies. In a recipe YAML, write
@@ -99,6 +99,24 @@ processor:
   reasoning_effort: high
   effort_without_reasoning: 0
 ```
+
+### Agentic Chat Data
+
+A `make_meta_dataset` source with `"format": "openai"` reads text chat records as OpenAI's API
+writes them: `messages` with `reasoning_content`, `tool_calls` and `tool` turns, and top-level
+`tools`. Each record's tools and `reasoning_effort` render with that record.
+
+An assistant message with `"train_on_message": false` stays in the input as context and gets no
+loss. Once one message has the flag, every assistant message in the record needs it.
+
+```json
+{
+  "agent": {"file_name": "agent.jsonl", "format": "openai"}
+}
+```
+
+Packing counts every record's tokens at startup. For large datasets, set
+`packed_sequence.length_workers` to spread the count over that many processes per rank.
 
 ## Model Reference
 

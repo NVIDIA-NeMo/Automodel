@@ -16,9 +16,10 @@
 
 Packing is split into two phases:
 
-1. **Plan** (instant) — scan raw dataset for estimated token lengths,
-   run ``greedy_knapsack`` to assign samples to bins.  No tokenization,
-   no media loading.
+1. **Plan** — scan raw dataset for estimated token lengths, run
+   ``greedy_knapsack`` to assign samples to bins.  No media loading, and no
+   tokenization unless the processor counts tokens exactly; ``length_workers``
+   spreads that counting over processes.
 2. **Materialize** (lazy, in ``__getitem__``) — when the DataLoader
    requests pack *k*, load + tokenize + shift + concat the samples
    assigned to bin *k*.  Runs in DataLoader worker processes, fully
@@ -30,11 +31,14 @@ tokenization + media loading is distributed across ``num_workers``.
 
 from __future__ import annotations
 
+import gc
 import io
 import logging
+import multiprocessing
 import os
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
 
@@ -362,6 +366,85 @@ def _estimate_sample_length(
                 media_tokens += image_tokens
 
     return _SampleLengthEstimate(text_tokens + media_tokens, media_tokens, unsized_media)
+
+
+@dataclass(frozen=True)
+class _LengthEstimator:
+    """Estimates the length of one raw sample at a time, in this process or a worker."""
+
+    ds_raw: HfDataset | torch.utils.data.Dataset | Sequence[ConversationSample]
+    processor: "ProcessorMixin | None"
+    token_counter: Callable[..., tuple[int, int]] | None
+    inject_fake_images: bool
+    image_cfg: dict | None
+    video_cfg: dict | None
+    count_image_tokens: Callable[[int, int], int | None] | None
+    raw_image_token_budget: int | None
+
+    def __call__(self, index: int) -> _SampleLengthEstimate:
+        """Estimate sample ``index`` of the raw dataset."""
+        example = self.ds_raw[index]
+        if self.token_counter is None:
+            return _estimate_sample_length(
+                example,
+                image_cfg=self.image_cfg,
+                video_cfg=self.video_cfg,
+                count_image_tokens=self.count_image_tokens,
+                raw_image_token_budget=self.raw_image_token_budget,
+            )
+        conversation = example["conversation"]
+        if example.get("data_augment"):
+            conversation = attach_image_augment_seeds(conversation, index, self.processor)
+        # Exact counts include the fake image the wrapper adds to media-free samples.
+        if self.inject_fake_images and not _conversation_has_media(conversation):
+            conversation, _ = inject_fake_image(conversation, self.processor)
+        # Per-sample chat template options (tools, reasoning effort) change the rendering.
+        total, media = self.token_counter(conversation, **(example.get("chat_template_kwargs") or {}))
+        return _SampleLengthEstimate(total, media, 0)
+
+
+# The estimator of a length-counting worker process, set when the worker starts.
+_worker_estimator: _LengthEstimator | None = None
+
+
+def _start_length_worker(estimator: _LengthEstimator) -> None:
+    global _worker_estimator
+    # Collecting garbage would write to, and so copy, the dataset's pages shared with the parent.
+    gc.freeze()
+    _worker_estimator = estimator
+
+
+def _estimate_in_worker(index: int) -> _SampleLengthEstimate:
+    assert _worker_estimator is not None
+    return _worker_estimator(index)
+
+
+def _estimate_lengths(estimator: _LengthEstimator, count: int, workers: int) -> Iterator[_SampleLengthEstimate]:
+    """Yield the estimates of samples ``0..count-1`` in order.
+
+    Args:
+        estimator: Estimates one sample by index.
+        count: Number of samples.
+        workers: Processes to spread the work over; 0 or 1 estimates in this process. Workers
+            are forked, so they share the dataset's memory instead of receiving a copy.
+    """
+    workers = min(workers, count)
+    if workers > 1 and "fork" not in multiprocessing.get_all_start_methods():
+        logger.warning("Neat packing VLM: length_workers needs process forking; estimating in one process.")
+        workers = 1
+    if workers <= 1:
+        yield from map(estimator, range(count))
+        return
+    # Small chunks keep workers evenly busy: one sample can be 1000 times longer than another.
+    chunk = max(1, min(64, count // (workers * 4)))
+    # A dead worker raises BrokenProcessPool here; multiprocessing.Pool would wait forever.
+    with ProcessPoolExecutor(
+        workers,
+        mp_context=multiprocessing.get_context("fork"),
+        initializer=_start_length_worker,
+        initargs=(estimator,),
+    ) as executor:
+        yield from executor.map(_estimate_in_worker, range(count), chunksize=chunk)
 
 
 # ---------------------------------------------------------------------------
@@ -778,8 +861,13 @@ class NeatPackConfig:
 
     raw_image_token_budget: int | None = None
     """Optional fixed planning cost for a raw image without precomputed media metadata."""
+    length_workers: int = 0
+    """Processes that estimate sample lengths at startup, per rank. 0 or 1 estimates in the
+    main process. The packs are the same for any number."""
 
     def __post_init__(self) -> None:
+        if self.length_workers < 0:
+            raise ValueError(f"length_workers must not be negative, got {self.length_workers}")
         if self.packing_format not in ("neat", "thd"):
             raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
 
@@ -831,6 +919,7 @@ class NeatPackConfig:
             raw_image_token_budget=self.raw_image_token_budget,
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
+            length_workers=self.length_workers,
         )
 
 
@@ -847,6 +936,7 @@ def neat_pack_dataset_vlm(
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
     raw_image_token_budget: int | None = None,
+    length_workers: int = 0,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -884,6 +974,8 @@ def neat_pack_dataset_vlm(
             Processor-provided full conversation token counts take precedence.
         sequence_alignment: Per-document token alignment included in both
             knapsack capacity and lazy materialization.
+        length_workers: Processes that estimate sample lengths; 0 or 1 estimates in this
+            process. The result does not depend on it.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -900,8 +992,6 @@ def neat_pack_dataset_vlm(
     # TODO: Clean up the processor/packing token-counting contract to replace
     # this runtime method lookup with an explicit interface.
     token_counter = getattr(processor, "estimate_packed_tokens", None)
-    # Exact counts include the fake image the wrapper adds to media-free samples.
-    inject_fake_images = dataset.inject_fake_images
     # Extract processor configs for accurate media token estimation
     image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
     video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
@@ -942,27 +1032,19 @@ def neat_pack_dataset_vlm(
         dropped_count = 0
         unsized_media = 0
         log_interval = max(1, N // 10)  # log every 10%
+        estimator = _LengthEstimator(
+            ds_raw=ds_raw,
+            processor=processor,
+            token_counter=token_counter,
+            inject_fake_images=dataset.inject_fake_images,
+            image_cfg=image_cfg,
+            video_cfg=video_cfg,
+            count_image_tokens=count_image_tokens,
+            raw_image_token_budget=raw_image_token_budget,
+        )
         t0 = time.perf_counter()
 
-        for i in range(N):
-            example = ds_raw[i]
-            if token_counter is not None:
-                conversation = example["conversation"]
-                if example.get("data_augment"):
-                    conversation = attach_image_augment_seeds(conversation, i, processor)
-                if inject_fake_images and not _conversation_has_media(conversation):
-                    conversation, _ = inject_fake_image(conversation, processor)
-                # Per-sample chat template options (tools, reasoning effort) change the rendering.
-                total_tokens, media_tokens = token_counter(conversation, **(example.get("chat_template_kwargs") or {}))
-                estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
-            else:
-                estimate = _estimate_sample_length(
-                    example,
-                    image_cfg=image_cfg,
-                    video_cfg=video_cfg,
-                    count_image_tokens=count_image_tokens,
-                    raw_image_token_budget=raw_image_token_budget,
-                )
+        for i, estimate in enumerate(_estimate_lengths(estimator, N, length_workers)):
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
             if est_len > pack_size:
