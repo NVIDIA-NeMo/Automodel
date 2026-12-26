@@ -182,7 +182,16 @@ def infonce_loss(
     if normalize:
         q = F.normalize(queries, dim=-1)
         d = F.normalize(documents, dim=-1)
-        n = F.normalize(hard_negatives, dim=-1) if has_hard_negs else None
+        n = hard_negatives
+        if n is not None:
+            if hard_negatives_mask is not None:
+                padded = (hard_negatives_mask == 0).unsqueeze(-1)
+                # Avoid normalizing zero-padded rows in FP16, where
+                # the default epsilon can underflow. Zero masked rows
+                # after normalization so they cannot affect scoring.
+                n = F.normalize(n.masked_fill(padded, 1.0), dim=-1).masked_fill(padded, 0.0)
+            else:
+                n = F.normalize(n, dim=-1)
     else:
         q, d, n = queries, documents, hard_negatives
 
