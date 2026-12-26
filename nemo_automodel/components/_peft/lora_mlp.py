@@ -43,6 +43,7 @@ from torch.autograd.function import BackwardCFunction
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import LinearLoRA
+from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider
 from nemo_automodel.shared.import_utils import null_decorator
 
 try:
@@ -368,6 +369,10 @@ def _fusible(module: torch.nn.Module | torch.Tensor) -> TypeGuard[LinearLoRA]:
     # a 2D ``(out_features, in_features)`` matrix). The fused path calls ``F.linear(x, base_weight)``
     # directly, which fails for a packed buffer ("mat1 and mat2 shapes cannot be multiplied"); bail
     # so the per-linear ``LinearLoRA.forward`` path (which dequantizes the base) handles it instead.
+    # A projection held in its checkpoint layout (packed NVFP4 codes, or FP8 codes of the full [out, in] shape)
+    # applies its scales in its own forward: its weight is not an operand for ``F.linear``.
+    if isinstance(module, PackedParameterProvider):
+        return False
     base_w = module.weight
     if getattr(base_w, "quant_state", None) is not None or getattr(module, "quant_state", None) is not None:
         return False

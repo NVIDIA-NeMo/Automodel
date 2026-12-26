@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Frozen ModelOpt projections for Lightning's mixed-precision checkpoint."""
+"""Frozen ModelOpt projections for Lightning's and Ultra's mixed-precision checkpoints."""
 
+import logging
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 import torch
@@ -27,6 +28,8 @@ from nemo_automodel.components.quantization.nvfp4 import E4M3_MAX, NVFP4_BLOCK_S
 
 if TYPE_CHECKING:
     from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+logger = logging.getLogger(__name__)
 
 
 class _Scheme(TypedDict):
@@ -43,7 +46,7 @@ class _Group(TypedDict):
 
 
 class _LayerQuantization(TypedDict):
-    quant_algo: Literal["W4A16_NVFP4", "FP8"]
+    quant_algo: Literal["W4A16_NVFP4", "NVFP4", "FP8"]
     group_size: NotRequired[int]
 
 
@@ -108,12 +111,12 @@ class _StaticFP8Linear(torch.autograd.Function):
 
 
 class ModelOptLinear(nn.Linear, PackedParameterProvider):
-    """Bias-free Lightning projection with checkpoint-native weight and scale parameters."""
+    """Bias-free ModelOpt projection with checkpoint-native weight and scale parameters."""
 
     def __init__(self, linear: nn.Linear, scheme: Literal["W4A16_NVFP4", "FP8"]) -> None:
         nn.Module.__init__(self)
         if linear.bias is not None:
-            raise ValueError("Lightning ModelOpt projections must be bias-free")
+            raise ValueError("ModelOpt projections must be bias-free")
         self.in_features, self.out_features = linear.in_features, linear.out_features
         self.register_parameter("bias", None)
         self.scheme = scheme
@@ -174,55 +177,76 @@ class ModelOptLinear(nn.Linear, PackedParameterProvider):
 def configure_lightning_quantization(model: "NemotronHForCausalLM", config: LightningQuantizationConfig) -> set[str]:
     """Install checkpoint destinations and verify that every declared target has an implementation.
 
+    The scheme of each projection is read from the checkpoint's declaration. Routed experts are packed NVFP4
+    weights, declared ``W4A16_NVFP4`` (Lightning) or ``NVFP4`` with 4-bit input activations (Ultra). Each
+    shared-expert, Mamba and LM-head projection is ``W4A16_NVFP4``, ``FP8`` or, when not declared, left dense;
+    ``validate_nvfp4_checkpoint_config`` refuses a checkpoint that stores quantized tensors for a projection
+    left dense.
+
     Args:
-        model: Native Lightning model before checkpoint loading and PEFT injection.
+        model: Native Nemotron model before checkpoint loading and PEFT injection.
         config: ModelOpt declaration from the quantized checkpoint.
 
     Returns:
         Public checkpoint projection names for the packed routed-expert header check.
     """
     if config["quant_method"] != "modelopt" or config["quant_algo"] != "MIXED_PRECISION":
-        raise ValueError("Lightning QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
+        raise ValueError("Mixed-precision QLoRA requires a ModelOpt MIXED_PRECISION checkpoint")
     if model.mtp is not None or model.lm_head.logits_dtype is not None:
-        raise ValueError("Lightning QLoRA requires num_nextn_predict_layers=0 and the default head dtype")
+        raise ValueError("Mixed-precision QLoRA requires num_nextn_predict_layers=0 and the default head dtype")
     fp8_spec = {"dynamic": False, "num_bits": 8, "type": "float"}
     fp4_spec = {"dynamic": False, "num_bits": 4, "type": "float", "group_size": NVFP4_BLOCK_SIZE}
     if config["kv_cache_scheme"] != fp8_spec:
-        raise ValueError("Lightning expects static per-tensor FP8 KV-cache scales")
-    expected: dict[str, _LayerQuantization] = {}
+        raise ValueError("A mixed-precision checkpoint must declare static per-tensor FP8 KV-cache scales")
     routed: set[str] = set()
-    dense: dict[str, Literal["FP8", "W4A16_NVFP4"]] = {"lm_head": "W4A16_NVFP4"}
+    candidates = ["lm_head"]
     for index, block in model.model.layers.items():
         path = f"backbone.layers.{index}.mixer"
         if block.block_type == "mamba":
-            for proj in ("in_proj", "out_proj"):
-                dense[f"{path}.{proj}"] = "FP8"
+            candidates += [f"{path}.in_proj", f"{path}.out_proj"]
         elif block.block_type == "moe":
             for proj in ("up_proj", "down_proj"):
-                dense[f"{path}.shared_experts.{proj}"] = "W4A16_NVFP4"
+                candidates.append(f"{path}.shared_experts.{proj}")
                 routed.update(f"{path}.experts.{i}.{proj}" for i in range(block.mixer.experts.config.n_routed_experts))
             block.mixer.gate.float()
             block.mixer.gate.gate_precision = torch.float32
         elif block.block_type != "attention":
-            raise ValueError(f"Unsupported mixed-precision Lightning layer {index}: {block.block_type}")
+            raise ValueError(f"Unsupported layer {index} in a mixed-precision checkpoint: {block.block_type}")
 
+    declared = config["quantized_layers"]
     w4: _LayerQuantization = {"quant_algo": "W4A16_NVFP4", "group_size": NVFP4_BLOCK_SIZE}
-    expected.update(dict.fromkeys(routed, w4))
-    for name, scheme in dense.items():
-        expected[name] = w4 if scheme == "W4A16_NVFP4" else {"quant_algo": "FP8"}
-    if expected != config["quantized_layers"]:
-        raise ValueError("Lightning quantized_layers does not match its routed, shared, Mamba and LM head projections")
+    w4a4: _LayerQuantization = {"quant_algo": "NVFP4", "group_size": NVFP4_BLOCK_SIZE}
+    fp8: _LayerQuantization = {"quant_algo": "FP8"}
+    dense: dict[str, Literal["FP8", "W4A16_NVFP4"]] = {
+        name: declared[name]["quant_algo"] for name in candidates if declared.get(name) in (w4, fp8)
+    }
+    unmatched = sorted(declared.keys() - routed - dense.keys())
+    unmatched += sorted(name for name in routed if declared.get(name) not in (w4, w4a4))
+    if unmatched:
+        more = f" and {len(unmatched) - 4} more" if len(unmatched) > 4 else ""
+        raise ValueError(
+            "quantized_layers does not match the model's routed, shared, Mamba and LM head projections: "
+            f"{', '.join(unmatched[:4])}{more}"
+        )
     grouped: dict[str, _LayerQuantization] = {}
     for group in config["config_groups"].values():
-        if group["weights"] == fp8_spec and group.get("input_activations") == fp8_spec:
-            spec: _LayerQuantization = {"quant_algo": "FP8"}
-        elif group["weights"] == fp4_spec and group.get("input_activations") is None:
+        activations = group.get("input_activations")
+        if group["weights"] == fp8_spec and activations == fp8_spec:
+            spec = fp8
+        elif group["weights"] == fp4_spec and activations is None:
             spec = w4
+        elif group["weights"] == fp4_spec and activations == fp4_spec:
+            spec = w4a4
         else:
             raise ValueError("Unsupported ModelOpt activation or weight scheme")
         grouped.update(dict.fromkeys(group["targets"], spec))
-    if grouped != expected:
-        raise ValueError("Lightning config_groups disagrees with quantized_layers")
+    if grouped != declared:
+        raise ValueError("config_groups disagrees with quantized_layers")
+    if any(declared[name] == w4a4 for name in routed):
+        logger.warning(
+            "The routed experts are declared NVFP4 with 4-bit input activations. Their packed weights are used as "
+            "stored and their inputs stay in the compute dtype: the checkpoint's expert input scales are not applied."
+        )
     for name, scheme in dense.items():
         native = name.replace("backbone.", "model.", 1)
         model.set_submodule(native, ModelOptLinear(model.get_submodule(native), scheme))
