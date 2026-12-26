@@ -169,12 +169,15 @@ def test_indexed_mask_with_masked_gap_trains_through_the_model():
     attention_mask = torch.tensor([[1, 1, 0, 1, 1, 2, 2]])
     labels = torch.where(attention_mask > 0, input_ids, torch.full_like(input_ids, -100))
 
-    logits = model(input_ids=input_ids, attention_mask=attention_mask).logits
-    valid = labels != -100
-    loss = torch.nn.functional.cross_entropy(logits[valid], labels[valid])
-    loss.backward()
+    output = model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+    logits = output.logits
+    # Logical documents are [5, 6, 8, 9] and [10, 11].
+    expected = torch.nn.functional.cross_entropy(logits[0, [0, 1, 3, 5]], torch.tensor([6, 8, 9, 11]))
+    expected_grad = torch.autograd.grad(expected, logits)[0]
+    logits.retain_grad()
+    output.loss.backward()
+    torch.testing.assert_close((output.loss, logits.grad), (expected, expected_grad))
 
-    assert torch.isfinite(loss)
     grads = [p.grad for name, p in model.named_parameters() if not name.startswith("vision_tower.")]
     assert any(grad is not None for grad in grads)
     assert all(grad is None or torch.isfinite(grad).all() for grad in grads)
