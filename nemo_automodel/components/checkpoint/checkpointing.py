@@ -2136,7 +2136,7 @@ class Checkpointer:
             run_coordinator_step(
                 lambda: _save_safetensors(state_dict, _adapter_path(path)),
                 description=f"save PEFT adapter checkpoint to {path}",
-                process_group=getattr(self, "process_group", None),
+                process_group=self.process_group,
             )
             return
 

@@ -4998,7 +4998,7 @@ class TestSyncAsyncSave:
 
         assert mock_dcp.save.call_args.kwargs["process_group"] is ckptr.process_group
 
-    def test_peft_sync_barrier_uses_model_process_group(self):
+    def test_peft_sync_reduction_uses_model_process_group(self):
         ckptr = self._make_ckptr(is_async=False, is_peft=True)
         ckptr.process_group = object()
         sd = {"w": torch.ones(4)}
@@ -5006,12 +5006,15 @@ class TestSyncAsyncSave:
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_rank", return_value=0),
-            patch("torch.distributed.barrier") as barrier,
+            patch("torch.distributed.get_backend", return_value="gloo"),
+            patch("torch.distributed.all_reduce") as all_reduce,
             patch("nemo_automodel.components.checkpoint.checkpointing._save_safetensors"),
         ):
             Checkpointer._do_save(ckptr, sd, "/tmp/step-100/model")
 
-        barrier.assert_called_once_with(group=ckptr.process_group)
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs["op"] == torch.distributed.ReduceOp.MAX
+        assert all_reduce.call_args.kwargs["group"] is ckptr.process_group
 
     def test_local_async_calls_dcp_async_save(self):
         """Local + async: dcp.async_save called, dcp.save NOT called."""

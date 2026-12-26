@@ -156,6 +156,14 @@ def test_collective_device_and_any_participant_reported_respect_backend(monkeypa
         monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None, b=cuda_backend: b, raising=False)
         assert _collective_device(None) == torch.device("cuda", 3)
 
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group=None: "undefined", raising=False)
+    for cfg in ("nccl", "cuda:nccl"):
+        monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group=None, c=cfg: c, raising=False)
+        assert _collective_device(None) == torch.device("cuda", 3)
+    for cfg in ("cpu:gloo", "cpu:gloo,cuda:nccl"):
+        monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group=None, c=cfg: c, raising=False)
+        assert _collective_device(None) == torch.device("cpu")
+
 
 def test_run_coordinator_step_propagates_errors_and_preserves_hooks(tmp_path, monkeypatch):
     for exc_factory, expected_rank0 in (

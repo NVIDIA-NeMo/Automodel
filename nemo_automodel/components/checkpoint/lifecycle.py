@@ -57,6 +57,11 @@ def _collective_device(process_group: ProcessGroup | None = None) -> torch.devic
             backend = str(torch.distributed.get_backend(group=process_group)).lower()
         except Exception:
             backend = ""
+        if backend == "undefined":
+            try:
+                backend = str(torch.distributed.get_backend_config(group=process_group)).lower()
+            except Exception:
+                backend = ""
         backends = {part.split(":", 1)[-1].strip() for part in backend.split(",") if part.strip()}
         if torch.cuda.is_available() and (not backends or ("nccl" in backends and "gloo" not in backends)):
             return torch.device("cuda", torch.cuda.current_device())
@@ -94,18 +99,22 @@ def _execute_coordinator_step(
 ) -> None:
     """Run ``operation`` on the coordinator and propagate failures after reducing."""
     failure: BaseException | None = None
+    interrupted = False
     if is_coordinator:
         try:
             operation()
-        except BaseException as exc:  # noqa: B036
+        except Exception as exc:
             # Capture before logging so a failing log handler (e.g., ENOSPC on
             # the same disk) cannot prevent reaching the collective below.
             failure = exc
+        except BaseException as exc:  # noqa: B036
+            failure = exc
+            interrupted = True
 
     if report_failure(failure is not None):
         if failure is not None:
             logger.error("Failed to %s", description, exc_info=failure)
-            if not isinstance(failure, Exception):
+            if interrupted:
                 raise failure
         raise RuntimeError(f"Failed to {description}; see the coordinator log for the underlying error.") from failure
 
