@@ -50,6 +50,7 @@ requires_grouped_mm = pytest.mark.skipif(
     not _grouped_mm_available(), reason="torch._grouped_mm needs CUDA or a torch with its CPU kernel"
 )
 
+import nemo_automodel.components.moe.experts as experts_module
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
@@ -4343,3 +4344,24 @@ class TestDispatcherRecomputeCacheKnob:
         experts.dispatcher_recompute_cache = "moe_tail"
         experts(*args[:4])
         assert deferred == [1]  # with no reader of the output the GEMM is skipped as before
+
+
+@pytest.mark.parametrize("chunk_tokens", [1, 2, 32])
+def test_scatter_add_chunked_matches_full_scatter(chunk_tokens):
+    src = (torch.arange(18, dtype=torch.float32).reshape(6, 3) / 10).to(torch.bfloat16)
+    token_ids = torch.tensor([0, 2, 1, 2, 0, 3])
+    index = token_ids.unsqueeze(1).expand_as(src)
+
+    reference_src = src.detach().clone().requires_grad_()
+    src.requires_grad_()
+    expected = torch.zeros(4, 3, dtype=torch.float32)
+    expected.scatter_add_(0, index, reference_src.float())
+
+    actual = torch.zeros_like(expected)
+    experts_module._scatter_add_chunked(actual, index, src, chunk_tokens=chunk_tokens)
+
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    grad_output = torch.arange(12, dtype=torch.float32).reshape_as(expected)
+    actual.backward(grad_output)
+    expected.backward(grad_output)
+    torch.testing.assert_close(src.grad, reference_src.grad, rtol=0, atol=0)

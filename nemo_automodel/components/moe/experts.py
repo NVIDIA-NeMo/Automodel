@@ -759,6 +759,30 @@ def _apply_per_expert_output(
     return per_expert_output(values, tokens_per_expert)
 
 
+_GROUPED_MM_SCATTER_CHUNK_TOKENS = 16384
+
+
+def _scatter_add_chunked(
+    y: torch.Tensor,
+    index: torch.Tensor,
+    src: torch.Tensor,
+    chunk_tokens: int = _GROUPED_MM_SCATTER_CHUNK_TOKENS,
+) -> None:
+    """Scatter into the FP32 accumulator without a full converted copy.
+
+    Args:
+        y: Destination tensor of shape [tokens, hidden], modified in place.
+        index: Destination row IDs expanded to shape [routed_tokens, hidden].
+        src: Expert outputs of shape [routed_tokens, hidden].
+        chunk_tokens: Maximum number of routed rows converted at once.
+    """
+    if src.shape[0] == 0:
+        return
+    # Split once so backward assembles the source gradient in one operation.
+    for index_chunk, src_chunk in zip(index.split(chunk_tokens), src.split(chunk_tokens), strict=True):
+        y.scatter_add_(0, index_chunk, src_chunk.to(y.dtype))
+
+
 class GroupedExperts(TransposedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
@@ -1202,7 +1226,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 y.view(-1, x.size(1)).scatter_add_(0, scatter_ids, output2.float())
             else:
                 scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
-                y.scatter_add_(0, scatter_ids, output2.float())
+                _scatter_add_chunked(y, scatter_ids, output2)
         else:
             # Dummy computation for gradient flow
             output1 = torch.matmul(x[0] * 0, gate_and_up_projs[0])
