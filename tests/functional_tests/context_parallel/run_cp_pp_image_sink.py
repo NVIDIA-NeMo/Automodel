@@ -15,9 +15,8 @@
 """images x cp2xpp2 for minimax: the in-forward vision splice under CP+PP (L1, 2/4 GPU).
 
 Regression cover for images x context-parallelism x pipeline-parallelism after the
-pre-embed sink. Media rides the existing per-microbatch side channel
-(prepare_vlm_media_for_pp -> stage_vlm_media_for_pp -> stage-0 chunk pull); the
-in-forward embed + vision splice runs on the microbatch's full sequence with the
+pre-embed sink. Stage zero receives each sample's images as microbatch kwargs.
+The in-forward embed + vision splice runs on the microbatch's full sequence with the
 CP ring dispatcher suspended around the (non-causal, unsharded) vision tower
 (cp_dispatcher_suspended), then shard_sequence_for_cp_round_robin shards the result. Two
 images of different sizes across two samples exercise the sample-aware chunker.
@@ -134,7 +133,11 @@ def main():
 
     from torch.distributed.device_mesh import init_device_mesh
 
-    from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+    from nemo_automodel.components.datasets.vlm.pp_media import (
+        VLM_PP_MEDIA_KEY,
+        prepare_vlm_media_for_pp,
+        vlm_microbatch_kwargs,
+    )
     from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
     from nemo_automodel.components.distributed.pipelining import AutoPipeline
     from nemo_automodel.components.moe.parallelizer import apply_cp
@@ -176,7 +179,7 @@ def main():
             dtype=torch.bfloat16,
             pp_seq_len=seqlen,
         ).build(model, loss_fn=loss_fn, parallelize_fn=cp_only)
-        model_part0, has_last, has_first = pp.parts[0], pp.info.has_last_stage, pp.info.has_first_stage
+        model_part0, has_last = pp.parts[0], pp.info.has_last_stage
     else:
         cp_only(model, mesh, None, dp_axis_names=("dp",), cp_axis_name="cp")
         model_part0 = model
@@ -195,14 +198,16 @@ def main():
         train_ctx, batch = cp_sharder.shard(batch)
         labels = batch.pop("labels")
         if pp_size > 1:
-            with train_ctx(), stage_vlm_media_for_pp(pp, pp.parts, batch):
+            with train_ctx():
                 sl = [] if has_last else None
                 mi = batch.pop("input_ids")
                 pp.update_seq_len(mi.shape[1])
-                (
-                    pp.info.schedule.step(mi, target=labels, losses=sl, **batch)
-                    if has_first
-                    else pp.info.schedule.step(target=labels, losses=sl, **batch)
+                pp.step(
+                    mi,
+                    target=labels if has_last else None,
+                    losses=sl,
+                    microbatch_kwargs=vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY, {})),
+                    **batch,
                 )
             local = torch.stack(sl).mean() if has_last else torch.tensor(0.0, device=device)
         else:

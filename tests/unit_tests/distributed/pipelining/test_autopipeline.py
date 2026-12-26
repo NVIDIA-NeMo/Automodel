@@ -250,8 +250,18 @@ class _KwargsChunkSchedule:
         self.kwargs_split = None
         self.return_outputs_during_step = None
 
-    def step(self, *args, target=None, losses=None, return_outputs=True, **kwargs):
-        """Split schedule inputs using the chunk spec active during the call.
+    def step(
+        self,
+        *args,
+        target=None,
+        losses=None,
+        return_outputs=True,
+        arg_mbs=None,
+        kwarg_mbs=None,
+        target_mbs=None,
+        **kwargs,
+    ):
+        """Accept pre-split inputs or split a whole batch with the active chunk spec.
 
         Args:
             *args: Positional schedule inputs. Tensor values have arbitrary
@@ -261,14 +271,23 @@ class _KwargsChunkSchedule:
             losses: Optional mutable list populated with scalar loss tensors.
             return_outputs: Schedule option recorded for assertions; it defaults
                 to ``True`` like PyTorch's schedules.
+            arg_mbs: Positional inputs per microbatch, each tensor [batch, sequence].
+            kwarg_mbs: Keyword inputs with model-specific layouts per microbatch.
+            target_mbs: Optional list of [batch, sequence] labels per microbatch.
             **kwargs: Keyword schedule inputs. Tensor values have arbitrary
                 model-defined layouts.
 
         Returns:
             A sentinel string identifying the schedule result.
         """
-        del target, losses
         self.return_outputs_during_step = return_outputs
+        if kwarg_mbs is not None:
+            assert not args and not kwargs and target is None
+            self.args_split = arg_mbs
+            self.kwargs_split = kwarg_mbs
+            self.targets_split = target_mbs
+            self.losses = losses
+            return "schedule-result"
         self.args_during_step = args
         self.kwargs_chunk_spec_during_step = self._kwargs_chunk_spec
         if self.fail_on_step:
@@ -296,6 +315,84 @@ class TestAutoPipelineKwargsChunkSpec:
         ap._info.model_parts = list(parts)
         ap._info.has_first_stage = has_first_stage
         return ap
+
+    def test_first_stage_receives_presplit_inputs_on_replay_and_interleaved_stages(self, monkeypatch):
+        """Use the real PyTorch splitter and replay row zero just as a dynamic shape probe does."""
+
+        class Stage(_KwargsChunkHookPart):
+            def forward(self, *, position_ids, **media):
+                return position_ids, media
+
+        first, later = Stage({"position_ids": 1}), Stage({})
+        first.config = types.SimpleNamespace()
+        schedule = _KwargsChunkSchedule()
+        monkeypatch.setattr(autopipeline_module, "validate_hf_model_for_pipeline_support", lambda _: None)
+        monkeypatch.setattr(
+            autopipeline_module, "pipeline_model", lambda *a, **kw: (schedule, [first, later], True, False, [])
+        )
+        ap = self._pipeline_with_parts(first, later)
+        ap.build(first, loss_fn=nn.MSELoss())
+        positions = torch.arange(24).view(3, 2, 4)
+        ids = torch.zeros(2, 4, dtype=torch.long)
+        pixels = [torch.rand(3, 4, 4), torch.rand(3, 8, 8)]
+        grid = torch.tensor([[4, 4], [8, 8]])
+        rows = [{"pixel_values": pixels, "image_sizes": grid}, {}]
+        ap.step(ids, position_ids=positions, microbatch_kwargs=rows)
+        for i in (0, 0, 1, 0):
+            split = schedule.kwargs_split[i]
+            pos, media = first(**split)
+            torch.testing.assert_close(pos, positions[:, i : i + 1])
+            if i == 0:
+                assert media["pixel_values"] is pixels
+                assert media["image_sizes"] is grid
+            else:
+                assert media == {}
+            assert later(**split)[1] == {}
+
+        ap.step(ids, position_ids=positions)
+        assert first(**schedule.kwargs_split[0])[1] == {}
+
+    def test_native_step_pairs_ragged_media_with_split_inputs_and_targets(self):
+        ap = self._pipeline_with_parts(_KwargsChunkHookPart({"position_ids": 1}))
+        ap.pp_batch_size = 4
+        ap.pp_microbatch_size = 2
+        ap.info.has_last_stage = True
+        ids = torch.arange(20).reshape(4, 5)
+        positions = torch.arange(60).reshape(3, 4, 5)
+        labels = ids + 100
+        pixels = torch.arange(36).reshape(12, 3)
+        rows = [{"pixel_values": pixels[:4]}, {"pixel_values": pixels[4:]}]
+        losses = []
+        result = ap.step(
+            ids, target=labels, losses=losses, return_outputs=True, position_ids=positions, microbatch_kwargs=rows
+        )
+        schedule = ap.info.schedule
+        assert result == "schedule-result"
+        assert schedule.losses is losses
+        assert schedule.return_outputs_during_step is True
+        for i, samples in enumerate((slice(0, 2), slice(2, 4))):
+            (input_chunk,) = schedule.args_split[i]
+            torch.testing.assert_close(input_chunk, ids[samples])
+            torch.testing.assert_close(schedule.targets_split[i], labels[samples])
+            split = schedule.kwargs_split[i]
+            torch.testing.assert_close(split["position_ids"], positions[:, samples])
+            assert split["pixel_values"] is rows[i]["pixel_values"]
+            assert set(split) == {"position_ids", "pixel_values"}
+
+    def test_presplit_kwargs_validate_count_and_key_ownership(self):
+        ap = self._pipeline_with_parts(nn.Identity())
+        ids = torch.zeros(2, 4)
+        with pytest.raises(ValueError, match="Expected 2 microbatch kwargs"):
+            ap.step(ids, microbatch_kwargs=[{}])
+        with pytest.raises(ValueError, match="Duplicate.*pixels"):
+            ap.step(ids, pixels=ids, microbatch_kwargs=[{}, {"pixels": ids}])
+
+    def test_nonfirst_rank_never_sends_presplit_inputs_to_the_schedule(self):
+        ap = self._pipeline_with_parts(nn.Identity(), has_first_stage=False)
+        ids = torch.zeros(2, 4)
+        ap.step(ids, microbatch_kwargs=[{"pixel_values": ids}, {}], mask=ids)
+        for row in ap.info.schedule.kwargs_split:
+            assert set(row) == {"mask"}
 
     def test_step_splits_mrope_position_ids_on_model_owned_batch_axis(self):
         """AutoPipeline.step keeps all mRoPE axes in every microbatch."""

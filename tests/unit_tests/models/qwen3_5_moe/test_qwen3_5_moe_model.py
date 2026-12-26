@@ -593,7 +593,7 @@ class TestQwen3_5MoeForConditionalGeneration:
 
         torch.testing.assert_close(result.logits, hidden_states)
 
-    def test_forward_retrieves_pixel_values_from_stored_chunks(self, vl_config, backend_config, moe_config, device):
+    def test_forward_accepts_pixel_values_and_image_grid_hws(self, vl_config, backend_config, moe_config, device):
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
 
@@ -602,9 +602,6 @@ class TestQwen3_5MoeForConditionalGeneration:
 
         pixel_values_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
         image_grid_hws_chunk = torch.tensor([[2, 2]], device=device)
-        model._vlm_pixel_values_chunks = [pixel_values_chunk]
-        model._vlm_image_grid_hws_chunks = [image_grid_hws_chunk]
-        model._vlm_chunk_idx = 0
 
         captured_kwargs = {}
 
@@ -619,13 +616,12 @@ class TestQwen3_5MoeForConditionalGeneration:
                 return mock_output
 
             mock_model_forward.side_effect = capture_kwargs
-            model.forward(input_ids=input_ids)
+            model.forward(input_ids=input_ids, pixel_values=pixel_values_chunk, image_grid_hws=image_grid_hws_chunk)
 
         assert "pixel_values" in captured_kwargs
         torch.testing.assert_close(captured_kwargs["pixel_values"], pixel_values_chunk)
         assert "image_grid_thw" in captured_kwargs
         assert captured_kwargs["image_grid_thw"].shape == (1, 3)
-        assert model._vlm_chunk_idx == 1
 
     def test_forward_handles_thd_format(self, vl_config, backend_config, moe_config, device):
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
@@ -769,11 +765,11 @@ class TestQwen3_5MoeModelVLPath:
 
 
 # ---------------------------------------------------------------------------
-# PP VLM chunk retrieval — edge cases
+# Per-microbatch media kwargs
 # ---------------------------------------------------------------------------
-class TestConditionalGenerationPPVLMChunkEdgeCases:
+class TestConditionalGenerationMediaKwargs:
     @staticmethod
-    def _run_forward_capturing_kwargs(model, input_ids, device):
+    def _run_forward_capturing_kwargs(model, input_ids, device, **media):
         """Run forward with mocked model.model.forward and return captured kwargs."""
         model_dtype = next(model.parameters()).dtype
         batch, seq_len = input_ids.shape
@@ -789,11 +785,11 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
                 return out
 
             mock_fwd.side_effect = capture
-            model.forward(input_ids=input_ids)
+            model.forward(input_ids=input_ids, **media)
 
         return captured
 
-    def test_forward_chunk_with_3d_grid_hws(self, vl_config, backend_config, moe_config, device):
+    def test_forward_accepts_3d_grid_hws(self, vl_config, backend_config, moe_config, device):
         """image_grid_hws with shape[-1]==3 is passed directly as image_grid_thw."""
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
@@ -801,60 +797,29 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
         pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
         grid_3d = torch.tensor([[1, 2, 2]], device=device)
 
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [grid_3d]
-        model._vlm_chunk_idx = 0
-
         input_ids = torch.tensor([[vl_config.image_token_id, 1, 2, 3]], device=device)
-        captured = self._run_forward_capturing_kwargs(model, input_ids, device)
+        captured = self._run_forward_capturing_kwargs(
+            model, input_ids, device, pixel_values=pixel_chunk, image_grid_hws=grid_3d
+        )
 
         torch.testing.assert_close(captured["image_grid_thw"], grid_3d)
 
-    def test_forward_chunk_with_none_grid_hws(self, vl_config, backend_config, moe_config, device):
+    def test_forward_without_grid_hws(self, vl_config, backend_config, moe_config, device):
         """image_grid_hws is None — image_grid_thw should remain None."""
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
 
         pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
 
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [None]
-        model._vlm_chunk_idx = 0
-
         input_ids = torch.tensor([[vl_config.image_token_id, 1, 2, 3]], device=device)
-        captured = self._run_forward_capturing_kwargs(model, input_ids, device)
+        captured = self._run_forward_capturing_kwargs(model, input_ids, device, pixel_values=pixel_chunk)
 
         torch.testing.assert_close(captured["pixel_values"], pixel_chunk)
-        assert captured["image_grid_thw"] is None
+        assert captured.get("image_grid_thw") is None
 
-    def test_forward_chunk_with_empty_grid_hws(self, vl_config, backend_config, moe_config, device):
-        """image_grid_hws with numel()==0 — image_grid_thw should remain None."""
+    def test_text_only_forward_has_no_media(self, vl_config, backend_config, moe_config, device):
+        """A text-only microbatch does not supply image features."""
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
-        model_dtype = next(model.parameters()).dtype
-
-        pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
-        empty_grid = torch.zeros(0, 3, dtype=torch.long, device=device)
-
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [empty_grid]
-        model._vlm_chunk_idx = 0
-
-        input_ids = torch.tensor([[vl_config.image_token_id, 1, 2, 3]], device=device)
-        captured = self._run_forward_capturing_kwargs(model, input_ids, device)
-
-        torch.testing.assert_close(captured["pixel_values"], pixel_chunk)
-        assert captured["image_grid_thw"] is None
-
-    def test_forward_empty_chunk_advances_without_media_tokens(self, vl_config, backend_config, moe_config, device):
-        """Explicit empty media owns a text-only microbatch and advances its cursor."""
-        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
-        model_dtype = next(model.parameters()).dtype
-
-        pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
-
-        model._vlm_pixel_values_chunks = [pixel_chunk[:0]]
-        model._vlm_image_grid_hws_chunks = [torch.empty((0, 2), dtype=torch.long, device=device)]
-        model._vlm_chunk_idx = 0
 
         # Token ID 0 should not match the special token IDs (typically > 150000)
         input_ids = torch.zeros((1, 4), dtype=torch.long, device=device)
@@ -862,27 +827,10 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
 
         captured = self._run_forward_capturing_kwargs(model, input_ids, device)
 
-        assert model._vlm_chunk_idx == 1
-        assert captured["pixel_values"] is None
+        assert captured.get("pixel_values") is None
 
-    def test_forward_exhausted_chunks_raises(self, vl_config, backend_config, moe_config, device):
-        """Exhausted explicit media must fail instead of silently dropping an image."""
-        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
-        model_dtype = next(model.parameters()).dtype
-
-        pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
-
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [torch.tensor([[2, 2]], device=device)]
-        model._vlm_chunk_idx = 1  # Already past the single chunk
-
-        input_ids = torch.tensor([[vl_config.image_token_id, 1, 2, 3]], device=device)
-        with pytest.raises(ValueError, match="chunks exhausted at microbatch 1"):
-            self._run_forward_capturing_kwargs(model, input_ids, device)
-        assert model._vlm_chunk_idx == 1
-
-    def test_forward_vision_start_token_triggers_chunk_retrieval(self, vl_config, backend_config, moe_config, device):
-        """vision_start_token_id (not just image_token_id) should trigger chunk retrieval."""
+    def test_media_forward_with_vision_start_token(self, vl_config, backend_config, moe_config, device):
+        """The wrapper forwards media with a vision start token."""
         assert vl_config.vision_start_token_id is not None
 
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
@@ -891,15 +839,12 @@ class TestConditionalGenerationPPVLMChunkEdgeCases:
         pixel_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
         grid_chunk = torch.tensor([[2, 2]], device=device)
 
-        model._vlm_pixel_values_chunks = [pixel_chunk]
-        model._vlm_image_grid_hws_chunks = [grid_chunk]
-        model._vlm_chunk_idx = 0
-
         input_ids = torch.tensor([[vl_config.vision_start_token_id, 1, 2, 3]], device=device)
-        captured = self._run_forward_capturing_kwargs(model, input_ids, device)
+        captured = self._run_forward_capturing_kwargs(
+            model, input_ids, device, pixel_values=pixel_chunk, image_grid_hws=grid_chunk
+        )
 
         torch.testing.assert_close(captured["pixel_values"], pixel_chunk)
-        assert model._vlm_chunk_idx == 1
 
 
 # ---------------------------------------------------------------------------

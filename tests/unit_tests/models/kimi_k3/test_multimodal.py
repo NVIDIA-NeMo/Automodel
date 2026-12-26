@@ -361,15 +361,14 @@ def test_image_span_cannot_cross_ownership_boundary(fault):
         )
 
 
-def test_pipeline_media_cursor_advances_over_text_only_microbatch():
+def test_text_only_microbatch_followed_by_image():
     model = _tiny_vlm()
-    model._vlm_pixel_values_chunks = [torch.empty(0, 3, 2, 2), torch.randn(8, 3, 2, 2)]
-    model._vlm_image_grid_hws_chunks = [torch.empty(0, 2, dtype=torch.long), torch.tensor([[4, 2]])]
-    model._vlm_chunk_idx = 0
     model(input_ids=torch.tensor([[1, 2, 3]]))
-    assert model._vlm_chunk_idx == 1
-    output = model(input_ids=torch.tensor([[1, 63, 63, 2]]))
-    assert model._vlm_chunk_idx == 2
+    output = model(
+        input_ids=torch.tensor([[1, 63, 63, 2]]),
+        pixel_values=torch.randn(8, 3, 2, 2),
+        image_grid_hws=torch.tensor([[4, 2]]),
+    )
     assert torch.isfinite(output.logits).all()
 
 
@@ -438,7 +437,7 @@ def test_packed_document_ids_cannot_reappear_after_another_document() -> None:
         KimiPackedContext(doc_ids=torch.tensor([[1, 1, 2, 2, 1, 1, 0]]))
 
 
-def test_k3_vlm_staged_media_matches_direct_after_text_only_microbatch():
+def test_k3_vlm_image_grid_hws_matches_grid_thws_after_text_only_microbatch():
     model = _tiny_vlm()
     text_ids = torch.tensor([[1, 2, 3]])
     image_ids = torch.tensor([[1, 63, 2]])
@@ -447,12 +446,7 @@ def test_k3_vlm_staged_media_matches_direct_after_text_only_microbatch():
     with torch.no_grad():
         direct_text = model(text_ids)
         direct_image = model(image_ids, pixel_values=pixels, grid_thws=grid)
-        model._vlm_pixel_values_chunks = [pixels[:0], pixels]
-        model._vlm_image_grid_hws_chunks = [grid[:0], grid[:, 1:]]
-        model._vlm_chunk_idx = 0
-        staged_text = model(text_ids)
-        assert model._vlm_chunk_idx == 1
-        staged_image = model(image_ids)
-    assert model._vlm_chunk_idx == 2
-    torch.testing.assert_close(staged_text.logits, direct_text.logits)
-    torch.testing.assert_close(staged_image.logits, direct_image.logits)
+        replayed_text = model(text_ids)
+        hw_image = model(image_ids, pixel_values=pixels, image_grid_hws=grid[:, 1:])
+    torch.testing.assert_close(replayed_text.logits, direct_text.logits)
+    torch.testing.assert_close(hw_image.logits, direct_image.logits)

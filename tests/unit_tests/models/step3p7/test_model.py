@@ -353,20 +353,22 @@ def test_get_pipeline_stage_metas_declares_fp32_logits_for_the_primary_head_only
     assert [o.dtype for o in outs] == [torch.float32, torch.bfloat16, torch.bfloat16]
 
 
-def test_forward_consumes_pp_vlm_chunks_and_drops_mismatched_masks(monkeypatch):
+def test_forward_accepts_patch_kwargs_and_drops_mismatched_masks(monkeypatch):
     wrapper, fake_inner = _wrapper_with_fake_inner()
     monkeypatch.setenv("NEMO_STEP3P7_DEBUG_VISION", "1")
-    wrapper._vlm_chunk_idx = 0
-    wrapper._vlm_pixel_values_chunks = [torch.randn(1, 3, 8, 8)]
-    wrapper._vlm_patch_pixel_values_chunks = [torch.randn(2, 3, 8, 8)]
-    wrapper._vlm_num_patches_chunks = [torch.tensor([2])]
-    wrapper._vlm_patch_newline_mask_chunks = [torch.tensor([True, False])]
 
     input_ids = torch.tensor([[31, 1, 2]])
-    logits = wrapper(input_ids=input_ids, inputs_embeds=torch.randn(1, 3, 8), attention_mask=torch.ones(1, 2))
+    logits = wrapper(
+        input_ids=input_ids,
+        inputs_embeds=torch.randn(1, 3, 8),
+        attention_mask=torch.ones(1, 2),
+        pixel_values=torch.randn(1, 3, 8, 8),
+        patch_pixel_values=torch.randn(2, 3, 8, 8),
+        num_patches=torch.tensor([2]),
+        patch_newline_mask=torch.tensor([True, False]),
+    )
 
     assert logits.shape == (1, 3, 8)
-    assert wrapper._vlm_chunk_idx == 1
     assert fake_inner.last_kwargs["pixel_values"].shape == (1, 3, 8, 8)
     assert fake_inner.last_kwargs["patch_pixel_values"].shape == (2, 3, 8, 8)
     assert torch.equal(fake_inner.last_kwargs["num_patches"], torch.tensor([2]))

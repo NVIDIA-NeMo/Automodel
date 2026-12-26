@@ -1747,8 +1747,8 @@ def test_wrap_vlm_collate_for_pp_prepares_media_chunks():
     split_at = int(patch_counts[0].item())
     assert torch.equal(media["pixel_values"][0], pixel_values[:split_at])
     assert torch.equal(media["pixel_values"][1], pixel_values[split_at:])
-    assert torch.equal(media["image_grid_hws"][0], image_grid_thw[:1])
-    assert torch.equal(media["image_grid_hws"][1], image_grid_thw[1:])
+    assert torch.equal(media["image_grid_thw"][0], image_grid_thw[:1])
+    assert torch.equal(media["image_grid_thw"][1], image_grid_thw[1:])
 
 
 def test_kimi_k25_vl_collate_fn_n_images_per_sample_matches_batch_size_truncation_orphan(collate_mod, monkeypatch):
@@ -3748,7 +3748,7 @@ def test_thd_vlm_collater_preserves_multi_media_pack_counts_for_pp():
     prepared = prepare_vlm_media_for_pp(batch, batch_size=1, n_microbatches=1)
     media = prepared[VLM_PP_MEDIA_KEY]
     assert tuple(media["pixel_values"][0].shape) == (8, 8)
-    assert tuple(media["image_grid_hws"][0].shape) == (2, 3)
+    assert tuple(media["image_grid_thw"][0].shape) == (2, 3)
     assert tuple(media["pixel_values_videos"][0].shape) == (8, 8)
     assert tuple(media["video_grid_thw"][0].shape) == (2, 3)
 

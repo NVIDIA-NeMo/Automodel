@@ -455,8 +455,8 @@ class TestQwen3VLMoeForConditionalGeneration:
         # Should return hidden states directly
         torch.testing.assert_close(result, hidden_states)
 
-    def test_forward_retrieves_pixel_values_from_stored_chunks(self, vl_config, backend_config, moe_config, device):
-        """Test that forward() retrieves pixel_values from stored chunks for PP VLM support."""
+    def test_forward_accepts_pixel_values_and_image_grid_hws(self, vl_config, backend_config, moe_config, device):
+        """Collated image grids reach the model with a temporal axis."""
         model = Qwen3VLMoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         # Get model dtype for consistent tensor creation
         model_dtype = next(model.parameters()).dtype
@@ -465,12 +465,8 @@ class TestQwen3VLMoeForConditionalGeneration:
         # Create input_ids with media tokens (151655 for image)
         input_ids = torch.tensor([[151655, 1, 2, 3]], device=device)
 
-        # Store pixel_values chunks for PP VLM support
         pixel_values_chunk = torch.randn(1, 3, 4, 4, device=device, dtype=model_dtype)
         image_grid_hws_chunk = torch.tensor([[2, 2]], device=device)  # [N, 2] format
-        model._vlm_pixel_values_chunks = [pixel_values_chunk]
-        model._vlm_image_grid_hws_chunks = [image_grid_hws_chunk]
-        model._vlm_chunk_idx = 0
 
         captured_kwargs = {}
 
@@ -486,16 +482,14 @@ class TestQwen3VLMoeForConditionalGeneration:
                 return mock_output
 
             mock_model_forward.side_effect = capture_kwargs
-            model.forward(input_ids=input_ids)
+            model.forward(input_ids=input_ids, pixel_values=pixel_values_chunk, image_grid_hws=image_grid_hws_chunk)
 
-        # pixel_values should be retrieved from chunks
         assert "pixel_values" in captured_kwargs
         torch.testing.assert_close(captured_kwargs["pixel_values"], pixel_values_chunk)
         # image_grid_thw should be converted from [N, 2] to [N, 3] format
         assert "image_grid_thw" in captured_kwargs
         assert captured_kwargs["image_grid_thw"].shape == (1, 3)
         # Chunk index should be incremented
-        assert model._vlm_chunk_idx == 1
 
     def test_forward_handles_thd_format(self, vl_config, backend_config, moe_config, device):
         """Test that forward() correctly handles thd format by calling squeeze_input_for_thd."""
@@ -841,15 +835,7 @@ class TestQwen3VLMoeForConditionalGenerationPPGuard:
         assert captured_kwargs["attention_mask"] is None
 
     def test_video_token_id_is_151656(self, vl_config, backend_config, moe_config, device):
-        """Test that video token ID 151656 (not 151652) is used for media token detection.
-
-        After the PP video chunking refactor, image and video chunks live on
-        separate attributes (``_vlm_pixel_values_chunks`` /
-        ``_vlm_image_grid_hws_chunks`` for images,
-        ``_vlm_pixel_values_videos_chunks`` / ``_vlm_video_grid_thw_chunks``
-        for videos). A video token in ``input_ids`` must therefore consume a
-        video chunk, not an image chunk.
-        """
+        """Video inputs reach the video fields for the scheduled text row."""
         model = Qwen3VLMoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
         model_dtype = next(model.parameters()).dtype
 
@@ -858,9 +844,6 @@ class TestQwen3VLMoeForConditionalGenerationPPGuard:
 
         pixel_values_videos_chunk = torch.randn(8, 3, 2, 2, device=device, dtype=model_dtype)
         video_grid_thw_chunk = torch.tensor([[1, 2, 2]], device=device)
-        model._vlm_pixel_values_videos_chunks = [pixel_values_videos_chunk]
-        model._vlm_video_grid_thw_chunks = [video_grid_thw_chunk]
-        model._vlm_chunk_idx = 0
 
         with patch.object(model.model, "forward") as mock_forward:
             mock_output = MagicMock()
@@ -869,10 +852,12 @@ class TestQwen3VLMoeForConditionalGenerationPPGuard:
             )
             mock_forward.return_value = mock_output
 
-            model.forward(input_ids=input_ids)
+            model.forward(
+                input_ids=input_ids, pixel_values_videos=pixel_values_videos_chunk, video_grid_thw=video_grid_thw_chunk
+            )
 
-        # Chunk should have been consumed (idx incremented)
-        assert model._vlm_chunk_idx == 1
+        assert mock_forward.call_args.kwargs["pixel_values_videos"] is pixel_values_videos_chunk
+        assert mock_forward.call_args.kwargs["video_grid_thw"] is video_grid_thw_chunk
 
 
 @_requires_cuda
@@ -1119,27 +1104,13 @@ class TestQwen3VLMoeModelInlineVisionCpu:
 
 
 class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
-    """CPU-runnable coverage for the PP mask guard and chunked pixel_values dispatch."""
-
-    @staticmethod
-    def _mock_self():
-        ms = MagicMock()
-        ms._vlm_pixel_values_chunks = None
-        ms._vlm_image_grid_hws_chunks = None
-        ms._vlm_pixel_values_videos_chunks = None
-        ms._vlm_video_grid_thw_chunks = None
-        ms._vlm_patch_pixel_values_chunks = None
-        ms._vlm_num_patches_chunks = None
-        ms._vlm_patch_newline_mask_chunks = None
-        ms._vlm_chunk_idx = 0
-        return ms
+    """CPU-runnable coverage for the PP mask guard and explicit pixel_values dispatch."""
 
     @pytest.mark.parametrize("qkv_format", ["bshd", "thd"])
     @pytest.mark.parametrize("media_count", [1, 2])
     @pytest.mark.parametrize("media_kind", ["image", "video", "both"])
     def test_packed_forward_preserves_media_axes(self, qkv_format, media_count, media_kind):
-        ms = self._mock_self()
-        ms._vlm_pixel_values_videos_chunks = None
+        ms = MagicMock()
         ms.lm_head = None
         media = {}
         tokens = []
@@ -1172,7 +1143,7 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
             assert forwarded["cu_seqlens"].tolist() == [0, seq_len]
 
     def test_pp_attention_mask_dropped_on_seq_len_mismatch(self):
-        ms = self._mock_self()
+        ms = MagicMock()
         hidden = 8
         inputs_embeds = torch.randn(1, 4, hidden)
         attention_mask = torch.ones(1, 8, dtype=torch.long)
@@ -1200,7 +1171,7 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
         assert captured["padding_mask"] is None
 
     def test_pp_attention_mask_preserved_on_matching_seq_len(self):
-        ms = self._mock_self()
+        ms = MagicMock()
         hidden = 8
         inputs_embeds = torch.randn(1, 4, hidden)
         attention_mask = torch.ones(1, 4, dtype=torch.long)
@@ -1225,14 +1196,11 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
         assert captured["attention_mask"] is not None
         torch.testing.assert_close(captured["attention_mask"], attention_mask)
 
-    def test_chunked_pixel_values_consumed_for_image_token(self):
-        """Image chunks are consumed when input_ids contains <|image_pad|> (151655)."""
-        ms = self._mock_self()
+    def test_image_grid_hws_adds_temporal_dimension(self):
+        """The spatial grid for an image microbatch acquires a temporal dimension."""
+        ms = MagicMock()
         pixel_chunk = torch.randn(4, 3, 2, 2)
         grid_hws_chunk = torch.tensor([[2, 2]])
-        ms._vlm_pixel_values_chunks = [pixel_chunk]
-        ms._vlm_image_grid_hws_chunks = [grid_hws_chunk]
-        ms._vlm_chunk_idx = 0
 
         input_ids = torch.tensor([[1, 151655, 2, 3]])
 
@@ -1247,30 +1215,21 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
 
         ms.model.side_effect = lambda **kw: capture(**kw)
 
-        Qwen3VLMoeForConditionalGeneration.forward(ms, input_ids=input_ids)
+        Qwen3VLMoeForConditionalGeneration.forward(
+            ms, input_ids=input_ids, pixel_values=pixel_chunk, image_grid_hws=grid_hws_chunk
+        )
 
-        assert ms._vlm_chunk_idx == 1
         assert captured["pixel_values"] is pixel_chunk
         thw = captured["image_grid_thw"]
         assert thw is not None and thw.shape == (1, 3)
         assert torch.equal(thw[:, 0], torch.ones(1, dtype=thw.dtype))
         assert torch.equal(thw[:, 1:], grid_hws_chunk)
 
-    def test_chunked_pixel_values_videos_consumed_for_video_token(self):
-        """Video chunks are consumed when input_ids contains <|video_pad|> (151656).
-
-        Image chunks must not be consumed for video-only input — image and video
-        streams now route through separate chunk arrays after the PP video
-        chunking refactor.
-        """
-        ms = self._mock_self()
+    def test_video_input_reaches_decoder(self):
+        """Video features reach the decoder using the video kwargs."""
+        ms = MagicMock()
         video_chunk = torch.randn(8, 3, 2, 2)
         video_grid_chunk = torch.tensor([[1, 2, 2]])
-        ms._vlm_pixel_values_videos_chunks = [video_chunk]
-        ms._vlm_video_grid_thw_chunks = [video_grid_chunk]
-        ms._vlm_pixel_values_chunks = None
-        ms._vlm_image_grid_hws_chunks = None
-        ms._vlm_chunk_idx = 0
 
         input_ids = torch.tensor([[1, 151656, 2, 3]])
 
@@ -1286,20 +1245,16 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
 
         ms.model.side_effect = lambda **kw: capture(**kw)
 
-        Qwen3VLMoeForConditionalGeneration.forward(ms, input_ids=input_ids)
+        Qwen3VLMoeForConditionalGeneration.forward(
+            ms, input_ids=input_ids, pixel_values_videos=video_chunk, video_grid_thw=video_grid_chunk
+        )
 
-        assert ms._vlm_chunk_idx == 1
         assert captured["pixel_values_videos"] is video_chunk
         assert captured["video_grid_thw"] is video_grid_chunk
-        assert captured["pixel_values"] is None  # image stream untouched
+        assert captured.get("pixel_values") is None  # image stream untouched
 
-    def test_empty_chunk_advances_without_media_tokens(self):
-        ms = self._mock_self()
-        pixel_chunk = torch.randn(4, 3, 2, 2)
-        grid_hws_chunk = torch.tensor([[2, 2]])
-        ms._vlm_pixel_values_chunks = [pixel_chunk[:0]]
-        ms._vlm_image_grid_hws_chunks = [grid_hws_chunk[:0]]
-        ms._vlm_chunk_idx = 0
+    def test_text_only_forward_has_no_media(self):
+        ms = MagicMock()
 
         input_ids = torch.tensor([[1, 2, 3, 4]])
 
@@ -1315,16 +1270,12 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
 
         Qwen3VLMoeForConditionalGeneration.forward(ms, input_ids=input_ids)
 
-        assert ms._vlm_chunk_idx == 1
-        assert captured["pixel_values"] is None
+        assert captured.get("pixel_values") is None
 
-    def test_chunked_pixel_values_passthrough_when_already_3d_grid(self):
-        ms = self._mock_self()
+    def test_three_axis_grid_reaches_decoder(self):
+        ms = MagicMock()
         pixel_chunk = torch.randn(4, 3, 2, 2)
         grid_thw_chunk = torch.tensor([[1, 2, 2]])
-        ms._vlm_pixel_values_chunks = [pixel_chunk]
-        ms._vlm_image_grid_hws_chunks = [grid_thw_chunk]
-        ms._vlm_chunk_idx = 0
 
         input_ids = torch.tensor([[1, 151655, 2, 3]])
 
@@ -1338,7 +1289,9 @@ class TestQwen3VLMoeForConditionalGenerationPpGuardCpu:
 
         ms.model.side_effect = lambda **kw: capture(**kw)
 
-        Qwen3VLMoeForConditionalGeneration.forward(ms, input_ids=input_ids)
+        Qwen3VLMoeForConditionalGeneration.forward(
+            ms, input_ids=input_ids, pixel_values=pixel_chunk, image_grid_hws=grid_thw_chunk
+        )
 
         torch.testing.assert_close(captured["image_grid_thw"], grid_thw_chunk)
 

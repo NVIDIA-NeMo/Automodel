@@ -21,7 +21,7 @@ import torch
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
-from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY, prepare_vlm_media_for_pp, vlm_microbatch_kwargs
 from nemo_automodel.components.distributed.pipelining.functional import split_model_into_stages
 from nemo_automodel.components.models.inkling2.config import Inkling2Config
 from nemo_automodel.components.models.inkling2.multimodal import Inkling2ForConditionalGeneration
@@ -34,8 +34,11 @@ from .test_reference import tiny_config
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.mark.parametrize("grid_key", ["image_grid_thw", "image_grid_hws"])
 @pytest.mark.parametrize("ac", [False, True])
-def test_image_chunks_pipeline_outputs_and_all_decoder_gradients(monkeypatch: pytest.MonkeyPatch, ac: bool) -> None:
+def test_image_chunks_pipeline_outputs_and_all_decoder_gradients(
+    monkeypatch: pytest.MonkeyPatch, ac: bool, grid_key: str
+) -> None:
     """Unequal image ownership, two in-flight graphs and AC retain exact gradients."""
     torch.set_num_threads(1)
     torch.manual_seed(817)
@@ -77,24 +80,21 @@ def test_image_chunks_pipeline_outputs_and_all_decoder_gradients(monkeypatch: py
     grid = torch.tensor([[1, 1, 1], [1, 1, 2]])
     # Two samples own zero and two images respectively, with different patch counts.
     batch = prepare_vlm_media_for_pp(
-        {"pixel_values": patches, "image_grid_thw": grid, "n_images_per_sample": torch.tensor([0, 2])},
+        {"pixel_values": patches, grid_key: grid, "n_images_per_sample": torch.tensor([0, 2])},
         batch_size=2,
         n_microbatches=2,
     )
-    pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True, schedule=None, stages=None))
+    chunks = vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY))
+    assert chunks is not None
     actual, expected = [], []
-    with stage_vlm_media_for_pp(pp, parts, batch):
-        for row in range(2):
-            media = {"pixel_values": patches, "image_grid_thw": grid} if row else {}
-            expected.append(reference(ids[row : row + 1], mm_token_type_ids=mask[row : row + 1], **media))
-            value = parts[0](ids[row : row + 1], mm_token_type_ids=mask[row : row + 1])
-            for part in parts[1:]:
-                value = part(*value, mm_token_type_ids=mask[row : row + 1])
-            actual.append(value)
-            torch.testing.assert_close(value, expected[-1], rtol=0, atol=0)
-        with pytest.raises(ValueError, match="exhausted"):
-            parts[0](ids[:1])
-    assert parts[0]._vlm_pixel_values_chunks is None and parts[0]._vlm_chunk_idx is None
+    for row, chunk in enumerate(chunks):
+        media = {"pixel_values": patches, "image_grid_thw": grid} if row else {}
+        expected.append(reference(ids[row : row + 1], mm_token_type_ids=mask[row : row + 1], **media))
+        value = parts[0](ids[row : row + 1], mm_token_type_ids=mask[row : row + 1], **chunk)
+        for part in parts[1:]:
+            value = part(*value, mm_token_type_ids=mask[row : row + 1])
+        actual.append(value)
+        torch.testing.assert_close(value, expected[-1], rtol=0, atol=0)
     for got, wanted in zip(reversed(actual), reversed(expected)):
         # Restrict scalar objective, retaining all decoder owners including the output head.
         got[..., :37].square().mean().backward()

@@ -628,10 +628,8 @@ def test_two_stage_pipeline_forward_parity(monkeypatch):
     assert len(model_parts) == 2
     assert model_parts[0].model.language_model.embed_norm is not None
 
-    model_parts[0]._vlm_pixel_values_chunks = [pixel_values]
-    model_parts[0]._vlm_chunk_idx = 0
     with torch.no_grad():
-        hidden_states = model_parts[0](input_ids, attention_mask=attention_mask, use_cache=False)
+        hidden_states = model_parts[0](input_ids, pixel_values=pixel_values, attention_mask=attention_mask, use_cache=False)
         actual = model_parts[1](hidden_states, attention_mask=attention_mask, use_cache=False)
 
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)

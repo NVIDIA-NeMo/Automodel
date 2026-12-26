@@ -14,8 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, MutableMapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import Any
 
 import torch
@@ -24,15 +23,15 @@ from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_
 
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
+_GRID_KEYS = ("grid_thws", "image_grid_hws", "image_grid_thw", "image_sizes", "image_position_ids")
+_Media = torch.Tensor | list[torch.Tensor]
+
 _VLM_MEDIA_KEYS = (
     "pixel_values",
     "patch_pixel_values",
     "num_patches",
     "patch_newline_mask",
-    "image_grid_hws",
-    "image_grid_thw",
-    "image_sizes",
-    "image_position_ids",
+    *_GRID_KEYS,
     "n_images_per_sample",
     "pixel_values_videos",
     "video_grid_thw",
@@ -248,21 +247,6 @@ def chunk_step3_media(
     return result
 
 
-def _select_image_grid(
-    image_grid_hws: torch.Tensor | None,
-    image_grid_thw: torch.Tensor | None,
-    image_sizes: torch.Tensor | None,
-    image_position_ids: torch.Tensor | None,
-) -> torch.Tensor | None:
-    if image_grid_hws is not None:
-        return image_grid_hws
-    if image_grid_thw is not None:
-        return image_grid_thw
-    if image_sizes is not None:
-        return image_sizes
-    return image_position_ids
-
-
 def prepare_vlm_media_for_pp(
     batch: MutableMapping[str, Any],
     *,
@@ -286,19 +270,17 @@ def prepare_vlm_media_for_pp(
     patch_pixel_values = batch.pop("patch_pixel_values", None)
     num_patches = batch.pop("num_patches", None)
     patch_newline_mask = batch.pop("patch_newline_mask", None)
-    image_grid_hws = batch.pop("image_grid_hws", None)
-    image_grid_thw = batch.pop("image_grid_thw", None)
-    image_sizes = batch.pop("image_sizes", None)
-    image_position_ids = batch.pop("image_position_ids", None)
+    # Retain the model's grid name. Kimi supplies the full grid and an HW view.
+    grids = {key: batch.pop(key) for key in _GRID_KEYS if key in batch}
+    grid_key = next((key for key, grid in grids.items() if grid is not None), None)
     n_images_per_sample = batch.pop("n_images_per_sample", None)
     pixel_values_videos = batch.pop("pixel_values_videos", None)
     video_grid_thw = batch.pop("video_grid_thw", None)
     n_videos_per_sample = batch.pop("n_videos_per_sample", None)
 
-    image_grid = _select_image_grid(image_grid_hws, image_grid_thw, image_sizes, image_position_ids)
-    pp_media: dict[str, list[torch.Tensor]] = {}
+    pp_media: dict[str, Sequence[_Media]] = {}
 
-    if pixel_values is not None and image_grid is None:
+    if pixel_values is not None and grid_key is None:
         step3_media = chunk_step3_media(
             pixel_values,
             batch_size=batch_size,
@@ -307,21 +289,24 @@ def prepare_vlm_media_for_pp(
             patch_pixel_values=patch_pixel_values,
             patch_newline_mask=patch_newline_mask,
         )
+        # Step3 defaults missing crop counts to zero, but other models only accept pixels.
+        if num_patches is None:
+            del step3_media["num_patches"]
         pp_media.update(step3_media)
 
     if pixel_values_videos is not None and video_grid_thw is None:
         raise ValueError("VLM PP media prep requires video_grid_thw with pixel_values_videos.")
 
-    if pixel_values is not None and image_grid is not None:
+    if pixel_values is not None and grid_key is not None:
         pixel_values_chunks, image_grid_chunks = chunk_vlm_media(
             pixel_values,
-            image_grid,
+            grids[grid_key],
             batch_size=batch_size,
             n_microbatches=n_microbatches,
             n_images_per_sample=n_images_per_sample,
         )
         pp_media["pixel_values"] = pixel_values_chunks
-        pp_media["image_grid_hws"] = image_grid_chunks
+        pp_media[grid_key] = image_grid_chunks
 
     if pixel_values_videos is not None and video_grid_thw is not None:
         pixel_values_videos_chunks, video_grid_thw_chunks = chunk_vlm_media(
@@ -388,87 +373,28 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def _will_run_forward_metadata_inference(pp: Any) -> bool:
-    """Return whether the next schedule step will probe stage 0 with a real forward.
+def vlm_microbatch_kwargs(chunks: Mapping[str, Sequence[_Media]]) -> list[dict[str, _Media]] | None:
+    """Map media columns to first-stage kwargs, retaining empty microbatches.
 
-    Both the legacy ``_configure_outputs_meta`` API and the newer populated
-    ``_user_meta`` API provide analytical stage metadata, so neither needs a
-    forward probe. An unpopulated ``_user_meta`` still uses dynamic inference.
+    Args:
+        chunks: Per-field slices from the collator in PP schedule order.
+
+    Returns:
+        One mapping per microbatch, or None if the batch has no media columns.
+        Tensor slices retain their original storage.
     """
-    schedule = getattr(pp.info, "schedule", None)
-    stages = getattr(pp.info, "stages", None)
-    if schedule is None or not stages:
-        return False
-
-    first_stage = next((stage for stage in stages if getattr(stage, "is_first", False)), None)
-    if first_stage is None or hasattr(first_stage, "_configure_outputs_meta"):
-        return False
-
-    user_meta = getattr(first_stage, "_user_meta", None)
-    if (
-        user_meta is not None
-        and getattr(user_meta, "inputs", None) is not None
-        and getattr(user_meta, "outputs", None) is not None
-    ):
-        return False
-
-    if hasattr(schedule, "_stage_forward_initialized"):
-        return not schedule._stage_forward_initialized
-    if hasattr(schedule, "_stages_forward_initialized"):
-        return not schedule._stages_forward_initialized
-    return False
-
-
-@contextmanager
-def stage_vlm_media_for_pp(pp: Any, model_parts: list[torch.nn.Module], batch: MutableMapping[str, Any]):
-    """Attach dataloader-prepared VLM media chunks to PP stage 0 for one schedule call."""
-    pp_media = batch.pop(VLM_PP_MEDIA_KEY, None)
-    stage0_model = model_parts[0] if pp_media and getattr(pp.info, "has_first_stage", False) else None
-    staged = False
-    metadata_forward_hook = None
-
-    if stage0_model is not None:
-        if "pixel_values" in pp_media:
-            stage0_model._vlm_pixel_values_chunks = pp_media["pixel_values"]
-            stage0_model._vlm_image_grid_hws_chunks = pp_media.get("image_grid_hws")
-            stage0_model._vlm_num_patches_chunks = pp_media.get("num_patches")
-            stage0_model._vlm_patch_pixel_values_chunks = pp_media.get("patch_pixel_values")
-            stage0_model._vlm_patch_newline_mask_chunks = pp_media.get("patch_newline_mask")
-            staged = True
-        if "pixel_values_videos" in pp_media:
-            stage0_model._vlm_pixel_values_videos_chunks = pp_media["pixel_values_videos"]
-            stage0_model._vlm_video_grid_thw_chunks = pp_media.get("video_grid_thw")
-            staged = True
-        if staged:
-            stage0_model._vlm_chunk_idx = 0
-            if _will_run_forward_metadata_inference(pp):
-
-                def reset_media_cursor_after_metadata_forward(_module, _args, _output):
-                    stage0_model._vlm_chunk_idx = 0
-                    metadata_forward_hook.remove()
-
-                metadata_forward_hook = stage0_model.register_forward_hook(reset_media_cursor_after_metadata_forward)
-
-    try:
-        yield
-    finally:
-        if metadata_forward_hook is not None:
-            metadata_forward_hook.remove()
-        if staged and stage0_model is not None:
-            stage0_model._vlm_pixel_values_chunks = None
-            stage0_model._vlm_image_grid_hws_chunks = None
-            stage0_model._vlm_num_patches_chunks = None
-            stage0_model._vlm_patch_pixel_values_chunks = None
-            stage0_model._vlm_patch_newline_mask_chunks = None
-            stage0_model._vlm_pixel_values_videos_chunks = None
-            stage0_model._vlm_video_grid_thw_chunks = None
-            stage0_model._vlm_chunk_idx = None
+    if not chunks:
+        return None
+    return [
+        {key: value for key, value in zip(chunks, row, strict=True) if len(value)}
+        for row in zip(*chunks.values(), strict=True)
+    ]
 
 
 __all__ = [
     "VLM_PP_MEDIA_KEY",
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",
-    "stage_vlm_media_for_pp",
+    "vlm_microbatch_kwargs",
     "wrap_vlm_collate_for_pp",
 ]

@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Actual PP wrapper dispatch uses staged media ownership for every microbatch."""
+"""Actual PP wrapper dispatch uses explicit media ownership for every microbatch."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
 
+from nemo_automodel.components.datasets.vlm.pp_media import vlm_microbatch_kwargs
 from nemo_automodel.components.models.mistral4.model import Mistral3ForConditionalGeneration
 from nemo_automodel.components.models.qwen3_5.model import Qwen3_5ForConditionalGeneration
 from nemo_automodel.components.models.qwen3_5_moe.model import Qwen3_5MoeForConditionalGeneration
@@ -109,19 +110,13 @@ def test_text_then_image_microbatch_matches_explicit_media_and_gradients(model_c
     expected_gradients = {name: parameter.grad.clone() for name, parameter in model.named_parameters()}
     model.zero_grad(set_to_none=True)
 
-    model._vlm_pixel_values_chunks = [pixels[:0], pixels]
-    model._vlm_image_grid_hws_chunks = [grid[:0], grid]
-    model._vlm_chunk_idx = 0
-    if model_class is Step3p7ForConditionalGeneration:
-        for key in ("patch_pixel_values", "num_patches", "patch_newline_mask"):
-            value = direct_kwargs[key]
-            setattr(model, f"_vlm_{key}_chunks", [value[:0], value])
+    chunks = {key: [value[:0], value] for key, value in direct_kwargs.items()}
+    microbatches = vlm_microbatch_kwargs(chunks)
+    assert microbatches is not None and len(microbatches) == 2
 
-    staged_text = model(ids)
-    assert model._vlm_chunk_idx == 1
+    staged_text = model(ids, **microbatches[0])
     assert model.model.calls[-1].get("pixel_values") is None
-    staged_image = model(image_ids)
-    assert model._vlm_chunk_idx == 2
+    staged_image = model(image_ids, **microbatches[1])
     actual_kwargs = model.model.calls[-1]
     for key, expected in direct_kwargs.items():
         torch.testing.assert_close(actual_kwargs[key], expected)
@@ -134,21 +129,15 @@ def test_text_then_image_microbatch_matches_explicit_media_and_gradients(model_c
     staged_logits.square().mean().backward()
     for name, parameter in model.named_parameters():
         torch.testing.assert_close(parameter.grad, expected_gradients[name])
-    with pytest.raises(ValueError, match="chunks exhausted at microbatch 2"):
-        model(ids)
-    assert model._vlm_chunk_idx == 2
 
 
-def test_dense_qwen_explicit_media_uses_cached_token_presence_without_consuming_staged_media():
+def test_dense_qwen_explicit_media_uses_cached_token_presence():
     model = Qwen3_5ForConditionalGeneration.__new__(Qwen3_5ForConditionalGeneration)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(image_token_id=4, video_token_id=5, vision_start_token_id=6)
     pixels = torch.randn(2, 12)
     image_grid = torch.tensor([[1, 1, 2]])
     video_grid = torch.tensor([[2, 1, 1]])
-    model._vlm_pixel_values_chunks = [pixels]
-    model._vlm_image_grid_hws_chunks = [image_grid]
-    model._vlm_chunk_idx = 0
     kwargs = dict(
         pixel_values=pixels,
         image_grid_thw=image_grid,
@@ -157,9 +146,8 @@ def test_dense_qwen_explicit_media_uses_cached_token_presence_without_consuming_
         _vlm_token_presence=(True, False, True),
     )
 
-    image, video, grid, video_grid = model._pop_staged_vlm_media(torch.tensor([[1, 2, 3]]), kwargs)
+    image, video, grid, video_grid = model._resolve_media_inputs(torch.tensor([[1, 2, 3]]), kwargs)
 
     assert image is pixels and grid is image_grid
     assert video is None and video_grid is None
-    assert model._vlm_chunk_idx == 0
     assert "_vlm_token_presence" not in kwargs

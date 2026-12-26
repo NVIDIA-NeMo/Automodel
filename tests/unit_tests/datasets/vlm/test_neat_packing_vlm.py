@@ -690,8 +690,8 @@ def test_image_sizes_and_ownership_survive_native_packing_and_collation():
     prepare_vlm_media_for_pp(batch, batch_size=2, n_microbatches=2)
     media = batch[VLM_PP_MEDIA_KEY]
     assert [value.shape[0] for value in media["pixel_values"]] == [2, 1]
-    torch.testing.assert_close(media["image_grid_hws"][0], documents[0]["image_sizes"])
-    torch.testing.assert_close(media["image_grid_hws"][1], documents[1]["image_sizes"])
+    torch.testing.assert_close(media["image_sizes"][0], documents[0]["image_sizes"])
+    torch.testing.assert_close(media["image_sizes"][1], documents[1]["image_sizes"])
     assert documents[0]["pixel_values"].shape == (2, 3, 8, 8)
     assert documents[1]["pixel_values"].shape == (1, 3, 12, 4)
 

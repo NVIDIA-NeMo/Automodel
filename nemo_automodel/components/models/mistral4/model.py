@@ -20,7 +20,6 @@ import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.mistral3.configuration_mistral3 import Mistral3Config
 
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import (
     BackendConfig,
     LMHead,
@@ -912,10 +911,11 @@ if _HF_MISTRAL3_AVAILABLE:
             padding_mask: torch.Tensor | None = None,
             pixel_values: torch.Tensor | None = None,
             image_sizes: torch.Tensor | None = None,
+            image_grid_hws: torch.Tensor | None = None,
             inputs_embeds: torch.Tensor | None = None,
             **kwargs: Any,
         ) -> torch.Tensor:
-            """Run one text/image microbatch, consuming staged media when present.
+            """Run one text/image microbatch with explicit media inputs.
 
             Args:
                 input_ids: Token IDs [batch, sequence], or [tokens] for THD.
@@ -925,6 +925,7 @@ if _HF_MISTRAL3_AVAILABLE:
                 padding_mask: Optional boolean padding flags matching token axes.
                 pixel_values: Optional pixels [images, channels, height, width].
                 image_sizes: Optional original image sizes [images, 2].
+                image_grid_hws: Collator alias for image sizes when image_sizes is omitted.
                 inputs_embeds: Optional [batch, sequence, hidden] from a prior stage.
                 **kwargs: Packed attention metadata; cumulative token offsets are
                     [segments + 1] and maximum segment lengths are scalars.
@@ -933,12 +934,6 @@ if _HF_MISTRAL3_AVAILABLE:
                 Logits [batch, sequence, vocab], or hidden values with final
                 dimension hidden on a pipeline stage without the output head.
             """
-            # Explicit media ownership advances for text-only microbatches too.
-            if pixel_values is None:
-                media = next_vlm_media_chunk(self)
-                if media is not None:
-                    pixel_values = media.pixel_values
-                    image_sizes = media.image_grid
 
             if "qkv_format" in kwargs and kwargs["qkv_format"] == "thd":
                 input_ids, position_ids, padding_mask, kwargs = squeeze_input_for_thd(
@@ -952,7 +947,7 @@ if _HF_MISTRAL3_AVAILABLE:
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 inputs_embeds=inputs_embeds,
-                image_sizes=image_sizes,
+                image_sizes=image_sizes if image_sizes is not None else image_grid_hws,
                 padding_mask=padding_mask,
                 **kwargs,
             )

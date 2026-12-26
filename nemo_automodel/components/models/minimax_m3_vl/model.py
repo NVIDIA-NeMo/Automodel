@@ -33,7 +33,6 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_batch_aux_only,
     shard_sequence_for_cp_round_robin,
 )
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import (
     BackendConfig,
     get_rope_config,
@@ -792,7 +791,7 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
         logits_to_keep: int | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | MiniMaxM3CausalLMOutput | dict[str, torch.Tensor]:
-        """Run one MiniMax-M3 VL microbatch, consuming staged PP media when present.
+        """Run one MiniMax-M3 VL microbatch with explicit media inputs.
 
         Args:
             input_ids: Token IDs of shape [batch, sequence] on the first stage,
@@ -804,8 +803,6 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
                 [patches, patch_features], where patch_features is
                 channels * temporal_patch_size * patch_size**2 and each image's
                 time * height * width patches are concatenated in image order.
-                When both media inputs are None, the next staged PP media chunk
-                is used.
             image_grid_thw: Optional tensor of shape [images, 3], or a list of
                 [time, height, width] triples, storing each image's patch grid.
             pixel_values_videos: Optional video patch rows of shape
@@ -841,25 +838,10 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
                 "set text_config.num_mtp_modules=0 for pp_size>1 runs."
             )
 
-        if (
-            pixel_values is None
-            and pixel_values_videos is None
-            and input_ids is not None
-            and not torch.is_floating_point(input_ids)
-        ):
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values, image_grid_thw = media.pixel_values, media.image_grid
-                pixel_values_videos, video_grid_thw = media.pixel_values_videos, media.video_grid
+        if image_grid_thw is None:
+            image_grid_thw = kwargs.pop("image_grid_hws", None)
 
         cp_size = self.cp_mesh.size() if self.cp_mesh is not None else 1
-
-        # Media under CP×PP rides the same per-microbatch side channel as cp1×PP:
-        # stage_vlm_media_for_pp stashed grid-aware pixel chunks (pulled just above),
-        # and the embed + vision splice below runs on this microbatch's FULL sequence
-        # before shard_sequence_for_cp_round_robin shards it. So the CP shard composes with the
-        # media staging without changing the stage metas (the first-stage input is
-        # still input_ids [mb, S]; media never enters the stage tensor stream).
 
         # Pipeline stages after the first receive the previous stage's hidden
         # states in the input_ids slot (a float tensor); route them straight to

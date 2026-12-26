@@ -219,22 +219,31 @@ def test_pipeline_hook_keeps_top_level_visual_only_on_stage_zero():
     assert "model.swa_rotary_emb" in output[1]
 
 
-def test_pipeline_media_side_channel_accepts_hw_grid_alias():
-    model = MiMoV2ForCausalLM(_model_config(), backend=_backend())
+def test_pp_truncated_image_and_video_have_no_features_after_placeholders_are_removed():
+    model = MiMoV2ForCausalLM(_model_config(), backend=_backend()).eval()
+    model.lm_head = None
+    ids = torch.tensor([[1, 2]])
+    grid = torch.tensor([[1, 2, 2]])
+    with torch.inference_mode():
+        expected = model(ids).logits
+        output = model(
+            ids,
+            pixel_values=torch.randn(4, 12),
+            image_grid_thw=grid,
+            pixel_values_videos=torch.randn(4, 12),
+            video_grid_thw=grid,
+        ).logits
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+def test_image_grid_hws_alias_matches_thw():
+    model = MiMoV2ForCausalLM(_model_config(), backend=_backend()).eval()
+    ids = torch.tensor([[62, 1]])
     pixels = torch.randn(4, 12)
-    model._vlm_pixel_values_chunks = [pixels]
-    model._vlm_image_grid_hws_chunks = [torch.tensor([[2, 2]])]
-    model._vlm_chunk_idx = 0
-
-    pixel_values, grid_thw, pixel_values_videos, video_grid_thw = model._pull_pipeline_media(
-        torch.tensor([[62, 1]]), None, None, None, None
-    )
-
-    assert pixel_values is pixels
-    torch.testing.assert_close(grid_thw, torch.tensor([[1, 2, 2]]))
-    assert pixel_values_videos is None
-    assert video_grid_thw is None
-    assert model._vlm_chunk_idx == 1
+    with torch.inference_mode():
+        output = model(ids, pixel_values=pixels, image_grid_hws=torch.tensor([[2, 2]])).logits
+        expected = model(ids, pixel_values=pixels, image_grid_thw=torch.tensor([[1, 2, 2]])).logits
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
 
 
 def test_vlm_te_cp_maps_global_media_to_local_dual_chunk_tokens():
@@ -333,11 +342,6 @@ def test_pp_cp_global_masks_keep_vision_execution_and_local_mapping_in_lockstep(
     for local_indices in rank_local_indices:
         model = MiMoV2ForCausalLM(_model_config(), backend=_backend())
         model._pp_return_hidden_states = True
-        model._vlm_pixel_values_chunks = [image_pixels]
-        model._vlm_image_grid_hws_chunks = [image_grid]
-        model._vlm_pixel_values_videos_chunks = [video_pixels]
-        model._vlm_video_grid_thw_chunks = [video_grid]
-        model._vlm_chunk_idx = 0
 
         visual_inputs = []
 
@@ -360,6 +364,10 @@ def test_pp_cp_global_masks_keep_vision_execution_and_local_mapping_in_lockstep(
         original_embeds = model.get_input_embeddings()(local_input_ids).detach().clone()
         output = model(
             input_ids=local_input_ids,
+            pixel_values=image_pixels,
+            image_grid_thw=image_grid,
+            pixel_values_videos=video_pixels,
+            video_grid_thw=video_grid,
             qkv_format="thd",
             cp_size=2,
             **{
@@ -372,7 +380,6 @@ def test_pp_cp_global_masks_keep_vision_execution_and_local_mapping_in_lockstep(
         assert len(visual_inputs) == 2
         assert visual_inputs[0] is image_pixels
         assert visual_inputs[1] is video_pixels
-        assert model._vlm_chunk_idx == 1
 
         expected = original_embeds.clone()
         local_image_mask = local_input_ids.eq(62)
