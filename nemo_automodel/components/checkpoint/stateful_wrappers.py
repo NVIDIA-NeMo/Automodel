@@ -797,6 +797,20 @@ def _copy_full_tensor_into(target: torch.Tensor, full_tensor: torch.Tensor) -> N
         target.copy_(full_tensor.to(target.device))
 
 
+def _spans_devices(model: torch.nn.Module) -> bool:
+    """Check if the materialized parameters of a model part lie on more than one device.
+
+    DCP's ``set_model_state_dict(full_state_dict=True)`` takes one device for a whole part and raises
+    ``Multiple devices found`` for such a part.
+
+    Args:
+        model: One local model part. A DTensor parameter counts with the device of its local tensor;
+            scalars and parameters on the meta device are left out, as DCP leaves them out.
+    """
+    devices = {parameter.device for parameter in model.parameters() if parameter.dim() > 0}
+    return len(devices - {torch.device("meta")}) > 1
+
+
 def _set_peft_state_dict(model: torch.nn.Module, state_dict: dict[str, Any]) -> None:
     """Load PEFT checkpoint tensors into the model, bypassing DCP.
 
@@ -1075,7 +1089,13 @@ class ModelState:
             # own an expert layer, and choosing from local modules would make
             # ranks enter different DCP collectives. Inspect every local model
             # part as a fallback for callers that do not provide the topology.
-            if self.has_expert_parallelism or any(_has_expert_parallelism(part) for part in self.model):
+            # Packed experts kept in host memory (FSDP2Config.offload_packed_experts) lie beside parameters on
+            # the accelerator, which DCP does not load either.
+            if (
+                self.has_expert_parallelism
+                or any(_has_expert_parallelism(part) for part in self.model)
+                or any(_spans_devices(part) for part in self.model)
+            ):
                 for model_part in self.model:
                     _set_peft_state_dict(model_part, state_dict)
                 return
