@@ -35,6 +35,7 @@ def _lock_contents(
     torchvision_version: str = "0.25.0+cu130",
     causal_conv1d_version: str = "1.6.0",
     packaging_version: str = "25.0",
+    flash_revision: str | None = None,
 ) -> str:
     versions = {
         "causal-conv1d": causal_conv1d_version,
@@ -55,13 +56,17 @@ def _lock_contents(
     packages = []
     for name, version in versions.items():
         registry = _TORCH_INDEX if name in {"torch", "torchvision"} else "https://pypi.org/simple"
+        source = f'source = {{ registry = "{registry}" }}'
+        if name == "flash-attn" and flash_revision is not None:
+            url = "https://github.com/Dao-AILab/flash-attention.git"
+            source = f'source = {{ git = "{url}?rev={flash_revision}#{flash_revision}" }}'
         packages.append(
             "\n".join(
                 (
                     "[[package]]",
                     f'name = "{name}"',
                     f'version = "{version}"',
-                    f'source = {{ registry = "{registry}" }}',
+                    source,
                 )
             )
         )
@@ -111,6 +116,26 @@ def test_lock_manifest_pins_build_and_runtime_requirements(tmp_path):
     assert "torch==2.10.0+cu130" in locked_inputs["constraints"]
     assert "torchvision==0.25.0+cu130" in locked_inputs["constraints"]
     assert "transformer-engine-torch==2.19.0" in locked_inputs["wheels"]
+
+
+def test_build_uses_locked_git_revision_and_consumers_install_by_version(tmp_path: Path) -> None:
+    revision = "a" * 40
+    lock = tmp_path / "uv.lock"
+    lock.write_text(_lock_contents(flash_revision=revision))
+    inputs = load_locked_inputs(
+        lock, torch_index=_TORCH_INDEX, python_version="3.12", platform_machine="x86_64", sys_platform="linux"
+    )
+
+    assert f"flash-attn @ git+https://github.com/Dao-AILab/flash-attention.git@{revision}" in inputs["wheel_sources"]
+    assert "transformer-engine[pytorch]==2.19.0" in inputs["wheel_sources"]
+    assert "flash-attn==2.8.3" in inputs["wheels"]
+    assert "flash-attn==2.8.3" in inputs["constraints"]
+    assert _fingerprint(tmp_path, flash_revision=revision) != _fingerprint(tmp_path, flash_revision="b" * 40)
+
+
+def test_build_rejects_unpinned_git_source(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="flash-attn"):
+        _fingerprint(tmp_path, flash_revision="main")
 
 
 def test_te_wheel_build_disables_optional_nccl_ep():

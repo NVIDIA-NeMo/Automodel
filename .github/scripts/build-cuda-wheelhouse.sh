@@ -20,6 +20,10 @@ set -euxo pipefail
 # headers that are not shipped in the public PyTorch wheel used here.
 export NVTE_WITH_NCCL_EP=0
 
+# Build the pinned C++20 sources even when upstream offers a release wheel with the same version.
+export FLASH_ATTENTION_FORCE_BUILD=TRUE
+export MAMBA_FORCE_BUILD=TRUE
+
 : "${TORCH_CU_INDEX:?TORCH_CU_INDEX must be set}"
 : "${WHEELHOUSE_DIR:?WHEELHOUSE_DIR must be set}"
 : "${PYTHON_VERSION:?PYTHON_VERSION must be set}"
@@ -33,6 +37,12 @@ lock_args=(
   --platform-machine "${PLATFORM_MACHINE}"
   --sys-platform "${SYS_PLATFORM}"
 )
+
+# The CUDA base image may omit Git, which pip needs for pinned VCS requirements.
+if ! command -v git >/dev/null; then
+  apt-get -o Acquire::Retries=3 update
+  apt-get -o Acquire::Retries=3 install -y --no-install-recommends git
+fi
 
 python -m venv ./venv
 
@@ -50,7 +60,7 @@ torch_requirement="$(
 python -m pip install --index-url "${TORCH_CU_INDEX}" "${torch_requirement}"
 
 requirements="$(
-  python scripts/cuda_wheelhouse_lock.py --output wheels "${lock_args[@]}"
+  python scripts/cuda_wheelhouse_lock.py --output wheel-sources "${lock_args[@]}"
 )"
 mapfile -t wheelhouse_requirements <<< "${requirements}"
 
