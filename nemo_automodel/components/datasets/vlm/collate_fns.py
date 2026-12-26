@@ -13,7 +13,7 @@
 # limitations under the License.
 import logging
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import cache, partial
 from typing import Any, Dict, List, Protocol, Sequence, Tuple, runtime_checkable
 from unittest.mock import MagicMock
@@ -29,6 +29,7 @@ from nemo_automodel.components.datasets.packing import (
     build_packed_sequence_metadata,
     resolve_packing_contract,
 )
+from nemo_automodel.components.datasets.vlm.conversation import has_loss_flags
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 
 try:
@@ -85,10 +86,10 @@ from nemo_automodel.components.datasets.vlm.utils import default_stop_tokens
 
 
 class UnsupportedTurnSelectionError(ValueError):
-    """A sample chooses which assistant turns to train, and its collate function cannot apply the choice.
+    """A sample chooses which assistant turns to train, and its data path cannot apply the choice.
 
-    This is a configuration error, not a bad sample, so the retry wrapper lets it through:
-    re-sampling would silently drop every such sample.
+    This is a configuration error, not a bad sample, so datasets that replace samples they
+    fail to process let it through: replacing would silently drop every such sample.
     """
 
 
@@ -642,26 +643,69 @@ def mask_labels_to_last_assistant_turn(
     return labels
 
 
-def _refuse_train_on_last_turn_only(examples: Sequence[Dict[str, Any]], collate_name: str) -> None:
-    """Raise for samples flagged ``train_on_last_turn_only`` in a collate function that does not apply it.
+def select_trained_turns(
+    example: Mapping[str, Any], conversation: list[Dict[str, Any]], chat_template: str | None
+) -> tuple[list[Dict[str, Any]], bool]:
+    """Prepare a sample's choice of trained assistant turns for its chat template.
+
+    A sample chooses with a boolean ``train_on_message`` on each assistant message, or
+    with ``train_on_last_turn_only``, which wins when both are present, as NeMo-RL's
+    ``train_only_on_last_assistant_turn`` does. A template that reads ``train_on_message``
+    (Inkling2's) leaves the other turns out of its generation spans, which is exact for
+    any message sequence. For such a template the last-turn choice becomes flags too.
+
+    Args:
+        example: The sample.
+        conversation: The sample's messages as they will be rendered; not modified.
+        chat_template: The processor's chat template, or None if it has none.
+
+    Returns:
+        The messages to render, and whether the caller still has to apply
+        ``mask_labels_to_last_assistant_turn`` to the labels.
+
+    Raises:
+        UnsupportedTurnSelectionError: Messages have flags the template does not read.
+    """
+    last_turn_only = bool(example.get("train_on_last_turn_only"))
+    if not last_turn_only and not has_loss_flags(conversation):
+        return conversation, False
+    if chat_template is None or "train_on_message" not in chat_template:
+        if last_turn_only:
+            return conversation, True
+        raise UnsupportedTurnSelectionError(
+            "Messages have train_on_message, but the chat template does not read it, so turns meant "
+            "only as context would be trained; use a processor whose template applies it (Inkling2)"
+        )
+    if not last_turn_only:
+        return conversation, False
+    last = max((i for i, message in enumerate(conversation) if message["role"] == "assistant"), default=None)
+    return [
+        {**message, "train_on_message": index == last} if message["role"] == "assistant" else message
+        for index, message in enumerate(conversation)
+    ], False
+
+
+def _refuse_turn_selection(examples: Sequence[Dict[str, Any]], collate_name: str) -> None:
+    """Raise for samples that choose their trained turns in a collate function that does not apply it.
 
     Args:
         examples: The batch's samples.
         collate_name: Name of the calling collate function, for the error message.
-
-    Raises:
-        UnsupportedTurnSelectionError: A sample has the flag.
     """
-    if any(example.get("train_on_last_turn_only") for example in examples):
-        raise UnsupportedTurnSelectionError(
-            f"{collate_name} does not apply train_on_last_turn_only; use default_collate_fn or a "
-            "pretokenized dataset for sources that set it"
-        )
+    for option, used in (
+        ("train_on_last_turn_only", any(example.get("train_on_last_turn_only") for example in examples)),
+        ("train_on_message", any(has_loss_flags(example.get("conversation") or ()) for example in examples)),
+    ):
+        if used:
+            raise UnsupportedTurnSelectionError(
+                f"{collate_name} does not apply {option}; use default_collate_fn or a "
+                "pretokenized dataset for sources that set it"
+            )
 
 
 def phi4_mm_collate_fn(examples, processor):
     """Collate function for Phi-4 MM model audio input"""
-    _refuse_train_on_last_turn_only(examples, "phi4_mm_collate_fn")
+    _refuse_turn_selection(examples, "phi4_mm_collate_fn")
 
     # Extract conversations and audio data
     conversations = [example["conversation"] for example in examples]
@@ -769,7 +813,7 @@ def _count_media_per_sample(conversations):
 
 def qwen2_5_collate_fn(examples: list, processor) -> dict[str, torch.Tensor]:
     """Collate function for Qwen2.5 VL model."""
-    _refuse_train_on_last_turn_only(examples, "qwen2_5_collate_fn")
+    _refuse_turn_selection(examples, "qwen2_5_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     texts = [processor.apply_chat_template(conversation, tokenize=False) for conversation in conversations]
@@ -817,7 +861,7 @@ def qwen3_omni_collate_fn(
     use_audio_in_video: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Collate function for Qwen3 Omni processors."""
-    _refuse_train_on_last_turn_only(examples, "qwen3_omni_collate_fn")
+    _refuse_turn_selection(examples, "qwen3_omni_collate_fn")
     if not HAVE_QWEN_OMNI_UTILS:
         raise ImportError(
             "qwen_omni_utils is required for qwen3_omni_collate_fn. Install it with: pip install nemo-automodel[vlm-media]"
@@ -908,7 +952,7 @@ def kimi_vl_collate_fn(
     max_length: int | None = None,
 ) -> Dict[str, torch.Tensor]:
     """Collate function for KimiVL processors."""
-    _refuse_train_on_last_turn_only(examples, "kimi_vl_collate_fn")
+    _refuse_turn_selection(examples, "kimi_vl_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     # Drop overlong samples before processing
@@ -1052,7 +1096,7 @@ def kimi_k25_vl_collate_fn(
     3. Pads all sequences to fixed max_length
     This ensures the model forward pass doesn't change sequence length dynamically.
     """
-    _refuse_train_on_last_turn_only(examples, "kimi_k25_vl_collate_fn")
+    _refuse_turn_selection(examples, "kimi_k25_vl_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     # Optionally drop overlong samples before processing
@@ -1241,7 +1285,7 @@ def nemotron_parse_collate_fn(
     prompt + answer string manually, mask the prompt tokens, and keep the
     image preprocessing handled by the processor.
     """
-    _refuse_train_on_last_turn_only(examples, "nemotron_parse_collate_fn")
+    _refuse_turn_selection(examples, "nemotron_parse_collate_fn")
 
     conversations = [example["conversation"] for example in examples]
 
@@ -1510,6 +1554,12 @@ def default_collate_fn(
         conversations, kept = _drop_overlong_samples(conversations, processor, max_length)
         examples = [examples[i] for i in kept]
 
+    chat_template = processor.chat_template if isinstance(processor, ProcessorMixin) else None
+    if isinstance(chat_template, dict):
+        chat_template = chat_template.get("default")
+    selected = [select_trained_turns(ex, conv, chat_template) for ex, conv in zip(examples, conversations)]
+    conversations = [conversation for conversation, _ in selected]
+
     # transformers>=5 expects processing kwargs (padding/truncation/max_length) to be
     # nested under `processor_kwargs`; only apply_chat_template's own controls
     # (tokenize/return_dict/return_tensors) stay top-level. Passing them flat still
@@ -1521,9 +1571,6 @@ def default_collate_fn(
         processing_kwargs["padding"] = "max_length"
         if drop_overlong:
             processing_kwargs["truncation"] = False  # Pre-filtering guarantees samples fit
-    chat_template = processor.chat_template if isinstance(processor, ProcessorMixin) else None
-    if isinstance(chat_template, dict):
-        chat_template = chat_template.get("default")
     template_has_generation_kwd = bool(chat_template and GENERATION_REGEX.search(chat_template))
     template_kwargs = {"return_assistant_tokens_mask": True} if template_has_generation_kwd else {}
     # One apply_chat_template call renders the batch, so its samples must share their options.
@@ -1581,8 +1628,8 @@ def default_collate_fn(
             uncut = _post_tokenize_hook(uncut, processor)
         return uncut["input_ids"].shape[1]
 
-    for row, (example, conversation) in enumerate(zip(examples, conversations)):
-        if example.get("train_on_last_turn_only"):
+    for row, (conversation, mask_to_last_turn) in enumerate(selected):
+        if mask_to_last_turn:
             # Missing spans are fine only if truncation removed them. The tokenizer truncates to its own
             # limit even without max_length, and an uncut row may fill the limit exactly, so a full row
             # that misses spans is rendered again without truncation and compared.
@@ -2158,7 +2205,7 @@ def nemotron_omni_collate_fn(
     the collate only gathers media into processor kwargs, pads, builds labels, and
     stacks tensors.
     """
-    _refuse_train_on_last_turn_only(examples, "nemotron_omni_collate_fn")
+    _refuse_turn_selection(examples, "nemotron_omni_collate_fn")
     import numpy as np
     from transformers.video_utils import VideoMetadata
 
@@ -2630,7 +2677,7 @@ def llava_onevision_collate_fn(
     Handles image and video inputs using the Qwen-style chat template and
     qwen_vl_utils for vision info processing.
     """
-    _refuse_train_on_last_turn_only(examples, "llava_onevision_collate_fn")
+    _refuse_turn_selection(examples, "llava_onevision_collate_fn")
     conversations = [example["conversation"] for example in examples]
 
     texts = [processor.apply_chat_template(conversation, tokenize=False) for conversation in conversations]

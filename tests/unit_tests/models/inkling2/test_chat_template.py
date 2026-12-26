@@ -77,6 +77,8 @@ def test_template_is_the_published_one_with_expanded_image_bodies() -> None:
     assert blob == PUBLISHED_TEMPLATE_BLOB
     assert processing._PUBLISHED_CHAT_TEMPLATE.count(processing._PUBLISHED_IMAGE_PART) == 1
     assert processing._PUBLISHED_IMAGE_PART not in processing._CHAT_TEMPLATE
+    assert processing._PUBLISHED_CHAT_TEMPLATE.count(processing._PUBLISHED_SPAN_CONDITION) == 1
+    assert processing._PUBLISHED_SPAN_CONDITION not in processing._CHAT_TEMPLATE
     processor = Inkling2Processor(released_tokenizer())
     assert processor.chat_template == processor.tokenizer.chat_template == processing._CHAT_TEMPLATE
 

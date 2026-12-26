@@ -188,9 +188,17 @@ _EXPANDED_IMAGE_PART = (
     '"<|content_image|>" ~ ("<|unused_200054|>" * (part.num_tokens if part.num_tokens is defined else 1))'
     ' ~ "<|end_message|>"'
 )
-_CHAT_TEMPLATE = _PUBLISHED_CHAT_TEMPLATE.replace(_PUBLISHED_IMAGE_PART, _EXPANDED_IMAGE_PART)
-# Message fields the template renders besides role and content.
-_MESSAGE_KEYS = ("reasoning_content", "tool_calls", "name", "tool_call_id")
+# An assistant message with train_on_message false renders the same text outside a
+# generation span, so it stays in the input and gets no loss.
+_PUBLISHED_SPAN_CONDITION = """{%- if message.role == "assistant" -%}
+        {%- generation -%}"""
+_FLAGGED_SPAN_CONDITION = """{%- if message.role == "assistant" and message.train_on_message is not false -%}
+        {%- generation -%}"""
+_CHAT_TEMPLATE = _PUBLISHED_CHAT_TEMPLATE.replace(_PUBLISHED_IMAGE_PART, _EXPANDED_IMAGE_PART).replace(
+    _PUBLISHED_SPAN_CONDITION, _FLAGGED_SPAN_CONDITION
+)
+# Message fields the template reads besides role and content.
+_MESSAGE_KEYS = ("reasoning_content", "tool_calls", "name", "tool_call_id", "train_on_message")
 
 
 def image_grid(height: int, width: int) -> tuple[int, int]:
@@ -269,7 +277,7 @@ def _render_messages(
     ``augment_seed``, and returns its number of image-body tokens. As in the published
     template, images are accepted only in user and tool messages. String or missing
     content is passed as is, and each message keeps its reasoning_content, tool_calls,
-    name and tool_call_id.
+    name, tool_call_id and train_on_message.
     """
     output = []
     for message in messages:
@@ -341,8 +349,9 @@ class Inkling2Processor(ProcessorMixin):
 
     Conversations render through Inkling-2's published chat template, as served: a
     thinking-effort system line, assistant reasoning_content blocks, tool turns, and
-    supervision of whole assistant messages, headers included. Only its image part
-    changes, to write each image's patch tokens. The effort level can differ between
+    supervision of whole assistant messages, headers included. Two parts change: images
+    write their patch tokens, and an assistant message with ``train_on_message`` false is
+    not supervised. Neither changes a served conversation. The effort level can differ between
     conversations with and without reasoning; see ``__init__``.
     """
 
@@ -367,7 +376,8 @@ class Inkling2Processor(ProcessorMixin):
         Args:
             tokenizer: The released tokenizer. Its own chat template, if any, is replaced.
             chat_template: A template to use instead of the published one. It must write
-                each image part's ``num_tokens`` body placeholders.
+                each image part's ``num_tokens`` body placeholders, and read
+                ``train_on_message`` if the data has it.
             reasoning_effort: The thinking-effort level for every conversation, a name such
                 as "high" or a number in [0, 0.99]; None keeps the template's default, 0.9.
                 Recipe YAML reads ``none`` as null, so the "none" level is written as 0 there.

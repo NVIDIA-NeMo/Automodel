@@ -31,6 +31,7 @@ from nemo_automodel.components.datasets.vlm.collate_fns import (
     qwen2_5_collate_fn,
 )
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
+from nemo_automodel.components.models.inkling2 import processing
 from nemo_automodel.components.models.inkling2.processing import Inkling2Processor
 
 pytestmark = pytest.mark.cpu_only
@@ -144,6 +145,11 @@ def test_right_truncation_at_the_tokenizer_limit_supervises_nothing(processor):
 
 @pytest.mark.parametrize("spare", [0, 1, None])
 def test_an_uncut_sample_with_a_missing_span_is_rejected_at_any_length(processor, spare):
+    # A template that does not read train_on_message leaves the final turn to its label spans.
+    template = processing._CHAT_TEMPLATE.replace(
+        processing._FLAGGED_SPAN_CONDITION, processing._PUBLISHED_SPAN_CONDITION
+    )
+    processor = Inkling2Processor(processor.tokenizer, chat_template=template)
     # An empty assistant message right after another one labels no span of its own: 1 span, 2 turns.
     # Filling max_length exactly (spare 0) is not truncation, so it raises like a padded row.
     conversation = [*_conversation(image=False)[:2], {"role": "assistant", "content": []}]
@@ -311,8 +317,12 @@ def test_collate_functions_without_the_flag_refuse_flagged_samples(collate_name)
         {"conversation": _conversation(image=False)},
         {"conversation": _conversation(image=False), "train_on_last_turn_only": True},
     ]
+    extra = {"max_length": 512} if collate_name.startswith("dspark") else {}
     with pytest.raises(ValueError, match=f"{collate_name} does not apply train_on_last_turn_only"):
-        extra = {"max_length": 512} if collate_name.startswith("dspark") else {}
+        getattr(module, collate_name)(examples, None, **extra)
+    del examples[1]["train_on_last_turn_only"]
+    examples[1]["conversation"][1]["train_on_message"] = False
+    with pytest.raises(ValueError, match=f"{collate_name} does not apply train_on_message"):
         getattr(module, collate_name)(examples, None, **extra)
 
 

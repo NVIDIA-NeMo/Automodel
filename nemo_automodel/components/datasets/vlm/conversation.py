@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TypeAlias, TypedDict
 
 import torch
@@ -27,11 +28,22 @@ MediaValue: TypeAlias = (
 )
 
 
-class ConversationMessage(TypedDict):
-    """A role and its text or structured media content."""
+class _RequiredMessageFields(TypedDict):
+    """The fields every message has."""
 
     role: str
     content: str | list[dict[str, MediaValue]]
+
+
+class ConversationMessage(_RequiredMessageFields, total=False):
+    """A role and its text or structured media content, with optional chat fields."""
+
+    reasoning_content: str
+    tool_calls: list[dict[str, MediaValue]]
+    name: str
+    tool_call_id: str
+    # Whether an assistant message is trained. Unset on every message, all of them are.
+    train_on_message: bool
 
 
 class ConversationSample(TypedDict, total=False):
@@ -44,3 +56,39 @@ class ConversationSample(TypedDict, total=False):
     train_on_last_turn_only: bool
     # Extra keyword arguments for this sample's chat template, such as tools or reasoning_effort.
     chat_template_kwargs: dict[str, MediaValue]
+
+
+def has_loss_flags(conversation: Sequence[ConversationMessage | Mapping[str, MediaValue]]) -> bool:
+    """Return whether any message chooses, with ``train_on_message``, if it is trained."""
+    return any(message.get("train_on_message") is not None for message in conversation)
+
+
+def validate_loss_flags(conversation: Sequence[ConversationMessage | Mapping[str, MediaValue]]) -> None:
+    """Check a conversation's optional ``train_on_message`` flags.
+
+    The rules are NeMo-RL's for explicit assistant loss: once any message has the flag,
+    every assistant message needs one, so that no turn is trained or masked by accident.
+
+    Args:
+        conversation: Chat messages, each with a ``role``.
+
+    Raises:
+        ValueError: An assistant message lacks a boolean flag, another role's message is
+            flagged for training, or no message is trained.
+    """
+    if not has_loss_flags(conversation):
+        return
+    trained = False
+    for index, message in enumerate(conversation):
+        flag = message.get("train_on_message")
+        if message.get("role") == "assistant":
+            if not isinstance(flag, bool):
+                raise ValueError(
+                    f"message {index}: every assistant message needs a boolean 'train_on_message' "
+                    f"when any message has one, got {flag!r}"
+                )
+            trained = trained or flag
+        elif flag is not None and flag is not False:
+            raise ValueError(f"message {index}: 'train_on_message' is only for assistant messages")
+    if not trained:
+        raise ValueError("no assistant message has 'train_on_message' set to true")
