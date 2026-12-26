@@ -1,0 +1,146 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Uno-Plus diffusion-adapter training for Qwen3-8B (dllm.mode: uno_plus).
+#
+# This example uses:
+#   - Sparse FlexAttention block-diffusion mask with optional draft_window trimming
+#   - Even-layer LoRA via layer-qualified peft.target_modules to reduce draft overhead
+#   - Causal Markov rectifier head + acceptance-rate confidence head, attached as
+#     model.uno_plus_heads and also exported as standalone safetensors + JSON configs
+#     alongside adapter_model.safetensors (Uno-Plus SGLang loads the rectifier files)
+#   - Staged block-size schedule with per-stage optimizer & LR warmup reset
+#
+# Usage (8 GPUs, single node):
+#   python -m torch.distributed.run --nproc-per-node=8 \
+#       nemo_automodel/recipes/dllm/train_ft.py \
+#       -c examples/dllm_sft/qwen3_8b_uno_plus.yaml
+
+recipe: DiffusionLMSFTRecipe
+
+step_scheduler:
+  global_batch_size: 128    # per-device 1 x grad-accum 16 x 8 GPUs
+  local_batch_size: 1
+  ckpt_every_steps: 2500
+  val_every_steps: 100000
+  max_steps: 20000
+  num_epochs: 3
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+seed: 20260813
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: Qwen/Qwen3-8B
+  torch_dtype: float32      # fp32 master weights (LoRA + aux heads train in fp32), bf16 compute via mp_policy
+  attn_implementation: flex_attention
+
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  # LoRA on the even-numbered layers only, to reduce draft computation.
+  target_modules:
+    - "*.layers.0.*_proj"
+    - "*.layers.2.*_proj"
+    - "*.layers.4.*_proj"
+    - "*.layers.6.*_proj"
+    - "*.layers.8.*_proj"
+    - "*.layers.10.*_proj"
+    - "*.layers.12.*_proj"
+    - "*.layers.14.*_proj"
+    - "*.layers.16.*_proj"
+    - "*.layers.18.*_proj"
+    - "*.layers.20.*_proj"
+    - "*.layers.22.*_proj"
+    - "*.layers.24.*_proj"
+    - "*.layers.26.*_proj"
+    - "*.layers.28.*_proj"
+    - "*.layers.30.*_proj"
+    - "*.layers.32.*_proj"
+    - "*.layers.34.*_proj"
+  dim: 128
+  alpha: 2048
+  dropout: 0.0
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/qwen3-8b-uno-plus
+  model_save_format: safetensors
+
+distributed:
+  strategy: fsdp2
+  dp_size: null
+  tp_size: 1
+  cp_size: 1                 # Uno rejects context parallelism (block-diffusion mask)
+  pp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  autocast_dtype: bfloat16
+  mp_policy:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: float32
+
+dllm:
+  mode: uno_plus
+  loss_chunk_size: 1024
+  draft_window: 0            # Set > 0 (e.g. 2048) for draft context trimming
+  rectifier_rank: 256
+  confidence_weight: 0.1
+  confidence_with_rectifier: true
+  detach_confidence_features: true
+  block_curriculum:
+    schedule: staged         # staged | balanced
+    choices: [2, 4, 8, 16]
+    reset_optimizer_each_stage: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.AdamW
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  lr: 1.0e-5
+  weight_decay: 0.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+lr_scheduler:
+  lr_decay_style: constant
+  init_lr: 0.0
+  lr_warmup_steps: 500
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: open-thoughts/OpenThoughts3-1.2M
+  split: train
+  shuffle_seed: 20260813
+  seq_length: 4096
+  padding: max_length
+  truncation: true
+  unshifted: true
+  tokenizer:
+    pretrained_model_name_or_path: Qwen/Qwen3-8B
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

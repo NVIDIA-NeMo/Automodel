@@ -11,6 +11,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# The staged and balanced block-size schedule formulas in UnoStrategy adapt:
+#   https://github.com/MBZUAI-IFM/uno-plus
+#   Revision: 288b1b6d15f358a842d9ec6d7c056dbbf5165f18
+#   Files:
+#     - xllm/training/dense.py
+#   License: MIT License
+#   Copyright (c) 2024 Max Ma
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 
 """Model-specific strategies for diffusion LLM (dLLM) training.
 
@@ -31,9 +57,11 @@ from __future__ import annotations
 
 import bisect
 import logging
+import random
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, ExitStack, nullcontext
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Literal, Tuple
 
 import torch
 import torch.nn as nn
@@ -66,8 +94,38 @@ from nemo_automodel.components.loss.dllm_loss import (
     UnoPlusHeads,
     scdd_schedule,
 )
+from nemo_automodel.recipes.dllm.uno_plus_export import UnoPlusHeadsAddon
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.checkpoint.addons import CheckpointAddon
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_draft_window(dllm_cfg: dict) -> int:
+    """Parse and validate optional ``dllm.draft_window`` (0 disables clean-prefix trimming)."""
+    draft_window = int(dllm_cfg.get("draft_window", 0))
+    if draft_window < 0:
+        raise ValueError(f"dllm.draft_window must be non-negative, got {draft_window}.")
+    return draft_window
+
+
+def _parse_block_choices(raw_choices: str | Sequence[int] | None) -> tuple[int, ...]:
+    """Parse ``block_curriculum.choices`` from a comma-separated string or int sequence."""
+    if raw_choices is None:
+        return ()
+    if isinstance(raw_choices, str):
+        items = [part.strip() for part in raw_choices.split(",") if part.strip()]
+    elif isinstance(raw_choices, Sequence):
+        items = list(raw_choices)
+    else:
+        raise ValueError(f"Unsupported block_curriculum.choices value: {raw_choices!r}.")
+    choices = tuple(int(item) for item in items)
+    if any(size <= 0 for size in choices):
+        raise ValueError(f"dllm.block_curriculum.choices must contain positive integers, got {choices}.")
+    if len(set(choices)) != len(choices):
+        raise ValueError(f"dllm.block_curriculum.choices must be unique, got {choices}.")
+    return choices
 
 
 def _build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
@@ -106,6 +164,10 @@ class DLLMStrategy(ABC):
         Strategies that need auxiliary models (e.g. a frozen target LM) or
         that resolve ``recipe.mask_token_id`` should do so here.
         """
+
+    def checkpoint_addons(self) -> list[CheckpointAddon]:
+        """Return optional :class:`CheckpointAddon` instances to register on the recipe checkpointer."""
+        return []
 
     def pre_step(self, recipe, batches) -> tuple[int, int]:
         """Pre-process all microbatches before the forward-backward loop.
@@ -417,9 +479,11 @@ class IDLMStrategy(DLLMStrategy):
 
     def __init__(self):
         self.block_size = 1
+        self.draft_window = 0
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self.block_size = int(dllm_cfg.get("block_length", 1))
+        self.draft_window = _parse_draft_window(dllm_cfg)
         return IDLMLoss(
             clean_loss_weight=float(dllm_cfg.get("clean_loss_weight", 0.2)),
             auto_balance=bool(dllm_cfg.get("auto_balance_clean_loss", False)),
@@ -511,13 +575,15 @@ class IDLMStrategy(DLLMStrategy):
         pos = torch.arange(L, device=device)
         concat_position_ids = torch.cat([pos, pos]).unsqueeze(0).expand(concat_input_ids.size(0), -1)
         if getattr(getattr(model, "config", None), "_attn_implementation", None) == "flex_attention":
-            block_mask = create_idlm_block_mask(L, self.block_size, attn, device=device)
+            block_mask = create_idlm_block_mask(L, self.block_size, attn, device=device, draft_window=self.draft_window)
         else:
             # Build the additive mask in the dtype attention runs in (autocast, else the FSDP2 mixed-precision
             # param dtype): an fp32 mask is not cast for us when ``mp_policy.cast_forward_inputs`` is off.
             mp_policy = getattr(recipe.distributed_config, "mp_policy", None)
             mask_dtype = autocast_dtype or getattr(mp_policy, "param_dtype", None) or torch.float32
-            block_mask = create_idlm_sdpa_mask(L, self.block_size, attn, device=device, dtype=mask_dtype)
+            block_mask = create_idlm_sdpa_mask(
+                L, self.block_size, attn, device=device, dtype=mask_dtype, draft_window=self.draft_window
+            )
 
         with train_ctx(), sync_ctx, te_ctx, autocast_ctx, self._forward_context(model, noisy_input_ids, noise_mask):
             out = model(
@@ -614,9 +680,15 @@ class UnoStrategy(IDLMStrategy):
         self._stage_end_steps: list[int] = []
         self._stage_block_sizes: list[int] = []
         self._tokens_per_step: int | None = None
+        self._block_schedule: Literal["fixed", "token_budget", "staged", "balanced"] = "fixed"
+        self._block_choices: tuple[int, ...] = ()
+        self._block_choice_seed: int = 42
 
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self._parse_block_config(dllm_cfg)
+        curriculum = dllm_cfg.get("block_curriculum", None)
+        if curriculum is not None and curriculum.get("reset_optimizer_each_stage", False):
+            raise ValueError("dllm.block_curriculum.reset_optimizer_each_stage requires dllm.mode: uno_plus.")
         return UnoDistillLoss(
             tv_weight=float(dllm_cfg.get("tv_weight", 1.0)),
             kl_weight=float(dllm_cfg.get("kl_weight", 0.0)),
@@ -624,20 +696,54 @@ class UnoStrategy(IDLMStrategy):
         )
 
     def _parse_block_config(self, dllm_cfg: dict) -> None:
-        """Read the fixed ``dllm.block_length`` or the ``dllm.block_curriculum``."""
+        """Read ``dllm.draft_window`` and either ``dllm.block_length`` or ``dllm.block_curriculum``."""
+        self.draft_window = _parse_draft_window(dllm_cfg)
+        self._stage_end_steps = []
+        self._stage_block_sizes = []
+        self._tokens_per_step = None
+        self._block_schedule = "fixed"
+        self._block_choices = ()
+        self._block_choice_seed = 42
         self.block_size = int(dllm_cfg.get("block_length", 1))
         curriculum = dllm_cfg.get("block_curriculum", None)
         if curriculum is not None:
             if dllm_cfg.get("block_length", None) is not None:
                 raise ValueError("Set either dllm.block_length or dllm.block_curriculum, not both.")
-            self._parse_block_curriculum(curriculum)
-            self.block_size = self._stage_block_sizes[0]
+            self.block_size = self._parse_block_curriculum(curriculum)
 
-    def _parse_block_curriculum(self, curriculum) -> None:
-        """Validate the curriculum and record each stage's end step.
+    def _parse_block_curriculum(self, curriculum) -> int:
+        """Validate ``dllm.block_curriculum`` (token-budget stages or Uno-Plus staged/balanced choices).
 
-        Block sizes must strictly increase and every stage must span at least one optimizer step.
+        For token-budget stages, block sizes must strictly increase and every stage must span at least one
+        optimizer step. For ``schedule: staged`` or ``schedule: balanced``, ``choices`` lists the block sizes.
+
+        Returns:
+            Initial diffusion block size for step 0.
         """
+        schedule_raw = curriculum.get("schedule", None)
+        choices_raw = curriculum.get("choices", None)
+        if schedule_raw is not None or choices_raw is not None:
+            schedule_str = str(schedule_raw or "staged").lower()
+            if schedule_str not in ("staged", "balanced"):
+                raise ValueError(
+                    f"Unsupported dllm.block_curriculum.schedule {schedule_str!r}; expected 'staged' or 'balanced'."
+                )
+            choices = _parse_block_choices(choices_raw)
+            if not choices:
+                raise ValueError(f"dllm.block_curriculum.choices must be non-empty for schedule={schedule_str!r}.")
+            if curriculum.get("stages", None) is not None or curriculum.get("tokens_per_step", None) is not None:
+                raise ValueError(
+                    "dllm.block_curriculum takes either schedule/choices or tokens_per_step/stages, not both."
+                )
+            if schedule_str == "balanced" and curriculum.get("reset_optimizer_each_stage", False):
+                raise ValueError(
+                    "dllm.block_curriculum.reset_optimizer_each_stage needs stages; schedule='balanced' has none."
+                )
+            self._block_schedule = "staged" if schedule_str == "staged" else "balanced"
+            self._block_choices = choices
+            self._block_choice_seed = int(curriculum.get("choice_seed", 42))
+            return choices[0]
+
         tokens_per_step = int(curriculum.get("tokens_per_step", 0))
         if tokens_per_step <= 0:
             raise ValueError("dllm.block_curriculum.tokens_per_step must be a positive integer.")
@@ -659,6 +765,38 @@ class UnoStrategy(IDLMStrategy):
             self._stage_block_sizes.append(block_size)
             previous_end, previous_block = end_step, block_size
         self._tokens_per_step = tokens_per_step
+        self._block_schedule = "token_budget"
+        return self._stage_block_sizes[0]
+
+    def _resolve_block_size(self, step: int, total_steps: int | None) -> int:
+        """Resolve the diffusion block size for zero-based optimizer ``step``."""
+        if self._block_schedule == "token_budget":
+            clamped = min(step, self._stage_end_steps[-1] - 1)
+            return self._stage_block_sizes[bisect.bisect_right(self._stage_end_steps, clamped)]
+        if self._block_schedule == "staged":
+            if total_steps is None or total_steps <= 0:
+                raise ValueError(
+                    "staged block-size scheduling requires positive total_steps (step_scheduler.max_steps)."
+                )
+            stage = min(step * len(self._block_choices) // int(total_steps), len(self._block_choices) - 1)
+            return self._block_choices[stage]
+        if self._block_schedule == "balanced":
+            cycle, offset = divmod(step, len(self._block_choices))
+            shuffled = list(self._block_choices)
+            random.Random(self._block_choice_seed + cycle).shuffle(shuffled)
+            return shuffled[offset]
+        return self.block_size
+
+    def _stage_reset_steps(self, total_steps: int | None) -> tuple[int, ...]:
+        """Return zero-based optimizer steps where later curriculum phases begin."""
+        if self._block_schedule == "token_budget":
+            return tuple(self._stage_end_steps[:-1])
+        if self._block_schedule == "staged":
+            num_phases = len(self._block_choices)
+            if total_steps is None or total_steps <= 0 or num_phases <= 1:
+                return ()
+            return tuple((phase * total_steps + num_phases - 1) // num_phases for phase in range(1, num_phases))
+        return ()
 
     def setup_extra(self, recipe) -> None:
         """Run the I-DLM checks, then check the adapter setup and the curriculum budget.
@@ -679,6 +817,11 @@ class UnoStrategy(IDLMStrategy):
             raise ValueError("Uno does not support DoRA (peft.use_dora must be false).")
         if getattr(recipe.distributed_config, "tp_size", 1) > 1:
             raise ValueError("Uno does not support tensor parallelism (tp_size must be 1).")
+        if self._block_schedule == "staged":
+            max_steps = recipe.step_scheduler.max_steps
+            if max_steps is None or int(max_steps) <= 0:
+                raise ValueError("staged block-size scheduling requires positive step_scheduler.max_steps.")
+            return
         if not self._stage_end_steps:
             return
         expected = int(recipe.cfg.get("step_scheduler.global_batch_size")) * int(recipe.cfg.get("dataset.seq_length"))
@@ -706,10 +849,14 @@ class UnoStrategy(IDLMStrategy):
         Returns:
             ``(num_noise_tokens, num_supervised_tokens)`` raw local counts.
         """
-        if self._stage_end_steps:
-            # Steps past the last stage keep its block size.
-            step = min(int(recipe.step_scheduler.step), self._stage_end_steps[-1] - 1)
-            block_size = self._stage_block_sizes[bisect.bisect_right(self._stage_end_steps, step)]
+        if self._block_schedule != "fixed":
+            step = int(recipe.step_scheduler.step)
+            total_steps = (
+                int(recipe.step_scheduler.max_steps)
+                if self._block_schedule == "staged" and recipe.step_scheduler.max_steps is not None
+                else None
+            )
+            block_size = self._resolve_block_size(step, total_steps)
             if block_size != self.block_size:
                 logger.info("Uno block-size curriculum: step %d uses block_size=%d", step, block_size)
             self.block_size = block_size
@@ -811,6 +958,9 @@ class UnoPlusStrategy(UnoStrategy):
         super().__init__()
         self.heads: UnoPlusHeads | None = None
         self._rectifier_rank = 256
+        self._confidence_with_rectifier = True
+        self._detach_confidence_features = True
+        self._reset_optimizer_each_stage = True
         self._num_microbatches = 1
         self._last_restart_step: int | None = None
         self._lm_head_input: torch.Tensor | None = None
@@ -818,6 +968,12 @@ class UnoPlusStrategy(UnoStrategy):
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         self._parse_block_config(dllm_cfg)
         self._rectifier_rank = int(dllm_cfg.get("rectifier_rank", 256))
+        self._confidence_with_rectifier = bool(dllm_cfg.get("confidence_with_rectifier", True))
+        self._detach_confidence_features = bool(dllm_cfg.get("detach_confidence_features", True))
+        curriculum = dllm_cfg.get("block_curriculum", None)
+        self._reset_optimizer_each_stage = (
+            bool(curriculum.get("reset_optimizer_each_stage", True)) if curriculum is not None else True
+        )
         return UnoPlusDistillLoss(
             confidence_weight=float(dllm_cfg.get("confidence_weight", 1.0)),
             chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
@@ -829,7 +985,12 @@ class UnoPlusStrategy(UnoStrategy):
         model = recipe.model_parts[0]
         config = model.config
         self.heads = UnoPlusHeads(
-            config.vocab_size, config.hidden_size, self._rectifier_rank, seed=int(recipe.cfg.get("seed", 42))
+            config.vocab_size,
+            config.hidden_size,
+            self._rectifier_rank,
+            seed=int(recipe.cfg.get("seed", 42)),
+            confidence_with_rectifier=self._confidence_with_rectifier,
+            detach_confidence_features=self._detach_confidence_features,
         ).to(recipe.dist_env.device)
         trained = next(p for p in model.parameters() if p.requires_grad)
         if isinstance(trained, DTensor):
@@ -839,10 +1000,23 @@ class UnoPlusStrategy(UnoStrategy):
         for scheduler in recipe.lr_scheduler or []:
             scheduler.step(0)  # sets the scheduled LR on the new group too
 
+    def checkpoint_addons(self) -> list[CheckpointAddon]:
+        """Export standalone Uno-Plus rectifier and confidence files alongside the PEFT adapter."""
+        return [UnoPlusHeadsAddon(self.heads)] if self.heads is not None else []
+
     def pre_step(self, recipe, batches) -> tuple[int, int]:
         """Restart the optimizer at a curriculum stage boundary, then pick the block size and corrupt."""
         step = int(recipe.step_scheduler.step)
-        if step in self._stage_end_steps[:-1] and step != self._last_restart_step:
+        total_steps = (
+            int(recipe.step_scheduler.max_steps)
+            if self._block_schedule == "staged" and recipe.step_scheduler.max_steps is not None
+            else None
+        )
+        if (
+            self._reset_optimizer_each_stage
+            and step in self._stage_reset_steps(total_steps)
+            and step != self._last_restart_step
+        ):
             logger.info("Uno-Plus: restarting the optimizer state and LR schedule at step %d", step)
             for optimizer in recipe.optimizer:
                 optimizer.state.clear()

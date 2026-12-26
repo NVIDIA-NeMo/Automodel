@@ -90,6 +90,15 @@ def test_uno_plus_smoke():
     assert any(name.startswith("uno_plus_heads.") for name in expected)
 
     checkpoint_dir = resume_cfg.checkpoint.checkpoint_dir
+    ckpt_model_dir = os.path.join(checkpoint_dir, "epoch_0_step_2", "model")
+    if torch.distributed.get_rank() == 0:
+        for filename in (
+            "rectifier_config.json",
+            "rectifier_model.safetensors",
+            "confidence_config.json",
+            "confidence_model.safetensors",
+        ):
+            assert os.path.isfile(os.path.join(ckpt_model_dir, filename)), f"Missing exported {filename}"
     resume_cfg.checkpoint.restore_from = os.path.join(checkpoint_dir, "epoch_0_step_2")
     resume_cfg.checkpoint.checkpoint_dir = os.path.join(checkpoint_dir, "resumed")
     resumed = DiffusionLMSFTRecipe(resume_cfg)

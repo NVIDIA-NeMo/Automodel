@@ -233,6 +233,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         # --- Strategy post-setup hook (e.g. loads frozen target for DFlash) ---
         self.dllm_strategy.setup_extra(self)
+        for addon in self.dllm_strategy.checkpoint_addons():
+            self.checkpointer.add_addon(addon)
         if self.mask_token_id is None:
             raise ValueError(
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."

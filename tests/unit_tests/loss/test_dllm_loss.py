@@ -1822,3 +1822,26 @@ class TestUnoPlusDistillLoss:
         assert out.total_loss.item() == 0.0
         assert inputs["student_logits"].grad is not None
         assert inputs["correction"].grad is not None  # the heads still join the FSDP reduce-scatter
+
+    def test_confidence_feature_options(self):
+        """``confidence_with_rectifier`` selects the head's input; ``detach_confidence_features`` its gradient path."""
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusHeads
+
+        torch.manual_seed(0)
+        prev_ids = torch.randint(0, 17, (6,))
+        for with_rectifier in (True, False):
+            for detach in (True, False):
+                heads = UnoPlusHeads(
+                    17, 12, rank=4, seed=9, confidence_with_rectifier=with_rectifier, detach_confidence_features=detach
+                )
+                hidden = torch.randn(6, 12, requires_grad=True)
+                _, confidence_logits = heads(hidden, prev_ids)
+
+                features = torch.cat([hidden, heads.markov_w1.weight[prev_ids]], dim=-1) if with_rectifier else hidden
+                expected = features @ heads.confidence.weight[0] + heads.confidence.bias
+                torch.testing.assert_close(confidence_logits, expected)
+
+                confidence_logits.sum().backward()
+                assert heads.confidence.weight.grad is not None
+                assert (hidden.grad is None) == detach
+                assert (heads.markov_w1.weight.grad is None) == (detach or not with_rectifier)
