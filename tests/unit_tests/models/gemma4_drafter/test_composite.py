@@ -19,7 +19,8 @@ These tests exercise the composite end-to-end against the real HuggingFace
 config. They cover:
 
   * forward shapes and the ``Gemma4JointOutput`` contract;
-  * the inputs_embeds wiring (``cat(base.embed(input_ids), base.h_final)``);
+  * the inputs_embeds wiring (``cat(base.embed(input_ids[t]), base.h_final[t - 1])``);
+  * parity of the training forward with serving-time drafting, step by step;
   * forwarding of ``shared_kv_states`` from base into drafter;
   * gradient flow on a joint loss
     (``L_base + lambda * L_drafter``) reaches both branches and the base
@@ -99,6 +100,7 @@ def _build_tiny_base(device: torch.device, dtype: torch.dtype):
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=16,
+        global_head_dim=16,
         num_hidden_layers=4,
         num_kv_shared_layers=2,
         intermediate_size=64,
@@ -128,21 +130,22 @@ def _build_tiny_drafter(base_text_cfg, device: torch.device, dtype: torch.dtype)
     from transformers.models.gemma4_assistant.configuration_gemma4_assistant import (
         Gemma4AssistantConfig,
     )
-    from transformers.models.gemma4_assistant.modeling_gemma4_assistant import (
-        Gemma4AssistantForCausalLM,
-    )
+
+    from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterForCausalLM
 
     draft_text = Gemma4TextConfig(
         vocab_size=base_text_cfg.vocab_size,
         hidden_size=24,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=12,
+        head_dim=16,
+        global_head_dim=16,
         num_hidden_layers=2,
         intermediate_size=48,
         rms_norm_eps=1e-6,
         max_position_embeddings=64,
-        layer_types=["full_attention", "sliding_attention"],
+        # Transformers forces the last layer to full attention, so the sliding layer comes first.
+        layer_types=["sliding_attention", "full_attention"],
         sliding_window=8,
         hidden_size_per_layer_input=0,
         vocab_size_per_layer_input=0,
@@ -156,7 +159,7 @@ def _build_tiny_drafter(base_text_cfg, device: torch.device, dtype: torch.dtype)
     )
     cfg._attn_implementation = "eager"
     cfg.text_config._attn_implementation = "eager"
-    model = Gemma4AssistantForCausalLM(cfg).to(device=device, dtype=dtype)
+    model = Gemma4DrafterForCausalLM(cfg).to(device=device, dtype=dtype)
     model.eval()
     return model, draft_text
 
@@ -207,11 +210,11 @@ class TestCompositeForward:
         assert out.hidden_states is not None
         assert out.hidden_states[-1].shape == (1, 4, base_text_cfg.hidden_size)
 
-    def test_drafter_pre_projection_input_is_concat_of_embed_and_h_final(self, composite):
+    def test_drafter_pre_projection_input_is_concat_of_embed_and_previous_h_final(self, composite):
         """The composite must concatenate the base's input embeddings (via
         ``get_input_embeddings()``, which already applies the sqrt(H) scale in
         ``Gemma4TextScaledWordEmbedding``) with the base's final hidden state
-        along ``dim=-1``."""
+        of the previous position along ``dim=-1``."""
         comp, base_text_cfg, _, device, _ = composite
         ids = _input_ids(base_text_cfg, device)
 
@@ -235,7 +238,8 @@ class TestCompositeForward:
             expected_embed = comp.base.get_input_embeddings()(ids)
         h_final = out.hidden_states[-1].detach()
         torch.testing.assert_close(x[..., :H_b], expected_embed)
-        torch.testing.assert_close(x[..., H_b:], h_final)
+        torch.testing.assert_close(x[:, 1:, H_b:], h_final[:, :-1])
+        assert not x[:, 0, H_b:].any()
 
     def test_drafter_receives_base_shared_kv_states(self, composite):
         """The composite must forward the base's ``shared_kv_states`` dict
@@ -283,6 +287,112 @@ class TestCompositeForward:
         # tech report) and is supported.
         comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=2)
         assert comp.drafter_num_steps == 2
+
+
+def _serve_drafter(comp, ids, num_steps):
+    """Draft from every prefix the way HF assisted generation and vLLM do.
+
+    After the target sampled ``ids[:, i]`` from its hidden state at ``i - 1``, its KV cache ends at
+    ``i - 1``. The unmodified HF drafter then takes one query at position ``i``.
+
+    Args:
+        comp: ``Gemma4WithDrafter`` whose sub-models are used.
+        ids: Token ids of shape ``[1, sequence]`` without padding.
+        num_steps: Number of teacher-forced draft steps per prefix.
+
+    Returns:
+        One tensor per step of shape ``[sequence - 1, vocab]``; row ``i - 1`` is drafted from token ``i``.
+        Rows without a teacher-forced input token are NaN.
+    """
+    from transformers.models.gemma4_assistant.modeling_gemma4_assistant import Gemma4AssistantForCausalLM
+
+    hf_drafter = Gemma4AssistantForCausalLM(comp.drafter.config).to(device=ids.device, dtype=comp.drafter.dtype).eval()
+    hf_drafter.load_state_dict(comp.drafter.state_dict())
+    seq = ids.shape[1]
+    base_out = comp.base(input_ids=ids, output_hidden_states=True, return_shared_kv_states=True)
+    embed = comp.base.get_input_embeddings()
+    steps = [torch.full((seq - 1, embed.weight.shape[0]), float("nan"), device=ids.device) for _ in range(num_steps)]
+    for i in range(1, seq):
+        # As after a prefill, pass every key before the query and let the HF mask apply the window.
+        kv = {name: tuple(state[:, :, :i] for state in states) for name, states in base_out.shared_kv_states.items()}
+        hidden = base_out.hidden_states[-1][:, i - 1 : i]
+        for k in range(min(num_steps, seq - i)):
+            out = hf_drafter(
+                inputs_embeds=torch.cat([embed(ids[:, i + k : i + k + 1]), hidden], dim=-1),
+                position_ids=torch.tensor([[i]], device=ids.device),
+                shared_kv_states=kv,
+            )
+            steps[k][i - 1] = out.logits[0, 0].float()
+            hidden = out.last_hidden_state
+    return steps
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize("padding", [0, 3])
+def test_training_forward_matches_serving(device_and_dtype, attn_implementation, padding):
+    """Every draft step sees the token, hidden state, position and target KV that it gets when served."""
+    device, dtype = device_and_dtype
+    torch.manual_seed(0)
+    base, base_text_cfg = _build_tiny_base(device, dtype)
+    drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
+    drafter.set_attn_implementation(attn_implementation)
+    comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=3)
+    text_config = drafter.config.get_text_config()
+    assert text_config.layer_types == ["sliding_attention", "full_attention"]
+    seq = 14
+    assert seq > text_config.sliding_window + 2  # some keys fall outside the window
+    ids = _input_ids(base_text_cfg, device, seq=seq)
+    batch, mask = ids, None
+    if padding:
+        batch = torch.cat([ids, ids.new_zeros(1, padding)], dim=1)
+        mask = torch.cat([torch.ones_like(ids), ids.new_zeros(1, padding)], dim=1)
+
+    with torch.no_grad():
+        trained = comp(input_ids=batch, attention_mask=mask).drafter_logits
+        served = _serve_drafter(comp, ids, num_steps=3)
+
+    tolerance = {} if dtype == torch.float32 else {"atol": 5e-2, "rtol": 5e-2}
+    assert len(trained) == len(served) == 3
+    for k, (train_logits, serve_logits) in enumerate(zip(trained, served)):
+        valid = seq - 1 - k
+        assert torch.isfinite(train_logits).all()
+        torch.testing.assert_close(train_logits[0, 1 : 1 + valid].float(), serve_logits[:valid], **tolerance)
+
+
+def test_drafter_logits_do_not_depend_on_later_tokens(composite):
+    """A drafter that sees the token it must predict trains to a low loss and drafts badly when served."""
+    comp, base_text_cfg, _, device, _ = composite
+    ids = _input_ids(base_text_cfg, device, seq=12)
+    changed = ids.clone()
+    changed[:, 7:] = (changed[:, 7:] + 1) % base_text_cfg.vocab_size
+    with torch.no_grad():
+        expected = comp(input_ids=ids).drafter_logits[0]
+        actual = comp(input_ids=changed).drafter_logits[0]
+    torch.testing.assert_close(actual[:, :7], expected[:, :7])
+    assert not torch.allclose(actual[:, 7:], expected[:, 7:])
+
+
+def test_left_padding_keeps_drafter_loss_and_gradients_finite(device_and_dtype):
+    """Queries that see no real target KV must not turn the softmax into NaN."""
+    device, dtype = device_and_dtype
+    torch.manual_seed(0)
+    base, base_text_cfg = _build_tiny_base(device, dtype)
+    drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
+    drafter.set_attn_implementation("sdpa")
+    comp = Gemma4WithDrafter(base, drafter)
+    ids = _input_ids(base_text_cfg, device, seq=6)
+    mask = torch.tensor([[0, 0, 1, 1, 1, 1]], device=device)
+    logits = comp(input_ids=ids, attention_mask=mask).drafter_logits[0]
+    logits.float().logsumexp(-1).sum().backward()
+    assert torch.isfinite(logits).all()
+    assert all(torch.isfinite(p.grad).all() for p in drafter.parameters() if p.grad is not None)
+
+
+def test_drafter_rejects_attention_without_an_explicit_mask(composite):
+    comp, base_text_cfg, _, device, _ = composite
+    comp.drafter.config.get_text_config()._attn_implementation = "flash_attention_2"
+    with pytest.raises(NotImplementedError, match="flash_attention_2"):
+        comp(input_ids=_input_ids(base_text_cfg, device))
 
 
 def test_ordered_drafter_trains_on_full_vocabulary_logits(device_and_dtype):

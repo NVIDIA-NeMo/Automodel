@@ -352,14 +352,18 @@ class TestForwardK1:
         # drafter_loss_weight is plumbed from the composite onto the output.
         assert out.drafter_loss_weight == comp.drafter_loss_weight
 
-    def test_inputs_embeds_is_concat_of_embed_and_h_final(self):
+    def test_inputs_embeds_is_concat_of_embed_and_previous_h_final(self):
         comp, b, d = _make_composite(K=1, hidden=8, vocab=16)
         ids = torch.randint(0, 16, (1, 4))
-        comp(input_ids=ids)
+        out = comp(input_ids=ids)
         # The drafter sees exactly one call with inputs_embeds.shape[-1] = 2H.
         assert len(d.calls) == 1
         ie = d.calls[0]["inputs_embeds"]
         assert ie.shape == (1, 4, 2 * 8)
+        # The backbone slot is one position behind the token, as in serving.
+        h_final = out.hidden_states[-1]
+        torch.testing.assert_close(ie[:, 1:, 8:], h_final[:, :-1])
+        assert not ie[:, 0, 8:].any()
 
     def test_shared_kv_states_forwarded_verbatim(self):
         comp, b, d = _make_composite(K=1)
