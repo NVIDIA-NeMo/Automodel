@@ -682,6 +682,57 @@ def test_preemption_iteration_stops_without_explicit_break():
         scheduler.sig_handler.release()
 
 
+@pytest.mark.parametrize(
+    "signal_step, ckpt_every, validate_on_checkpoint",
+    [
+        pytest.param(0, 100, True, id="first-update"),
+        pytest.param(1, 2, True, id="periodic-checkpoint"),
+        pytest.param(1, 100, False, id="independent-validation"),
+        pytest.param(7, 100, True, id="epoch-checkpoint"),
+    ],
+)
+def test_preemption_stops_at_signaled_update(signal_step, ckpt_every, validate_on_checkpoint):
+    """Mirror the recipe's epoch loop and validation-before-checkpoint order."""
+    scheduler = _make_scheduler(
+        preemption_signal="SIGUSR1",
+        num_epochs=2,
+        ckpt_every_steps=ckpt_every,
+        val_every_steps=2,
+        validate_on_checkpoint=validate_on_checkpoint,
+    )
+    try:
+        checkpoints = []
+        validations = []
+        for epoch in scheduler.epochs:
+            scheduler.set_epoch(epoch)
+            for _ in scheduler:
+                if scheduler.step == signal_step:
+                    _signal.raise_signal(_signal.SIGUSR1)
+                if scheduler.is_val_step:
+                    validations.append(scheduler.step)
+                if scheduler.is_ckpt_step:
+                    checkpoints.append(scheduler.state_dict()["step"])
+        assert scheduler.step == signal_step + 1
+        assert checkpoints == [signal_step + 1]
+        assert signal_step not in validations
+        assert scheduler.sigterm_flag
+    finally:
+        scheduler.sig_handler.release()
+
+
+def test_signal_on_final_update_keeps_normal_final_checkpoint():
+    scheduler = _make_scheduler(preemption_signal="SIGUSR1", max_steps=1)
+    try:
+        for _ in scheduler:
+            _signal.raise_signal(_signal.SIGUSR1)
+            assert scheduler.is_val_step
+            assert scheduler.is_ckpt_step
+        assert scheduler.step == 1
+        assert not scheduler.sigterm_flag
+    finally:
+        scheduler.sig_handler.release()
+
+
 def test_preemption_poll_is_cached_once_per_step():
     """
     sigterm_received must issue at most one cross-rank poll per step, no matter
