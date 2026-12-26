@@ -60,6 +60,7 @@ class MeshAxisName(str, Enum):
     CP = "cp"
     TP = "tp"
     EP = "ep"
+    ETP = "etp"
     EP_SHARD = "ep_shard"
 
 
@@ -73,6 +74,10 @@ class ParallelismSizes:
 
     This is durable user intent, not runtime topology. ``MeshContext`` derives
     its size properties from live ``DeviceMesh`` objects after build.
+
+    Set ``distributed.etp_size`` to split the intermediate width of each grouped
+    expert. Its default of 1 leaves EP unchanged. The product of the EP and ETP
+    degrees must divide the number of ranks in one pipeline stage.
     """
 
     dp_size: int | None = None
@@ -81,6 +86,13 @@ class ParallelismSizes:
     pp_size: int = 1
     cp_size: int = 1
     ep_size: int = 1
+    etp_size: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.etp_size, int) or isinstance(self.etp_size, bool) or self.etp_size < 1:
+            raise ValueError("etp_size must be a positive integer")
+        if self.etp_size > 1 and self.ep_size <= 1:
+            raise ValueError("Expert tensor parallelism requires ep_size > 1")
 
 
 @dataclass
@@ -169,6 +181,11 @@ class MeshContext:
     def ep_size(self) -> int:
         """Expert-parallel degree (from ``moe_mesh``, default ``1``)."""
         return _get_axis_size(self.moe_mesh, MeshAxisName.EP)
+
+    @property
+    def etp_size(self) -> int:
+        """Number of ranks sharing each routed expert's intermediate dimension."""
+        return _get_axis_size(self.moe_mesh, MeshAxisName.ETP)
 
     @property
     def dp_size(self) -> int | None:

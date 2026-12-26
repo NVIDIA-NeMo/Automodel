@@ -386,29 +386,20 @@ class _HybridEPMetadataProcessor(nn.Module):
             token_indices with shape [tokens, top_k]. In dense mode, it is a Boolean routing map
             with shape [tokens, experts]. Probabilities have shape [tokens, experts] in both modes.
         """
-        if not self.compact_routing:
-            if self.permute_fusion:
-                return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
+        if self.permute_fusion and not self.compact_routing:
+            return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
 
-            batch_size = token_indices.shape[0]
-            routing_map = torch.zeros((batch_size, self.num_experts), dtype=torch.bool, device=token_indices.device)
-            multihot_probs = torch.zeros((batch_size, self.num_experts), dtype=torch.float, device=token_indices.device)
-            mask = token_indices != -1
-            valid_indices = token_indices[mask]
-            row_indices = torch.arange(batch_size, device=token_indices.device).repeat_interleave(mask.sum(dim=1))
-            routing_map[row_indices, valid_indices] = True
-            multihot_probs[row_indices, valid_indices] = token_probs[mask]
-            return routing_map, multihot_probs
+        shape = (token_indices.shape[0], self.num_experts)
+        valid = token_indices >= 0
+        safe_indices = token_indices.clamp_min(0).long()
+        safe_probs = token_probs.masked_fill(~valid, 0).float()
+        multihot_probs = safe_probs.new_zeros(shape).scatter_add_(1, safe_indices, safe_probs)
+        if self.compact_routing:
+            return token_indices, multihot_probs
 
-        valid = token_indices != -1
-        safe_indices = token_indices.masked_fill(~valid, 0).long()
-        safe_probs = torch.where(valid, token_probs, torch.zeros_like(token_probs)).float()
-        multihot_probs = torch.zeros(
-            (token_indices.shape[0], self.num_experts),
-            dtype=torch.float,
-            device=token_indices.device,
-        ).scatter_add(1, safe_indices, safe_probs)
-        return token_indices, multihot_probs
+        # A masked slot may share index 0 with a valid route, even one with zero probability.
+        routing_map = valid.new_zeros(shape).scatter_add_(1, safe_indices, valid)
+        return routing_map, multihot_probs
 
 
 # DeepEP's hybrid-ep metadata allgather asserts bytes_per_rank % 16 == 0 on a
@@ -1098,6 +1089,7 @@ class MoEFlexTokenDispatcher:
         ep_group: torch.distributed.ProcessGroup,
         hidden_dim: int | None = None,
         max_num_local_experts: int | None = None,
+        etp_size: int = 1,
     ) -> None:
         """
         Initialize the Flex token dispatcher.
@@ -1106,7 +1098,8 @@ class MoEFlexTokenDispatcher:
             num_local_experts (int): Number of local experts on the current device.
             local_expert_indices (list[int]): Indices of local experts on the current device.
             config (TokenDispatcherConfig): Configuration for the transformer model.
-            ep_group (torch.distributed.ProcessGroup): Process group for MoE operations.
+            ep_group (torch.distributed.ProcessGroup): Flattened EP x ETP dispatch group.
+            etp_size: Number of adjacent ranks computing complementary shards of one expert.
             hidden_dim: Dispatched token width; required for NCCL-EP initialization.
             max_num_local_experts: Largest per-rank expert count over every MoE layer of this process. HybridEP
                 sizes its process-global buffer for it; ``None`` means this layer's ``num_local_experts``.
@@ -1115,9 +1108,8 @@ class MoEFlexTokenDispatcher:
         self.shared_experts = None
 
         self.group = ep_group
-        self.ep_size = ep_group.size()
-
-        self.tp_size = 1  # TP is not used
+        self.ep_size = ep_group.size() // etp_size
+        self.tp_size = etp_size
 
         self.num_local_experts = num_local_experts
         self.local_expert_indices = local_expert_indices
@@ -1137,8 +1129,8 @@ class MoEFlexTokenDispatcher:
                 self.config.nccl_ep,
                 group=ep_group,
                 hidden_dim=hidden_dim,
-                num_experts=self.config.num_moe_experts,
-                top_k=self.config.moe_router_topk,
+                num_experts=self.tp_size * self.config.num_moe_experts,
+                top_k=self.tp_size * self.config.moe_router_topk,
             )
         elif backend == "uccl_ep":
             if set_uccl_num_sms is not None:
@@ -1269,7 +1261,8 @@ class MoEFlexTokenDispatcher:
                 )
             self.hybridep_metadata_processor = _HybridEPMetadataProcessor(
                 num_experts=self.tp_size * self.config.num_moe_experts,
-                permute_fusion=self.config.moe_permute_fusion,
+                # With ETP, save only top-k indices for backward instead of a dense position map per shard.
+                permute_fusion=self.config.moe_permute_fusion and self.tp_size == 1,
                 compact_routing=self.config.moe_hybridep_compact_routing,
             )
         else:
@@ -1337,11 +1330,33 @@ class MoEFlexTokenDispatcher:
         self.hidden_shape = hidden_states.shape
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
 
+        if self.tp_size > 1:
+            # Flex dispatch sends each selected expert to every width shard. Combine
+            # sums the partial outputs. Autograd sums the routing-weight derivatives.
+            local = self.num_local_experts
+            # Width-shard IDs can exceed the dtype even when every logical expert ID fits.
+            if self.config.num_moe_experts * self.tp_size - 1 > torch.iinfo(token_indices.dtype).max:
+                token_indices = token_indices.long()
+            first = token_indices + (token_indices // local) * ((self.tp_size - 1) * local)
+            offsets = torch.arange(self.tp_size, device=token_indices.device, dtype=token_indices.dtype) * local
+            slots = first.unsqueeze(-1) + offsets
+            token_indices = slots.masked_fill(token_indices.unsqueeze(-1) < 0, -1).flatten(1)
+            token_probs = token_probs.unsqueeze(-1).expand(-1, -1, self.tp_size).flatten(1).contiguous()
+
         if isinstance(self._comm_manager, _HybridEPManager):
             assert self.hybridep_metadata_processor is not None
             routing_data, multihot_probs = self.hybridep_metadata_processor(token_indices, token_probs)
             self._comm_manager.token_probs = multihot_probs
             if self.config.moe_hybridep_compact_routing:
+                if self.tp_size > 1:
+                    # HybridEP counts repeated IDs twice. Deduplicate only the wire metadata;
+                    # the dense weights above retain every original slot for probability gradients.
+                    first_lane = routing_data[:, :: self.tp_size]
+                    ids, order = first_lane.sort(dim=1, stable=True)
+                    repeated = torch.zeros_like(first_lane, dtype=torch.bool)
+                    repeated.scatter_(1, order[:, 1:], ids[:, 1:] == ids[:, :-1])
+                    lanes = routing_data.unflatten(1, (first_lane.size(1), self.tp_size))
+                    routing_data = lanes.masked_fill(repeated.unsqueeze(-1), -1).flatten(1)
                 self._comm_manager.token_indices = routing_data
                 self._comm_manager.routing_map = None
             else:

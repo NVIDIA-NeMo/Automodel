@@ -203,7 +203,21 @@ def test_flattened_axes_omit_nccl_timeout_when_unconfigured():
     assert source_mesh._flatten.call_args.kwargs["backend_override"] is None
 
 
-def test_fsdp2_forwards_nccl_timeout_to_moe_mesh(monkeypatch):
+@pytest.mark.parametrize("etp_size", [0, -1, 1.5, True])
+def test_etp_requires_positive_integer(etp_size):
+    with pytest.raises(ValueError, match="etp_size"):
+        ParallelismSizes(ep_size=2, etp_size=etp_size)
+
+
+def test_invalid_expert_mesh():
+    with pytest.raises(ValueError, match="ep_size > 1"):
+        ParallelismSizes(etp_size=2)
+    with pytest.raises(ValueError, match="divisible"):
+        _create_fsdp2_device_mesh(ParallelismSizes(ep_size=4, etp_size=3), world_size=8)
+
+
+@pytest.mark.parametrize("etp_size", [1, 2])
+def test_fsdp2_forwards_nccl_timeout_to_moe_mesh(monkeypatch, etp_size):
     device_mesh = Mock()
     moe_mesh = Mock()
     monkeypatch.setattr(mesh_utils, "_init_named_mesh", Mock(return_value=device_mesh))
@@ -211,7 +225,7 @@ def test_fsdp2_forwards_nccl_timeout_to_moe_mesh(monkeypatch):
     monkeypatch.setattr(mesh_utils, "_create_moe_mesh", create_moe_mesh)
 
     result = _create_fsdp2_device_mesh(
-        ParallelismSizes(dp_size=8, ep_size=2),
+        ParallelismSizes(dp_size=8, ep_size=2, etp_size=etp_size),
         world_size=8,
         timeout_minutes=30,
     )
@@ -219,8 +233,9 @@ def test_fsdp2_forwards_nccl_timeout_to_moe_mesh(monkeypatch):
     assert result == (device_mesh, moe_mesh)
     create_moe_mesh.assert_called_once_with(
         device_mesh,
-        ep_shard_size=4,
+        ep_shard_size=4 // etp_size,
         ep_size=2,
+        etp_size=etp_size,
         pp_size=1,
         timeout_minutes=30,
         ranks=None,
