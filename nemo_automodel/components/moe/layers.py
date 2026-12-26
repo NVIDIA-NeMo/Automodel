@@ -37,6 +37,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
+from nemo_automodel.shared.matrix_layout import RoutingMatrixModule
 
 
 def sqrt_softplus_stable(scores: torch.Tensor) -> torch.Tensor:
@@ -268,7 +269,7 @@ class _GateRoutingCore(nn.Module):
         return gate._route_scores(scores)
 
 
-class Gate(nn.Module):
+class Gate(RoutingMatrixModule, nn.Module):
     """
     Gating mechanism for routing inputs in a mixture-of-experts (MoE) model.
 
