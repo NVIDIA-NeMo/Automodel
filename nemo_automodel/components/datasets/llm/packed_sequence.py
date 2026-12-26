@@ -379,7 +379,8 @@ def pack_dataset(
         split (str): Whether the dataset is 'train', 'val' or 'test'
         packed_sequence_size (int): Number of tokens in a pack
         max_packs (int): Maximum number of packs. Default: None
-        drop_long_samples (bool): If True, drop samples that are longer than packed_sequence_size.
+        drop_long_samples (bool): If True, drop samples whose length, including alignment padding, is longer
+            than packed_sequence_size. Otherwise such a sample raises ValueError.
         cp_size (int): Context parallel size. When > 1, each sequence will be padded to be
             divisible by 2*cp_size for context parallel processing. Default: 1 (no CP).
         pad_to_multiple_of (int): Align each document's physical span to this many tokens,
@@ -421,22 +422,23 @@ def pack_dataset(
         # packed_sequence_size and we're unable to split it, user needs to modify
         # one of the two parameters
         seq_len = len(input_ids)
-        if drop_long_samples and seq_len > packed_sequence_size:
+        # Alignment padding counts toward the pack budget, so measure the padded length.
+        cp_padded_len = ((seq_len + cp_divisibility_factor - 1) // cp_divisibility_factor) * cp_divisibility_factor
+        if drop_long_samples and cp_padded_len > packed_sequence_size:
             if not logged_drop_long_samples:
                 logged_drop_long_samples = True
                 logger.info(f"Dataset has sampels longer than {packed_sequence_size}, will be skipped")
             continue
 
-        if seq_len > packed_sequence_size:
+        if cp_padded_len > packed_sequence_size:
             raise ValueError(
-                f"Dataset sample is too long ({seq_len} > {packed_sequence_size}). "
+                f"Dataset sample is too long ({cp_padded_len} > {packed_sequence_size}). "
                 "Please increase `packed_sequence_size`.",
             )
 
         # Apply CP padding if needed
         if cp_divisibility_factor > 1:
             # Pad sequence to be divisible by 2*cp_size
-            cp_padded_len = ((seq_len + cp_divisibility_factor - 1) // cp_divisibility_factor) * cp_divisibility_factor
             cp_padding_amount = cp_padded_len - seq_len
 
             if cp_padding_amount > 0:
