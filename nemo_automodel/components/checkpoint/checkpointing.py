@@ -1304,13 +1304,9 @@ class Checkpointer:
                 state_dict_from_disk = {}
             t_adapt = time.monotonic()
 
-            # Apply key_mapping (e.g. _checkpoint_conversion_mapping) so that
-            # HF checkpoint keys are renamed to match the model's parameter FQNs.
-            # Without this, VLM models like Gemma3ForConditionalGeneration whose
-            # checkpoint keys differ from their module hierarchy (e.g.
-            # "language_model.model.X" vs "model.language_model.X") would silently
-            # fail to load base weights when using strict=False.
-            if key_mapping and state_dict_from_disk:
+            # Adapters return native keys. Applying HF renames again can silently
+            # leave parameters at their initial values under strict=False.
+            if uses_standard_hf_state_dict and key_mapping and state_dict_from_disk:
                 state_dict_from_disk = _apply_key_mapping(state_dict_from_disk, key_mapping)
 
             materialized_tied_lm_head = materialize_missing_tied_lm_head(
