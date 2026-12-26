@@ -807,9 +807,9 @@ def make_agent_chat_dataset(
                 tokenizer,
                 eos_token_id,
                 pad_token_id,
-                seq_length=seq_length + 1,
+                seq_length=seq_length,
                 padding=False,
-                truncation=True,
+                truncation=False,
                 mask_reasoning_content=mask_reasoning_content,
                 # Only the length is read here and the loss-mask options never change
                 # input_ids, so skip the generation-prompt renders on this probe.
@@ -819,10 +819,10 @@ def make_agent_chat_dataset(
                 truncate_history=truncate_history,
                 trim_incomplete_last_turn=trim_incomplete_last_turn,
             )
-            # Rendered with a ``seq_length + 1`` budget above, so an over-long
-            # trace comes back at ``seq_length + 1`` tokens. A trace that lands
-            # on exactly ``seq_length`` fits the real budget and is kept.
-            return len(tokenized["input_ids"]) <= seq_length
+            # Rendered without truncation above. ``input_ids`` are shifted for
+            # next-token prediction, so they are one token shorter than the trace:
+            # a trace of exactly ``seq_length`` tokens fits and is kept.
+            return len(tokenized["input_ids"]) < seq_length
 
         dataset = dataset.filter(fits_sequence_length)
 
