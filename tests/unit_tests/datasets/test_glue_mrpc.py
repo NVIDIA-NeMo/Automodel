@@ -15,8 +15,11 @@ import re
 from typing import Any, Dict, List
 
 import pytest
+from datasets import Dataset
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
-from nemo_automodel.components.datasets.llm.seq_cls import GLUE_MRPC
+from nemo_automodel.components.datasets.llm.seq_cls import GLUE_MRPC, SeqClsSample
 
 
 class FakeProcessedDataset:
@@ -138,6 +141,29 @@ def test_glue_mrpc_max_length_resolution(
     # Assert the tokenizer call received the resolved max_length
     assert "max_length" in tokenizer.last_kwargs
     assert tokenizer.last_kwargs["truncation"] is True
+
+
+@pytest.mark.parametrize("pad_token, pad_token_id", [("[PAD]", 0), (None, None)])
+def test_sample_matches_declared_record(
+    monkeypatch: pytest.MonkeyPatch, pad_token: str | None, pad_token_id: int | None
+) -> None:
+    """``ty`` cannot see the types that ``datasets`` and the tokenizer return, so check them with the real libraries."""
+    raw = Dataset.from_dict({"sentence1": ["a", "b a"], "sentence2": ["b", "a"], "label": [1, 0], "idx": [0, 1]})
+    monkeypatch.setattr("nemo_automodel.components.datasets.llm.seq_cls.load_dataset", lambda *args, **kwargs: raw)
+    backend = Tokenizer(models.WordLevel({"[PAD]": 0, "[UNK]": 1, "a": 2, "b": 3}, unk_token="[UNK]"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", pad_token=pad_token)
+
+    dataset = GLUE_MRPC(tokenizer)
+
+    assert len(dataset) == 2
+    assert dataset[1].keys() == SeqClsSample.__required_keys__
+    assert dataset[1] == {
+        "input_ids": [3, 2, 2],
+        "attention_mask": [1, 1, 1],
+        "labels": [0],
+        "___PAD_TOKEN_IDS___": {"input_ids": pad_token_id, "labels": -100, "attention_mask": 0},
+    }
 
 
 @pytest.mark.parametrize("use_config", [False, True])

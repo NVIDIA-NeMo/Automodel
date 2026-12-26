@@ -15,14 +15,48 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, TypedDict, overload
 
 from datasets import load_dataset
 
 from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_limit
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizerBase
+    from datasets import Dataset
+    from transformers import BatchEncoding, PreTrainedTokenizerBase
+
+
+class _MRPCBatch(Protocol):
+    """Columns read from the lazy batch passed by ``Dataset.map``."""
+
+    @overload
+    def __getitem__(self, key: Literal["sentence1", "sentence2"], /) -> list[str]: ...
+
+    @overload
+    def __getitem__(self, key: Literal["label"], /) -> list[int]: ...
+
+
+class SeqClsPadTokenIds(TypedDict):
+    """Pad value for each field of a :class:`SeqClsSample`.
+
+    ``input_ids`` is ``None`` when the tokenizer has no pad token.
+    """
+
+    input_ids: int | None
+    labels: int
+    attention_mask: int
+
+
+class SeqClsSample(TypedDict):
+    """One tokenized sentence pair.
+
+    ``input_ids`` and ``attention_mask`` have one entry per token. ``labels`` holds only the class index.
+    """
+
+    input_ids: list[int]
+    attention_mask: list[int]
+    labels: list[int]
+    ___PAD_TOKEN_IDS___: SeqClsPadTokenIds
 
 
 @dataclass
@@ -84,7 +118,7 @@ class GLUE_MRPC:
             if isinstance(max_length, int) and max_length > 8192:
                 max_length = 1024
 
-        def _tokenize(batch):
+        def _tokenize(batch: _MRPCBatch) -> BatchEncoding[list[list[int]]]:
             tk_kwargs = {
                 "truncation": True,
                 "max_length": None if max_length is None else max_length,
@@ -94,13 +128,13 @@ class GLUE_MRPC:
             return out
 
         remove_cols = [c for c in raw.column_names if c not in ("sentence1", "sentence2", "label")]
-        self.dataset = raw.map(_tokenize, batched=True, remove_columns=remove_cols)
+        self.dataset: Dataset = raw.map(_tokenize, batched=True, remove_columns=remove_cols)
         self.tokenizer = tokenizer
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.dataset)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> SeqClsSample:
         item = self.dataset[idx]
         return {
             "input_ids": item["input_ids"],
