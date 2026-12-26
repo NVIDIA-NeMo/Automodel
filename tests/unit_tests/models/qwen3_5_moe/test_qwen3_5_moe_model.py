@@ -529,6 +529,60 @@ class TestQwen3_5MoeModel:
 # Top-level conditional generation model tests
 # ---------------------------------------------------------------------------
 class TestQwen3_5MoeForConditionalGeneration:
+    def test_fsdp_embedding_precedes_decoder_with_and_without_images(
+        self, vl_config, backend_config, moe_config, device
+    ):
+        """Reproduce the two collective orders from NVIDIA-NeMo/Automodel#4859 on the outer forward."""
+        vl_config.image_token_id, vl_config.video_token_id = 5, 6
+        vl_config.vision_start_token_id, vl_config.vision_end_token_id = 7, 8
+        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
+        calls = []
+        model.get_input_embeddings().register_forward_pre_hook(lambda *_: calls.append("embed"))
+        model.model.language_model.register_forward_pre_hook(lambda *_: calls.append("decoder"))
+        features = torch.randn(2, vl_config.text_config.hidden_size, device=device)
+        # Select the outer-FSDP branch without requiring a process group for this ordering test.
+        with (
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(model), create=True),
+            patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
+        ):
+            encode.return_value.pooler_output = features
+            model(input_ids=torch.tensor([[1, 2, 3, 4]], device=device))
+            assert calls == ["embed", "decoder"]
+            calls.clear()
+            model(
+                input_ids=torch.tensor([[1, 7, 5, 5, 8, 2]], device=device),
+                pixel_values=torch.randn(2, 12, device=device),
+                image_grid_thw=torch.tensor([[1, 1, 2]], device=device),
+                mm_token_type_ids=torch.tensor([[0, 0, 1, 1, 0, 0]], device=device),
+            )
+            assert calls == ["embed", "decoder"]
+
+    def test_precomputed_embeddings_use_one_marker_lookup_on_both_peers(
+        self, vl_config, backend_config, moe_config, device
+    ):
+        """An embeds-only image peer must not enter a sharded table twice."""
+        vl_config.image_token_id, vl_config.video_token_id = 5, 6
+        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
+        ids = torch.tensor([[1, 5, 5, 2]], device=device)
+        table = model.get_input_embeddings()
+        embeddings = table(ids).detach()
+        calls = []
+        table.register_forward_pre_hook(lambda _m, args: calls.append(args[0].tolist()))
+        features = torch.randn(2, embeddings.size(-1), device=device)
+        with (
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(model)),
+            patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
+        ):
+            encode.return_value.pooler_output = features
+            model(
+                inputs_embeds=embeddings,
+                pixel_values=torch.zeros(2, 12, device=device),
+                image_grid_thw=torch.tensor([[1, 1, 2]], device=device),
+            )
+            model(inputs_embeds=embeddings)
+        assert calls == [[5, 6], [5, 6]]
+        assert encode.call_count == 1
+
     def test_initialization_configures_backend_components(self, vl_config, backend_config, moe_config):
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config)
 

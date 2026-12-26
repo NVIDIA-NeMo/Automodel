@@ -1860,7 +1860,7 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     assert ep_enabled is True
     assert ep_shard_enabled is True
     assert ep_shard_mesh_arg.size() == 2
-    assert kwargs.get("frozen_multimodal_sharding") == "root"
+    assert kwargs.get("frozen_multimodal_sharding") == "tower"
 
 
 def test_parallelize_model_passes_frozen_multimodal_sharding_to_apply_fsdp(monkeypatch):

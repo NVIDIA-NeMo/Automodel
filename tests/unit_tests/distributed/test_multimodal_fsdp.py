@@ -18,15 +18,25 @@ These use real ``nn.Module`` trees (not doubles) so they exercise the same
 ``named_modules`` path production takes.
 """
 
+import torch
 import torch.nn as nn
 
 from nemo_automodel.components.distributed.multimodal_fsdp import (
     MULTIMODAL_MODULE_NAMES,
     MULTIMODAL_PROJECTOR_NAMES,
     MULTIMODAL_TOWER_NAMES,
+    VisionBatch,
+    _prepare_vision_batch,
+    configure_vision_fsdp,
+    is_empty_forward_bound_to_fsdp,
     is_multimodal_module_name,
     iter_multimodal_modules,
+    merge_vision_features,
     module_is_fully_frozen,
+    register_vision_tower,
+    skip_vision,
+    supports_empty_forward,
+    vision_batches,
 )
 
 
@@ -126,3 +136,150 @@ class TestModuleIsFullyFrozen:
         leaf.requires_grad_(False)
         leaf.proj.bias.requires_grad_(True)
         assert not module_is_fully_frozen(leaf)
+
+
+class TestVisionTower:
+    def test_registration_preserves_plain_tower_and_checkpoint(self):
+        tower = _Leaf()
+        params = dict(tower.named_parameters())
+        keys = list(tower.state_dict())
+        register_vision_tower(tower)
+        assert type(tower) is _Leaf
+        assert list(tower.state_dict()) == keys
+        assert all(tower.get_parameter(n) is p for n, p in params.items())
+        assert supports_empty_forward(tower) and not is_empty_forward_bound_to_fsdp(tower)
+        assert not supports_empty_forward(_Leaf())
+        assert _prepare_vision_batch(tower, None) == (False, False)
+
+    def test_empty_call_belongs_to_the_copied_tower(self):
+        import pickle
+        from copy import deepcopy
+
+        tower = _Leaf()
+        register_vision_tower(tower)
+        for clone in (deepcopy(tower), pickle.loads(pickle.dumps(tower))):  # noqa: S301 - local test fixture
+            clone._vision_state.trainable = True
+            assert clone.empty_vision_forward(torch.device("cpu"), torch.float32).requires_grad
+        assert not tower.empty_vision_forward(torch.device("cpu"), torch.float32).requires_grad
+
+    def test_last_active_microbatch_can_precede_text_tail(self):
+        assert vision_batches([0, 1, 2, 1, 0, 0]) == [
+            VisionBatch(False, True, False),
+            VisionBatch(True, True, True),
+            VisionBatch(False, False, False),
+        ]
+
+    def test_text_only_has_no_final_vision_backward(self):
+        assert vision_batches([0, 0, 0, 0]) == [VisionBatch(False, False, False)] * 2
+
+    def test_empty_forward_preserves_embeddings_and_backward(self):
+        tower = _Leaf()
+        register_vision_tower(tower)
+        tower._vision_state.trainable = True
+        embeddings = torch.randn(3, 8, requires_grad=True)
+        result = skip_vision(tower, embeddings)
+        assert result.data_ptr() == embeddings.data_ptr()
+        upstream = torch.randn_like(result)
+        result.backward(upstream)
+        torch.testing.assert_close(embeddings.grad, upstream, rtol=0, atol=0)
+
+    def test_frozen_prefetch_uses_decoder_exposed_by_non_module_proxy(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from nemo_automodel.components.distributed import multimodal_fsdp
+
+        class Unit(_Leaf):
+            def set_modules_to_backward_prefetch(self, modules):
+                self.prefetch = modules
+
+        monkeypatch.setattr(multimodal_fsdp, "FSDPModule", Unit)
+        model = nn.Module()
+        model.visual = Unit().requires_grad_(False)
+        register_vision_tower(model.visual)
+        configure_vision_fsdp(model.visual)
+        decoder = nn.Module()
+        model.language_model = nn.Module()
+        model.language_model.model = decoder
+        model.model = SimpleNamespace(language_model=decoder)
+        decoder.layers = nn.ModuleList([Unit()])
+        decoder.embed_tokens = Unit()
+
+        assert multimodal_fsdp.configure_vision_schedule(model)
+        assert decoder.layers[0].prefetch == [decoder.embed_tokens]
+
+    def test_frozen_empty_forward_keeps_text_graph(self):
+        tower = _Leaf().requires_grad_(False)
+        register_vision_tower(tower)
+        tower._vision_state.trainable = False
+        embeddings = torch.randn(3, 8, requires_grad=True)
+        hooks = []
+        embeddings.register_hook(lambda _: hooks.append("embedding"))
+        output = skip_vision(tower, embeddings)
+        assert output.data_ptr() == embeddings.data_ptr()
+        output.register_hook(lambda _: hooks.append("stage"))
+        output.sum().backward()
+        assert hooks == ["stage", "embedding"]
+        torch.testing.assert_close(embeddings.grad, torch.ones_like(embeddings))
+
+
+class TestPipelineVision:
+    def test_lagging_backward_with_text_tail(self, monkeypatch):
+        from nemo_automodel.components.distributed import multimodal_fsdp
+
+        reductions = []
+
+        class RecordingFSDP(nn.Module):
+            def set_reduce_scatter_unused_params(self, enabled, *, recurse):
+                assert not recurse
+                reductions.append(enabled)
+
+        monkeypatch.setattr(multimodal_fsdp, "FSDPModule", RecordingFSDP)
+        tower = RecordingFSDP()
+        register_vision_tower(tower)
+        configure_vision_fsdp(tower)
+        reductions.clear()
+
+        plans = vision_batches([0, 2, 1, 0, 0, 0], pipeline=True)
+        assert [_prepare_vision_batch(tower, plan) for plan in plans] == [(False, True), (True, False), (False, False)]
+        assert reductions == [True] * 3
+
+        text = vision_batches([0, 0], pipeline=True)[0]
+        assert _prepare_vision_batch(tower, text) == (False, False)
+        assert reductions[-1] is False
+        # An unplanned caller following a text-only step must restore symmetric participation.
+        assert _prepare_vision_batch(tower, None) == (True, True)
+        assert reductions[-1] is True
+
+
+def test_feature_indices_preserve_text_gradients_and_global_row_order():
+    embeddings = torch.arange(12.0).reshape(2, 3, 2).requires_grad_()
+    features = torch.tensor([[100.0, 110.0], [120.0, 130.0], [140.0, 150.0]], requires_grad=True)
+    indices = torch.tensor([[-1, 2, -1], [0, -1, -1]])
+    result = merge_vision_features(embeddings, features, indices)
+    expected = embeddings.detach().clone()
+    expected[0, 1] = features.detach()[2]
+    expected[1, 0] = features.detach()[0]
+    torch.testing.assert_close(result, expected)
+    result.sum().backward()
+    torch.testing.assert_close(embeddings.grad, (indices < 0).unsqueeze(-1).expand_as(embeddings).float())
+    torch.testing.assert_close(features.grad, torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0]]))
+
+
+def test_text_only_cp_slice_keeps_gather_backward():
+    embeddings = torch.randn(2, 5, 3)
+    features = torch.randn(4, 3, requires_grad=True)
+    output = merge_vision_features(embeddings, features, torch.full((2, 5), -1))
+    torch.testing.assert_close(output, embeddings)
+    output.sum().backward()
+    torch.testing.assert_close(features.grad, torch.zeros_like(features))
+
+
+def test_placeholder_mask_across_documents():
+    embeddings = torch.zeros(2, 3, 2)
+    mask = torch.tensor([[False, False, False], [True, False, True]])
+    features = torch.arange(4.0).reshape(2, 2).requires_grad_()
+    actual = merge_vision_features(embeddings, features, mask)
+    expected = torch.tensor([[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], [[0.0, 1.0], [0.0, 0.0], [2.0, 3.0]]])
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    torch.testing.assert_close(features.grad, torch.ones_like(features))
