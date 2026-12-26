@@ -1574,6 +1574,7 @@ class TestKimiK25VLForConditionalGenerationForward:
                 output = model(
                     batch["input_ids"][index : index + 1],
                     attention_mask=batch["attention_mask"][index : index + 1],
+                    _vlm_microbatch_id=batch["_vlm_microbatch_id"][index : index + 1],
                 )
                 staged.append(output)
                 assert model._vlm_chunk_idx == index + 1
