@@ -32,7 +32,7 @@ positions ``0..L-1``, but the state does not attend to the question (single read
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Sequence, TypedDict
 
 import torch
 
@@ -43,6 +43,62 @@ READ_LAYOUT = "[state][question 1 + mask][question 2 + mask] ... in request orde
 READ_LAYOUT_SLOT = "each question's mask token; softmax over its option-code tokens"
 READ_LAYOUT_SINGLE = "packed_read false: one bidirectional sequence per question (prompt + mask), read at its mask"
 READ_LAYOUT_STATE_END = "state = the prompt up to and including the state_end_token (right after the state value)"
+
+
+class ReadLayout(TypedDict):
+    """The ``read_layout`` block a Nemotron Decision checkpoint records in ``config.json``."""
+
+    packed_read: bool
+    prompt_format: str
+    state_end_token: str
+    state_end_token_id: int
+    state_end: str
+    mask_token: str
+    mask_token_id: int
+    layout: str
+    attention: str
+    positions: str
+    read_slot: str
+    single_read: str
+
+
+def read_layout_block(
+    *,
+    packed_read: bool,
+    prompt_format: str,
+    state_end_token: str,
+    state_end_token_id: int,
+    mask_token: str,
+    mask_token_id: int,
+) -> ReadLayout:
+    """The ``read_layout`` block of a checkpoint's ``config.json`` (the keys of released packed checkpoints).
+
+    Args:
+        packed_read: The default read of the checkpoint (``True``: packed; ``False``: one question per read).
+        prompt_format: ``json`` or ``json-sep``.
+        state_end_token: The token that closes the state in ``json-sep`` prompts.
+        state_end_token_id: Its vocabulary id.
+        mask_token: The mask (read slot) token.
+        mask_token_id: Its vocabulary id.
+
+    Returns:
+        ``{"packed_read", "prompt_format", "state_end_token", "state_end_token_id", "state_end", "mask_token",
+        "mask_token_id", "layout", "attention", "positions", "read_slot", "single_read"}``.
+    """
+    return {
+        "packed_read": bool(packed_read),
+        "prompt_format": prompt_format,
+        "state_end_token": state_end_token,
+        "state_end_token_id": int(state_end_token_id),
+        "state_end": READ_LAYOUT_STATE_END,
+        "mask_token": mask_token,
+        "mask_token_id": int(mask_token_id),
+        "layout": READ_LAYOUT,
+        "attention": READ_LAYOUT_ATTENTION,
+        "positions": READ_LAYOUT_POSITIONS,
+        "read_slot": READ_LAYOUT_SLOT,
+        "single_read": READ_LAYOUT_SINGLE,
+    }
 
 
 @dataclass(frozen=True)

@@ -68,7 +68,7 @@ def test_matches_the_stock_encoder_with_causal_attention_disabled(model):
     for layer in reference.layers:
         layer.self_attn.is_causal = False
     reference.load_state_dict(
-        {k.removeprefix("encoder."): v for k, v in model.state_dict().items() if k.startswith("encoder.")}
+        {k.removeprefix("model."): v for k, v in model.state_dict().items() if k.startswith("model.")}
     )
     ids = torch.tensor([[5, 6, 7, 8, 3]])
     with torch.no_grad():
@@ -76,15 +76,15 @@ def test_matches_the_stock_encoder_with_causal_attention_disabled(model):
         hidden = model(input_ids=ids, output_last_hidden_states_only=True).last_hidden_state
         logits = model(input_ids=ids).logits
     torch.testing.assert_close(hidden, expected)
-    torch.testing.assert_close(logits, model.diffusion_head(hidden))
+    torch.testing.assert_close(logits, model.lm_head(hidden))
 
 
 def test_parameter_names_match_the_checkpoint_layout(model):
     names = set(model.state_dict())
-    assert "diffusion_head.weight" in names and "encoder.embed_tokens.weight" in names
-    assert all(name.startswith(("encoder.", "diffusion_head.")) for name in names)
-    assert model.get_output_embeddings() is model.diffusion_head
-    assert model.get_input_embeddings() is model.encoder.embed_tokens
+    assert "lm_head.weight" in names and "model.embed_tokens.weight" in names
+    assert all(name.startswith(("model.", "lm_head.")) for name in names)
+    assert model.get_output_embeddings() is model.lm_head
+    assert model.get_input_embeddings() is model.model.embed_tokens
 
 
 @pytest.mark.parametrize("standard_names", [True, False], ids=["standard", "legacy"])
@@ -95,22 +95,24 @@ def test_both_checkpoint_weight_layouts_load(
 ) -> None:
     """Current checkpoints name the weights ``model.*``/``lm_head.*``; earlier ones ``encoder.*``/``diffusion_head.*``."""
     model.save_pretrained(tmp_path, max_shard_size="2KB" if sharded else "5GB")
-    if standard_names:
+    if not standard_names:
 
-        def standard_name(name: str) -> str:
-            return name.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1)
+        def earlier_name(name: str) -> str:
+            if name.startswith("model."):
+                return "encoder." + name.removeprefix("model.")
+            return "diffusion_head." + name.removeprefix("lm_head.")
 
         for shard in tmp_path.glob("*.safetensors"):
             weights = load_file(str(shard))
-            renamed = {standard_name(name): tensor for name, tensor in weights.items()}
-            assert set(renamed) != set(weights)
+            renamed = {earlier_name(name): tensor for name, tensor in weights.items()}
+            assert set(renamed).isdisjoint(weights)
             save_file(renamed, str(shard), metadata={"format": "pt"})
         if sharded:
             import json
 
             index_path = tmp_path / "model.safetensors.index.json"
             index = json.loads(index_path.read_text())
-            index["weight_map"] = {standard_name(name): shard for name, shard in index["weight_map"].items()}
+            index["weight_map"] = {earlier_name(name): shard for name, shard in index["weight_map"].items()}
             index_path.write_text(json.dumps(index))
 
     if loader == "transformers":
@@ -160,8 +162,8 @@ def test_logits_dtype_sets_the_dtype_of_the_forward_logits():
         logits = fp32_model(input_ids=ids).logits
         default_logits = _bf16_model()(input_ids=ids).logits
     # Float64 oracle over the same BF16 operands; the head weight stays BF16.
-    expected = hidden.double() @ fp32_model.diffusion_head.weight.double().T
-    assert fp32_model.diffusion_head.weight.dtype == torch.bfloat16
+    expected = hidden.double() @ fp32_model.lm_head.weight.double().T
+    assert fp32_model.lm_head.weight.dtype == torch.bfloat16
     assert hidden.dtype == torch.bfloat16 and logits.dtype == torch.float32
     torch.testing.assert_close(logits.double(), expected, rtol=1e-5, atol=1e-5)
     assert default_logits.dtype == torch.bfloat16
@@ -173,8 +175,8 @@ def test_logits_dtype_unset_matches_a_plain_linear_bit_for_bit(model):
     with torch.no_grad():
         hidden = model(input_ids=ids, output_last_hidden_states_only=True).last_hidden_state
         logits = model(input_ids=ids).logits
-    assert torch.equal(logits, torch.nn.functional.linear(hidden, model.diffusion_head.weight))
-    assert model.diffusion_head.bias is None
+    assert torch.equal(logits, torch.nn.functional.linear(hidden, model.lm_head.weight))
+    assert model.lm_head.bias is None
 
 
 def test_registry_routes_the_decision_architecture_to_the_native_class():
