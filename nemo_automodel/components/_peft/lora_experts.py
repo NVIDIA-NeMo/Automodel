@@ -59,7 +59,9 @@ def _pad_lora_rank_for_grouped_mm(lora_A: torch.Tensor, lora_B: torch.Tensor) ->
 
 
 @torch.no_grad
-def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: LoraAInitMethod | str) -> None:
+def _init_stacked_lora_A(
+    lora_A: torch.Tensor, init_method: LoraAInitMethod | str, seeded_rng: torch.Generator | None = None
+) -> None:
     """Initialize a stacked per-expert LoRA A tensor of shape ``[n_experts, in_features, rank]``.
 
     Every expert's ``[in_features, rank]`` slice is one LoRA A matrix and must be drawn
@@ -74,15 +76,17 @@ def _init_stacked_lora_A(lora_A: torch.Tensor, init_method: LoraAInitMethod | st
     Args:
         lora_A: The stacked A tensor to initialize in place.
         init_method: ``"xavier"`` or ``"kaiming"``.
+        seeded_rng: Random number generator built from a seed, shared by all tensors of one ``init_slot``
+            call so every tensor gets different numbers; ``None`` uses the global generator.
     """
     if lora_A.ndim != 3:
         raise ValueError(f"expected a stacked [n_experts, in_features, rank] tensor, got shape {tuple(lora_A.shape)}")
     in_features, rank = lora_A.shape[1], lora_A.shape[2]
     if init_method == "xavier":
-        lora_A.normal_(0.0, math.sqrt(2.0 / (in_features + rank)))
+        lora_A.normal_(0.0, math.sqrt(2.0 / (in_features + rank)), generator=seeded_rng)
     elif init_method == "kaiming":
         bound = 1.0 / math.sqrt(in_features)
-        lora_A.uniform_(-bound, bound)
+        lora_A.uniform_(-bound, bound, generator=seeded_rng)
     else:
         raise ValueError(f"expected init_method to be 'xavier' or 'kaiming', got {init_method!r}")
 
