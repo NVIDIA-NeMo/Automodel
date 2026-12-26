@@ -540,6 +540,7 @@ class Muown(_MuonBase):
             updates.extend(torch.zeros_like(updates[0]) for _ in range(world_size - len(updates)))
             received = [torch.empty_like(update) for update in updates]
             work = dist.all_to_all(received, updates, group=process_group, async_op=True)
+            assert work is not None
             yield
             work.wait()
             whole_update = torch.cat(received, dim=shard_dim)
@@ -551,6 +552,7 @@ class Muown(_MuonBase):
             )
             send = [part.contiguous() for part in whole_update.tensor_split(world_size, dim=shard_dim)]
             work = dist.all_to_all(updates, send, group=process_group, async_op=True)
+            assert work is not None
             yield
             work.wait()
         else:

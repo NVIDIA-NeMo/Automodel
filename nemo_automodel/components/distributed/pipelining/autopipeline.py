@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
 import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -419,8 +418,6 @@ class AutoPipeline:
             count = self.pp_batch_size // self.pp_microbatch_size
             if len(microbatch_kwargs) != count:
                 raise ValueError(f"Expected {count} microbatch kwargs, got {len(microbatch_kwargs)}")
-            if "kwarg_mbs" not in inspect.signature(schedule.step).parameters:
-                raise RuntimeError("Pre-split pipeline inputs require PyTorch 2.14 or newer with kwarg_mbs support")
 
             # Split targets alongside model inputs so PyTorch preserves DTensor placements.
             inputs = (*schedule_args, target) if target is not None else schedule_args
