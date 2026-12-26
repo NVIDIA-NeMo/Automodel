@@ -14,42 +14,17 @@
 
 """Serve-ready Hugging Face export for native AutoModel PEFT checkpoints."""
 
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import torch
 from huggingface_hub import save_torch_state_dict
 from torch import nn
-from torch.distributed.tensor import DTensor
 
-from nemo_automodel.components._peft.lora import LinearLoRA
-from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.checkpoint.addons import ConsolidatedHFAddon
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
-from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
-
-
-def _require_no_packed_expert_storage(model: nn.Module, what: str) -> None:
-    """Refuse exports that would need the floating-point expert weights of packed-expert modules.
-
-    The mxfp4 / nvfp4 storage replaces ``gate_and_up_projs`` / ``down_projs`` with packed codes and
-    scales; folding adapters into them or writing them as HF weights is not implemented.
-
-    Raises:
-        ValueError: If any module keeps its experts in a packed format.
-    """
-    if packed_expert_parameters(model):
-        raise ValueError(
-            f"{what} is not supported for packed-expert storage (PeftConfig.expert_weight_format mxfp4 / nvfp4). "
-            "Save the PEFT adapter instead (checkpoint.save_consolidated: false) and merge it into a "
-            "floating-point base offline."
-        )
-
-
-def _is_lora_state_key(key: str) -> bool:
-    """Return whether a state-dict key belongs to an AutoModel LoRA adapter."""
-    return any(part.startswith("lora_") for part in key.split("."))
 
 
 def _to_host_preserving_sharing(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -105,67 +80,8 @@ def _copy_views_to_own_storage(state_dict: dict[str, torch.Tensor]) -> dict[str,
     return copied
 
 
-@torch.no_grad()
-def _merge_and_get_hf_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    """Fold a model's LoRA updates and convert its state to canonical HF layout.
-
-    Args:
-        model: Complete, unsharded AutoModel model whose base and LoRA tensors
-            have already been restored. Base weights are updated in place, one
-            layer at a time. Tensor layouts remain model-native until conversion
-            by ``model.state_dict_adapter``.
-
-    Returns:
-        Canonical Hugging Face state mapping on host memory. Every tensor
-        retains the dtype of the corresponding model weight; model-family
-        adapters may split grouped tensors into canonical per-expert tensors.
-        Every tensor is contiguous and covers its whole storage; only tied
-        weights share one.
-    """
-    _require_no_packed_expert_storage(model, "Merged PEFT export")
-    state_dict = dict(model.state_dict())
-    dtensor_keys = [key for key, tensor in state_dict.items() if isinstance(tensor, DTensor)]
-    if dtensor_keys:
-        raise ValueError(
-            "Merged PEFT export requires a complete, unsharded model; found DTensor weights "
-            f"(examples={dtensor_keys[:5]})"
-        )
-
-    lora_modules = []
-    supported_prefixes = []
-    for name, module in model.named_modules():
-        if isinstance(module, (GroupedExpertsLoRA, LinearLoRA)):
-            lora_modules.append(module)
-            supported_prefixes.append(f"{name}." if name else "")
-    unsupported_lora_keys = [
-        key
-        for key in state_dict
-        if _is_lora_state_key(key) and not any(key.startswith(prefix) for prefix in supported_prefixes)
-    ]
-    if unsupported_lora_keys:
-        raise RuntimeError(
-            "The model contains LoRA tensors that the merged exporter does not support "
-            f"(examples={unsupported_lora_keys[:5]})"
-        )
-    if not lora_modules:
-        raise ValueError("The model contains no supported AutoModel LoRA modules to merge")
-
-    for module in lora_modules:
-        if isinstance(module, GroupedExpertsLoRA):
-            gate_and_up, down = module.materialize_effective_weights()
-            module.gate_and_up_projs.copy_(gate_and_up)
-            del gate_and_up
-            module.down_projs.copy_(down)
-            del down
-        elif isinstance(module, LinearLoRA):
-            module.weight.copy_(module.materialize_effective_weight())
-
-    state_dict = {
-        key: tensor
-        for key, tensor in state_dict.items()
-        if not _is_lora_state_key(key) and not key.endswith("_extra_state")
-    }
-
+def _get_hf_state_dict(model: nn.Module, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Convert merged native weights to serializable Hugging Face tensors on the host."""
     # Move the merged tensors to host memory before the canonical-HF layout
     # conversion. ``to_hf`` allocates a full copy of the state dict on the
     # input device while the model stays resident for the whole export, so
@@ -188,41 +104,25 @@ def _merge_and_get_hf_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def export_merged_peft_checkpoint(
+def export_peft_checkpoint(
     model: nn.Module,
     *,
     adapter_path: str | Path,
     output_dir: str | Path,
-    max_shard_size: int | str = "5GB",
+    merge_state_dict: Callable[[nn.Module], dict[str, torch.Tensor]],
+    max_shard_size: int | str,
 ) -> Path:
-    """Restore and merge an AutoModel PEFT checkpoint into sharded HF weights.
-
-    The caller constructs ``model`` from the original base checkpoint with the
-    same :class:`PeftConfig` used for training. This operation restores the
-    adapter with AutoModel's checkpoint loader, which routes PEFT-v5 grouped
-    expert tensors through the model-family state-dict adapter before loading.
-    It then folds supported ``LinearLoRA`` and ``GroupedExpertsLoRA`` updates
-    into their base weights and uses the same adapter to emit canonical Hugging
-    Face tensor names and expert layouts.
+    """Restore an adapter, merge its weights in native layout and write a Hugging Face checkpoint.
 
     Args:
-        model: Complete, unsharded AutoModel PEFT model. Its tensors may use any
-            model-native layout but must not be DTensors. The operation folds
-            the restored adapter into this model's base weights in place.
-        adapter_path: AutoModel PEFT model directory containing
-            ``adapter_model.safetensors`` and ``automodel_peft_config.json``.
-        output_dir: Directory in which to write ``config.json`` and canonical
-            Hugging Face safetensor shards.
-        max_shard_size: Maximum shard size in bytes or a Hugging Face size string
-            such as ``"5GB"``.
+        model: Unsharded base model with adapter modules installed.
+        adapter_path: Directory containing the adapter weights.
+        output_dir: Destination for model metadata and safetensors.
+        merge_state_dict: Folds adapters in place and returns the native model state.
+        max_shard_size: Maximum shard size in bytes or a Hugging Face size string.
 
     Returns:
-        Path to ``output_dir``.
-
-    Raises:
-        FileNotFoundError: If the adapter weights do not exist.
-        ValueError: If the model is sharded or contains no supported LoRA modules.
-        RuntimeError: If the model contains unsupported LoRA tensors.
+        The output directory.
     """
     adapter_dir = Path(adapter_path)
     adapter_weights = adapter_dir / "adapter_model.safetensors"
@@ -240,7 +140,7 @@ def export_merged_peft_checkpoint(
         checkpointer.close()
 
     model.eval()
-    state_dict = _merge_and_get_hf_state_dict(model)
+    state_dict = _get_hf_state_dict(model, merge_state_dict(model))
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 

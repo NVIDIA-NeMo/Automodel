@@ -526,7 +526,7 @@ def test_packed_topology_guard():
 
 
 def test_exports_refuse_packed_experts(moe_config):
-    from nemo_automodel._transformers.peft_export import _merge_and_get_hf_state_dict
+    from nemo_automodel.components._peft.lora import merge_lora_state_dict
 
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
@@ -534,4 +534,4 @@ def test_exports_refuse_packed_experts(moe_config):
         _materialized_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16
     )
     with pytest.raises(ValueError, match="Merged PEFT export is not supported for packed-expert storage"):
-        _merge_and_get_hf_state_dict(model)
+        merge_lora_state_dict(model)
