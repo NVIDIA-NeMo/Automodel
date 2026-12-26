@@ -84,6 +84,14 @@ from nemo_automodel.components.datasets.vlm.utils import default_stop_tokens
 # BaseVideoProcessor.fetch_videos = _fetch_videos_decord
 
 
+class UnsupportedTurnSelectionError(ValueError):
+    """A sample chooses which assistant turns to train, and its collate function cannot apply the choice.
+
+    This is a configuration error, not a bad sample, so the retry wrapper lets it through:
+    re-sampling would silently drop every such sample.
+    """
+
+
 def _collate_with_retries(
     examples: list[Any],
     *,
@@ -91,11 +99,16 @@ def _collate_with_retries(
     collate_fn: Callable[[list[Any]], Any],
     max_retries: int,
 ) -> Any:
-    """Call *collate_fn*, re-sampling the entire batch from *dataset* when it raises."""
+    """Call *collate_fn*, re-sampling the entire batch from *dataset* when it raises.
+
+    ``UnsupportedTurnSelectionError`` is not retried.
+    """
     last_error = None
     for attempt in range(max_retries):
         try:
             return collate_fn(examples)
+        except UnsupportedTurnSelectionError:
+            raise
         except Exception as e:
             last_error = e
             logger.warning(f"Collate failed (attempt {attempt + 1}/{max_retries}): {e}. Re-sampling batch.")
@@ -635,9 +648,12 @@ def _refuse_train_on_last_turn_only(examples: Sequence[Dict[str, Any]], collate_
     Args:
         examples: The batch's samples.
         collate_name: Name of the calling collate function, for the error message.
+
+    Raises:
+        UnsupportedTurnSelectionError: A sample has the flag.
     """
     if any(example.get("train_on_last_turn_only") for example in examples):
-        raise ValueError(
+        raise UnsupportedTurnSelectionError(
             f"{collate_name} does not apply train_on_last_turn_only; use default_collate_fn or a "
             "pretokenized dataset for sources that set it"
         )

@@ -26,7 +26,9 @@ from nemo_automodel.components.datasets.vlm.collate_fns import (
     _GEMMA4_THINKING_PREFIX,
     default_collate_fn,
     gemma4_prefix_collate_fn,
+    make_robust_collate,
     mask_labels_to_last_assistant_turn,
+    qwen2_5_collate_fn,
 )
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
 from nemo_automodel.components.models.inkling2.processing import Inkling2Processor
@@ -286,3 +288,23 @@ def test_collate_functions_without_the_flag_refuse_flagged_samples(collate_name)
     with pytest.raises(ValueError, match=f"{collate_name} does not apply train_on_last_turn_only"):
         extra = {"max_length": 512} if collate_name.startswith("dspark") else {}
         getattr(module, collate_name)(examples, None, **extra)
+
+
+def test_the_retry_wrapper_does_not_replace_refused_samples():
+    # Re-sampling would find only the unflagged sample and train without the flagged one.
+    unflagged = {"conversation": _conversation(image=False)}
+    flagged = {**unflagged, "train_on_last_turn_only": True}
+    resampled = []
+
+    class Dataset(torch.utils.data.Dataset):
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            resampled.append(index)
+            return unflagged
+
+    collate = make_robust_collate(Dataset(), lambda examples: qwen2_5_collate_fn(examples, None), max_retries=2)
+    with pytest.raises(ValueError, match="qwen2_5_collate_fn does not apply train_on_last_turn_only"):
+        collate([unflagged, flagged])
+    assert not resampled
