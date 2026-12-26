@@ -250,7 +250,7 @@ def _check_text(text: str) -> None:
         raise ValueError("Text cannot contain the reserved Inkling2 image-body placeholder")
 
 
-def _has_reasoning(conversation: Sequence[Mapping[str, object]]) -> bool:
+def _has_reasoning(conversation: Sequence[dict[str, Any]]) -> bool:
     """Return whether any assistant message carries reasoning_content beyond whitespace."""
     for message in conversation:
         reasoning = message.get("reasoning_content")
@@ -397,7 +397,7 @@ class Inkling2Processor(ProcessorMixin):
             if rendered.count(_IMAGE_BODY) != 2:
                 raise ValueError("The chat template must write num_tokens image-body placeholders per image")
 
-    def _template_kwargs(self, conversation: Sequence[Mapping[str, object]]) -> dict[str, float | str]:
+    def _template_kwargs(self, conversation: Sequence[dict[str, Any]]) -> dict[str, float | str]:
         """Return the effort setting a conversation renders at, when one is configured."""
         effort = self.reasoning_effort
         if self.effort_without_reasoning is not None and not _has_reasoning(conversation):
