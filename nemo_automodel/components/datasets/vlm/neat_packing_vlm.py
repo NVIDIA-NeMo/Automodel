@@ -57,7 +57,7 @@ from nemo_automodel.components.datasets.llm.neat_packing import (
 )
 from nemo_automodel.components.datasets.vlm.samplers import (
     LengthGroupedSampler,
-    _smart_resize_image,
+    _image_token_counter,
     _smart_resize_video,
 )
 
@@ -203,20 +203,6 @@ def _image_height_width(
     return height, width
 
 
-def _estimate_image_tokens(img_meta, image_cfg: dict) -> int:
-    """Estimate token count for one image from its ``[height, width]`` metadata."""
-    height, width = int(img_meta[0]), int(img_meta[1])
-    resized_h, resized_w = _smart_resize_image(
-        height,
-        width,
-        factor=image_cfg["factor"],
-        min_pixels=image_cfg["min_pixels"],
-        max_pixels=image_cfg["max_pixels"],
-    )
-    merge_length = image_cfg["merge_size"] ** 2
-    return (resized_h // image_cfg["patch_size"]) * (resized_w // image_cfg["patch_size"]) // merge_length
-
-
 def _estimate_video_tokens(vid_meta, video_cfg: dict) -> int:
     """Estimate token count for one video from its
     ``[total_frames, height, width, fps, duration]`` metadata.
@@ -259,46 +245,23 @@ def _estimate_video_tokens(vid_meta, video_cfg: dict) -> int:
     return grid_t * (resized_h // video_cfg["patch_size"]) * (resized_w // video_cfg["patch_size"]) // merge_length
 
 
-def _image_token_counter(processor) -> Callable[[int, int], int | None] | None:
-    """Return ``(height, width) -> image tokens`` from the processor, or ``None`` when it cannot count them.
-
-    Uses ``_get_num_multimodal_tokens``, the per-image token count that Hugging Face
-    VLM processors expose for serving engines, so each processor applies its own
-    resize, patching and token merging. The counter returns ``None`` for an image
-    without pixels and for a size the processor rejects, such as an aspect ratio
-    above Qwen's limit of 200. Processing that image fails again at tokenization,
-    where ``PreTokenizedDatasetWrapper`` replaces the sample.
-    """
-    get_num_multimodal_tokens = getattr(processor, "_get_num_multimodal_tokens", None)
-    if get_num_multimodal_tokens is None:
-        return None
-
-    def count_image_tokens(height: int, width: int) -> int | None:
-        if height < 1 or width < 1:
-            return None
-        try:
-            return get_num_multimodal_tokens(image_sizes=[(height, width)]).num_image_tokens[0]
-        except ValueError:
-            return None
-
-    return count_image_tokens
-
-
 def _estimate_sample_length(
     example: dict,
-    image_cfg: dict | None = None,
     video_cfg: dict | None = None,
     count_image_tokens: Callable[[int, int], int | None] | None = None,
     raw_image_token_budget: int | None = None,
+    count_meta_image_tokens: Callable[[int, int], int | None] | None = None,
 ) -> _SampleLengthEstimate:
     """Estimate token count from raw conversation without tokenization.
 
     Uses pre-computed ``_text_tokens`` (from ``precompute_tokens.py``) when
-    available, otherwise falls back to ``chars // 3``.  Media tokens are
-    estimated via ``smart_resize`` from ``mm_inputs_meta`` sizes when processor
-    configs are provided. Without metadata, images are sized from their pixels
-    and ``count_image_tokens(height, width)`` converts each size to tokens.
-    A fixed raw image token budget takes precedence over counting individual image sizes.
+    available, otherwise falls back to ``chars // 3``.  A sample with
+    ``mm_inputs_meta`` takes its image sizes from there and
+    ``count_meta_image_tokens(height, width)`` converts each size to tokens;
+    its videos are estimated via ``smart_resize`` from ``video_cfg``. A sample
+    without metadata takes its image sizes from the images' pixels and
+    ``count_image_tokens(height, width)`` converts them; a fixed raw image
+    token budget takes precedence over that.
     Media whose size is unknown or that the counter returns ``None`` for, and all
     media without a counter, count as ``_FALLBACK_MEDIA_TOKENS``.
     """
@@ -329,13 +292,19 @@ def _estimate_sample_length(
 
     unsized_media = 0
     mm_meta = example.get("mm_inputs_meta")
-    if mm_meta is not None and (image_cfg is not None or video_cfg is not None):
+    if mm_meta is not None and (count_meta_image_tokens is not None or video_cfg is not None):
         media_tokens = 0
-        images_meta = mm_meta.get("images_meta")
-        if images_meta and image_cfg is not None:
-            for img_meta in images_meta:
-                if img_meta is not None:
-                    media_tokens += _estimate_image_tokens(img_meta, image_cfg)
+        for img_meta in mm_meta.get("images_meta") or ():
+            if img_meta is None:
+                continue
+            image_tokens = None
+            if count_meta_image_tokens is not None:
+                image_tokens = count_meta_image_tokens(int(img_meta[0]), int(img_meta[1]))
+            if image_tokens is None:
+                media_tokens += _FALLBACK_MEDIA_TOKENS
+                unsized_media += 1
+            else:
+                media_tokens += image_tokens
 
         videos_meta = mm_meta.get("videos_meta")
         if videos_meta and video_cfg is not None:
@@ -898,18 +867,17 @@ def neat_pack_dataset_vlm(
     # TODO: Clean up the processor/packing token-counting contract to replace
     # this runtime method lookup with an explicit interface.
     token_counter = getattr(processor, "estimate_packed_tokens", None)
-    # Extract processor configs for accurate media token estimation
-    image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
     video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
-    count_image_tokens = _image_token_counter(processor)
+    # Rows with mm_inputs_meta also get the smart_resize estimate when the processor has no count of its
+    # own; rows without metadata keep _FALLBACK_MEDIA_TOKENS for such a processor.
+    count_meta_image_tokens = _image_token_counter(processor)
+    count_image_tokens = _image_token_counter(processor, estimate_without_count=False)
     if token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
     elif raw_image_token_budget is not None:
         logger.info("Neat packing VLM: budgeting %d tokens per image without media metadata.", raw_image_token_budget)
-    elif image_cfg is not None or video_cfg is not None:
-        logger.info("Neat packing VLM: using processor configs for media token estimation.")
-    elif count_image_tokens is not None:
-        logger.info("Neat packing VLM: using the processor's per-image token count.")
+    elif count_meta_image_tokens is not None or video_cfg is not None:
+        logger.info("Neat packing VLM: using the processor for media token estimation.")
     else:
         logger.warning(
             "Neat packing VLM: no processor provided — media tokens will use "
@@ -948,10 +916,10 @@ def neat_pack_dataset_vlm(
             else:
                 estimate = _estimate_sample_length(
                     example,
-                    image_cfg=image_cfg,
                     video_cfg=video_cfg,
                     count_image_tokens=count_image_tokens,
                     raw_image_token_budget=raw_image_token_budget,
+                    count_meta_image_tokens=count_meta_image_tokens,
                 )
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
@@ -988,8 +956,8 @@ def neat_pack_dataset_vlm(
         )
         if unsized_media:
             logger.warning(
-                "Neat packing VLM: %d media items have no mm_inputs_meta and no readable image size the processor "
-                "can count tokens for, and were estimated at %d tokens each, so packs may be over- or under-filled.",
+                "Neat packing VLM: %d media items have no size the processor can count tokens for, "
+                "and were estimated at %d tokens each, so packs may be over- or under-filled.",
                 unsized_media,
                 _FALLBACK_MEDIA_TOKENS,
             )
