@@ -1048,7 +1048,19 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
-        y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
+        # With at most two BF16 contributions, accumulation rounds only the final sum.
+        dtype = torch.float32
+        if (
+            not torch.is_grad_enabled()
+            and x.dtype == torch.bfloat16
+            and (not torch.is_autocast_enabled(x.device.type) or torch.get_autocast_dtype(x.device.type) == x.dtype)
+            and (not self.expert_bias or weights.dtype == x.dtype)
+            and weights.shape[1] <= 2
+            and not self.config.apply_router_weight_after_down
+            and post_expert_output is None
+        ):
+            dtype = x.dtype
+        y = torch.zeros(output_shape, dtype=dtype, device=x.device)
 
         active_local_experts = 0
         for i in range(experts_start_idx, experts_end_idx):
@@ -1096,7 +1108,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 slot_ids_b = slot_ids[:, None].expand(-1, x.size(1))
                 y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out.float())
             else:
-                y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
+                y.scatter_add_(dim=0, index=idx_b, src=expert_out.to(y.dtype))
 
         # Dummy computation for gradient flow when no tokens routed locally
         if active_local_experts == 0:
@@ -1147,7 +1159,20 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         output_shape = (
             (x.shape[0], weights.shape[1], x.shape[1]) if self.config.apply_router_weight_after_down else x.shape
         )
-        y = torch.zeros(output_shape, dtype=torch.float32, device=x.device)
+        # With at most two BF16 contributions, accumulation rounds only the final sum.
+        dtype = torch.float32
+        if (
+            not torch.is_grad_enabled()
+            and x.dtype == torch.bfloat16
+            and (not torch.is_autocast_enabled(x.device.type) or torch.get_autocast_dtype(x.device.type) == x.dtype)
+            and (not self.expert_bias or weights.dtype == x.dtype)
+            and weights.shape[1] <= 2
+            and not self.config.apply_router_weight_after_down
+            and post_expert_output is None
+            and per_expert_output is None
+        ):
+            dtype = x.dtype
+        y = torch.zeros(output_shape, dtype=dtype, device=x.device)
 
         if sorted_token_ids.numel() > 0:
             permuted_x = x[sorted_token_ids]
@@ -1202,7 +1227,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 y.view(-1, x.size(1)).scatter_add_(0, scatter_ids, output2.float())
             else:
                 scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
-                y.scatter_add_(0, scatter_ids, output2.float())
+                y.scatter_add_(0, scatter_ids, output2.to(y.dtype))
         else:
             # Dummy computation for gradient flow
             output1 = torch.matmul(x[0] * 0, gate_and_up_projs[0])
