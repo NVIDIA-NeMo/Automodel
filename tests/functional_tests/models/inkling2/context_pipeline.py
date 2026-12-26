@@ -29,7 +29,11 @@ from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from nemo_automodel import NeMoAutoModelForImageTextToText
-from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    prepare_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
+)
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
@@ -199,10 +203,13 @@ def worker(precision: str, output: Path) -> None:
         if pipeline.info.has_last_stage:
             pipeline.info.schedule._loss_fn = scheduled_loss
         losses = [] if pipeline.info.has_last_stage else None
-        with stage_vlm_media_for_pp(pipeline, parts, batch):
-            pipeline.step(
-                local_ids, target=local_labels if pipeline.info.has_last_stage else None, losses=losses, **cpbatch
-            )
+        pipeline.step(
+            local_ids,
+            target=local_labels if pipeline.info.has_last_stage else None,
+            losses=losses,
+            microbatch_kwargs=vlm_microbatch_kwargs(batch[VLM_PP_MEDIA_KEY]),
+            **cpbatch,
+        )
         scale_grads_and_clip_grad_norm(
             None,
             parts,
@@ -236,6 +243,9 @@ def worker(precision: str, output: Path) -> None:
                 p.grad.div_(nlabels)
         metrics = {
             "rank": rank,
+            "pp_ranks": dist.get_process_group_ranks(mesh.device_mesh["pp"].get_group()),
+            "cp_ranks": dist.get_process_group_ranks(mesh.device_mesh["cp"].get_group()),
+            "ep_ranks": dist.get_process_group_ranks(mesh.moe_mesh["ep"].get_group()),
             "bf16": bf16,
             "pp": 2,
             "ep": 2,

@@ -264,20 +264,15 @@ def test_generated_stage_modules_keep_rotary_everywhere_and_vision_once():
         assert name in result[0] and name not in result[1]
 
 
-def test_media_cursor_consumes_text_only_and_image_microbatches():
+def test_pipeline_forwards_text_and_image_microbatches():
     model = make_pipeline_model(multimodal=True)
     first, last = partition_model(model, (0, 2, 4))
     image_ids, images = image_batch()
     text_ids = torch.tensor([[1, 2, 3, 4]])
-    first._vlm_pixel_values_chunks = [[], images]
-    first._vlm_chunk_idx = 0
-    for ids, pixels in ((text_ids, []), (image_ids, images)):
+    for ids, pixels in ((text_ids, []), (text_ids, []), (image_ids, images)):
         expected = model(ids, pixel_values=pixels).logits
-        actual = last(*first(ids))
+        actual = last(*first(ids, pixel_values=pixels))
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert first._vlm_chunk_idx == 2
-    with pytest.raises(ValueError, match="cursor exceeds"):
-        first(text_ids)
 
 
 @pytest.mark.parametrize("cuts", [(0, 36, 72), (0, 18, 36, 54, 72)])

@@ -1442,20 +1442,14 @@ class TestKimiK25VLForConditionalGenerationForward:
         model.model = RecordingBackbone()
         pixels = torch.randn(4, 3, 2, 2)
         grid = torch.tensor([[2, 2]])
-        model._vlm_pixel_values_chunks = [pixels[:0], pixels]
-        model._vlm_image_grid_hws_chunks = [grid[:0], grid]
-        model._vlm_chunk_idx = 0
         ids = torch.tensor([[1, 2, 3]])
 
         model(ids)
         assert model.model.calls[-1]["pixel_values"] is None
-        assert model._vlm_chunk_idx == 1
-        model(ids)
+        model(ids, pixel_values=pixels, image_grid_hws=grid)
         assert model.model.calls[-1]["pixel_values"] is pixels
         torch.testing.assert_close(model.model.calls[-1]["grid_thws"], torch.tensor([[1, 2, 2]]))
-        assert model._vlm_chunk_idx == 2
         model(ids, pixel_values=pixels, grid_thws=torch.tensor([[1, 2, 2]]))
-        assert model._vlm_chunk_idx == 2
 
     def test_forward_grid_thws_conversion(self):
         """Test conversion from image_grid_hws [N, 2] to grid_thws [N, 3]."""
@@ -1476,7 +1470,11 @@ class TestKimiK25VLForConditionalGenerationForward:
         from types import SimpleNamespace
 
         from nemo_automodel.components.datasets.vlm import collate_fns
-        from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+        from nemo_automodel.components.datasets.vlm.pp_media import (
+            VLM_PP_MEDIA_KEY,
+            prepare_vlm_media_for_pp,
+            vlm_microbatch_kwargs,
+        )
         from nemo_automodel.components.models.common import BackendConfig
 
         class Processor:
@@ -1567,22 +1565,22 @@ class TestKimiK25VLForConditionalGenerationForward:
         model.zero_grad(set_to_none=True)
 
         prepare_vlm_media_for_pp(batch, batch_size=2, n_microbatches=2)
-        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
-        staged = []
-        with stage_vlm_media_for_pp(pp, [model], batch):
-            for index in range(2):
-                output = model(
-                    batch["input_ids"][index : index + 1],
-                    attention_mask=batch["attention_mask"][index : index + 1],
-                )
-                staged.append(output)
-                assert model._vlm_chunk_idx == index + 1
-                torch.testing.assert_close(output, direct[index])
-            sum(output.square().mean() for output in staged).backward()
+        microbatches = vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY))
+        assert "grid_thws" not in batch
+        assert microbatches is not None and len(microbatches) == 2
+        outputs = []
+        for index, media in enumerate(microbatches):
+            output = model(
+                batch["input_ids"][index : index + 1],
+                attention_mask=batch["attention_mask"][index : index + 1],
+                **media,
+            )
+            outputs.append(output)
+            torch.testing.assert_close(output, direct[index])
+        sum(output.square().mean() for output in outputs).backward()
         for name, parameter in model.named_parameters():
             if name in expected_gradients:
                 torch.testing.assert_close(parameter.grad, expected_gradients[name])
-        assert model._vlm_pixel_values_chunks is None
 
     def test_forward_loss_computation_with_attention_mask(self):
         """Test loss computation with attention mask masking."""

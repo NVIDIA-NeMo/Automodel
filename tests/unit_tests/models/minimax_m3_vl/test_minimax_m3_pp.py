@@ -185,9 +185,8 @@ def test_middle_stage_forward_consumes_and_returns_hidden(vlm_model):
     assert out.shape == (b, s, h)
 
 
-def test_stage0_consumes_pp_media_chunks(vlm_model):
-    """Under PP, stage 0 receives media via _vlm_*_chunks (not in the batch); the
-    chunk path must reproduce the direct-media path so vision is actually spliced."""
+def test_stage0_accepts_media_with_image_grid_hws(vlm_model):
+    """Compare explicit microbatch grid aliases and verify that the image reaches the decoder."""
     from .conftest import IMAGE_TOKEN_INDEX
 
     pixel_values, grid_thw, n_tokens = _make_image_inputs(vlm_model)
@@ -199,28 +198,19 @@ def test_stage0_consumes_pp_media_chunks(vlm_model):
     with torch.no_grad():
         direct = vlm_model(ids, pixel_values=pixel_values, image_grid_thw=grid_thw)
 
-    # Stage 0: keep embed_tokens + all layers, but route through the chunk path
-    # with pixel_values omitted from the call, as the PP schedule does.
     m = copy.deepcopy(vlm_model)
-    m._vlm_pixel_values_chunks = [pixel_values[:0], pixel_values]
-    m._vlm_image_grid_hws_chunks = [grid_tensor[:0], grid_tensor]
-    m._vlm_chunk_idx = 0
     text_ids = torch.full_like(ids, 3)
     with torch.no_grad():
         direct_text = vlm_model(text_ids)
-        staged_text = m(text_ids)
-        assert m._vlm_chunk_idx == 1
-        via_chunks = m(ids)  # no pixel_values in the call -> must come from chunks
+        text_only = m(text_ids)
+        with_grid_alias = m(ids, pixel_values=pixel_values, image_grid_hws=grid_tensor)
 
-    torch.testing.assert_close(staged_text, direct_text)
-    assert m._vlm_chunk_idx == 2, "media chunk cursor did not advance"
-    torch.testing.assert_close(via_chunks, direct, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(text_only, direct_text)
+    torch.testing.assert_close(with_grid_alias, direct, rtol=1e-4, atol=1e-4)
 
-    # Guard against the regression: without the chunk plumbing the image positions
-    # would stay as raw embed_tokens(image_token_index) and diverge from `direct`.
     m_blind = copy.deepcopy(vlm_model)
     with torch.no_grad():
-        no_media = m_blind(ids)  # no chunks, no pixel_values -> no splicing
+        no_media = m_blind(ids)
     assert not torch.allclose(no_media, direct, rtol=1e-3, atol=1e-3)
 
 

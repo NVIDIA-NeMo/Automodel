@@ -29,7 +29,7 @@ from nemo_automodel import NeMoAutoModelForCausalLM
 from nemo_automodel.components.datasets.vlm.datasets import MedPixDatasetConfig, PreTokenizedDatasetWrapperConfig
 from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig, VlmProcessorConfig
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
-from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY, stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY, vlm_microbatch_kwargs
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
@@ -252,8 +252,14 @@ def main() -> None:
     losses = [] if pp.info.has_last_stage else None
     target = labels if pp.info.has_last_stage else None
     pp.update_seq_len(model_input.shape[1])
-    with train_ctx(), stage_vlm_media_for_pp(pp, pp.parts, batch):
-        pp.step(model_input, target=target, losses=losses, **batch)
+    with train_ctx():
+        pp.step(
+            model_input,
+            target=target,
+            losses=losses,
+            microbatch_kwargs=vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY, {})),
+            **batch,
+        )
     grad_evidence = _small_grad_evidence(pp.parts)
     optimizer.step()
     torch.cuda.synchronize(device)

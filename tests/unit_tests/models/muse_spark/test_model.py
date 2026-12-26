@@ -162,39 +162,45 @@ def test_pipeline_module_hook_moves_multimodal_towers_to_first_stage() -> None:
     assert "model.vision_model" not in stages[0]
 
 
-def test_pp_media_cursor_advances_when_cp_shard_has_no_local_placeholder(monkeypatch) -> None:
-    """A CP rank must consume the global PP media chunk even with no local image token."""
+def test_pp_media_reaches_cp_rank_without_local_placeholder(monkeypatch) -> None:
+    """The image placeholder belongs to another CP shard in the first microbatch."""
     model = tiny_muse_spark_model().eval()
-    model._vlm_pixel_values_chunks = [torch.ones(1, 1), torch.full((1, 1), 2.0)]
-    model._vlm_image_grid_hws_chunks = [torch.ones(1, 3, dtype=torch.long)] * 2
-    model._vlm_chunk_idx = 0
-    monkeypatch.setattr(model, "_vision_features", lambda pixels, grid: torch.ones(1, 16))
+    received = []
 
-    # The image placeholder belongs to the other CP shard in microbatch 0.
-    model(
-        input_ids=torch.tensor([[1, 2]]),
-        _thd_local_indices=torch.tensor([0, 1]),
-        _muse_spark_global_image_mask=torch.tensor([[False, False, True, False]]),
-    )
-    assert model._vlm_chunk_idx == 1
-
-    # Microbatch 1 has a local placeholder and must receive chunk 1, not the
-    # stale chunk 0 skipped by the old rank-local cursor condition.
-    captured = {}
-
-    def capture_second_chunk(pixels, grid):
-        captured["pixel"] = float(pixels.item())
+    def capture(pixels, grid):
+        received.append((pixels.clone(), grid.clone()))
         return torch.ones(1, 16)
 
-    monkeypatch.setattr(model, "_vision_features", capture_second_chunk)
-    model(
-        input_ids=torch.tensor([[model.config.patch_token_id, 3]]),
-        _thd_local_indices=torch.tensor([0, 1]),
-        _muse_spark_global_image_mask=torch.tensor([[True, False]]),
-    )
+    monkeypatch.setattr(model, "_vision_features", capture)
+    first, second = torch.ones(1, 1), torch.full((1, 1), 2.0)
+    for ids, mask, pixels in [
+        ([1, 2], [False, False, True, False], first),
+        ([model.config.patch_token_id, 3], [True, False], second),
+    ]:
+        model(
+            input_ids=torch.tensor([ids]),
+            pixel_values=pixels,
+            image_grid_hws=torch.ones(1, 2, dtype=torch.long),
+            _thd_local_indices=torch.tensor([0, 1]),
+            _muse_spark_global_image_mask=torch.tensor([mask]),
+        )
+    assert len(received) == 2
+    for (pixels, grid), expected in zip(received, [first, second], strict=True):
+        torch.testing.assert_close(pixels, expected)
+        torch.testing.assert_close(grid, torch.ones(1, 3, dtype=torch.long))
 
-    assert captured["pixel"] == 2.0
-    assert model._vlm_chunk_idx == 2
+    model.lm_head = None
+    with pytest.raises(ValueError, match="global microbatch contains image placeholders"):
+        model(input_ids=torch.tensor([[1, 2]]), _muse_spark_global_image_mask=torch.tensor([[False, True]]))
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_pp_missing_media_in_full_token_rows(modality: str) -> None:
+    model = tiny_muse_spark_model().eval()
+    model.lm_head = None
+    token = model.config.patch_token_id if modality == "image" else model.config.video_token_id
+    with pytest.raises(ValueError, match=f"global microbatch contains {modality} placeholders"):
+        model(input_ids=torch.tensor([[1, token]]))
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])

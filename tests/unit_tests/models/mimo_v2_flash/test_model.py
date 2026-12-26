@@ -491,52 +491,6 @@ class TestMiMoV2FlashForCausalLM:
         assert captured["logits"] is None
         assert captured["lm_weight"].shape == (tiny_config.vocab_size, tiny_config.hidden_size)
 
-    def test_pipeline_media_cursor_advances_over_text_only_slot(self, tiny_config, backend_config):
-        model = MiMoV2FlashForCausalLM(tiny_config, backend=backend_config)
-        tiny_config.image_token_id = tiny_config.vocab_size - 2
-        tiny_config.video_token_id = tiny_config.vocab_size - 1
-        image_chunk = torch.randn(3, 8)
-        video_chunk = torch.randn(4, 8)
-        image_grid = torch.tensor([[1, 1, 3]])
-        video_grid = torch.tensor([[1, 2, 2]])
-        model._vlm_pixel_values_chunks = [torch.empty(0, 8), image_chunk]
-        model._vlm_image_grid_hws_chunks = [torch.empty(0, 3, dtype=torch.long), image_grid]
-        model._vlm_pixel_values_videos_chunks = [torch.empty(0, 8), video_chunk]
-        model._vlm_video_grid_thw_chunks = [torch.empty(0, 3, dtype=torch.long), video_grid]
-        model._vlm_chunk_idx = 0
-
-        empty_media = model._pull_pipeline_media(
-            torch.tensor([[1, 2, 3]]),
-            None,
-            None,
-            None,
-            None,
-        )
-        pulled_media = model._pull_pipeline_media(
-            torch.tensor([[tiny_config.image_token_id, tiny_config.video_token_id]]),
-            None,
-            None,
-            None,
-            None,
-        )
-
-        assert empty_media == (None, None, None, None)
-        assert model._vlm_chunk_idx == 2
-        torch.testing.assert_close(pulled_media[0], image_chunk)
-        torch.testing.assert_close(pulled_media[1], image_grid)
-        torch.testing.assert_close(pulled_media[2], video_chunk)
-        torch.testing.assert_close(pulled_media[3], video_grid)
-
-    def test_pipeline_media_cursor_tolerates_cleanup_none(self, tiny_config, backend_config):
-        model = MiMoV2FlashForCausalLM(tiny_config, backend=backend_config)
-        model._vlm_chunk_idx = None
-        model._vlm_pixel_values_chunks = None
-        model._vlm_pixel_values_videos_chunks = None
-
-        media = model._pull_pipeline_media(torch.tensor([[1, 2, 3]]), None, None, None, None)
-
-        assert media == (None, None, None, None)
-
     def test_pipeline_stage_metas_use_already_local_te_sequence_length(self, tiny_config, backend_config):
         model = MiMoV2FlashForCausalLM(tiny_config, backend=backend_config)
         model.config.vision_config = object()

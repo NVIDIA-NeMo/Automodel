@@ -20,6 +20,8 @@ import torch
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
     chunk_vlm_media,
+    prepare_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
     wrap_vlm_collate_for_pp,
 )
 
@@ -271,3 +273,30 @@ def test_pp_collate_of_a_model_without_mrope_builds_no_positions():
     prepared = wrap_vlm_collate_for_pp(lambda _: batch, n_microbatches=1)(None)
 
     assert "position_ids" not in prepared
+
+def test_mixed_media_rows_preserve_empty_slots_and_original_grid_names():
+    images = torch.arange(16).view(8, 2)
+    videos = torch.arange(24).view(12, 2)
+    batch = {
+        "pixel_values": images,
+        "image_grid_thw": torch.tensor([[1, 2, 2], [1, 2, 2]]),
+        "n_images_per_sample": torch.tensor([0, 2, 0]),
+        "pixel_values_videos": videos,
+        "video_grid_thw": torch.tensor([[3, 2, 2]]),
+        "n_videos_per_sample": torch.tensor([0, 0, 1]),
+    }
+    prepare_vlm_media_for_pp(batch, batch_size=3, n_microbatches=3)
+    rows = vlm_microbatch_kwargs(batch[VLM_PP_MEDIA_KEY])
+    assert rows[0] == {}
+    assert set(rows[1]) == {"pixel_values", "image_grid_thw"}
+    assert set(rows[2]) == {"pixel_values_videos", "video_grid_thw"}
+    assert rows[1]["pixel_values"].data_ptr() == images.data_ptr()
+    assert rows[2]["pixel_values_videos"].data_ptr() == videos.data_ptr()
+    assert rows[1]["image_grid_thw"].shape == (2, 3)
+    assert rows[2]["video_grid_thw"].tolist() == [[3, 2, 2]]
+
+
+def test_no_columns_and_misaligned_columns():
+    assert vlm_microbatch_kwargs({}) is None
+    with pytest.raises(ValueError):
+        vlm_microbatch_kwargs({"pixel_values": [torch.ones(2, 3)], "image_sizes": []})

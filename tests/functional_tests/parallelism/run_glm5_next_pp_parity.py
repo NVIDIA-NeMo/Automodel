@@ -3,7 +3,7 @@
 
 """Two-GPU GLM PP transport/parity test; run with torchrun --nproc_per_node=2.
 
-Uses the native splitter, 1F1B schedule, VLM media staging and gradient scaling.
+Uses the native splitter, 1F1B schedule, per-microbatch media inputs and gradient scaling.
 This is random-initialized model parity, not checkpoint-loading validation.
 """
 
@@ -16,7 +16,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
-from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    prepare_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
+)
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.models.glm5_next.model import Glm5NextForConditionalGeneration
 from nemo_automodel.components.moe.parallelizer import apply_ac
@@ -29,6 +33,11 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seq-len", type=int, default=12)
     parser.add_argument("--activation-checkpointing", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--dynamic-metadata",
+        action="store_true",
+        help="Trigger a remote stage metadata probe and verify that stage zero replays the first image.",
+    )
     args = parser.parse_args()
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl")
@@ -63,7 +72,7 @@ def main() -> None:
         pp_batch_size=4,
         device=device,
         dtype=torch.bfloat16,
-        pp_seq_len=args.seq_len,
+        pp_seq_len=None if args.dynamic_metadata else args.seq_len,
         scale_grads_in_schedule=False,
     ).build(model, loss_fn=loss_fn, parallelize_fn=parallelize)
     part = pp.parts[0]
@@ -74,7 +83,14 @@ def main() -> None:
     optimizer = torch.optim.SGD(part.parameters(), lr=0.125)
     reference_optimizer = torch.optim.SGD(reference.parameters(), lr=0.125)
     captured = []
-    handle = part.register_forward_hook(lambda _m, _a, output: captured.append(output.detach().clone()))
+    seen_pixels = []
+
+    def capture_call(_module, _args, kwargs, output):
+        captured.append(output.detach().clone())
+        pixels = kwargs.get("pixel_values")
+        seen_pixels.append(None if pixels is None else pixels.detach().clone())
+
+    handle = part.register_forward_hook(capture_call, with_kwargs=True)
     for iteration, length in enumerate((args.seq_len, args.seq_len + 4)):
         torch.manual_seed(307 + iteration)
         ids = torch.randint(1, 60, (4, length), device=device)
@@ -122,17 +138,28 @@ def main() -> None:
         pp.update_seq_len(length)
         losses = [] if pp.info.has_last_stage else None
         captured.clear()
-        with stage_vlm_media_for_pp(pp, pp.parts, batch):
-            pp.info.schedule.step(
-                *((inputs,) if pp.info.has_first_stage else ()),
-                target=targets if pp.info.has_last_stage else None,
-                losses=losses,
-                **batch,
-            )
-        assert part._vlm_chunk_idx is None
+        seen_pixels.clear()
+        probe = args.dynamic_metadata and iteration == 0
+        if probe and pp.info.has_last_stage:
+            # Stage zero has complete metadata. A different rank triggers the collective vote.
+            pp.info.stages[0]._user_meta.outputs = None
+        pp.step(
+            inputs,
+            target=targets if pp.info.has_last_stage else None,
+            losses=losses,
+            microbatch_kwargs=vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY, {})),
+            **batch,
+        )
+        rows = ([0] if probe else []) + list(range(4))
+        assert len(captured) == len(rows)
+        for row, actual_pixels in zip(rows, seen_pixels, strict=True):
+            if pp.info.has_first_stage and pixels is not None and row in (0, 2):
+                start = 0 if row == 0 else 4
+                torch.testing.assert_close(actual_pixels, pixels[start : start + 4], rtol=0, atol=0)
+            else:
+                assert actual_pixels is None
         if pp.info.has_last_stage:
-            assert len(captured) == 4
-            torch.testing.assert_close(torch.cat(captured), torch.cat(expected_outputs), rtol=0, atol=0)
+            torch.testing.assert_close(torch.cat(captured[int(probe) :]), torch.cat(expected_outputs), rtol=0, atol=0)
             torch.testing.assert_close(torch.stack(losses).sum(), reference_loss)
         else:
             assert all(value.shape == (1, length, 4, 16) for value in captured)

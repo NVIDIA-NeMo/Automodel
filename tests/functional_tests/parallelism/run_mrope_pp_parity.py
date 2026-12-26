@@ -51,7 +51,7 @@ from transformers.models.qwen3_vl_moe.configuration_qwen3_vl_moe import Qwen3VLM
 from nemo_automodel._transformers.utils import resolve_get_rope_index
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
-    stage_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
     wrap_vlm_collate_for_pp,
 )
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
@@ -254,8 +254,14 @@ def _pipeline_loss(pp: AutoPipeline, mesh: DeviceMesh, batch: dict[str, torch.Te
     input_ids = batch.pop("input_ids")
     pp.update_seq_len(input_ids.shape[1])
     losses = [] if pp.info.has_last_stage else None
-    with train_ctx(), stage_vlm_media_for_pp(pp, pp.parts, batch):
-        pp.step(input_ids, target=labels if pp.info.has_last_stage else None, losses=losses, **batch)
+    with train_ctx():
+        pp.step(
+            input_ids,
+            target=labels if pp.info.has_last_stage else None,
+            losses=losses,
+            microbatch_kwargs=vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY, {})),
+            **batch,
+        )
     loss = torch.stack(losses).sum() if losses is not None else torch.zeros((), device=device)
     if cp_size > 1:
         dist.all_reduce(loss, group=mesh["cp"].get_group())

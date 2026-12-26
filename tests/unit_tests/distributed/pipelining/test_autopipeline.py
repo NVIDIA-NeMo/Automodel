@@ -297,6 +297,56 @@ class TestAutoPipelineKwargsChunkSpec:
         ap._info.has_first_stage = has_first_stage
         return ap
 
+    def test_first_stage_receives_presplit_inputs_on_replay_and_interleaved_stages(self, monkeypatch):
+        """Use the real PyTorch splitter and replay row zero just as a dynamic shape probe does."""
+        class Stage(_KwargsChunkHookPart):
+            def forward(self, *, position_ids, **media):
+                return position_ids, media
+
+        first, later = Stage({"position_ids": 1}), Stage({})
+        first.config = types.SimpleNamespace()
+        schedule = _KwargsChunkSchedule()
+        monkeypatch.setattr(autopipeline_module, "validate_hf_model_for_pipeline_support", lambda _: None)
+        monkeypatch.setattr(
+            autopipeline_module, "pipeline_model", lambda *a, **kw: (schedule, [first, later], True, False, [])
+        )
+        ap = self._pipeline_with_parts(first, later)
+        ap.build(first, loss_fn=nn.MSELoss())
+        positions = torch.arange(24).view(3, 2, 4)
+        ids = torch.zeros(2, 4, dtype=torch.long)
+        pixels = [torch.rand(3, 4, 4), torch.rand(3, 8, 8)]
+        grid = torch.tensor([[4, 4], [8, 8]])
+        rows = [{"pixel_values": pixels, "image_sizes": grid}, {}]
+        ap.step(ids, position_ids=positions, microbatch_kwargs=rows)
+        for i in (0, 0, 1, 0):
+            split = schedule.kwargs_split[i]
+            pos, media = first(**split)
+            torch.testing.assert_close(pos, positions[:, i:i+1])
+            if i == 0:
+                assert media["pixel_values"] is pixels
+                assert media["image_sizes"] is grid
+            else:
+                assert media == {}
+            assert later(**split)[1] == {}
+
+        ap.step(ids, position_ids=positions)
+        assert first(**schedule.kwargs_split[0])[1] == {}
+
+    def test_presplit_kwargs_validate_count_and_key_ownership(self):
+        ap = self._pipeline_with_parts(nn.Identity())
+        ids = torch.zeros(2, 4)
+        with pytest.raises(ValueError, match="Expected 2 microbatch kwargs"):
+            ap.step(ids, microbatch_kwargs=[{}])
+        with pytest.raises(ValueError, match="Duplicate.*pixels"):
+            ap.step(ids, pixels=ids, microbatch_kwargs=[{}, {"pixels": ids}])
+
+    def test_nonfirst_rank_never_sends_presplit_inputs_to_the_schedule(self):
+        ap = self._pipeline_with_parts(nn.Identity(), has_first_stage=False)
+        ids = torch.zeros(2, 4)
+        ap.step(ids, microbatch_kwargs=[{"pixel_values": ids}, {}], mask=ids)
+        for row in ap.info.schedule.kwargs_split:
+            assert set(row) == {"mask"}
+
     def test_step_splits_mrope_position_ids_on_model_owned_batch_axis(self):
         """AutoPipeline.step keeps all mRoPE axes in every microbatch."""
         input_ids = torch.zeros(2, 8, dtype=torch.long)

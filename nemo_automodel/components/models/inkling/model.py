@@ -267,14 +267,6 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
             inputs_embeds = input_ids
             input_ids = None
 
-        is_first_stage = language_model.embed_tokens is not None
-        if pixel_values is None and is_first_stage:
-            chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-            chunk_idx = getattr(self, "_vlm_chunk_idx", 0)
-            if chunks is not None and chunk_idx is not None and chunk_idx < len(chunks):
-                pixel_values = chunks[chunk_idx]
-                self._vlm_chunk_idx = chunk_idx + 1
-
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,

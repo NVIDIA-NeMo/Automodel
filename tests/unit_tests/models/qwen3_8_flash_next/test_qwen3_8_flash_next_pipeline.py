@@ -171,6 +171,16 @@ def test_declares_pipeline_support() -> None:
     assert Qwen3_8_FlashNextForConditionalGeneration.ModelCapabilities().supports_pp is True
 
 
+def test_first_stage_rejects_explicit_image_microbatch() -> None:
+    first, _ = _split_into_two_stages(_build_model())
+    with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
+        first(
+            input_ids=torch.tensor([[1, 2]], dtype=torch.long),
+            pixel_values=torch.ones(4, 3),
+            image_grid_thw=torch.tensor([[1, 2, 2]]),
+        )
+
+
 def test_stage_plan_keeps_hc_mixer_on_last_stage() -> None:
     model = _build_model()
     planned = [

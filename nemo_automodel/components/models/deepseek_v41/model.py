@@ -637,9 +637,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         self.cp_mesh: DeviceMesh | None = None
-        self._vlm_pixel_values_chunks: list[torch.Tensor] | None = None
-        self._vlm_image_grid_hws_chunks: list[torch.Tensor] | None = None
-        self._vlm_chunk_idx: int | None = None
         text = config.text_config
         ratios = text.compress_ratios[: text.num_hidden_layers]
         self._packed_alignment = math.lcm(*(r for r in ratios if r))
@@ -925,17 +922,6 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
                 "output_hidden_states returns the final hidden states and output_residual_streams the per-layer "
                 "residual streams; request one of them"
             )
-        if self.model.embed_tokens is not None and self._vlm_pixel_values_chunks is not None:
-            index = self._vlm_chunk_idx
-            if index is None or index >= len(self._vlm_pixel_values_chunks):
-                raise RuntimeError("PP vision media cursor is outside the current schedule")
-            if self._vlm_image_grid_hws_chunks is None:
-                raise RuntimeError("PP image patches require staged image grids")
-            pixel_values = self._vlm_pixel_values_chunks[index]
-            image_grid_hws = self._vlm_image_grid_hws_chunks[index]
-            if image_grid_hws.numel() == 0:
-                pixel_values = image_grid_hws = None
-            self._vlm_chunk_idx = index + 1
         if is_pp_stage and position_ids is None:
             start = 0 if cp_group is None else dist.get_rank(cp_group) * input_ids.shape[1]
             position_ids = (torch.arange(input_ids.shape[1], device=input_ids.device) + start).expand_as(input_ids)

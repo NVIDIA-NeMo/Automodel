@@ -263,7 +263,7 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             pixel_values: Optional list of floating [channels, height, width] images in encounter order,
                 or [images, channels, height, width] zero-padded at the bottom and right.
             image_sizes: Optional integer [images, 2] processed (height, width) of each image.
-                Padded images are cropped to these sizes; PP stage zero reads its staged chunk.
+                Padded images are cropped to these sizes.
             inputs_embeds: Optional floating [batch, sequence, hidden] or [tokens, hidden],
                 replacing the embedding lookup. IDs remain necessary for image alignment.
             position_ids: Optional nonnegative integers matching token axes;
@@ -316,18 +316,6 @@ class MistralLarge4ForConditionalGeneration(MistralLarge4ForCausalLM):
             )
         if pipeline_tensors:
             raise ValueError("Mistral Large 4 PP stage zero does not accept propagated state")
-        chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-        if chunks is not None:
-            if pixel_values is not None:
-                raise ValueError("Use either staged PP media or explicit pixel_values")
-            cursor = int(getattr(self, "_vlm_chunk_idx", 0) or 0)
-            if cursor >= len(chunks):
-                raise ValueError("Mistral Large 4 PP media cursor exceeds the prepared microbatches")
-            pixel_values = chunks[cursor]
-            # PP media prep stages image_sizes in the image-grid slot when no other grid exists.
-            size_chunks = getattr(self, "_vlm_image_grid_hws_chunks", None)
-            image_sizes = None if size_chunks is None else size_chunks[cursor]
-            self._vlm_chunk_idx = cursor + 1
         pixels = [] if pixel_values is None else pixel_values
         if isinstance(pixels, torch.Tensor) and pixels.ndim == 4:
             pixels = list(pixels.unbind(0))

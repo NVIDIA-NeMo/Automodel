@@ -36,9 +36,8 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 from transformers.models.llava.modeling_llava import LlavaCausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, normalize_image_grid_thw
 
 LOGGER = logging.getLogger(__name__)
 
@@ -904,8 +903,7 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
     _no_split_modules = ["MoonViT3dEncoderLayer"]
     supports_gradient_checkpointing = True
 
-    # forward() pulls per-microbatch pixel_values from _vlm_pixel_values_chunks;
-    # patch_hf_model_for_pp must not replace it under PP.
+    # Preserve the VLM forward on the first pipeline stage to merge media with text.
     _pp_keep_self_forward: bool = True
 
     @dataclass(frozen=True)
@@ -1034,7 +1032,7 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         **kwargs,
     ):
         # Resolve from the text/decoder sub-config (the language model produces text logits).
-        """Run one Kimi K2.5 VL microbatch, consuming staged PP media when present.
+        """Run one Kimi K2.5 VL microbatch with explicit media inputs.
 
         Args:
             input_ids: Token IDs of shape [batch, sequence] on the first stage, or
@@ -1057,9 +1055,9 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             pixel_values: Optional tensor of shape [patches, channels,
                 patch_height, patch_width], where each image's
                 time * height * width patches are concatenated along axis 0 in
-                image order. When None, the next staged PP media chunk is used.
+                image order.
             grid_thws: Optional tensor of shape [images, 3] storing each image's
-                (time, height, width) patch grid. Staged [images, 2]
+                (time, height, width) patch grid. Collated [images, 2]
                 (height, width) grids are widened with time 1.
             padding_mask: Optional tensor of shape [batch, sequence] where True
                 marks padding.
@@ -1083,17 +1081,10 @@ class KimiK25VLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
             else getattr(self.config.text_config, "output_hidden_states", False)
         )
 
-        if pixel_values is None:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values = media.pixel_values
-                image_grid_hws = media.image_grid
-                if image_grid_hws is not None:
-                    if image_grid_hws.shape[-1] == 2:
-                        ones = torch.ones_like(image_grid_hws[:, :1])
-                        grid_thws = torch.cat((ones, image_grid_hws), dim=-1)
-                    else:
-                        grid_thws = image_grid_hws
+        image_grid_thw = kwargs.pop("image_grid_thw", None)
+        image_grid_hws = kwargs.pop("image_grid_hws", None)
+        if grid_thws is None:
+            grid_thws = normalize_image_grid_thw(image_grid_thw if image_grid_thw is not None else image_grid_hws)
 
         hidden_states = self.model(
             input_ids=input_ids,

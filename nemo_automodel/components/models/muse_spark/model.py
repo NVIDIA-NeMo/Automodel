@@ -29,7 +29,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, normalize_image_grid_thw
 from nemo_automodel.components.models.muse_spark.audio import MuseSparkAudioEncoder
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
 from nemo_automodel.components.models.muse_spark.configuration_muse_spark import MuseSparkConfig
@@ -906,59 +906,28 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         global_video_mask = kwargs.pop("_muse_spark_global_video_mask", None)
         global_audio_mask = kwargs.pop("_muse_spark_global_audio_mask", None)
 
-        # VLM media is removed from the PP tensor stream and staged on the
-        # first model part per microbatch.  The cursor indexes *global*
-        # microbatches, whereas input_ids is already CP-local here.  Therefore
-        # every CP rank must advance over an empty/local-token-free media chunk
-        # as well; gating the cursor on local placeholder presence desynchronizes
-        # it as soon as image tokens land on only one CP shard.
-        image_chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-        video_chunks = getattr(self, "_vlm_pixel_values_videos_chunks", None)
-        if (
-            input_ids is not None
-            and not torch.is_floating_point(input_ids)
-            and (image_chunks is not None or video_chunks is not None)
-        ):
-            chunk_idx = getattr(self, "_vlm_chunk_idx", 0) or 0
-            consumed = False
-            if image_chunks is not None and chunk_idx < len(image_chunks):
-                consumed = True
-                if pixel_values is None:
-                    image_chunk = image_chunks[chunk_idx]
-                    if image_chunk.numel():
-                        pixel_values = image_chunk
-                        image_grid_thw = self._vlm_image_grid_hws_chunks[chunk_idx]
-                        if image_grid_thw.shape[-1] == 2:
-                            temporal = torch.ones(
-                                image_grid_thw.shape[0],
-                                1,
-                                dtype=image_grid_thw.dtype,
-                                device=image_grid_thw.device,
-                            )
-                            image_grid_thw = torch.cat((temporal, image_grid_thw), dim=-1)
-                    elif (global_image_mask is not None and bool(global_image_mask.any().item())) or bool(
-                        (input_ids == self.config.patch_token_id).any().item()
-                    ):
-                        raise ValueError(
-                            f"Muse Spark Open PP image chunk {chunk_idx} is empty but its global microbatch "
-                            "contains image placeholders"
-                        )
-            if video_chunks is not None and chunk_idx < len(video_chunks):
-                consumed = True
-                if pixel_values_videos is None:
-                    video_chunk = video_chunks[chunk_idx]
-                    if video_chunk.numel():
-                        pixel_values_videos = video_chunk
-                        video_grid_thw = self._vlm_video_grid_thw_chunks[chunk_idx]
-                    elif (global_video_mask is not None and bool(global_video_mask.any().item())) or bool(
-                        (input_ids == self.config.video_token_id).any().item()
-                    ):
-                        raise ValueError(
-                            f"Muse Spark Open PP video chunk {chunk_idx} is empty but its global microbatch "
-                            "contains video placeholders"
-                        )
-            if consumed:
-                self._vlm_chunk_idx = chunk_idx + 1
+        if image_grid_thw is None:
+            image_grid_thw = kwargs.pop("image_grid_hws", None)
+        image_grid_thw = normalize_image_grid_thw(image_grid_thw)
+
+        if input_ids is not None and inputs_embeds is None and self._is_pipeline_parallel_stage():
+            # THD tokens can be CP-local, so validate against the global mask.
+            # BSHD still has full rows. Avoid synchronizing CUDA to inspect token IDs.
+            for pixels, mask, token, modality in (
+                (pixel_values, global_image_mask, self.config.patch_token_id, "image"),
+                (pixel_values_videos, global_video_mask, self.config.video_token_id, "video"),
+            ):
+                if pixels is not None or (is_thd and mask is None):
+                    continue
+                present = (input_ids.eq(token) if mask is None else mask).any()
+                error = (
+                    f"Muse Spark Open PP {modality} chunk is empty but its global microbatch "
+                    f"contains {modality} placeholders"
+                )
+                if present.is_cuda:
+                    torch._assert_async(~present, error)
+                elif present:
+                    raise ValueError(error)
 
         if is_thd:
             if input_ids is not None and input_ids.ndim > 1:

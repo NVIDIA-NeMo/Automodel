@@ -13,8 +13,10 @@
 # limitations under the License.
 
 import logging
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Literal
 
 import torch
@@ -74,6 +76,31 @@ def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
         )
         return nullcontext()
     return dist_config.patch(pipeline_per_edge_p2p=True)
+
+
+@dataclass(frozen=True)
+class _MicrobatchKwargs:
+    """One step's pre-split first-stage arguments, opaque to PyTorch's pytree splitter."""
+
+    rows: tuple[Mapping[str, object], ...]
+
+
+def _select_microbatch_kwargs(
+    module: nn.Module, args: tuple[object, ...], kwargs: dict[str, object], *, first: bool
+) -> None:
+    """Resolve a row before FSDP moves the CPU index. A metadata replay selects the same row."""
+    table = kwargs.pop("_pp_microbatch_kwargs", None)
+    if table is None:
+        return
+    index = kwargs.pop("_pp_microbatch_index")
+    # Interleaved stages on the same rank receive the same schedule kwargs.
+    if not first:
+        return
+    if not isinstance(table, _MicrobatchKwargs) or not isinstance(index, torch.Tensor):
+        raise TypeError("Expected pre-split microbatch arguments and a tensor index")
+    if index.device.type != "cpu" or index.numel() != 1:
+        raise ValueError("Expected one CPU index per pipeline microbatch")
+    kwargs.update(table.rows[int(index.item())])
 
 
 @dataclass
@@ -250,6 +277,13 @@ class AutoPipeline:
         self._info.model_parts = model_parts
         self._info.stages = stages
 
+        if pp_has_first_stage:
+            # Install once, after parallelization. No batch or cursor lives on a module.
+            for i, part in enumerate(model_parts):
+                part.register_forward_pre_hook(
+                    partial(_select_microbatch_kwargs, first=i == 0), with_kwargs=True, prepend=True
+                )
+
         self._runtime_initializers = collect_pipeline_runtime_initializers(model_parts)
 
         # Store model config for runtime shape updates
@@ -349,6 +383,7 @@ class AutoPipeline:
         target: torch.Tensor | None = None,
         losses: list[torch.Tensor] | None = None,
         return_outputs: bool = False,
+        microbatch_kwargs: Sequence[Mapping[str, object]] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Run one pipeline schedule step with model-owned input chunking.
@@ -364,6 +399,9 @@ class AutoPipeline:
                 and returns them merged. This costs two copies of the last stage's
                 output for the whole local batch, so pass ``True`` only when the
                 caller reads it.
+            microbatch_kwargs: One mapping per scheduled microbatch for stage zero.
+                Use this for already partitioned inputs, such as ragged image patches.
+                Keys must be disjoint from the regular schedule inputs.
             **kwargs: Keyword schedule inputs. Tensor values may have arbitrary
                 model-defined layouts; model-owned metadata identifies any
                 nonstandard batch axis.
@@ -379,6 +417,18 @@ class AutoPipeline:
             raise RuntimeError("AutoPipeline.build() must be called before running a PP schedule step")
 
         schedule_args = (model_input,) if self._info.has_first_stage else ()
+        if microbatch_kwargs is not None and self._info.has_first_stage:
+            count = self.pp_batch_size // self.pp_microbatch_size
+            if len(microbatch_kwargs) != count:
+                raise ValueError(f"Expected {count} microbatch kwargs, got {len(microbatch_kwargs)}")
+            for row in microbatch_kwargs:
+                if overlap := kwargs.keys() & row.keys():
+                    raise ValueError(f"Duplicate pipeline input keys: {sorted(overlap)}")
+            # PyTorch splits this CPU tensor in the same order as the input batch.
+            # Each split shares the table by reference, including during shape inference.
+            kwargs["_pp_microbatch_kwargs"] = _MicrobatchKwargs(tuple(microbatch_kwargs))
+            kwargs["_pp_microbatch_index"] = torch.arange(count, device="cpu")
+
         kwargs_chunk_spec = self._get_schedule_kwargs_chunk_spec(kwargs)
         if kwargs_chunk_spec is None:
             return schedule.step(*schedule_args, target=target, losses=losses, return_outputs=return_outputs, **kwargs)

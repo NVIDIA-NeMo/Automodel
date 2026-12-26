@@ -42,6 +42,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import (
     _has_dtensor_params,
     cast_model_to_dtype,
+    normalize_image_grid_thw,
 )
 from nemo_automodel.components.models.mimo_v2_flash.config import MiMoV2Config, MiMoV2FlashConfig
 from nemo_automodel.components.models.mimo_v2_flash.cp import (
@@ -161,16 +162,6 @@ def _validate_te_thd_sink_cudnn(head_dim: int) -> None:
             "can illegally access memory in fused-attention backward "
             "(NVIDIA/TransformerEngine#3249)."
         )
-
-
-def _normalize_image_grid(grid: torch.Tensor | None) -> torch.Tensor | None:
-    """Accept the THW grids emitted by Qwen processors and PP's HW alias."""
-    if grid is None or grid.shape[-1] == 3:
-        return grid
-    if grid.shape[-1] != 2:
-        raise ValueError(f"Image grid must have two or three columns, got {tuple(grid.shape)}")
-    temporal = torch.ones((grid.shape[0], 1), dtype=grid.dtype, device=grid.device)
-    return torch.cat((temporal, grid), dim=-1)
 
 
 def _fallback_additive_mask(
@@ -1179,7 +1170,7 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             raise ValueError("Image or video inputs require a non-empty vision_config")
 
         if has_image:
-            image_grid_thw = _normalize_image_grid(image_grid_thw)
+            image_grid_thw = normalize_image_grid_thw(image_grid_thw)
             image_embeds = self.visual(pixel_values, image_grid_thw)
             if image_feature_indices is not None:
                 image_embeds = image_embeds.index_select(0, image_feature_indices.to(image_embeds.device))
@@ -1190,7 +1181,7 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 image_embeds,
             )
         if has_video:
-            video_grid_thw = _normalize_image_grid(video_grid_thw)
+            video_grid_thw = normalize_image_grid_thw(video_grid_thw)
             video_embeds = self.visual(pixel_values_videos, video_grid_thw)
             if video_feature_indices is not None:
                 video_embeds = video_embeds.index_select(0, video_feature_indices.to(video_embeds.device))
@@ -1222,67 +1213,6 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         feature_index_by_token = global_mask.long().cumsum(0) - 1
         local_mask = global_mask.index_select(0, local_indices)
         return feature_index_by_token.index_select(0, local_indices)[local_mask].to(torch.long)
-
-    def _pull_pipeline_media(
-        self,
-        input_ids: torch.Tensor | None,
-        pixel_values: torch.Tensor | None,
-        image_grid_thw: torch.Tensor | None,
-        pixel_values_videos: torch.Tensor | None,
-        video_grid_thw: torch.Tensor | None,
-        *,
-        global_image_mask: torch.Tensor | None = None,
-        global_video_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Retrieve PP media using global masks so every CP rank runs the same vision work."""
-        if input_ids is None or torch.is_floating_point(input_ids):
-            return pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw
-
-        chunk_idx = int(getattr(self, "_vlm_chunk_idx", 0) or 0)
-        image_chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-        video_chunks = getattr(self, "_vlm_pixel_values_videos_chunks", None)
-        has_staged_media = image_chunks is not None or video_chunks is not None
-        if not has_staged_media:
-            return pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw
-
-        if image_chunks is not None and chunk_idx >= len(image_chunks):
-            raise RuntimeError(f"MiMo PP image-media cursor {chunk_idx} exceeds {len(image_chunks)} staged chunks")
-        if video_chunks is not None and chunk_idx >= len(video_chunks):
-            raise RuntimeError(f"MiMo PP video-media cursor {chunk_idx} exceeds {len(video_chunks)} staged chunks")
-
-        image_token_id = getattr(self.config, "image_token_id", None)
-        image_placeholder_mask = global_image_mask
-        if image_placeholder_mask is None and image_token_id is not None:
-            image_placeholder_mask = input_ids.eq(image_token_id)
-        if (
-            pixel_values is None
-            and image_chunks is not None
-            and image_placeholder_mask is not None
-            and bool(image_placeholder_mask.any())
-        ):
-            pixel_values = image_chunks[chunk_idx]
-            grid_chunks = getattr(self, "_vlm_image_grid_hws_chunks", None)
-            if grid_chunks is not None and chunk_idx < len(grid_chunks):
-                image_grid_thw = _normalize_image_grid(grid_chunks[chunk_idx])
-
-        video_token_id = getattr(self.config, "video_token_id", None)
-        video_placeholder_mask = global_video_mask
-        if video_placeholder_mask is None and video_token_id is not None:
-            video_placeholder_mask = input_ids.eq(video_token_id)
-        if (
-            pixel_values_videos is None
-            and video_chunks is not None
-            and video_placeholder_mask is not None
-            and bool(video_placeholder_mask.any())
-        ):
-            pixel_values_videos = video_chunks[chunk_idx]
-            grid_chunks = getattr(self, "_vlm_video_grid_thw_chunks", None)
-            if grid_chunks is not None and chunk_idx < len(grid_chunks):
-                video_grid_thw = grid_chunks[chunk_idx]
-        # Every integer-token microbatch consumes exactly one staged slot,
-        # including text-only slots whose media chunks are empty.
-        self._vlm_chunk_idx = chunk_idx + 1
-        return pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw
 
     def forward(
         self,
@@ -1355,17 +1285,26 @@ class MiMoV2FlashForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         if cp_size > 1 and self.config.vision_config is not None and is_thd and local_thd_indices is None:
             raise ValueError("MiMo VLM TE context parallelism requires the local THD index map from its model sharder.")
 
-        pixel_values, image_grid_thw, pixel_values_videos, video_grid_thw = self._pull_pipeline_media(
-            input_ids,
-            pixel_values,
-            image_grid_thw,
-            pixel_values_videos,
-            video_grid_thw,
-            global_image_mask=global_image_mask,
-            global_video_mask=global_video_mask,
-        )
+        if image_grid_thw is None:
+            image_grid_thw = kwargs.pop("image_grid_hws", None)
 
         integer_tokens = input_ids is not None and not torch.is_floating_point(input_ids)
+        if integer_tokens and self.lm_head is None:
+            # A truncated PP microbatch may keep pixels after all its placeholders
+            # were removed. Under CP the global masks also cover every peer's tokens.
+            def has_placeholder(global_mask: torch.Tensor | None, token_id: int | None) -> bool:
+                if global_mask is not None:
+                    return bool(global_mask.any())
+                return token_id is not None and bool(input_ids.eq(token_id).any())
+
+            if pixel_values is not None and not has_placeholder(
+                global_image_mask, getattr(self.config, "image_token_id", None)
+            ):
+                pixel_values = image_grid_thw = None
+            if pixel_values_videos is not None and not has_placeholder(
+                global_video_mask, getattr(self.config, "video_token_id", None)
+            ):
+                pixel_values_videos = video_grid_thw = None
         has_media = pixel_values is not None or pixel_values_videos is not None
         if inputs_embeds is None and integer_tokens and has_media:
             if self.model.embed_tokens is None:

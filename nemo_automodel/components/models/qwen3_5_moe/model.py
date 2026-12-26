@@ -73,7 +73,6 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     cp_vision_frame_sharding_active,
     maybe_distribute_visual,
 )
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -88,7 +87,11 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, mrope_position_ids_chunk_dims
+from nemo_automodel.components.models.common.utils import (
+    cast_model_to_dtype,
+    mrope_position_ids_chunk_dims,
+    normalize_image_grid_thw,
+)
 from nemo_automodel.components.models.qwen3_5.packing import (
     GatedDeltaPackedMetadata,
     prepare_gated_delta_packed_metadata,
@@ -1218,8 +1221,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
     _uses_native_fa4 = True
     requires_packed_sequence_metadata = True
-    # forward() pulls per-microbatch pixel_values from _vlm_pixel_values_chunks;
-    # patch_hf_model_for_pp must not replace it under PP.
+    # Preserve the VLM forward on the first pipeline stage to merge media with text.
     _pp_keep_self_forward: bool = True
     # CP submesh, installed by Qwen3_5ModelParallelizer when context
     # parallelism is active; None means the forward embeds and shards nothing for CP.
@@ -1713,26 +1715,14 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             else getattr(text_config, "output_hidden_states", False)
         )
 
-        # Explicit chunks, rather than token values, own PP media scheduling.
         pixel_values = kwargs.get("pixel_values")
         pixel_values_videos = kwargs.get("pixel_values_videos")
         image_grid_thw = kwargs.get("image_grid_thw")
         video_grid_thw = kwargs.get("video_grid_thw")
-        if pixel_values is None and pixel_values_videos is None:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values = media.pixel_values
-                pixel_values_videos = media.pixel_values_videos
-                image_grid_thw = media.image_grid
-                video_grid_thw = media.video_grid
-                if image_grid_thw is not None and image_grid_thw.shape[-1] == 2:
-                    image_grid_thw = torch.nn.functional.pad(image_grid_thw, (1, 0), value=1)
-                kwargs.update(
-                    pixel_values=pixel_values,
-                    image_grid_thw=image_grid_thw,
-                    pixel_values_videos=pixel_values_videos,
-                    video_grid_thw=video_grid_thw,
-                )
+        image_grid_hws = kwargs.pop("image_grid_hws", None)
+        if image_grid_thw is None and image_grid_hws is not None:
+            image_grid_thw = normalize_image_grid_thw(image_grid_hws)
+            kwargs["image_grid_thw"] = image_grid_thw
 
         if "qkv_format" in kwargs and kwargs["qkv_format"] == "thd":
             input_ids, position_ids, padding_mask, kwargs = squeeze_input_for_thd(
