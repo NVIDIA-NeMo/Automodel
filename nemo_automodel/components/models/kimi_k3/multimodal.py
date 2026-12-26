@@ -19,9 +19,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.kimi_k3.config import KimiK3Config, KimiK31Config
-from nemo_automodel.components.models.kimi_k3.cp import shard_batch_for_kimi_vlm_cp
+from nemo_automodel.components.models.kimi_k3.cp import doc_ids_from_cu_seqlens, shard_batch_for_kimi_vlm_cp
 from nemo_automodel.components.models.kimi_k3.model import KimiK3ForCausalLM
 from nemo_automodel.components.models.kimi_k3.state_dict_adapter import KimiK3StateDictAdapter
 from nemo_automodel.components.models.kimi_k3.vision import (
@@ -81,6 +82,36 @@ def _positions_within_documents(attention_mask: torch.Tensor) -> torch.Tensor:
     counts = valid.long().cumsum(dim=-1)
     offsets = ((counts - 1) * starts).cummax(dim=-1).values
     return (counts - 1 - offsets).masked_fill(~valid, 1)
+
+
+def _next_token_labels(labels: torch.Tensor, doc_ids: torch.Tensor | None, ignore_index: int) -> torch.Tensor:
+    """Align each prediction with the next visible token in its document.
+
+    Args:
+        labels: Unshifted targets of shape [batch, sequence] after image expansion.
+        doc_ids: Optional document IDs of shape [batch, sequence], zero for masked tokens.
+        ignore_index: Label excluded from the loss.
+
+    Returns:
+        Targets of shape [batch, sequence], with document ends and masked positions ignored.
+    """
+    targets = torch.full_like(labels, ignore_index)
+    if doc_ids is None:
+        targets[:, :-1] = labels[:, 1:]
+        return targets
+
+    if doc_ids.shape != labels.shape:
+        raise ValueError(f"Kimi K3 document IDs {doc_ids.shape} must match unshifted labels {labels.shape}.")
+
+    # The last column is a safe sentinel: either it is the next visible token
+    # or it is padding, which can never match a valid source document.
+    positions = torch.arange(labels.shape[1], device=labels.device)[1:]
+    following = torch.where(doc_ids[:, 1:] > 0, positions, labels.shape[1] - 1)
+    following = following.flip(1).cummin(dim=1).values.flip(1)
+    source = doc_ids[:, :-1]
+    same_doc = (source > 0) & (source == doc_ids.gather(1, following))
+    targets[:, :-1] = labels.gather(1, following).masked_fill(~same_doc, ignore_index)
+    return targets
 
 
 class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
@@ -348,7 +379,11 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
             position_ids: Optional positions [batch, sequence].
             inputs_embeds: Optional embeddings [batch, sequence, hidden].
             labels: Optional unshifted targets [batch, sequence], with ignore_index
-                at unsupervised positions. Native recipes compute loss externally.
+                at unsupervised positions. Each retained logit predicts the next
+                visible token in the same document, skipping masked image spans.
+                Pass document IDs for batched packs and pre-expanded image
+                tokens with packed sequence metadata. Native recipes compute
+                loss externally, as required with context parallelism.
             logits_to_keep: Trailing logit count or sequence indices [selected_tokens].
             output_hidden_states: Whether to return final hidden states.
             kimi_vlm_full_input: Whether CP left the primary token stream intact
@@ -359,10 +394,44 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
             **kwargs: Text-backbone metadata, following KimiK3ForCausalLM.forward.
 
         Returns:
-            Causal LM output with logits [batch, expanded_sequence, vocab] and
-            optional scalar loss and hidden states [batch, expanded_sequence, hidden].
+            Causal LM output with logits [batch, kept_sequence, vocab], where
+            kept_sequence counts the selected positions after image expansion, optional
+            hidden states [batch, expanded_sequence, hidden] and optional mean
+            loss over supervised targets (zero when none are retained).
             Intermediate PP stages return activations and residual starts.
         """
+        loss_doc_ids = None
+        packed_layout = False
+        if labels is not None:
+            context = kwargs.get("kimi_packed_context")
+            if kwargs.get("kimi_packed_cp_size", 1) > 1 or (context is not None and context.cp_enabled):
+                raise ValueError(
+                    "Kimi K3 labels require an unsharded sequence. Use the recipe's external loss with CP."
+                )
+
+            loss_doc_ids = context.doc_ids if context is not None else kwargs.get("kimi_packed_doc_ids")
+            if loss_doc_ids is None:
+                loss_doc_ids = kwargs.get("_packed_seq_ids")
+            boundaries = kwargs.get("cu_seqlens")
+            thd = kwargs.get("qkv_format") == "thd"
+            packed_layout = (
+                thd
+                or loss_doc_ids is not None
+                or boundaries is not None
+                or kwargs.get("packed_token_indices") is not None
+            )
+            if loss_doc_ids is None and not thd and attention_mask is not None and attention_mask.ndim == 2:
+                loss_doc_ids = attention_mask
+            if loss_doc_ids is None and boundaries is not None:
+                if labels.shape[0] != 1 or (boundaries.ndim == 2 and boundaries.shape[0] != 1):
+                    raise ValueError(
+                        "Kimi K3 labels with cu_seqlens alone require a single row. Pass document IDs for batched inputs."
+                    )
+                loss_doc_ids = doc_ids_from_cu_seqlens(boundaries.flatten(), labels.shape[1])
+            if loss_doc_ids is None and kwargs.get("padding_mask") is not None:
+                loss_doc_ids = kwargs.pop("padding_mask").logical_not()
+                attention_mask = loss_doc_ids
+
         if pixel_values is None and input_ids is not None and not torch.is_floating_point(input_ids):
             media = next_vlm_media_chunk(self)
             if media is not None:
@@ -401,6 +470,8 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 raise ValueError("K3 multimodal forward requires grid_thws.")
             if inputs_embeds is None:
                 inputs_embeds = self.get_input_embeddings()(input_ids)
+            if labels is not None:
+                attention_mask = loss_doc_ids
             if attention_mask is None:
                 attention_mask = torch.ones_like(input_ids)
             image_features = self._extract_image_features(pixel_values, grid_thws)
@@ -411,6 +482,10 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
                 attention_mask,
                 labels,
             )
+            if labels is not None:
+                if packed_layout and inputs_embeds.shape[1] != input_ids.shape[1]:
+                    raise ValueError("Kimi K3 labels with packed metadata require pre-expanded image placeholders.")
+                loss_doc_ids = attention_mask
             if position_ids is None:
                 position_ids = merged_positions
             elif not full_primary and position_ids.shape != merged_positions.shape:
@@ -447,17 +522,22 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
         if labels is None or isinstance(output, tuple) or isinstance(output, torch.Tensor):
             return output
 
-        shift_logits = output.logits[..., :-1, :].contiguous()
-        shift_labels = labels[..., 1:].contiguous()
-        if attention_mask is not None:
-            valid = attention_mask[..., 1:].bool()
-            shift_logits = shift_logits[valid]
-            shift_labels = shift_labels[valid]
-        loss = F.cross_entropy(
-            shift_logits.view(-1, shift_logits.shape[-1]),
-            shift_labels.view(-1).to(shift_logits.device),
+        targets = _next_token_labels(labels.to(output.logits.device), loss_doc_ids, self.config.ignore_index)
+        targets = slice_logits_to_keep(targets.unsqueeze(-1), logits_to_keep).squeeze(-1)
+        logits = output.logits
+        if loss_doc_ids is not None:
+            # Skip the vocabulary reduction on padding without copying unmasked batches.
+            supervised = torch.where(targets != self.config.ignore_index)
+            logits, targets = logits[supervised], targets[supervised]
+        losses = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]),
+            targets.reshape(-1),
             ignore_index=self.config.ignore_index,
+            reduction="none",
         )
+        count = (targets != self.config.ignore_index).sum().clamp_min(1)
+        total = losses.sum(dtype=torch.promote_types(losses.dtype, torch.float32))
+        loss = (total / count).to(losses.dtype)
         return CausalLMOutputWithPast(
             loss=loss,
             logits=output.logits,
