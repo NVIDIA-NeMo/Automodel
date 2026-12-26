@@ -62,7 +62,7 @@ from nemo_automodel.components.datasets.decision.records import (
     validate_record,
 )
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
-from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, save_summary
+from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, EvaluationSummary, save_summary
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
@@ -306,7 +306,7 @@ class TrainClefDecisionRecipe(BaseRecipe):
             merged.update(part)
         return merged
 
-    def evaluate(self, split: str) -> dict[str, Any]:
+    def evaluate(self, split: str) -> EvaluationSummary:
         """Score ``split`` and return the metrics summary (identical on every rank)."""
         items = self.splits[split]
         logprobs = self._score(items, int(self.cfg.get("eval.batch_size", 4)))

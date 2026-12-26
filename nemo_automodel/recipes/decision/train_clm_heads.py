@@ -61,7 +61,12 @@ from nemo_automodel.components.datasets.decision.records import (
     validate_record,
 )
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
-from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, save_summary
+from nemo_automodel.components.eval.decision.metrics import (
+    DecisionEvaluator,
+    EvaluationSummary,
+    PredictionRow,
+    save_summary,
+)
 from nemo_automodel.components.loggers.log_utils import setup_logging
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
@@ -287,7 +292,7 @@ class TrainCLMHeadsRecipe(BaseRecipe):
     @torch.no_grad()
     def evaluate(
         self, heads: CLMHeadPair, records: list[dict[str, Any]], batch_size: int = 256
-    ) -> tuple[dict, list[dict]]:
+    ) -> tuple[EvaluationSummary, list[PredictionRow]]:
         """Return ``(summary, per-question predictions)`` for ``records``."""
         heads.eval()
         evaluator = DecisionEvaluator(slice_keys=self.slice_keys)
@@ -324,7 +329,7 @@ class TrainCLMHeadsRecipe(BaseRecipe):
             for split in eval_splits:
                 self._report(best, split)
 
-    def _report(self, heads: CLMHeadPair, split: str) -> dict:
+    def _report(self, heads: CLMHeadPair, split: str) -> EvaluationSummary:
         summary, predictions = self.evaluate(heads, self.splits[split])
         summary["run"] = {
             "stage": self.tag,
