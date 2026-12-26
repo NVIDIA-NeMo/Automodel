@@ -378,37 +378,36 @@ class _HybridEPMetadataProcessor(nn.Module):
         """Convert top-k metadata while preserving the graph capture boundary.
 
         Args:
-            token_indices: Expert indices with shape [tokens, top_k]. Invalid slots contain -1.
+            token_indices: Distinct expert indices per token, shape [tokens, top_k]. Invalid slots contain -1.
             token_probs: Routing probabilities with shape [tokens, top_k].
 
         Returns:
             Routing metadata and dense probabilities. In compact mode, the metadata aliases
             token_indices with shape [tokens, top_k]. In dense mode, it is a Boolean routing map
-            with shape [tokens, experts]. Probabilities have shape [tokens, experts] in both modes.
+            with shape [tokens, experts]. Unfused probabilities are FP32 with shape [tokens, experts] in both modes.
         """
-        if not self.compact_routing:
-            if self.permute_fusion:
-                return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
+        if self.permute_fusion and not self.compact_routing:
+            return fused_indices_to_multihot(token_indices, token_probs, self.num_experts)
+        return _hybridep_metadata(token_indices, token_probs, self.num_experts, self.compact_routing)
 
-            batch_size = token_indices.shape[0]
-            routing_map = torch.zeros((batch_size, self.num_experts), dtype=torch.bool, device=token_indices.device)
-            multihot_probs = torch.zeros((batch_size, self.num_experts), dtype=torch.float, device=token_indices.device)
-            mask = token_indices != -1
-            valid_indices = token_indices[mask]
-            row_indices = torch.arange(batch_size, device=token_indices.device).repeat_interleave(mask.sum(dim=1))
-            routing_map[row_indices, valid_indices] = True
-            multihot_probs[row_indices, valid_indices] = token_probs[mask]
-            return routing_map, multihot_probs
 
-        valid = token_indices != -1
-        safe_indices = token_indices.masked_fill(~valid, 0).long()
-        safe_probs = torch.where(valid, token_probs, torch.zeros_like(token_probs)).float()
-        multihot_probs = torch.zeros(
-            (token_indices.shape[0], self.num_experts),
-            dtype=torch.float,
-            device=token_indices.device,
-        ).scatter_add(1, safe_indices, safe_probs)
-        return token_indices, multihot_probs
+def _hybridep_metadata(
+    indices: torch.Tensor, probs: torch.Tensor, num_experts: int, compact_routing: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand top-k probabilities to FP32 without materializing variable-length index lists."""
+    valid = indices != -1
+    safe_indices = indices.masked_fill(~valid, 0).long()
+    safe_probs = probs.masked_fill(~valid, 0).float()
+    dense_probs = torch.zeros((indices.shape[0], num_experts), dtype=torch.float32, device=indices.device)
+    dense_probs.scatter_add_(1, safe_indices, safe_probs)
+    if compact_routing:
+        return indices, dense_probs
+
+    # A selected expert can have zero probability. Boolean addition keeps a real
+    # route to expert zero even when masked slots share its scatter index.
+    routing_map = torch.zeros_like(dense_probs, dtype=torch.bool)
+    routing_map.scatter_add_(1, safe_indices, valid)
+    return routing_map, dense_probs
 
 
 # DeepEP's hybrid-ep metadata allgather asserts bytes_per_rank % 16 == 0 on a
@@ -565,27 +564,9 @@ class _HybridEPManager(_DispatchManager):
         self.routing_map = routing_map.reshape(num_tokens, self.num_experts)
         self.token_probs = probs.reshape(num_tokens, self.num_experts)
 
-    def _indices_to_multihot(self, indices: torch.Tensor, probs: torch.Tensor):
+    def _indices_to_multihot(self, indices: torch.Tensor, probs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Converts a tensor of indices to a multihot vector."""
-        batch_size = indices.shape[0]
-        multihot_routing_map = torch.zeros(
-            (batch_size, self.num_experts),
-            dtype=torch.bool,
-            device=indices.device,
-        )
-
-        multihot_probs = torch.zeros(
-            (batch_size, self.num_experts),
-            dtype=torch.float,
-            device=indices.device,
-        )
-
-        mask = indices != -1
-        valid_indices = indices[mask]
-        row_indices = torch.arange(batch_size, device=indices.device).repeat_interleave(mask.sum(dim=1))
-        multihot_routing_map[row_indices, valid_indices] = True
-        multihot_probs[row_indices, valid_indices] = probs[mask]
-        return multihot_routing_map, multihot_probs
+        return _hybridep_metadata(indices, probs, self.num_experts)
 
     def setup_metadata_from_indices(self, token_indices: torch.Tensor, token_probs: torch.Tensor):
         """Convert from topk indices format to multihot routing_map format."""
