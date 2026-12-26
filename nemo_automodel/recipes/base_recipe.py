@@ -22,6 +22,7 @@ import socket
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -76,6 +77,17 @@ if TYPE_CHECKING:
     from nemo_automodel.components.models.common.utils import BackendConfig
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class StepThroughput:
+    """Throughput metrics measured over a shared step interval."""
+
+    tps: float
+    step_time: float
+    mfu: float | None = None
+    tflops_per_sec: float | None = None
+    tflops_per_sec_per_gpu: float | None = None
 
 
 def _strategy_compute_dtype(
@@ -999,11 +1011,17 @@ class BaseRecipe:
 
     def _step_throughput(
         self, batches: Sequence[Mapping[str, torch.Tensor]], num_tokens_in_batch: float
-    ) -> tuple[float, float | None]:
-        """Advance the step timer and return the step's tokens/s and MFU.
+    ) -> StepThroughput:
+        """Advance the step timer and report token and model FLOP throughput.
 
-        MFU is ``None`` when the model has no FLOPs formula, there are no batches,
-        or a batch lacks ``input_ids``.
+        Args:
+            batches: Local microbatches with input IDs of shape [batch, sequence]
+                before context-parallel sharding.
+            num_tokens_in_batch: Global token count across the data-parallel ranks.
+
+        Returns:
+            Rates sharing one elapsed interval. MFU and FLOP rates are ``None``
+            when a model FLOP estimate is unavailable.
         """
         t = time.perf_counter()
         time_delta = t - self.timestamp
@@ -1011,16 +1029,16 @@ class BaseRecipe:
         tps = num_tokens_in_batch / time_delta
 
         if not batches:
-            return tps, None
+            return StepThroughput(tps=tps, step_time=time_delta)
         mfu_calculator = self.mfu_calculator
         step_flops = 0.0
         for batch in batches:
             input_ids = batch.get("input_ids")
             if input_ids is None:
-                return tps, None
+                return StepThroughput(tps=tps, step_time=time_delta)
             batch_flops = mfu_calculator.get_flops(input_ids)
             if batch_flops is None:
-                return tps, None
+                return StepThroughput(tps=tps, step_time=time_delta)
             step_flops += float(batch_flops)
 
         # Sum over DP ranks only, like the token count. Every CP rank of a DP replica holds
@@ -1029,13 +1047,16 @@ class BaseRecipe:
         step_flops = self._dp_allreduce(
             torch.tensor(step_flops, dtype=torch.float64, device=self.dist_env.device)
         ).item()
-        mfu = calculate_mfu(
-            step_flops / 1e12,
-            self.dist_env.world_size,
-            time_delta,
-            reference_mfu=mfu_calculator.reference_mfu,
+        step_tflops = step_flops / 1e12
+        world_size = self.dist_env.world_size
+        tflops_per_sec = step_tflops / time_delta
+        return StepThroughput(
+            tps=tps,
+            step_time=time_delta,
+            mfu=calculate_mfu(step_tflops, world_size, time_delta, reference_mfu=mfu_calculator.reference_mfu),
+            tflops_per_sec=tflops_per_sec,
+            tflops_per_sec_per_gpu=tflops_per_sec / world_size,
         )
-        return tps, mfu
 
     def _make_progress_bar(self, total: int | None = None, initial: int = 0):
         """Create a tqdm progress bar on rank 0; returns None on other ranks.
