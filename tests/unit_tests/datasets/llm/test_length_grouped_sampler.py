@@ -14,6 +14,8 @@
 
 """Tests for LengthGroupedSampler stateful checkpoint/resume logic."""
 
+from torchdata.stateful_dataloader import StatefulDataLoader
+
 from nemo_automodel.components.datasets.llm.length_grouped_sampler import LengthGroupedSampler
 
 # ---------------------------------------------------------------------------
@@ -24,6 +26,12 @@ from nemo_automodel.components.datasets.llm.length_grouped_sampler import Length
 def _make_dataset(lengths):
     """Create a simple list dataset with given token lengths."""
     return [{"input_ids": list(range(length))} for length in lengths]
+
+
+def _make_loader():
+    ds = _make_dataset([5, 10, 15, 20, 25, 30, 35, 40])
+    sampler = LengthGroupedSampler(ds, batch_size=2, seed=42, num_replicas=1, rank=0)
+    return StatefulDataLoader(ds, batch_size=2, sampler=sampler, collate_fn=list)
 
 
 def _collect(sampler):
@@ -98,6 +106,43 @@ class TestMidEpochResume:
         remaining = _collect(sampler3)
 
         assert partial + remaining == full
+
+    def test_recheckpoint_before_first_batch(self):
+        """A second checkpoint before the next batch must not replay the prefix."""
+        original = _make_loader()
+        original.sampler.set_epoch(3)
+        iterator = iter(original)
+        next(iterator)
+        restored = _make_loader()
+        restored.load_state_dict(original.state_dict())
+
+        restarted = _make_loader()
+        restarted.load_state_dict(restored.state_dict())
+        assert list(restarted) == list(iterator)
+
+    def test_resume_after_exhausted_epoch(self):
+        """Lazy loader restore must not undo the next epoch selected by the trainer."""
+        original = _make_loader()
+        original.sampler.set_epoch(3)
+        previous = list(original)
+        restored = _make_loader()
+        restored.load_state_dict(original.state_dict())
+        restored.sampler.set_epoch(4)
+
+        original.sampler.set_epoch(4)
+        expected = list(original)
+        assert expected != previous
+        assert list(restored) == expected
+
+    def test_checkpoint_before_first_sample_of_new_epoch(self):
+        ds = _make_dataset([5, 10, 15, 20, 25, 30, 35, 40])
+        sampler = LengthGroupedSampler(ds, batch_size=2, seed=42, num_replicas=1, rank=0)
+        list(sampler)
+        sampler.set_epoch(1)
+        iterator = iter(sampler)
+        restored = LengthGroupedSampler(ds, batch_size=2, seed=42, num_replicas=1, rank=0)
+        restored.load_state_dict(sampler.state_dict())
+        assert list(restored) == list(iterator)
 
     def test_resume_at_zero_gives_full_epoch(self):
         ds = _make_dataset([10, 20, 30, 40])
