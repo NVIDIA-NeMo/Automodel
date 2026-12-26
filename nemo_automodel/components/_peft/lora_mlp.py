@@ -34,6 +34,7 @@ import inspect
 import textwrap
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TypeGuard
 
 import torch
@@ -634,23 +635,37 @@ def _projs_are_fusible(module: torch.nn.Module, projs: Sequence[str]) -> bool:
 
 
 def _swiglu_forward(
-    mod: torch.nn.Module, orig_forward: Callable[[torch.Tensor], torch.Tensor]
-) -> Callable[[torch.Tensor], torch.Tensor]:
-    def forward(x: torch.Tensor) -> torch.Tensor:
-        out = fused_lora_swiglu_mlp(mod.gate_proj, mod.up_proj, mod.down_proj, x)
-        return out if out is not None else orig_forward(x)
+    mod: torch.nn.Module, orig_forward: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor
+) -> torch.Tensor:
+    """Run the fused SwiGLU MLP when its projections are eligible.
 
-    return forward
+    Args:
+        mod: LoRA-patched MLP.
+        orig_forward: The module's original forward for the per-linear fallback.
+        x: Tensor of shape [..., hidden] with arbitrary leading dimensions.
+
+    Returns:
+        Tensor of shape [..., hidden] preserving the leading dimensions.
+    """
+    out = fused_lora_swiglu_mlp(mod.gate_proj, mod.up_proj, mod.down_proj, x)
+    return out if out is not None else orig_forward(x)
 
 
 def _relu2_forward(
-    mod: torch.nn.Module, orig_forward: Callable[[torch.Tensor], torch.Tensor]
-) -> Callable[[torch.Tensor], torch.Tensor]:
-    def forward(x: torch.Tensor) -> torch.Tensor:
-        out = fused_lora_relu2_mlp(mod.up_proj, mod.down_proj, x)
-        return out if out is not None else orig_forward(x)
+    mod: torch.nn.Module, orig_forward: Callable[[torch.Tensor], torch.Tensor], x: torch.Tensor
+) -> torch.Tensor:
+    """Run the fused ReLU² MLP when its projections are eligible.
 
-    return forward
+    Args:
+        mod: LoRA-patched MLP.
+        orig_forward: The module's original forward for the per-linear fallback.
+        x: Tensor of shape [..., hidden] with arbitrary leading dimensions.
+
+    Returns:
+        Tensor of shape [..., hidden] preserving the leading dimensions.
+    """
+    out = fused_lora_relu2_mlp(mod.up_proj, mod.down_proj, x)
+    return out if out is not None else orig_forward(x)
 
 
 def install_fused_lora_mlp(model: torch.nn.Module) -> int:
@@ -672,11 +687,13 @@ def install_fused_lora_mlp(model: torch.nn.Module) -> int:
         if getattr(mlp, "_lora_mlp_fused", False):
             continue
         if _is_silu_swiglu_mlp(mlp) and _projs_are_fusible(mlp, ("gate_proj", "up_proj", "down_proj")):
-            mlp.forward = _swiglu_forward(mlp, mlp.forward)
+            forward = _swiglu_forward
         elif _is_relu2_mlp(mlp) and _projs_are_fusible(mlp, ("up_proj", "down_proj")):
-            mlp.forward = _relu2_forward(mlp, mlp.forward)
+            forward = _relu2_forward
         else:
             continue
+        # deepcopy rebinds both partial arguments to the copied stage. A closure would keep the source MLP.
+        mlp.forward = partial(forward, mlp, mlp.forward)
         setattr(mlp, "_lora_mlp_fused", True)
         count += 1
     return count
