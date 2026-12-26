@@ -50,6 +50,101 @@ logger = logging.getLogger(__name__)
 _RESERVATION_STAGING_SUFFIX = ".reserving-"
 
 
+def _collective_device(process_group: ProcessGroup | None = None) -> torch.device:
+    """Return a tensor device compatible with ``process_group``'s distributed backend."""
+    if torch.distributed.is_initialized():
+        try:
+            backend = str(torch.distributed.get_backend(group=process_group)).lower()
+        except Exception:
+            backend = ""
+        if backend == "undefined":
+            try:
+                backend = str(torch.distributed.get_backend_config(group=process_group)).lower()
+            except Exception:
+                backend = ""
+        backends = {part.split(":", 1)[-1].strip() for part in backend.split(",") if part.strip()}
+        if torch.cuda.is_available() and (not backends or ("nccl" in backends and "gloo" not in backends)):
+            return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+def any_participant_reported(reported: bool, process_group: ProcessGroup | None = None) -> bool:
+    """Return whether any participant in ``process_group`` reported a condition.
+
+    Args:
+        reported: Local boolean condition on the calling rank.
+        process_group: Optional process group participating in the reduction.
+
+    Returns:
+        ``True`` if any participant reported ``True``, else ``False``.
+    """
+    if not torch.distributed.is_initialized():
+        return bool(reported)
+    device = _collective_device(process_group)
+    flag = torch.tensor([int(bool(reported))], dtype=torch.int32, device=device)
+    torch.distributed.all_reduce(
+        flag,
+        op=torch.distributed.ReduceOp.MAX,
+        group=process_group,
+    )
+    return bool(flag.item())
+
+
+def _execute_coordinator_step(
+    operation: Callable[[], None],
+    *,
+    description: str,
+    is_coordinator: bool,
+    report_failure: Callable[[bool], bool],
+) -> None:
+    """Run ``operation`` on the coordinator and propagate failures after reducing."""
+    failure: BaseException | None = None
+    interrupted = False
+    if is_coordinator:
+        try:
+            operation()
+        except Exception as exc:
+            # Capture before logging so a failing log handler (e.g., ENOSPC on
+            # the same disk) cannot prevent reaching the collective below.
+            failure = exc
+        except BaseException as exc:  # noqa: B036
+            failure = exc
+            interrupted = True
+
+    if report_failure(failure is not None):
+        if failure is not None:
+            logger.error("Failed to %s", description, exc_info=failure)
+            if interrupted:
+                raise failure
+        raise RuntimeError(f"Failed to {description}; see the coordinator log for the underlying error.") from failure
+
+
+def run_coordinator_step(
+    operation: Callable[[], None],
+    *,
+    description: str,
+    process_group: ProcessGroup | None = None,
+) -> None:
+    """Run one operation on group rank 0 and propagate any failure collectively.
+
+    Args:
+        operation: Work to run on process-group rank 0.
+        description: Step name used for logging and collective error reporting.
+        process_group: Optional process group participating in synchronization.
+
+    Raises:
+        RuntimeError: If the coordinator failed with an ``Exception`` (or on peer
+            ranks whenever the coordinator failed).
+    """
+    is_coordinator = not torch.distributed.is_initialized() or torch.distributed.get_rank(group=process_group) == 0
+    _execute_coordinator_step(
+        operation,
+        description=description,
+        is_coordinator=is_coordinator,
+        report_failure=lambda reported: any_participant_reported(reported, process_group=process_group),
+    )
+
+
 @dataclass(frozen=True)
 class _PendingBestCheckpoint:
     """Best-checkpoint pointer update deferred until an async save completes."""
@@ -154,20 +249,12 @@ class CheckpointLifecycle:
         Raises:
             RuntimeError: If the coordinator could not complete the operation.
         """
-        failure: Exception | None = None
-        if self._is_coordinator():
-            try:
-                operation()
-            except Exception as exc:
-                # The coordinator must still reach the reduction below; otherwise
-                # its peers block in the next collective until the job is reaped.
-                logger.exception("Failed to %s", description)
-                failure = exc
-
-        if self._any_participant_reported(failure is not None):
-            raise RuntimeError(
-                f"Failed to {description}; see the coordinator log for the underlying error."
-            ) from failure
+        _execute_coordinator_step(
+            operation,
+            description=description,
+            is_coordinator=self._is_coordinator(),
+            report_failure=self._any_participant_reported,
+        )
 
     def publish(
         self,
@@ -258,21 +345,32 @@ class CheckpointLifecycle:
             restore_from: User-provided restore selector.
 
         Raises:
-            FileNotFoundError: If ``ckpt_dir`` does not exist.
+            FileNotFoundError: If ``ckpt_dir`` does not exist on any participating rank.
         """
-        if os.path.exists(ckpt_dir):
+        local_missing = not os.path.exists(ckpt_dir)
+        if not self._any_participant_reported(local_missing):
             return
 
         if self._is_coordinator():
-            error_message = format_missing_checkpoint_dir_error(
-                checkpoint_dir=self.config.checkpoint_dir,
-                restore_from=restore_from,
-                resolved_ckpt_dir=ckpt_dir,
-            )
-        else:
+            if local_missing:
+                error_message = format_missing_checkpoint_dir_error(
+                    checkpoint_dir=self.config.checkpoint_dir,
+                    restore_from=restore_from,
+                    resolved_ckpt_dir=ckpt_dir,
+                )
+            else:
+                error_message = (
+                    f"Checkpoint directory {ckpt_dir} exists on the coordinator rank but is not visible on "
+                    "every participating rank. Use a shared checkpoint path for multi-node runs."
+                )
+        elif local_missing:
             error_message = f"Checkpoint directory does not exist: {ckpt_dir}"
+        else:
+            error_message = (
+                f"Checkpoint directory {ckpt_dir} is missing on at least one participating rank. "
+                "Use a shared checkpoint path for multi-node runs."
+            )
 
-        self._barrier()
         raise FileNotFoundError(error_message)
 
     def _is_coordinator(self) -> bool:
@@ -281,16 +379,7 @@ class CheckpointLifecycle:
 
     def _any_participant_reported(self, reported: bool) -> bool:
         """Return whether any checkpoint process-group participant reported a condition."""
-        flag = torch.tensor([int(reported)], dtype=torch.int32)
-        if torch.distributed.is_initialized():
-            if torch.cuda.is_available():
-                flag = flag.cuda()
-            torch.distributed.all_reduce(
-                flag,
-                op=torch.distributed.ReduceOp.MAX,
-                group=self.process_group,
-            )
-        return bool(flag.item())
+        return any_participant_reported(reported, process_group=self.process_group)
 
     def _barrier(self) -> None:
         """Synchronize checkpoint participants when distributed is initialized."""
@@ -423,4 +512,4 @@ class CheckpointLifecycle:
             )
 
 
-__all__ = ["CheckpointLifecycle"]
+__all__ = ["CheckpointLifecycle", "any_participant_reported", "run_coordinator_step"]
