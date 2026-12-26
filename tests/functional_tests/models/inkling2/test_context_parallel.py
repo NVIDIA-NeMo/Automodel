@@ -196,10 +196,12 @@ def worker(case: str, output: Path) -> None:
                     ContextParallelSharder(model, mesh, invalid_batch).shard(invalid_batch)
         # As the VLM recipe does: publish the CP group, so that its peers divide the images.
         split_images = "split" in case
-        frame_sharding = CpVisionFrameShardingConfig(enabled=split_images, min_tokens=0, min_frames=0)
-        image_calls: list[int] = []
+        frame_sharding = CpVisionFrameShardingConfig(
+            enabled=split_images, min_tokens=0, min_frames=0, min_local_patch_rows=0
+        )
+        images_encoded: list[int] = []
         if image:
-            model.visual.backbone.register_forward_pre_hook(lambda module, args: image_calls.append(1))
+            model.visual.backbone.register_forward_pre_hook(lambda module, args: images_encoded.append(len(args[1])))
         lane = mesh["dp"].get_local_rank()
         dp = world // cp
         owners = {canonical_parameter_fqn(n): p for n, p in model.named_parameters() if p.requires_grad}
@@ -334,7 +336,7 @@ def worker(case: str, output: Path) -> None:
             routing["model"].clear()
             keep = ~batch["padding_mask"] if cp > 1 else batch["attention_mask"].bool()
             same_routing = torch.ones_like(keep)
-            image_calls.clear()
+            images_encoded.clear()
             token = set_cp_vision_group(mesh["cp"].get_group() if cp > 1 else None, config=frame_sharding)
             with context():
                 try:
@@ -342,8 +344,9 @@ def worker(case: str, output: Path) -> None:
                 finally:
                     reset_cp_vision_group(token)
                 if image:
-                    # Two one-patch images: one call per peer when divided over the CP group.
-                    assert len(image_calls) == (1 if split_images else 2), (case, len(image_calls))
+                    # One encoder call, for one of the two images when they are divided over the CP
+                    # group. A peer without an image encodes a blank one.
+                    assert images_encoded == [2 if lane == 0 and not split_images else 1], (case, images_encoded)
                 # Read the selections before backward: activation checkpointing recomputes the gates.
                 local_routing = {
                     name: calls[-1].view(*result.hidden_states.shape[:2], -1)

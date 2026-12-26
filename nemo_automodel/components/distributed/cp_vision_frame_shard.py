@@ -613,8 +613,6 @@ def maybe_distribute_visual(
     visual: torch.nn.Module,
     pixel_values: torch.Tensor | None,
     grid_thw: torch.Tensor | None,
-    *,
-    encodes_frames_separately: bool = False,
 ) -> Any:
     """Run ``visual(pixel_values, grid_thw=grid_thw, return_dict=True)`` but distribute the
     forward across the CP group when enabled, returning an output object whose
@@ -628,18 +626,14 @@ def maybe_distribute_visual(
     Args:
         visual: The vision tower; must expose ``spatial_merge_size`` and accept
             ``visual(pixel_values, grid_thw=..., return_dict=True)``.
-        pixel_values: ``[total_patch_rows, patch_dim]`` pixel rows for ALL entries (or
-            ``[total_patch_rows, ...]`` with ``encodes_frames_separately``),
+        pixel_values: ``[total_patch_rows, patch_dim]`` pixel rows for ALL entries (trailing
+            dimensions may stay unflattened, ``[total_patch_rows, ...]``),
             frame-contiguous in entry order (entry order, then frame order within each
             entry) -- the exact tensor the replicated call would receive.  ``None``
             (no media in the batch) is forwarded to ``visual`` unchanged.
         grid_thw: ``[N, 3]`` tensor, one (t, h, w) row per media entry (N = entries;
             ``t * h * w`` patch rows per entry).  Expected on CPU.  ``None`` (no media
             in the batch) is forwarded to ``visual`` unchanged.
-        encodes_frames_separately: The tower runs its layers once per frame instead of on
-            all frames at once.  A frame's kernel shapes then do not depend on its
-            neighbours, so ``min_local_patch_rows`` padding would only add work and is
-            skipped.
 
     Returns:
         The vision tower's output object.  ``pooler_output`` is the full gathered
@@ -812,7 +806,7 @@ def maybe_distribute_visual(
     numeric_pad_patch_rows = 0
     local_real_start = min(cuts[rank], n_units)
     local_real_end = min(cuts[rank + 1], n_units)
-    if scope.config.min_local_patch_rows > 0 and not encodes_frames_separately and local_real_end > local_real_start:
+    if scope.config.min_local_patch_rows > 0 and local_real_end > local_real_start:
         pad_h, pad_w = f_hw[local_real_end - 1]
         frame_patch_rows = pad_h * pad_w
         numeric_pad_frames = _padding_frames_for_min_patch_rows(
@@ -825,7 +819,7 @@ def maybe_distribute_visual(
             local_pixel = torch.cat(
                 [
                     local_pixel,
-                    local_pixel.new_zeros(numeric_pad_patch_rows, local_pixel.shape[1]),
+                    local_pixel.new_zeros(numeric_pad_patch_rows, *local_pixel.shape[1:]),
                 ],
                 dim=0,
             )

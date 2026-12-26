@@ -30,12 +30,14 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     reset_cp_vision_group,
     set_cp_vision_group,
 )
+from nemo_automodel.components.models.inkling2 import vision
 from nemo_automodel.components.models.inkling2.vision import Inkling2VisionEncoder
 
 from .test_multimodal import vision_config
 
 # (rows, columns) of every image in a pack.
 PACKS = {
+    "text-only": [],
     "one-image": [(2, 3)],
     "fewer-than-ranks": [(1, 2), (3, 1)],
     "uneven": [(5, 4), (1, 1), (1, 1), (2, 3), (1, 1), (3, 2), (1, 2)],
@@ -44,10 +46,46 @@ PACKS = {
 
 def _images(sizes: list[tuple[int, int]], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Return BF16 patches [patches, 2, 40, 40, 3] and integer grids [images, 3] for the image sizes."""
-    grid = torch.tensor([[1, h, w] for h, w in sizes])
+    grid = torch.tensor([[1, h, w] for h, w in sizes], dtype=torch.long).reshape(-1, 3)
     generator = torch.Generator().manual_seed(seed)
     patches = torch.randn(int(grid.prod(-1).sum()), 2, 40, 40, 3, generator=generator).bfloat16()
     return patches, grid
+
+
+def test_images_encoded_together_match_one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every layer runs once for a pack; mixed sizes, equal lengths in other shapes and any order agree."""
+    torch.manual_seed(5)
+    encoder = Inkling2VisionEncoder(vision_config(), 16, dtype=torch.float32)
+    calls = []
+    encoder.backbone.layers[0].register_forward_pre_hook(lambda module, args: calls.append(args[2]))
+    sizes = [(3, 2), (1, 1), (2, 3), (5, 4), (1, 1), (6, 1), (1, 1), (3, 2)]
+    patches, grid = _images(sizes, 7)
+    pieces = patches.split([h * w for h, w in sizes])
+    alone = torch.cat([encoder(piece, grid[index : index + 1]) for index, piece in enumerate(pieces)])
+    weights = torch.randn(alone.shape, generator=torch.Generator().manual_seed(3))
+    expected = torch.autograd.grad((alone * weights).sum(), list(encoder.parameters()))
+    for limit in (2048, 2):
+        monkeypatch.setattr(vision, "MAX_IMAGES_PER_ATTENTION", limit)
+        calls.clear()
+        together = encoder(patches, grid)
+        torch.testing.assert_close(together, alone)
+        assert len(calls) == 1 and [tuple(batch) for batch in calls[0]] == (
+            [(3, 5), (4, 25), (1, 81)] if limit > 2 else [(2, 5), (1, 5), (2, 25), (2, 25), (1, 81)]
+        )
+        grads = torch.autograd.grad((together * weights).sum(), list(encoder.parameters()))
+        for actual, target in zip(grads, expected):
+            torch.testing.assert_close(actual, target, rtol=1e-4, atol=1e-5)
+
+
+def test_one_grid_row_can_describe_several_images() -> None:
+    """The frame sharder pads with one (count, rows, columns) row for several same-sized images."""
+    torch.manual_seed(5)
+    encoder = Inkling2VisionEncoder(vision_config(), 16, dtype=torch.float32)
+    patches, grid = _images([(1, 2), (1, 2), (2, 1)], 7)
+    actual = encoder(patches, grid_thw=torch.tensor([[2, 1, 2], [1, 2, 1]]), return_dict=True).pooler_output
+    torch.testing.assert_close(actual, encoder(patches, grid), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="patch counts"):
+        encoder(patches, torch.tensor([[0, 1, 2], [2, 1, 2]]))
 
 
 def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
@@ -62,47 +100,62 @@ def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
         torch.manual_seed(5)
         reference = Inkling2VisionEncoder(vision_config(), 16, dtype=torch.float32)
         encoder = copy.deepcopy(reference)
-        # As for a trainable encoder: all DP and CP peers issue the same number of image calls.
+        # As for a trainable encoder: every DP and CP peer calls it, with or without images.
         encoder.image_cp_mesh = mesh[("dp", "cp")]._flatten("dp_cp")
-        calls = []
-        encoder.backbone.register_forward_pre_hook(lambda module, args, kwargs: calls.append(kwargs), with_kwargs=True)
+        encoded = []
+        encoder.backbone.register_forward_pre_hook(lambda module, args: encoded.append(len(args[1])))
         names = list(PACKS)
         for index in range(len(names)):
-            packs = [PACKS[names[(index + lane) % len(names)]] for lane in range(dp)]
-            lane, peer = mesh["dp"].get_local_rank(), mesh["cp"].get_local_rank()
-            expected_grads = [torch.zeros_like(p) for p in reference.parameters()]
-            for owner, sizes in enumerate(packs):
-                features = reference(*_images(sizes, 11 + owner))
-                weights = torch.randn(features.shape, generator=torch.Generator().manual_seed(3))
-                grads = torch.autograd.grad((features * weights).sum(), list(reference.parameters()))
-                expected_grads = [total + grad for total, grad in zip(expected_grads, grads)]
-                if owner == lane:
-                    expected, local_weights = features.detach(), weights
-            encoder.zero_grad(set_to_none=True)
-            calls.clear()
-            token = set_cp_vision_group(
-                mesh["cp"].get_group(),
-                config=CpVisionFrameShardingConfig(enabled=True, min_tokens=0, min_frames=0),
-            )
-            try:
-                output = maybe_distribute_visual(
-                    encoder, *_images(packs[lane], 11 + lane), encodes_frames_separately=True
-                )
-            finally:
-                reset_cp_vision_group(token)
-            actual = output.pooler_output
-            case = f"packs={packs} rank={rank}"
-            torch.testing.assert_close(actual, expected, msg=lambda error, case=case: f"{case}: {error}")
-            # The images were really split, without padding images: a peer never encodes a whole pack of several.
-            assert len(calls) <= max(1, max(len(sizes) for sizes in packs) - cp + 1), (case, len(calls))
-            begin, end = (len(expected) * (peer + step) // cp for step in (0, 1))
-            (actual[begin:end] * local_weights[begin:end]).sum().backward()
-            for (name, parameter), target in zip(encoder.named_parameters(), expected_grads):
-                grad = torch.zeros_like(parameter) if parameter.grad is None else parameter.grad
-                dist.all_reduce(grad)
-                torch.testing.assert_close(
-                    grad, target, rtol=1e-4, atol=1e-5, msg=lambda error, name=name: f"{case} {name}: {error}"
-                )
+            for min_local_patch_rows in (0, 8):
+                packs = [PACKS[names[(index + lane) % len(names)]] for lane in range(dp)]
+                lane, peer = mesh["dp"].get_local_rank(), mesh["cp"].get_local_rank()
+                expected_grads = [torch.zeros_like(p) for p in reference.parameters()]
+                for owner, sizes in enumerate(packs):
+                    if not sizes:
+                        if owner == lane:
+                            expected = local_weights = None
+                        continue
+                    features = reference(*_images(sizes, 11 + owner))
+                    weights = torch.randn(features.shape, generator=torch.Generator().manual_seed(3))
+                    grads = torch.autograd.grad((features * weights).sum(), list(reference.parameters()))
+                    expected_grads = [total + grad for total, grad in zip(expected_grads, grads)]
+                    if owner == lane:
+                        expected, local_weights = features.detach(), weights
+                encoder.zero_grad(set_to_none=True)
+                encoded.clear()
+                case = f"packs={packs} rows={min_local_patch_rows} rank={rank}"
+                if expected is None:
+                    # As Inkling2ForConditionalGeneration does for a text-only pack.
+                    encoder(*_images([], 0)).sum().backward()
+                    assert encoded == [1], (case, encoded)
+                else:
+                    token = set_cp_vision_group(
+                        mesh["cp"].get_group(),
+                        config=CpVisionFrameShardingConfig(
+                            enabled=True, min_tokens=0, min_frames=0, min_local_patch_rows=min_local_patch_rows
+                        ),
+                    )
+                    try:
+                        output = maybe_distribute_visual(encoder, *_images(packs[lane], 11 + lane))
+                    finally:
+                        reset_cp_vision_group(token)
+                    actual = output.pooler_output
+                    torch.testing.assert_close(actual, expected, msg=lambda error, case=case: f"{case}: {error}")
+                    if min_local_patch_rows == 0:
+                        # Really split: no peer encodes a whole pack of several images.
+                        assert encoded[0] <= max(1, len(packs[lane]) - cp + 1) and len(encoded) == 1, (case, encoded)
+                    begin, end = (len(expected) * (peer + step) // cp for step in (0, 1))
+                    (actual[begin:end] * local_weights[begin:end]).sum().backward()
+                for (name, parameter), target in zip(encoder.named_parameters(), expected_grads):
+                    assert parameter.grad is not None, (case, name)
+                    dist.all_reduce(parameter.grad)
+                    torch.testing.assert_close(
+                        parameter.grad,
+                        target,
+                        rtol=1e-4,
+                        atol=1e-5,
+                        msg=lambda error, name=name: f"{case} {name}: {error}",
+                    )
         dist.barrier()
     finally:
         dist.destroy_process_group()

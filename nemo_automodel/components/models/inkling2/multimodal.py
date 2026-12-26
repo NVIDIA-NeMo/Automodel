@@ -231,6 +231,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             mask = mm_token_type_ids.bool()
             if attention_mask is not None and torch.any(mask & ~attention_mask.bool()):
                 raise ValueError("Inkling2 image features cannot occupy padding positions")
+            if torch.any(vision_grid_thw[:, 0] != 1):
+                raise ValueError("Inkling2 image grids must describe single images")
             if torch.any(input_ids[mask] != 200005):
                 raise ValueError("Inkling2 image-body positions must contain token ID 200005")
             with torch.autocast(device_type=input_ids.device.type, enabled=False):
@@ -238,9 +240,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                     raise ValueError("Only the first Inkling2 pipeline stage owns the vision encoder")
                 # Under CP every peer holds all images of the pack; frame sharding, when
                 # enabled, encodes each image on one peer and returns the same features.
-                features = maybe_distribute_visual(
-                    self.visual, vision_patches_bthwc, vision_grid_thw, encodes_frames_separately=True
-                ).pooler_output
+                features = maybe_distribute_visual(self.visual, vision_patches_bthwc, vision_grid_thw).pooler_output
                 if mask.sum().item() != features.shape[0]:
                     raise ValueError("Inkling2 image-body tokens and projected patch counts disagree")
                 assert self.embed_tokens is not None
@@ -253,7 +253,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             raise ValueError("Inkling2 image metadata requires image patches")
         if vision_patches_bthwc is None and self.visual is not None and self.visual.image_cp_mesh is not None:
             # Trainable vision is sharded per layer. Even a text-only DP peer
-            # joins the same image calls, with empty features contributing zero.
+            # joins the encoder call, with empty features contributing zero.
             cfg = self.visual.config
             side = cfg.adapter_merge_size * cfg.native_patch_size
             patches = torch.empty(
