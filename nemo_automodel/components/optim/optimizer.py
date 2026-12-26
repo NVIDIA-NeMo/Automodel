@@ -53,7 +53,9 @@ import torch
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn.parallel import DistributedDataParallel
 
+from nemo_automodel.components._peft.osft import OSFTLinear
 from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_mesh, is_dion_optimizer
+from nemo_automodel.components.optim.host_state_adamw import HostStateAdamW
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
@@ -419,6 +421,100 @@ class FlashAdamWConfig(OptimizerConfig):
             betas=self.betas,
             eps=self.eps,
             master_weight_bits=self.master_weight_bits,
+        )
+
+
+@dataclass
+class HostStateAdamWConfig(OptimizerConfig):
+    """:class:`~nemo_automodel.components.optim.host_state_adamw.HostStateAdamW`.
+
+    AdamW for one GPU that holds a model's weights and gradients but not the FP32 master weights and moments
+    as well: that state lives in host memory and passes through the GPU one slice at a time. One process, one
+    device, unsharded parameters.
+    """
+
+    supports_megatron_fsdp_sharding: ClassVar[bool] = False
+
+    lr: float = 1e-4
+    weight_decay: float = 0.01
+    betas: tuple[float, float] = (0.9, 0.999)
+    eps: float = 1e-8
+    # Weights per slice; the GPU holds 32 bytes of staging per element (8 GiB at the default).
+    slice_elems: int = 2**28
+    # Host NUMA node to bind the state to (Linux); None for no binding.
+    numa_node: int | None = None
+    # Register the host state with CUDA as pinned memory.
+    pin: bool = True
+    # GiB of state that may move to the GPU after the first step: 0 for none, None for as much as fits.
+    resident_gib: float | None = 0.0
+    # GiB of the GPU's free memory left untouched when state moves to the GPU.
+    resident_margin_gib: float = 8.0
+
+    def build(
+        self,
+        model: torch.nn.Module,
+        *,
+        device_mesh: DeviceMesh | None = None,
+        is_peft: bool = False,
+    ) -> list[torch.optim.Optimizer]:
+        """Build one ``HostStateAdamW`` per ``model.parts`` (or ``[model]``).
+
+        Args:
+            model: Model (or model with ``.parts``) to optimize.
+            device_mesh: Device mesh used for tensor/data parallelism.
+            is_peft: Whether the model is being trained with PEFT.
+
+        Returns:
+            One optimizer per model part.
+
+        Raises:
+            ValueError: If a part is a
+                :class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights` model: the
+                projection at the end of a step would change the weights but not the FP32 master weights in
+                host memory, and the next step would write the unprojected master weights back. Also if a
+                part holds :class:`~nemo_automodel.components._peft.osft.OSFTLinear` layers, for the same
+                reason: the projection of the OSFT factors after a step does not reach the master weights,
+                and a resumed run would start from unprojected factors.
+        """
+        for part in getattr(model, "parts", [model]):
+            module = part.module if isinstance(part, DistributedDataParallel) else part
+            if isinstance(module, UnitHypersphereWeights):
+                raise ValueError(
+                    f"HostStateAdamW does not support {type(module).__name__}: the unit-hypersphere projection "
+                    "does not reach the FP32 master weights it keeps in host memory"
+                )
+            if any(isinstance(layer, OSFTLinear) for layer in module.modules()):
+                raise ValueError(
+                    "HostStateAdamW does not support OSFT: the projection of the OSFT factors after a step "
+                    "does not reach the FP32 master weights it keeps in host memory"
+                )
+        return super().build(model, device_mesh=device_mesh, is_peft=is_peft)
+
+    def _build_optimizer(
+        self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
+    ) -> torch.optim.Optimizer:
+        """Build ``HostStateAdamW`` over the given parameters.
+
+        Args:
+            params: Flat list of parameters, or list of param-group dicts with a ``"params"`` list. Every
+                parameter is a contiguous tensor of arbitrary shape in BF16, FP16 or FP32, all on one device,
+                and not a ``DTensor``.
+            foreach: Unused; each slice steps with the fused kernel.
+
+        Returns:
+            ``HostStateAdamW`` holding ``params`` in the given order and groups.
+        """
+        return HostStateAdamW(
+            params,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            slice_elems=self.slice_elems,
+            numa_node=self.numa_node,
+            pin=self.pin,
+            resident_gib=self.resident_gib,
+            resident_margin_gib=self.resident_margin_gib,
         )
 
 
@@ -1245,6 +1341,7 @@ OPTIMIZER_CONFIG_REGISTRY: dict[str, type[OptimizerConfig]] = {
     "adamw": AdamWConfig,
     "fused_adam": FusedAdamConfig,
     "flash_adamw": FlashAdamWConfig,
+    "host_state_adamw": HostStateAdamWConfig,
     "gradient_sketch": GradientSketchConfig,
     "muon": MuonConfig,
     "muown": MuownConfig,
@@ -1427,6 +1524,7 @@ __all__ = [
     "FlashAdamWConfig",
     "FusedAdamConfig",
     "GradientSketchConfig",
+    "HostStateAdamWConfig",
     "LRSchedulerConfig",
     "MuonConfig",
     "MuownConfig",
