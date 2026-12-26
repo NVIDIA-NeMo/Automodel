@@ -990,7 +990,7 @@ class TestGate:
             gate.weight.normal_(0, 0.2)
             bias = torch.zeros(moe_config.n_routed_experts, dtype=torch.float32)
             if unselected_nonfinite > 0:
-                # Group 0 wins the +inf tie on lowest index; Group 1 is unselected yet holds +inf.
+                # Groups 0 and 1 tie at +inf; whichever loses is unselected yet holds +inf.
                 bias[0:2] = float("inf")
                 bias[4] = float("inf")
             else:
@@ -1006,7 +1006,12 @@ class TestGate:
 
         assert torch.isfinite(weights).all()
         assert torch.isfinite(gate.weight.grad).all()
-        assert (indices // 4 == 0).all()
+        groups = indices // 4
+        assert (groups == groups[:, :1]).all()
+        if unselected_nonfinite > 0:
+            assert (groups < 2).all()
+        else:
+            assert (groups == 0).all()
 
     @pytest.mark.cpu_only
     @pytest.mark.parametrize("score_func", ["sigmoid", "softmax_with_bias", "sigmoid_with_bias"])
