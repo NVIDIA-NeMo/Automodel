@@ -1355,6 +1355,10 @@ def make_meta_dataset(
         - data_augment (bool): Randomly resize this source's images before tokenization,
           as the processor defines (default False). Processors without image augmentation
           ignore it. Applied by ``PreTokenizedDatasetWrapper``, which packing uses.
+        - train_on_last_turn_only (bool): Supervise only the final assistant turn of
+          each sample; earlier assistant turns stay in the input as context but get no
+          loss. Default False. Use it for step-expanded agent trajectories, where every
+          step is stored as its own sample with the history before it.
 
     A record's image entries are paths or ``{"path": ..., **extra}`` objects whose extra
     keys are copied onto the image's content item. An entry may state the image's size
@@ -1463,6 +1467,9 @@ def make_meta_dataset(
         data_augment = ds_config.get("data_augment", False)
         if not isinstance(data_augment, bool):
             raise ValueError(f"Dataset '{ds_name}': 'data_augment' must be a boolean")
+        train_on_last_turn_only = ds_config.get("train_on_last_turn_only", False)
+        if not isinstance(train_on_last_turn_only, bool):
+            raise ValueError(f"Dataset '{ds_name}': 'train_on_last_turn_only' must be a boolean")
 
         is_jsonl = file_name.endswith(".jsonl")
         do_shard = shard_data and world_size > 1
@@ -1534,6 +1541,9 @@ def make_meta_dataset(
         if data_augment:
             for example in examples:
                 example["data_augment"] = True
+        if train_on_last_turn_only:
+            for example in examples:
+                example["train_on_last_turn_only"] = True
         t_convert = time.monotonic() - t_convert_start
 
         t_total = time.monotonic() - t_start
@@ -1789,6 +1799,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
         from nemo_automodel.components.datasets.vlm.collate_fns import (
             _extract_media_from_conversations,
             build_labels_from_template,
+            mask_labels_to_last_assistant_turn,
         )
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
@@ -1886,6 +1897,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                     labels = result["input_ids"].masked_fill(result.pop("assistant_masks") == 0, -100)[0]
                 else:
                     labels = build_labels_from_template(result["input_ids"], [conversation], self.processor)[0]
+                if example.get("train_on_last_turn_only"):
+                    mask_labels_to_last_assistant_turn(labels, conversation)
 
                 # Now truncate if needed (after labels are built)
                 if self.truncate and self.max_length is not None and seq_len > self.max_length:
