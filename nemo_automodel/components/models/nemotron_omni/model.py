@@ -55,6 +55,7 @@ from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.import_utils import safe_import
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
+from .flops import model_flops
 from .state_dict_adapter import NemotronOmniStateDictAdapter
 
 logger = logging.getLogger(__name__)
@@ -259,6 +260,7 @@ class NemotronOmniConfig(PretrainedConfig):
 
     model_type = "NemotronH_Nano_Omni_Reasoning_V3"
     is_composition = True
+    flops_formula = staticmethod(model_flops)
 
     def __init__(
         self,
@@ -356,6 +358,8 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
     # CP submesh, installed by the MoE parallelizer's apply_cp when context
     # parallelism is active; None means the forward embeds and shards nothing for CP.
     cp_mesh = None
+    # A checkpoint brings its own config class, so the model class names the FLOPs formula as well.
+    flops_formula = staticmethod(model_flops)
 
     @dataclass(frozen=True)
     class ModelCapabilities:
