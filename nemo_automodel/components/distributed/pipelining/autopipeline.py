@@ -42,6 +42,7 @@ from nemo_automodel.components.distributed.pipelining.runtime import (
     collect_pipeline_runtime_initializers,
 )
 from nemo_automodel.shared.import_utils import safe_import
+from nemo_automodel.shared.microbatch import MicrobatchValue
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,8 @@ def _route_first_stage_kwargs(
     """
     row = kwargs.pop("_pp_first_stage_kwargs", None)
     if first and row is not None:
+        if not isinstance(row, Mapping):
+            raise TypeError("_pp_first_stage_kwargs must be a mapping")
         kwargs.update(row)
 
 
@@ -376,7 +379,7 @@ class AutoPipeline:
         target: torch.Tensor | None = None,
         losses: list[torch.Tensor] | None = None,
         return_outputs: bool = False,
-        microbatch_kwargs: Sequence[Mapping[str, object]] | None = None,
+        microbatch_kwargs: Sequence[Mapping[str, MicrobatchValue]] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Run one pipeline schedule step with model-owned input chunking.

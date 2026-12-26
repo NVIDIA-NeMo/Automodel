@@ -352,6 +352,9 @@ class TestAutoPipelineKwargsChunkSpec:
         ap.step(ids, position_ids=positions)
         assert first(**schedule.kwargs_split[0])[1] == {}
 
+        with pytest.raises(TypeError, match="_pp_first_stage_kwargs must be a mapping"):
+            first(position_ids=positions, _pp_first_stage_kwargs=[("pixel_values", pixels)])
+
     def test_native_step_pairs_ragged_media_with_split_inputs_and_targets(self):
         ap = self._pipeline_with_parts(_KwargsChunkHookPart({"position_ids": 1}))
         ap.pp_batch_size = 4
