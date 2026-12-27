@@ -15,7 +15,7 @@
 
 Different chat templates wrap tool calls in different syntax:
 
-* Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4:
+* Qwen / Hermes / Gemma 3 / GLM-4:
   ``<tool_call>{"name": ..., "arguments": ...}</tool_call>``
 * Qwen3-Coder / Qwen3.5 / Nemotron 3:
   ``<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>``
@@ -23,6 +23,8 @@ Different chat templates wrap tool calls in different syntax:
 * Llama 3.1+: ``<|python_tag|>{"name": ..., "parameters": ...}<|eom_id|>``
 * Mistral: ``[TOOL_CALLS][{...}, {...}]``, or one ``[TOOL_CALLS]NAME[ARGS]{...}``
   per call on v11+ tokenizers (Ministral 3, Devstral 2)
+* Gemma 4: ``<|tool_call>call:NAME{KEY:<|"|>VALUE<|"|>}<tool_call|>``
+* FunctionGemma: ``<start_function_call>call:NAME{KEY:<escape>VALUE<escape>}<end_function_call>``
 * Harmony / GPT-OSS: ``<|channel|>commentary to=functions.NAME<|message|>{...}``,
   or ``to=functions.NAME<|channel|>commentary<|message|>{...}`` with the recipient
   in the role section, optionally with ``<|constrain|>json`` before ``<|message|>``
@@ -78,7 +80,7 @@ _HARMONY_ANCHOR_RE = re.compile(
     r"(?(chan)|\s*<\|channel\|>\s*commentary\b)"
     r"(?:[^<]|<\|constrain\|>)*<\|message\|>\s*",
 )
-# Qwen / Hermes / FunctionGemma / Gemma 3 / GLM-4. The closing ``</tool_call>``
+# Qwen / Hermes / Gemma 3 / GLM-4. The closing ``</tool_call>``
 # is a strong anchor so non-greedy capture is safe here.
 _QWEN_RE = re.compile(r"<tool_call>\s*(.+?)\s*</tool_call>", re.DOTALL)
 # Tagged bodies of a ``<tool_call>``: the call, one argument, and what must follow the last argument.
@@ -108,6 +110,14 @@ _MISTRAL_ANCHOR_RE = re.compile(r"\[TOOL_CALLS\]\s*")
 # emit ``[TOOL_CALLS]NAME[ARGS]{...}`` for each call, with an optional
 # ``[CALL_ID]ID`` between the name and ``[ARGS]``.
 _MISTRAL_NAMED_CALL_RE = re.compile(r"(?P<name>[\w\-.]+)(?:\[CALL_ID\][^\[]*)?\[ARGS\]\s*")
+# Gemma 4 and FunctionGemma: the opening marker, the marker on both sides of a string, and the closing marker.
+_GEMMA_FORMATS = (
+    ("<|tool_call>", '<|"|>', "<tool_call|>"),
+    ("<start_function_call>", "<escape>", "<end_function_call>"),
+)
+_GEMMA_CALL_RE = re.compile(r"call:(?P<name>[\w\-.]+)(?P<arguments>\{.*)", re.DOTALL)
+# What keeps the text outside Gemma strings from being JSON: bare keys, and ``None`` for null in FunctionGemma.
+_GEMMA_NON_JSON_RE = re.compile(r"(?<=[{,])(?P<key>[^{},:]+):|None")
 
 
 def _extract_balanced(text: str, start: int, opener: str, closer: str) -> str | None:
@@ -339,6 +349,39 @@ def _parse_mistral_style(text: str) -> list[ParsedToolCall]:
     return calls
 
 
+def _gemma_arguments_to_json(arguments: str, quote: str) -> str:
+    """Rewrite the ``{KEY:VALUE,...}`` of a Gemma call, whose strings are enclosed in ``quote``, as JSON."""
+    inner = arguments[1:-1].strip()
+    if inner.startswith("{"):
+        # FunctionGemma's template puts arguments given as a JSON string between its own braces.
+        return inner
+    parts = arguments.split(quote)
+    parts[::2] = [
+        _GEMMA_NON_JSON_RE.sub(lambda m: f"{json.dumps(m['key'].strip())}:" if m["key"] else "null", part)
+        for part in parts[::2]
+    ]
+    parts[1::2] = [json.dumps(part) for part in parts[1::2]]
+    return "".join(parts)
+
+
+def _parse_gemma_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
+    for opener, quote, closer in _GEMMA_FORMATS:
+        for chunk in text.split(opener)[1:]:
+            body, closed, _ = chunk.partition(closer)
+            call = _GEMMA_CALL_RE.match(body)
+            if call is None:
+                continue
+            # Without the closing marker the call was cut short; keep it so the name is scored.
+            args, valid = _coerce_args(_gemma_arguments_to_json(call["arguments"], quote)) if closed else ({}, False)
+            calls.append(
+                ParsedToolCall(
+                    name=call["name"], arguments=args, arguments_valid_json=valid, raw=opener + body + closed
+                )
+            )
+    return calls
+
+
 def _parse_harmony_style(text: str) -> list[ParsedToolCall]:
     calls: list[ParsedToolCall] = []
     for m in _HARMONY_ANCHOR_RE.finditer(text):
@@ -397,6 +440,7 @@ def parse_tool_calls(text: str, tools: Sequence[Mapping[str, JsonValue]] | None 
         or _parse_qwen_style(text, tools)
         or _parse_llama_style(text)
         or _parse_mistral_style(text)
+        or _parse_gemma_style(text)
         or _parse_generic_json(text)
     )
 

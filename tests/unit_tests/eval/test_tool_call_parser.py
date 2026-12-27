@@ -174,6 +174,56 @@ def test_parse_mistral_v11_truncated_args_keeps_name():
     assert not calls[0].arguments_valid_json
 
 
+# Gemma 4 and FunctionGemma differ in their markers and in how they write a missing value.
+GEMMA_FORMATS = [
+    pytest.param("<|tool_call>", '<|"|>', "<tool_call|>", "null", id="gemma4"),
+    pytest.param("<start_function_call>", "<escape>", "<end_function_call>", "None", id="functiongemma"),
+]
+
+
+@pytest.mark.parametrize("opener, quote, closer, null", GEMMA_FORMATS)
+def test_parse_gemma_parallel_calls(opener, quote, closer, null):
+    note = 'a, b:{"name": "c"} \\ None:\n[1]'
+    first = (
+        f"{opener}call:hotel.book-room{{city:{quote}Paris{quote},guests:[{{first-name:{quote}Ana{quote}}},{null}],"
+        f"nights:3,note:{quote}{note}{quote},options:{{late:true, rate:1.5}},tags:[]}}{closer}"
+    )
+    second = f"{opener}call:now{{}}{closer}"
+    arguments = {
+        "note": note,
+        "city": "Paris",
+        "nights": 3,
+        "guests": [{"first-name": "Ana"}, None],
+        "options": {"rate": 1.5, "late": True},
+        "tags": [],
+    }
+    calls = parse_tool_calls(f"One moment.{first}{second}")
+    assert calls == [
+        ParsedToolCall(name="hotel.book-room", arguments=arguments, arguments_valid_json=True, raw=first),
+        ParsedToolCall(name="now", arguments={}, arguments_valid_json=True, raw=second),
+    ]
+
+
+@pytest.mark.parametrize("opener, quote, closer, null", GEMMA_FORMATS)
+def test_parse_gemma_quoted_keys(opener, quote, closer, null):
+    (call,) = parse_tool_calls(f"{opener}call:f{{a:{{{quote}b c{quote}:{null}}}}}{closer}")
+    assert call.arguments == {"a": {"b c": None}}
+
+
+def test_parse_functiongemma_json_string_arguments():
+    # The FunctionGemma template puts arguments given as a JSON string between its own braces.
+    text = '<start_function_call>call:f{                    {"city": "Paris, FR", "days": 3}}<end_function_call>'
+    (call,) = parse_tool_calls(text)
+    assert call.arguments == {"city": "Paris, FR", "days": 3}
+
+
+@pytest.mark.parametrize("opener, quote, closer, null", GEMMA_FORMATS)
+def test_parse_gemma_malformed_arguments_keep_the_name(opener, quote, closer, null):
+    for arguments in (f"{{city:{quote}Par", f"{{city:Paris}}{closer}"):
+        (call,) = parse_tool_calls(f"{opener}call:book{arguments}")
+        assert (call.name, call.arguments, call.arguments_valid_json) == ("book", {}, False)
+
+
 def test_parse_harmony_gpt_oss():
     text = '<|channel|>commentary to=functions.lookup <|message|>{"city": "Paris"}'
     calls = parse_tool_calls(text)
