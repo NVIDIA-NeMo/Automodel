@@ -33,6 +33,7 @@ from torch.optim import Optimizer
 from torch.optim.optimizer import ParamsT
 
 from nemo_automodel.components.optim import muown_triton
+from nemo_automodel.components.optim.dion import register_dion_adamw_step_hooks
 from nemo_automodel.shared.import_utils import safe_import
 
 _HAS_DION, _dion = safe_import("dion")
@@ -338,6 +339,7 @@ class Muown(_MuonBase):
                     if param.ndim < 2:
                         raise ValueError("Muown matrix groups require parameters with at least two dimensions.")
                     _matrix_sharding(param)
+        register_dion_adamw_step_hooks(self)
         # Eager state initialization provides DCP with a complete load skeleton,
         # including parameters that have not received a gradient yet.
         with torch.no_grad():

@@ -14,6 +14,7 @@
 
 """Tests for nemo_automodel.components.optim.optimizer — typed configs + builders."""
 
+import copy
 import dataclasses
 import math
 import sys
@@ -196,7 +197,9 @@ def recorded_optimizer_calls(monkeypatch):
     class Recorder:
         def __init__(self, params, **kwargs):
             calls.append((params, kwargs))
-            self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
+            self.param_groups = []
+            self.register_load_state_dict_pre_hook = MagicMock()
+            self.register_load_state_dict_post_hook = MagicMock()
 
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
@@ -583,6 +586,55 @@ class TestDionFamilyConfigs:
         opt = MuonConfig(lr=5e-4, scalar_opt="adamw", embed_lr=1e-4).build(_dion_test_model())[0]
         assert type(opt).__name__ == "Muon"
         assert len(opt.param_groups) >= 2  # matrix group + scalar/embed group(s)
+
+    @pytest.mark.parametrize("name", ["muon", "normuon", "dion2", "muown"])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_adamw_step_dev_resume(self, name: str, dtype: torch.dtype, eager_dion: None) -> None:
+        pytest.importorskip("dion")
+        from nemo_automodel.components.optim.muown import Muown
+
+        def make_optimizer(model: nn.ParameterList) -> torch.optim.Optimizer:
+            if name == "muown":
+                # Muown delegates only cautious AdamW to Dion.
+                return Muown(
+                    [{"params": [model[0]]}, {"params": list(model)[1:], "algorithm": "adamw", "cautious_wd": True}],
+                    weight_decay=0.1,
+                )
+            return build_optimizer_config(name, {}).build(model)[0]
+
+        # Parameters can miss gradients, so their counts need not match the group step.
+        counts = (257, 300, 1000, 100000, 100001)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = nn.ParameterList([torch.ones(4, 4)] + [torch.zeros(4) for _ in counts]).to(device=device, dtype=dtype)
+        optimizer = make_optimizer(model)
+        for group in optimizer.param_groups:
+            group["step"] = counts[-1]
+        for param, count in zip(model[1:], counts, strict=True):
+            optimizer.state[param]["step_dev"].fill_(count)
+        saved = copy.deepcopy(optimizer.state_dict())
+        ids = next(group["params"] for group in saved["param_groups"] if group["algorithm"] == "adamw")
+        for key in ids:
+            saved["state"][key]["step_dev"] = saved["state"][key]["step_dev"].cpu()
+        # Legacy checkpoints rely on Dion's group-step fallback.
+        del saved["state"][ids[-1]]["step_dev"]
+
+        restored = copy.deepcopy(model)
+        resumed = make_optimizer(restored)
+        resumed.load_state_dict(saved)
+        assert "step_dev" not in resumed.state[restored[0]]
+        assert "step_dev" not in saved["state"][ids[-1]]
+        assert saved["state"][ids[0]]["step_dev"].item() == counts[0]
+        for param, other, count in zip(model[1:], restored[1:], counts, strict=True):
+            step = resumed.state[other]["step_dev"]
+            assert step.shape == () and step.dtype == torch.float32 and step.device == other.device
+            assert step.item() == count
+            param.grad = torch.ones_like(param)
+            other.grad = param.grad.clone()
+        optimizer.step()
+        resumed.step()
+        for param, other, count in zip(model[1:], restored[1:], counts, strict=True):
+            assert resumed.state[other]["step_dev"].item() == count + 1
+            torch.testing.assert_close(other, param, rtol=0, atol=0)
 
     @pytest.mark.cpu_only
     def test_muon_uneven_and_empty_shards_match_unsharded(self, tmp_path):
