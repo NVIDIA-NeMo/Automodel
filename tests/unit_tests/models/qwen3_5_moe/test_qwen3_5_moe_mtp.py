@@ -88,7 +88,7 @@ class TestQwen3_5MoeMTP:
         lookups = []
         table.register_forward_pre_hook(lambda _, args: lookups.append(args[0]))
         with (
-            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(model)),
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is model else None),
             patch.object(model.mtp, "forward", return_value=[]) as mtp,
             patch.object(model.model, "forward", return_value=SimpleNamespace(last_hidden_state=table.weight[ids])) as decoder,
         ):

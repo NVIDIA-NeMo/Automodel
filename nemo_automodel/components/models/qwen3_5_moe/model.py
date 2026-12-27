@@ -22,7 +22,7 @@ from typing import Any, Union
 
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp import fully_shard
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.shared.import_utils import UnavailableError, UnavailableMeta
@@ -820,9 +820,9 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
                     "Disable packing or use the supported SDPA block-diagonal CP path for Qwen3.5-MoE."
                 )
             attention_mask = None
-            from nemo_automodel.components.distributed.blockdiag_cp import current_blockdiag_cp_state
-
-            if current_blockdiag_cp_state() is None:
+            # CP can supply a local mask to exclude alignment padding from
+            # the MoE router. Only a full-sequence mask is incompatible.
+            if padding_mask is not None and padding_mask.shape != inputs_embeds.shape[:2]:
                 padding_mask = None
 
         if padding_mask is None and attention_mask is not None:
@@ -1488,8 +1488,16 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                 local_token_global_indices=contiguous_local_indices,
             )
         else:
+            shard_batch = shard_batch_aux_only
+            if self.backend.attn == "sdpa" and self.cp_mesh is not None:
+                # FSDP can store FP32 weights but run attention in BF16.
+                # PyTorch exposes the active precision policy on its root state.
+                text = self.model.language_model
+                state = fully_shard.state(self) or fully_shard.state(text)
+                dtype = state._mp_policy.param_dtype if state is not None else None
+                shard_batch = partial(shard_batch_aux_only, sdpa_dtype=dtype or next(text.parameters()).dtype)
             cp_sharder = ContextParallelSharder(
-                shard_batch=shard_batch_aux_only,
+                shard_batch=shard_batch,
                 local_token_global_indices=round_robin_local_indices,
             )
 
@@ -1754,8 +1762,8 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             and (inputs_embeds is not None or (input_ids is not None and not torch.is_floating_point(input_ids)))
             and self.model.language_model.embed_tokens is not None
             and (
-                isinstance(self, FSDPModule)
-                or isinstance(self.model.language_model, FSDPModule)
+                fully_shard.state(self) is not None
+                or fully_shard.state(self.model.language_model) is not None
                 or (self.mtp is not None and self.training and has_media and inputs_embeds is None)
             )
         ):

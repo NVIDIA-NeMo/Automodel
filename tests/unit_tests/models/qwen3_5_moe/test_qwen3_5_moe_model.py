@@ -547,7 +547,7 @@ class TestQwen3_5MoeForConditionalGeneration:
         rotary = model.model.visual.rotary_pos_emb.cpu()
         frequencies = rotary.inv_freq.clone()
         with (
-            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(root)),
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is root else None),
             patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
         ):
             encode.return_value.pooler_output = features
@@ -577,7 +577,7 @@ class TestQwen3_5MoeForConditionalGeneration:
         table.register_forward_pre_hook(lambda _m, args: calls.append(args[0].tolist()))
         features = torch.randn(2, embeddings.size(-1), device=device)
         with (
-            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(model)),
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is model else None),
             patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
         ):
             encode.return_value.pooler_output = features
@@ -1059,6 +1059,18 @@ class TestQwen3_5MoeForCausalLMPipelineRouting:
 # TextModelBackend.forward — padding_mask derived from attention_mask
 # ---------------------------------------------------------------------------
 class TestTextModelBackendPaddingMaskDerivation:
+    def test_cp_keeps_local_router_padding_mask(self, text_config, backend_config, moe_config, device):
+        """Synthetic alignment rows must not contribute to expert load or router loss."""
+        model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)
+        model._cp_enabled = True
+        for layer in model.layers.values():
+            layer.forward = MagicMock(side_effect=lambda x, **kwargs: x)
+        ids = torch.arange(4, device=device).view(1, -1)
+        local_mask = ids >= 2
+        model(input_ids=ids, padding_mask=local_mask)
+        for layer in model.layers.values():
+            torch.testing.assert_close(layer.forward.call_args.kwargs["padding_mask"], local_mask)
+
     def test_forward_derives_padding_mask_from_attention_mask(self, text_config, backend_config, moe_config, device):
         """When padding_mask is None and attention_mask is given, padding_mask = ~attention_mask."""
         model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)
