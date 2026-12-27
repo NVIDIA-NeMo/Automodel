@@ -11,16 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import io
 import logging
 import random
 from collections.abc import Callable
 from functools import partial
-from typing import Any, Dict, List, Protocol, Sequence, Tuple, runtime_checkable
+from typing import TYPE_CHECKING, Any, Dict, List, Protocol, Sequence, Tuple, cast, runtime_checkable
 from unittest.mock import MagicMock
 
+import numpy as np
 import torch
 from PIL import Image as PILImage
+from transformers import PreTrainedTokenizerBase
+from transformers.feature_extraction_utils import BatchFeature
 from transformers.processing_utils import ProcessorMixin
+from transformers.video_utils import VideoMetadata
 
 from nemo_automodel.components.datasets.llm.formatting_utils import GENERATION_REGEX
 from nemo_automodel.components.datasets.packing import (
@@ -29,7 +34,12 @@ from nemo_automodel.components.datasets.packing import (
     build_packed_sequence_metadata,
     resolve_packing_contract,
 )
+from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
+from nemo_automodel.shared.import_utils import safe_import
+
+if TYPE_CHECKING:
+    from transformers import ParakeetFeatureExtractor
 
 try:
     from qwen_vl_utils import process_vision_info
@@ -1986,27 +1996,117 @@ def packed_sequence_thd_vlm_collater(
     return result
 
 
-def nemotron_omni_collate_fn(
-    examples: Sequence[Dict[str, Any]],
-    processor,
-    max_length: int | None = None,
-    max_video_frames: int = 8,
-) -> Dict[str, torch.Tensor]:
-    """Collate for NemotronOmni (image / video / audio).
+class _OmniSample(ConversationSample, total=False):
+    audio: np.ndarray | tuple[np.ndarray, int]
 
-    Defers ``<image>``/``<video>``/``<audio>`` placeholder expansion to the processor;
-    the collate only gathers media into processor kwargs, pads, builds labels, and
-    stacks tensors.
+
+class _OmniImageProcessor(Protocol):
+    patch_size: int
+    downsample_ratio: float
+    norm_mean: list[float]
+    norm_std: list[float]
+
+
+_OmniInput = str | list[PILImage.Image] | list[np.ndarray] | dict[str, VideoMetadata] | None
+_OmniPixels = torch.Tensor | list[torch.Tensor]
+
+
+class _OmniProcessor(Protocol):
+    """Shared interface of the checkpoint-provided Nano and Super processors."""
+
+    tokenizer: PreTrainedTokenizerBase
+    image_processor: _OmniImageProcessor
+    image_start_token: str
+    image_token: str
+    image_end_token: str
+    video_token: str
+    video_temporal_patch_dim: int
+    _sound_feature_extractor: "ParakeetFeatureExtractor"
+
+    def __call__(self, **kwargs: _OmniInput) -> BatchFeature: ...
+
+
+def _read_omni_video(path: str, max_frames: int | None) -> tuple[list[PILImage.Image], VideoMetadata]:
+    """Sample one frame per second with Bridge's source timestamps and Pillow JPEG round trip."""
+    _, decord = safe_import("decord", msg="Install nemo-automodel[vlm-media] to read video files.")
+    reader = decord.VideoReader(path)
+    total = len(reader)
+    if not total:
+        raise ValueError(f"Video has no frames: {path}")
+    fps = float(reader.get_avg_fps())
+    duration = total / max(fps, 1e-6)
+    count = min(total, max(1, int(duration)))
+    if max_frames is not None:
+        if max_frames < 1:
+            raise ValueError("max_video_frames must be positive.")
+        count = min(count, max_frames)
+    indices = np.linspace(0, total - 1, count).round().astype(int).tolist()
+    with decord.bridge.use_torch():
+        pixels = reader.get_batch(indices).numpy()
+    frames = []
+    for rgb in pixels:
+        with io.BytesIO() as buffer:
+            PILImage.fromarray(rgb).save(buffer, format="JPEG")
+            with PILImage.open(buffer) as image:
+                frames.append(image.convert("RGB"))
+    return frames, VideoMetadata(
+        total_num_frames=total, fps=fps, duration=duration, frames_indices=indices, video_backend="decord"
+    )
+
+
+def _omni_temporal_images(images: list[PILImage.Image], processor: _OmniProcessor) -> tuple[list[torch.Tensor], str]:
+    """Prepare the fixed image grids used alongside a video.
+
+    Args:
+        images: RGB images in sample order.
+        processor: Omni processor providing RADIO normalization and the image token format.
+
+    Returns:
+        One normalized float32 tensor of shape [channels, 512, 512] per image and the
+        replacement text for a single image placeholder.
     """
-    import numpy as np
-    from transformers.video_utils import VideoMetadata
+    size = 512
+    ip = processor.image_processor
+    mean = torch.tensor(ip.norm_mean).view(3, 1, 1)
+    std = torch.tensor(ip.norm_std).view(3, 1, 1)
+    pixels = []
+    for image in images:
+        # PIL resize rounds to uint8. Bridge interpolates in float32 before normalizing.
+        rgb = torch.from_numpy(np.array(image)).permute(2, 0, 1).float()
+        if rgb.shape[-2:] != (size, size):
+            rgb = torch.nn.functional.interpolate(
+                rgb.unsqueeze(0), size=(size, size), mode="bicubic", align_corners=False, antialias=True
+            ).squeeze(0)
+        pixels.append((rgb / 255.0 - mean) / std)
+    tokens = int(size // ip.patch_size * ip.downsample_ratio) ** 2
+    return pixels, processor.image_start_token + processor.image_token * tokens + processor.image_end_token
 
-    from nemo_automodel.components.datasets.vlm.utils import _read_video_frames
 
+def nemotron_omni_collate_fn(
+    examples: Sequence[_OmniSample],
+    processor: _OmniProcessor,
+    max_length: int | None = None,
+    max_video_frames: int | None = None,
+) -> dict[str, torch.Tensor | list[torch.Tensor]]:
+    """Collate Omni conversations with processor-sized videos and row-local image sizing.
+
+    Args:
+        examples: Conversations with optional images, a video file or decoded frames, and audio.
+        processor: Omni multimodal processor.
+        max_length: Padded sequence length before shifting the labels.
+        max_video_frames: Optional cap on frames sampled from a file at one frame per second.
+
+    Returns:
+        Shifted input IDs, labels and attention mask of shape [batch, sequence]. Images
+        have shape [images, channels, height, width] or a list of [channels, height, width]
+        for unequal grids. Video frames have the same layout, padded per sample to complete
+        temporal groups. Image flags have shape [images, 1]. Audio features have shape
+        [clips, time, features] with an optional [clips, time] mask.
+    """
     conversations = _ensure_rgb([example["conversation"] for example in examples])
-    tokenizer = getattr(processor, "tokenizer", processor)
-    image_token = getattr(processor, "image_token", "<image>")
-    video_token = getattr(processor, "video_token", "<video>")
+    tokenizer = processor.tokenizer
+    image_token = processor.image_token
+    video_token = processor.video_token
 
     sample_audio: Dict[int, np.ndarray] = {}
     target_sr = getattr(processor, "audio_sampling_rate", 16000)
@@ -2028,13 +2128,13 @@ def nemotron_omni_collate_fn(
             waveform = np.asarray(audio, dtype=np.float32)
         sample_audio[idx] = waveform
 
-    all_images: List[List[Any]] = []
-    all_videos: List[Tuple[List[Any], VideoMetadata | None] | None] = []
+    all_images: list[list[PILImage.Image]] = []
+    all_videos: list[tuple[list[PILImage.Image], VideoMetadata | None] | None] = []
     texts: List[str] = []
 
     for conversation in conversations:
-        conv_images: List[Any] = []
-        conv_video: Tuple[List[Any], VideoMetadata | None] | None = None
+        conv_images: list[PILImage.Image] = []
+        conv_video: tuple[list[PILImage.Image], VideoMetadata | None] | None = None
         text_conversation = []
         for message in conversation:
             content = message.get("content")
@@ -2053,40 +2153,14 @@ def nemotron_omni_collate_fn(
                         vid = item.get("video")
                         if vid is None:
                             continue
-                        if isinstance(vid, str):
-                            try:
-                                import decord
-                            except ImportError as exc:
-                                raise RuntimeError(
-                                    "decord is required to read video files; install it with: pip install nemo-automodel[vlm-media]"
-                                ) from exc
-
-                            decord.bridge.set_bridge("native")
-                            total = len(decord.VideoReader(vid))
-                            # Even count required by ``video_temporal_patch_dim=2``.
-                            n = min(max_video_frames, total)
-                            if n % 2 != 0:
-                                n = max(2, n - 1)
-                            frame_idx = torch.linspace(0, total - 1, n).round().long().tolist()
-                            frames, video_fps, indices = _read_video_frames(
-                                vid,
-                                processor=processor,
-                                frame_indices=frame_idx,
-                                return_metadata=True,
-                            )
-                            metadata = VideoMetadata(
-                                total_num_frames=len(frames),
-                                fps=video_fps,
-                                frames_indices=[int(i) for i in indices],
-                            )
-                        elif isinstance(vid, list):
-                            frames = vid
-                            metadata = item.get("metadata")
-                        else:
-                            raise ValueError(f"Unsupported video type: {type(vid)}")
                         if conv_video is not None:
                             raise NotImplementedError("Only 1 video per sample is supported")
-                        conv_video = (frames, metadata)
+                        if isinstance(vid, str):
+                            conv_video = _read_omni_video(vid, max_video_frames)
+                        elif isinstance(vid, list):
+                            conv_video = (vid, item.get("metadata"))
+                        else:
+                            raise ValueError(f"Unsupported video type: {type(vid)}")
                         text_parts.append(video_token)
                     elif t == "text":
                         text_parts.append(item.get("text", ""))
@@ -2102,13 +2176,13 @@ def nemotron_omni_collate_fn(
         all_images.append(conv_images)
         all_videos.append(conv_video)
         text = tokenizer.apply_chat_template(text_conversation, tokenize=False)
-        texts.append(text)
+        texts.append(cast(str, text))
 
     all_input_ids: List[torch.Tensor] = []
     all_attention_masks: List[torch.Tensor] = []
-    sample_pixel_values: Dict[int, Any] = {}
-    sample_pixel_values_videos: Dict[int, Any] = {}
-    sample_sound_clips: Dict[int, Any] = {}
+    sample_pixel_values: dict[int, _OmniPixels] = {}
+    sample_pixel_values_videos: dict[int, _OmniPixels] = {}
+    sample_sound_clips: dict[int, np.ndarray | torch.Tensor | list[np.ndarray]] = {}
 
     def _row_tensor(value: torch.Tensor | list[int] | list[list[int]]) -> torch.Tensor:
         """The single sequence as a 1-D long tensor, whether the processor returned it
@@ -2130,8 +2204,11 @@ def nemotron_omni_collate_fn(
         return torch.as_tensor(np.asarray(value))
 
     for i, (text, images, video) in enumerate(zip(texts, all_images, all_videos)):
-        kwargs: Dict[str, Any] = {"text": text}
-        if images:
+        kwargs: dict[str, _OmniInput] = {"text": text}
+        if images and video is not None:
+            sample_pixel_values[i], placeholder = _omni_temporal_images(images, processor)
+            kwargs["text"] = text.replace(image_token, placeholder)
+        elif images:
             kwargs["images"] = images
         if video is not None:
             frames, metadata = video
@@ -2155,7 +2232,10 @@ def nemotron_omni_collate_fn(
         if batch_i.get("pixel_values") is not None:
             sample_pixel_values[i] = _pixel_tensors(batch_i["pixel_values"])
         if batch_i.get("pixel_values_videos") is not None:
-            sample_pixel_values_videos[i] = _pixel_tensors(batch_i["pixel_values_videos"])
+            # Pad after timestamp expansion and before flattening so pairs never span videos.
+            frame_pixels = list(_pixel_tensors(batch_i["pixel_values_videos"]))
+            padding = -len(frame_pixels) % processor.video_temporal_patch_dim
+            sample_pixel_values_videos[i] = frame_pixels + frame_pixels[-1:] * padding
         if batch_i.get("sound_clips") is not None:
             sample_sound_clips[i] = batch_i["sound_clips"]
 
@@ -2167,10 +2247,18 @@ def nemotron_omni_collate_fn(
     padded_attention_masks = []
     for i, (input_ids, attn_mask) in enumerate(zip(all_input_ids, all_attention_masks)):
         seq_len = input_ids.shape[0]
+        if seq_len > target_len and i in sample_pixel_values_videos:
+            # Bridge rejects truncation that would leave a video with no training signal.
+            labels = build_labels(input_ids.unsqueeze(0), [conversations[i]], processor)[0, 1:]
+            if (labels != -100).any() and not (labels[: target_len - 1] != -100).any():
+                raise ValueError(
+                    f"Truncating video sample {i} from {seq_len} to {target_len} tokens removes every supervised "
+                    "token. Increase max_length or filter overlength samples."
+                )
         # The final position is dropped by the label shift below, so any image
         # token at or after ``target_len - 1`` loses its placeholder.
         if seq_len >= target_len and (i in sample_pixel_values or i in sample_pixel_values_videos):
-            image_token_id = tokenizer.convert_tokens_to_ids(image_token)
+            image_token_id = cast(int, tokenizer.convert_tokens_to_ids(image_token))
             if bool((input_ids[target_len - 1 :] == image_token_id).any()):
                 # The model scatters the batch's concatenated image features into
                 # the image tokens in order, so a partially kept image would shift
@@ -2195,12 +2283,21 @@ def nemotron_omni_collate_fn(
         padded_input_ids.append(input_ids)
         padded_attention_masks.append(attn_mask)
 
-    result: Dict[str, Any] = {
+    result: dict[str, torch.Tensor | list[torch.Tensor]] = {
         "input_ids": torch.stack(padded_input_ids),
         "attention_mask": torch.stack(padded_attention_masks),
     }
 
-    def _flatten_pv(per_sample_dict: Dict[int, Any]) -> List[torch.Tensor]:
+    def _flatten_pv(per_sample_dict: dict[int, _OmniPixels]) -> list[torch.Tensor]:
+        """Flatten images or frames in batch order.
+
+        Args:
+            per_sample_dict: Row indices mapped to [items, channels, height, width] tensors,
+                single [channels, height, width] tensors or lists of those single tensors.
+
+        Returns:
+            One [channels, height, width] tensor per image or video frame.
+        """
         flat: List[torch.Tensor] = []
         for i in range(len(padded_input_ids)):
             pv = per_sample_dict.get(i)

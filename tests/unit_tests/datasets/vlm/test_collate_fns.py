@@ -13,12 +13,16 @@
 # limitations under the License.
 
 import importlib
+import io
 import sys
 import types
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image as PILImage
+from transformers.video_utils import VideoMetadata
 
 from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
 
@@ -628,6 +632,118 @@ class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):
         if "images" in kwargs:
             out["pixel_values"] = torch.zeros(len(kwargs["images"]), 3, 4, 4, dtype=torch.float32)
         return out
+
+
+class _OmniVideoProcessor(DummyNemotronOmniImageProcessor):
+    """Capture the real frames and model a processor that groups pairs before expansion."""
+
+    image_start_token = "<img>"
+    image_end_token = "</img>"
+    video_temporal_patch_dim = 2
+    image_processor = types.SimpleNamespace(
+        patch_size=16, downsample_ratio=0.5, norm_mean=[0.5] * 3, norm_std=[0.25] * 3
+    )
+
+    def apply_chat_template(self, text_conversation: list[dict[str, str]], *, tokenize: bool = False) -> str:
+        return text_conversation[0]["content"]
+
+    def __call__(
+        self,
+        *,
+        text: str,
+        return_tensors: None,
+        videos: list[PILImage.Image] | None = None,
+        images: list[PILImage.Image] | None = None,
+        videos_kwargs: dict[str, VideoMetadata] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        self.seen_kwargs.append(dict(text=text, videos=videos, videos_kwargs=videos_kwargs))
+        result = {}
+        tokens = text.count(self.image_token)
+        if images:
+            result["pixel_values"] = torch.zeros(len(images), 3, 4, 4)
+        if videos:
+            tokens += (len(videos) + 1) // 2
+            result["pixel_values_videos"] = torch.tensor([frame.getpixel((0, 0)) for frame in videos])[:, :, None, None]
+        ids = torch.tensor([[1, *([self.IMAGE_TOKEN_ID] * tokens), 2, 3]])
+        return dict(input_ids=ids, attention_mask=torch.ones_like(ids), **result)
+
+
+@pytest.mark.parametrize(
+    ("total", "fps", "cap", "expected"),
+    [
+        (10, 3.0, None, [0, 4, 9]),
+        (3, 30.0, None, [0]),
+        (10, 1.0, None, list(range(10))),
+        (11, 1.0, 3, [0, 5, 10]),
+    ],
+)
+def test_omni_file_sampling_and_jpeg(
+    collate_mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    total: int,
+    fps: float,
+    cap: int | None,
+    expected: list[int],
+) -> None:
+    """Use source indices, default Pillow JPEG and a final repeated frame for odd groups."""
+    raw = np.random.default_rng(7).integers(0, 256, (total, 8, 8, 3), dtype=np.uint8)
+    decord = MagicMock()
+    reader = decord.VideoReader.return_value
+    reader.__len__.return_value = total
+    reader.get_avg_fps.return_value = fps
+    reader.get_batch.side_effect = lambda indices: types.SimpleNamespace(
+        asnumpy=lambda: raw[indices], numpy=lambda: raw[indices]
+    )
+    monkeypatch.setitem(sys.modules, "decord", decord)
+    processor = _OmniVideoProcessor()
+    sample = {"conversation": [{"role": "user", "content": [{"type": "video", "video": "clip.mp4"}]}]}
+    options = {} if cap is None else {"max_video_frames": cap}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], processor, **options)
+    call = processor.seen_kwargs[0]
+    metadata = call["videos_kwargs"]["video_metadata"]
+    assert metadata.frames_indices == expected
+    assert metadata.total_num_frames == total and metadata.fps == fps
+    for frame, index in zip(call["videos"], expected, strict=True):
+        buffer = io.BytesIO()
+        PILImage.fromarray(raw[index]).save(buffer, format="JPEG", quality=75, subsampling=2)
+        with PILImage.open(buffer) as reference:
+            np.testing.assert_array_equal(frame, reference)
+        assert not np.array_equal(frame, raw[index])
+    frames = batch["pixel_values_videos"]
+    assert len(frames) == len(expected) + len(expected) % 2
+    if len(expected) % 2:
+        assert torch.equal(frames[-2], frames[-1])
+
+
+def test_omni_mixed_sample_resize_is_row_local(collate_mod: types.ModuleType) -> None:
+    """A neighboring image-only row keeps its native processing and decoded frames bypass JPEG."""
+    processor = _OmniVideoProcessor()
+    frame = PILImage.new("RGB", (12, 8), color=(3, 140, 221))
+    image = {"type": "image", "image": PILImage.new("RGB", (20, 10), "white")}
+    video = {"type": "video", "video": [frame]}
+    examples = [
+        {"conversation": [{"role": "user", "content": [image]}]},
+        {"conversation": [{"role": "user", "content": [image, video, image]}]},
+    ]
+    batch = collate_mod.nemotron_omni_collate_fn(examples, processor)
+    native, first, last = batch["pixel_values"]
+    assert native.shape == (3, 4, 4)
+    assert first.shape == last.shape == (3, 512, 512)
+    torch.testing.assert_close(first.float(), torch.full((3, 512, 512), 2.0))
+    assert torch.equal(first, last)
+    assert processor.seen_kwargs[1]["videos"] == [frame]
+    assert (batch["input_ids"] == processor.IMAGE_TOKEN_ID).sum(dim=1).tolist() == [1, 513]
+
+
+def test_omni_overlong_video_losing_all_supervision_raises(
+    collate_mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    processor = _OmniVideoProcessor()
+    video = {"type": "video", "video": [PILImage.new("RGB", (4, 4))] * 10}
+    sample = {"conversation": [{"role": "user", "content": [video]}, {"role": "assistant", "content": "answer"}]}
+    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: ids.masked_fill(ids != 2, -100))
+    with pytest.raises(ValueError, match="supervised"):
+        collate_mod.nemotron_omni_collate_fn([sample], processor, max_length=5)
 
 
 def test_nemotron_omni_collate_extracts_images(collate_mod, monkeypatch):
