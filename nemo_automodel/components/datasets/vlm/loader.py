@@ -48,8 +48,12 @@ from nemo_automodel.components.datasets.vlm.collate_fns import (
     packed_sequence_thd_vlm_collater,
     pad_collate_fn,
 )
-from nemo_automodel.components.datasets.vlm.datasets import MetaDatasetConfig, PreTokenizedDatasetWrapperConfig
-from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig, SavedTokenCounts
+from nemo_automodel.components.datasets.vlm.datasets import (
+    MetaDatasetConfig,
+    MetaSamples,
+    PreTokenizedDatasetWrapperConfig,
+)
+from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
 from nemo_automodel.components.datasets.vlm.pp_media import wrap_vlm_collate_for_pp
 
 if TYPE_CHECKING:
@@ -457,16 +461,17 @@ class VlmDataloaderConfig:
         dp_rank: int,
         dp_world_size: int,
         dataset_build_context: AbstractContextManager[object] | None,
-    ) -> tuple[object, ProcessorMixin | None, SavedTokenCounts | None]:
+    ) -> tuple[object, ProcessorMixin | None, MetaSamples | None]:
         """Build the processor and raw dataset under the caller-owned ordering context.
 
-        The third value holds the samples' token counts, if the dataset was indexed beforehand.
+        The third value describes the samples of a meta dataset, for packing.
         """
-        saved_counts: SavedTokenCounts | None = None
+        meta_samples: MetaSamples | None = None
         with dataset_build_context or nullcontext():
             processor = self.build_processor(pretrained_model_name_or_path=pretrained_model_name_or_path)
             if isinstance(self.dataset_config, MetaDatasetConfig):
-                dataset, saved_counts = self.dataset_config.build_with_counts(rank=dp_rank, world_size=dp_world_size)
+                meta_samples = self.dataset_config.build_samples(rank=dp_rank, world_size=dp_world_size)
+                dataset = meta_samples.samples
             elif isinstance(self.dataset_config, RankedVlmDatasetConfig):
                 dataset = self.dataset_config.build(rank=dp_rank, world_size=dp_world_size)
             elif isinstance(self.dataset_config, TokenizerDatasetConfig):
@@ -478,7 +483,7 @@ class VlmDataloaderConfig:
                 dataset = self.dataset_config.build(tokenizer=source_tokenizer)
             else:
                 dataset = self.dataset_config.build()
-        return dataset, processor, saved_counts
+        return dataset, processor, meta_samples
 
     def build(
         self,
@@ -527,7 +532,7 @@ class VlmDataloaderConfig:
         del ignore_index
         if self.num_workers < 0:
             raise ValueError("VLM num_workers must be zero (automatic workers) or a positive worker count.")
-        dataset, processor, saved_counts = self._build_source(
+        dataset, processor, meta_samples = self._build_source(
             pretrained_model_name_or_path=pretrained_model_name_or_path,
             dp_rank=dp_rank,
             dp_world_size=dp_world_size,
@@ -554,7 +559,8 @@ class VlmDataloaderConfig:
                 get_rope_index=get_rope_index,
                 processor=processor,
                 cp_size=cp_size,
-                saved_counts=saved_counts,
+                saved_counts=meta_samples.saved_counts if meta_samples is not None else None,
+                record_ids=meta_samples.record_ids if meta_samples is not None else None,
             )
             if self.packing.packing_format == "thd":
                 logger.info("Configured VLM THD packing (Transformer Engine, qkv_format=thd)")

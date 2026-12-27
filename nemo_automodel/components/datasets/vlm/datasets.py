@@ -1176,7 +1176,7 @@ def _load_jsonl_for_rank(
     rank: int | None,
     world_size: int | None,
     source: str | None = None,
-) -> tuple[list[_JsonRecord], int]:
+) -> tuple[list[_JsonRecord], list[int], int]:
     """Load the JSONL records this rank needs, applying ``sample_ratio``.
 
     Without sharding (``world_size`` None or 1) every rank gets the same records:
@@ -1191,16 +1191,17 @@ def _load_jsonl_for_rank(
     source for that decision; it defaults to the file's name.
 
     Returns:
-        ``(examples, lines)``: this rank's examples, and the lines read (the file's
-        non-blank lines without sharding, this rank's lines with it).
+        ``(examples, record_ids, lines)``: this rank's examples, the number of the line each
+        one comes from, and the lines read (the file's non-blank lines without sharding, this
+        rank's lines with it).
     """
     if world_size is not None and world_size > 1:
         if rank is None:
             raise ValueError(f"Sharding '{file_path}' across {world_size} ranks needs this rank's index")
         lines = _read_jsonl_byte_range(file_path, rank, world_size)
         name = source or os.path.basename(file_path)
-        kept = [record for offset, record in lines for _ in range(_line_copies(name, offset, sample_ratio))]
-        return kept, len(lines)
+        record_ids = [i for i, (offset, _) in enumerate(lines) for _ in range(_line_copies(name, offset, sample_ratio))]
+        return [lines[i][1] for i in record_ids], record_ids, len(lines)
 
     # Unsharded: every rank keeps the same sample of the whole file. Store raw line strings
     # first, so only the sampled lines are parsed, and sample their indices with Random(42).
@@ -1213,7 +1214,7 @@ def _load_jsonl_for_rank(
     sampled_order = _apply_sample_ratio(list(range(total)), sample_ratio, random.Random(42))
     results = [json.loads(raw_lines[i]) for i in sampled_order]
     del raw_lines  # free raw strings immediately
-    return results, total
+    return results, sampled_order, total
 
 
 def _collect_sample_stats(examples):
@@ -1493,10 +1494,22 @@ class _ExamplesWithStats(list):
 
     Attached by :func:`make_meta_dataset` so downstream code (e.g.
     ``_log_global_dataset_stats``) can read aggregated stats without
-    re-scanning all examples.
+    re-scanning all examples. ``record_ids`` holds a number for each example that
+    only the copies of the same record share.
     """
 
-    __slots__ = ("stats",)
+    __slots__ = ("record_ids", "stats")
+
+
+@dataclass(frozen=True)
+class MetaSamples:
+    """A rank's samples of a meta dataset, and what is known about them besides their contents."""
+
+    samples: Sequence[ConversationSample]
+    record_ids: Sequence[int] | None
+    """A number for each sample that only copies of the same record share, or None if the copies are neighbors."""
+    saved_counts: SavedTokenCounts | None
+    """The samples' token counts, if an index has them."""
 
 
 @dataclass
@@ -1540,16 +1553,10 @@ class MetaDatasetConfig:
             The rank's examples from the selected source datasets: a list, or with ``index_dir`` a
             sequence that reads each one when it is indexed.
         """
-        return self.build_with_counts(rank=rank, world_size=world_size)[0]
+        return self.build_samples(rank=rank, world_size=world_size).samples
 
-    def build_with_counts(
-        self, *, rank: int | None = None, world_size: int | None = None
-    ) -> tuple[Sequence[ConversationSample], SavedTokenCounts | None]:
-        """Build the dataset as :meth:`build` does, with its samples' saved token counts.
-
-        Returns:
-            The rank's examples, and their token counts if ``index_dir`` has them.
-        """
+    def build_samples(self, *, rank: int | None = None, world_size: int | None = None) -> MetaSamples:
+        """Build the dataset as :meth:`build` does, with what packing needs to know about its samples."""
         if self.index_dir is not None:
             from nemo_automodel.components.datasets.vlm.sample_index import load_indexed_samples
 
@@ -1563,7 +1570,7 @@ class MetaDatasetConfig:
                 rank=rank,
                 world_size=world_size,
             )
-            return samples, samples.counts
+            return MetaSamples(samples, record_ids=None, saved_counts=samples.counts)
         samples = make_meta_dataset(
             path_or_dataset=self.path_or_dataset,
             dataset_names=self.dataset_names,
@@ -1572,7 +1579,7 @@ class MetaDatasetConfig:
             rank=rank,
             world_size=world_size,
         )
-        return samples, None
+        return MetaSamples(samples, record_ids=samples.record_ids, saved_counts=None)
 
 
 def make_meta_dataset(
@@ -1692,8 +1699,10 @@ def make_meta_dataset(
     # (important for StatefulDataLoader resume).
     sources = read_meta_sources(path_or_dataset, dataset_names)
 
-    def _load_one_dataset(source: MetaSource) -> tuple[str, list[ConversationSample], dict[str, float | int]]:
-        """Load and convert a single dataset. Returns (name, examples, timing_dict)."""
+    def _load_one_dataset(
+        source: MetaSource,
+    ) -> tuple[str, list[ConversationSample], list[int], dict[str, float | int]]:
+        """Load and convert a single dataset. Returns (name, examples, record_ids, timing_dict)."""
         t_start = time.monotonic()
         ds_name, file_name, sample_ratio = source.name, source.file_name, source.sample_ratio
 
@@ -1704,7 +1713,7 @@ def make_meta_dataset(
         if is_jsonl and (do_shard or sample_ratio != 1.0):
             # Optimized path: only json.loads the lines this rank needs. Without shard_data
             # every rank keeps the same records, so the loader's sampler splits them once.
-            raw_data, total = _load_jsonl_for_rank(
+            raw_data, record_ids, total = _load_jsonl_for_rank(
                 file_name, sample_ratio, rank, world_size if do_shard else None, source=ds_name
             )
             if do_shard:
@@ -1718,23 +1727,11 @@ def make_meta_dataset(
                 )
         else:
             # JSON array files or no sharding needed — load everything
-            raw_data = _load_json_or_jsonl(file_name)
-
-            if sample_ratio < 1.0:
-                n_samples = max(1, math.floor(len(raw_data) * sample_ratio))
-                rng = random.Random(42)
-                raw_data = rng.sample(raw_data, n_samples)
-            elif sample_ratio > 1.0:
-                n_full_copies = int(sample_ratio)
-                frac = sample_ratio - n_full_copies
-                n_extra = math.floor(len(raw_data) * frac)
-                original = list(raw_data)
-                raw_data = original * n_full_copies
-                if n_extra > 0:
-                    raw_data += random.Random(42).sample(original, n_extra)
+            records = _load_json_or_jsonl(file_name)
+            record_ids = _apply_sample_ratio(list(range(len(records))), sample_ratio, random.Random(42))
 
             if do_shard:
-                total = len(raw_data)
+                total = len(record_ids)
                 per_rank = total // world_size
                 if per_rank == 0:
                     logger.warning(
@@ -1744,15 +1741,16 @@ def make_meta_dataset(
                         total,
                         world_size,
                     )
-                raw_data = raw_data[rank::world_size][:per_rank]
+                record_ids = record_ids[rank::world_size][:per_rank]
                 logger.info(
                     "Rank %d/%d: sharded dataset '%s' — %d/%d samples",
                     rank,
                     world_size,
                     ds_name,
-                    len(raw_data),
+                    len(record_ids),
                     total,
                 )
+            raw_data = [records[i] for i in record_ids]
         t_io = time.monotonic() - t_io_start
 
         t_convert_start = time.monotonic()
@@ -1786,17 +1784,21 @@ def make_meta_dataset(
             )
 
         timing = {"io": t_io, "convert": t_convert, "total": t_total, "n_samples": len(examples), **stats}
-        return ds_name, examples, timing
+        return ds_name, examples, record_ids, timing
 
     num_workers = min(len(sources), os.cpu_count() or 8, 32)
     all_examples = []
+    all_record_ids: list[int] = []
+    next_record = 0  # Record numbers continue from one source to the next.
     all_timings = {}  # name -> timing dict
 
     t_load_start = time.monotonic()
     if num_workers <= 1:
         for source in sources:
-            name, examples, timing = _load_one_dataset(source)
+            name, examples, record_ids, timing = _load_one_dataset(source)
             all_examples.extend(examples)
+            all_record_ids.extend(next_record + i for i in record_ids)
+            next_record += max(record_ids, default=-1) + 1
             all_timings[name] = timing
     else:
         logger.info("Loading %d datasets in parallel with %d workers", len(sources), num_workers)
@@ -1805,8 +1807,10 @@ def make_meta_dataset(
             # Collect in source order, not completion order
             for source, future in zip(sources, futures):
                 try:
-                    name, examples, timing = future.result()
+                    name, examples, record_ids, timing = future.result()
                     all_examples.extend(examples)
+                    all_record_ids.extend(next_record + i for i in record_ids)
+                    next_record += max(record_ids, default=-1) + 1
                     all_timings[name] = timing
                 except Exception:
                     logger.exception("Failed to load dataset '%s'", source.name)
@@ -1821,6 +1825,7 @@ def make_meta_dataset(
     # Attach aggregated stats to the returned list so callers can do an
     # all_reduce without re-scanning all examples.
     result = _ExamplesWithStats(all_examples)
+    result.record_ids = all_record_ids
     result.stats = {
         k: sum(t.get(k, 0) for t in all_timings.values())
         for k in ("n_images", "n_videos", "n_text_only", "n_text_tokens", "n_media_tokens")

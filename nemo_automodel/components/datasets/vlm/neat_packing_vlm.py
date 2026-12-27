@@ -966,10 +966,11 @@ class NeatPackConfig:
     """Processes that estimate sample lengths at startup, per rank. 0 or 1 estimates in the
     main process. The packs are the same for any number."""
     pack_groups: int = 1
-    """Pack sample ``i`` only with samples of the same ``i % pack_groups``. Samples of similar length tend
-    to share a pack, so the copies that a ``sample_ratio`` above 1 makes of a record, which are neighbors
-    in a meta dataset, mostly land in one pack. With at least as many groups as a record has copies, they
-    land in different packs, which shuffling then spreads over the epoch."""
+    """Split the samples into this many groups and pack each on its own, with the copies that a
+    ``sample_ratio`` above 1 makes of a record in different groups. Samples of similar length tend to
+    share a pack, so otherwise most copies land in one pack. With at least as many groups as a record
+    has copies, they land in different packs, which shuffling then spreads over the epoch. Copies are
+    known for meta datasets; in other datasets, neighboring samples go to different groups."""
 
     def __post_init__(self) -> None:
         if self.pack_groups < 1:
@@ -989,6 +990,7 @@ class NeatPackConfig:
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
         saved_counts: SavedTokenCounts | None = None,
+        record_ids: Sequence[int] | None = None,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -1002,6 +1004,8 @@ class NeatPackConfig:
             cp_size: Runtime context-parallel size. THD packing aligns every
                 document to ``2 * cp_size`` when greater than one.
             saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
+            record_ids: A number for each of ``ds_raw``'s samples that only copies of a record share,
+                for ``pack_groups``. None if copies are neighbors.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
@@ -1032,25 +1036,38 @@ class NeatPackConfig:
             length_workers=self.length_workers,
             pack_groups=self.pack_groups,
             saved_counts=saved_counts,
+            record_ids=record_ids,
         )
 
 
+def _pack_groups_of_samples(count: int, pack_groups: int, record_ids: Sequence[int] | None) -> list[int]:
+    """Return each sample's group: up to ``pack_groups`` copies of a record all get different ones."""
+    if record_ids is None or pack_groups == 1:
+        return [i % pack_groups for i in range(count)]
+    # Dealing the samples out in record order separates a record's copies, wherever they are in the dataset.
+    group_of = [0] * count
+    for position, i in enumerate(sorted(range(count), key=record_ids.__getitem__)):
+        group_of[i] = position % pack_groups
+    return group_of
+
+
 def neat_pack_dataset_vlm(
-    dataset,
+    dataset: PreTokenizedDatasetWrapper,
     pack_size: int,
     padding_idx: int = 0,
     drop_long_samples: bool = False,
     max_packs: int | None = None,
-    get_rope_index: Callable | None = None,
-    ds_raw=None,
+    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ds_raw: _RawSamples | None = None,
     packing_ratio: float = 1.0,
-    processor=None,
+    processor: ProcessorMixin | None = None,
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
     raw_image_token_budget: int | None = None,
     length_workers: int = 0,
     pack_groups: int = 1,
     saved_counts: SavedTokenCounts | None = None,
+    record_ids: Sequence[int] | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -1090,9 +1107,11 @@ def neat_pack_dataset_vlm(
             knapsack capacity and lazy materialization.
         length_workers: Processes that estimate sample lengths; 0 or 1 estimates in this
             process. The result does not depend on it. Unused for samples counted beforehand.
-        pack_groups: Pack sample ``i`` only with samples of the same ``i % pack_groups``, which keeps
-            up to that many neighboring samples, such as copies of one record, in different packs.
+        pack_groups: Split the samples into this many groups and pack each on its own, with up to
+            that many copies of a record in different groups; see ``NeatPackConfig``.
         saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
+        record_ids: A number for each of ``ds_raw``'s samples that only copies of a record share, for
+            ``pack_groups``. None if copies are neighbors.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -1105,6 +1124,8 @@ def neat_pack_dataset_vlm(
         raise ValueError(f"pack_groups must be at least 1, got {pack_groups}")
     if saved_counts is not None and (ds_raw is None or len(saved_counts.total_tokens) != len(ds_raw)):
         raise ValueError("saved_counts needs ds_raw, and one count for each of its samples")
+    if record_ids is not None and (ds_raw is None or len(record_ids) != len(ds_raw)):
+        raise ValueError("record_ids needs ds_raw, and one number for each of its samples")
     if get_rope_index is not None and sequence_alignment > 1:
         raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
@@ -1217,8 +1238,9 @@ def neat_pack_dataset_vlm(
     )
     t1 = time.perf_counter()
     groups: list[list[int]] = [[] for _ in range(pack_groups)]
+    group_of = _pack_groups_of_samples(N, pack_groups, record_ids)
     for j, i in enumerate(valid_indices):
-        groups[i % pack_groups].append(j)
+        groups[group_of[i]].append(j)
     bins_local: list[list[int]] = []
     for group in groups:
         lengths = [estimated_lengths[j] for j in group]
