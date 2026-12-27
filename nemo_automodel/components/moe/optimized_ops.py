@@ -93,6 +93,19 @@ class _RouterWeightMulFunction(torch.autograd.Function):
         probs: torch.Tensor,
         out_dtype: torch.dtype,
     ) -> torch.Tensor:
+        """Save the inputs needed for backward and allocate the product buffer.
+
+        Args:
+            ctx: Autograd context for the saved inputs and the dtype of ``x``.
+            x: Local floating-point expert outputs of shape [tokens, hidden].
+            probs: Floating-point routing probabilities of shape [tokens, 1],
+                one per row of ``x`` on the same device.
+            out_dtype: Floating-point dtype for the product.
+
+        Returns:
+            A fresh, uninitialized tensor of shape [tokens, hidden] with dtype
+            ``out_dtype`` on the device of ``x``. ``_router_weight_mul`` fills it.
+        """
         # Constant routing probabilities need no gradient, so avoid pinning x for backward.
         ctx.save_for_backward(x if ctx.needs_input_grad[1] else None, probs)
         ctx.x_dtype = x.dtype
@@ -102,6 +115,20 @@ class _RouterWeightMulFunction(torch.autograd.Function):
     def backward(
         ctx: torch.autograd.function.FunctionCtx, grad_out: torch.Tensor
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, None]:
+        """Compute router-weight gradients in fp32, reducing over the hidden axis for ``probs``.
+
+        Args:
+            ctx: Autograd context holding ``probs``, the dtype of ``x``, and ``x``
+                when ``probs`` requires a gradient.
+            grad_out: Local upstream gradient of shape [tokens, hidden] with
+                the product's dtype and device.
+
+        Returns:
+            A tuple ``(grad_x, grad_probs, None)``. ``grad_x`` has shape [tokens, hidden]
+            and ``grad_probs`` has shape [tokens, 1]. Each gradient matches its
+            input's dtype and device, or is ``None`` if that input needs no gradient.
+            The final ``None`` corresponds to ``out_dtype``.
+        """
         x, probs = ctx.saved_tensors
         grad_x = None
         grad_p = None
@@ -126,9 +153,23 @@ class _RouterWeightMulFunction(torch.autograd.Function):
 
 
 def _router_weight_mul(x: torch.Tensor, probs: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    # PyTorch runs saved-tensor hooks when Function.apply returns. If these are the
-    # last tensors needed by a non-reentrant checkpoint, early stop skips the multiply.
-    # If a later op needs the product, replay fills it just like the original forward.
+    """Multiply each local expert output by its routing probability in fp32.
+
+    PyTorch runs saved-tensor hooks when ``Function.apply`` returns. If these are
+    the last tensors needed by a non-reentrant checkpoint, early stop skips the
+    multiply during replay. If a later op saves another tensor, replay fills
+    the product just like the original forward.
+
+    Args:
+        x: Local floating-point expert outputs of shape [tokens, hidden].
+        probs: Floating-point routing probabilities of shape [tokens, 1],
+            one per row of ``x`` on the same device.
+        out_dtype: Floating-point dtype for the product.
+
+    Returns:
+        A new tensor of shape [tokens, hidden] on the device of ``x``, with
+        the fp32 product cast to ``out_dtype``.
+    """
     out = _RouterWeightMulFunction.apply(x, probs, out_dtype)
     with torch.no_grad():
         if _RW_CORES_COMPILED and x.shape[0] > 0:
