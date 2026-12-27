@@ -305,6 +305,38 @@ def test_cached_generation_matches_full_recompute(use_inputs_embeds):
     assert torch.equal(logits[:, -7:-1].argmax(-1), sequence[:, -6:])
 
 
+def test_beam_search_with_the_cache_matches_full_recompute():
+    """The recurrent and convolution states follow their beams, as the keys and values do."""
+    # Weights large enough that a state left on the wrong beam changes the tokens, not only the scores.
+    model = conditioned_model(tiny_config(initializer_range=0.2)).eval()
+    documents, _, _ = _documents([5, 9], 64)
+    prompt = torch.zeros(2, 9, dtype=torch.long)
+    mask = torch.zeros_like(prompt)
+    prompt[0, 4:], mask[0, 4:] = documents[0], 1  # left padding
+    prompt[1], mask[1] = documents[1], 1
+    settings = dict(attention_mask=mask, max_new_tokens=8, num_beams=4, do_sample=False, pad_token_id=0)
+    settings |= dict(eos_token_id=None, return_dict_in_generate=True, output_scores=True)
+    with torch.no_grad():
+        cached = model.generate(prompt, use_cache=True, **settings)
+        recomputed = model.generate(prompt, use_cache=False, **settings)
+    assert torch.equal(cached.sequences, recomputed.sequences)
+    torch.testing.assert_close(cached.sequences_scores, recomputed.sequences_scores)
+
+
+def test_cache_reorder_moves_every_state():
+    model = conditioned_model().eval()
+    ids = torch.randint(0, 64, (3, 6), generator=torch.Generator().manual_seed(3))
+    order = torch.tensor([2, 0, 0])
+    with torch.no_grad():
+        cache = model(ids, use_cache=True).past_key_values
+        cache.reorder_cache(order)
+        expected = model(ids[order], use_cache=True).past_key_values
+    assert cache.conv_states.keys() == expected.conv_states.keys()
+    for slot in expected.conv_states:
+        torch.testing.assert_close(cache.conv_states[slot], expected.conv_states[slot])
+        torch.testing.assert_close(cache.recurrent_states[slot], expected.recurrent_states[slot])
+
+
 def test_num_loops_sets_the_recurrent_loop_count():
     model = conditioned_model().train()
     ids = torch.randint(0, 64, (1, 6))
