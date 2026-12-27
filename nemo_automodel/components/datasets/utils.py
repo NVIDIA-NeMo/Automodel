@@ -584,6 +584,11 @@ class SFTSingleTurnPreprocessor:
         self.overwrite_cache = False
         self.pad_to_max_length = True
 
+    def joins_with_space(self) -> bool:
+        """Whether texts that are tokenized separately already join as separate words, as with Llama 2 or Phi-3."""
+        word, two_words = self.tokenizer(["a", "a a"], add_special_tokens=False)["input_ids"]
+        return word + word == two_words
+
     def _tokenize_function(self, examples, dataset):
         ctx = dataset.get_context(examples)
         tgt = dataset.get_target(examples)
