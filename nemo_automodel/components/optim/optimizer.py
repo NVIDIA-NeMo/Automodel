@@ -972,7 +972,7 @@ class MuonHConfig(MuonConfig):
         return result
 
     def _make_optimizer(self, param_groups: list[_DionParamGroup], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
-        from nemo_automodel.components.optim.hyperball import MuonH, materialize_hyperball_radii
+        from nemo_automodel.components.optim.hyperball import MuonH, materialize_muonh_radii
 
         if self.flatten or self.adjust_lr is not None:
             raise ValueError("MuonH requires per-matrix updates with flatten=False and adjust_lr=None.")
@@ -991,7 +991,7 @@ class MuonHConfig(MuonConfig):
             use_triton=self.use_triton,
             newton_schulz_func=self._ns_function(),
         )
-        optimizer.register_state_dict_pre_hook(materialize_hyperball_radii)
+        optimizer.register_state_dict_pre_hook(materialize_muonh_radii)
         return optimizer
 
 
@@ -1050,7 +1050,7 @@ class AdamHConfig(AdamWConfig):
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[OptimizerParamGroup], *, foreach: bool | None = None
     ) -> torch.optim.Optimizer:
-        from nemo_automodel.components.optim.hyperball import AdamH, materialize_hyperball_radii
+        from nemo_automodel.components.optim.hyperball import AdamH, materialize_adamh_radii
 
         optimizer = AdamH(
             params,
@@ -1062,7 +1062,7 @@ class AdamHConfig(AdamWConfig):
             fused=self.fused,
             foreach=foreach and not self.fused,
         )
-        optimizer.register_state_dict_pre_hook(materialize_hyperball_radii)
+        optimizer.register_state_dict_pre_hook(materialize_adamh_radii)
         return optimizer
 
 

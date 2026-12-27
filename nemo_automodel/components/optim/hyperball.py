@@ -212,30 +212,24 @@ def _apply_step(weight: Tensor, descent: Tensor, radius: Tensor, lr: float, pack
     _local(weight).copy_(torch.where((norm != 0) & (trial_norm != 0), projected, _local(weight)))
 
 
-def materialize_hyperball_radii(optimizer: torch.optim.Optimizer) -> None:
-    """Provide initial-radius destinations when DCP builds a fresh optimizer state skeleton.
+def materialize_adamh_radii(optimizer: torch.optim.Optimizer) -> None:
+    """Fill missing checkpoint radii only for constrained matrices with Adam state.
 
-    Each constrained parameter of shape ``[..., rows, packed * cols]`` (FP32, a plain tensor or a DTensor) that
-    has state (every one for MuonH) gets ``state["initial_radius"]``, the FP32 ``[..., 1, packed]`` norms that :func:`_radius` returns on the
-    parameter's device and placement.
+    AutoModel's DCP wrapper initializes the step and moments before requesting the state dict.
+    A plain state_dict() must leave unused parameters lazy because Adam cannot restore a state
+    containing only the radius.
 
     Args:
-        optimizer: An :class:`AdamH` or :class:`MuonH` instance; its state is filled in place.
+        optimizer: AdamH optimizer whose initialized states receive the FP32 per-matrix norms
+            returned by :func:`_radius` in place.
     """
     for group in optimizer.param_groups:
+        if not group.get("hyperball", False):
+            continue
         for p in group["params"]:
-            if group.get("hyperball", group.get("algorithm") == "muon"):
-                if isinstance(optimizer, MuonH):
-                    state = optimizer._get_or_initialize_state(p, "muon")
-                else:
-                    # AutoModel's DCP wrapper initializes Adam's step and moments before requesting the
-                    # skeleton. A plain state_dict() must leave untouched parameters lazy: Adam cannot
-                    # restore a nonempty state containing only the radius.
-                    state = optimizer.state.get(p)
-                    if not state:
-                        continue
-                if "initial_radius" not in state:
-                    state["initial_radius"] = _radius(p.detach(), group.get("packed_matrices", 1))
+            state = optimizer.state.get(p)
+            if state and "initial_radius" not in state:
+                state["initial_radius"] = _radius(p.detach(), group.get("packed_matrices", 1))
 
 
 class AdamH(torch.optim.AdamW):
@@ -376,3 +370,19 @@ class MuonH(_MuonBase):
         finally:
             for target in targets:
                 del self.state[target]
+
+
+def materialize_muonh_radii(optimizer: MuonH) -> None:
+    """Initialize Dion state and missing radii for every Muon matrix before checkpointing.
+
+    Args:
+        optimizer: MuonH optimizer whose matrix states receive the FP32 per-matrix norms
+            returned by :func:`_radius` in place. Auxiliary groups are left untouched.
+    """
+    for group in optimizer.param_groups:
+        if group.get("algorithm") != "muon":
+            continue
+        for p in group["params"]:
+            state = optimizer._get_or_initialize_state(p, "muon")
+            if "initial_radius" not in state:
+                state["initial_radius"] = _radius(p.detach(), group.get("packed_matrices", 1))

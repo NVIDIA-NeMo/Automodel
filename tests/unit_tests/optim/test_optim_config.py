@@ -185,7 +185,7 @@ _OTHER_VALUE = {
 
 
 @pytest.fixture
-def recorded_optimizer_calls(monkeypatch):
+def recorded_optimizer_calls(monkeypatch, registry_name):
     """Replace every optimizer constructor the typed configs call with a recorder of ``(params, kwargs)``."""
     from nemo_automodel.components.optim import dion as optim_dion
     from nemo_automodel.components.optim import hyperball, muown
@@ -199,7 +199,10 @@ def recorded_optimizer_calls(monkeypatch):
             self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
 
         def register_state_dict_pre_hook(self, hook):
-            assert hook is hyperball.materialize_hyperball_radii
+            assert hook is {
+                "adamh": hyperball.materialize_adamh_radii,
+                "muonh": hyperball.materialize_muonh_radii,
+            }[registry_name]
 
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
