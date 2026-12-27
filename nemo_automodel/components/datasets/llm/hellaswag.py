@@ -24,6 +24,7 @@ from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_l
 
 if TYPE_CHECKING:
     from datasets import Dataset
+    from datasets.formatting.formatting import LazyBatch
     from transformers import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.utils import SFTSingleTurnPreprocessor
@@ -118,7 +119,7 @@ class HellaSwag:
         processor.pad_to_max_length = pad_to_max_length
         self.dataset = processor.process(raw_datasets, self)
 
-    def get_context(self, examples: _HellaSwagBatch | Dataset) -> Sequence[str]:
+    def get_context(self, examples: _HellaSwagBatch | Dataset | LazyBatch) -> Sequence[str]:
         """Extracts the context part of each example.
 
         Args:
@@ -129,7 +130,7 @@ class HellaSwag:
         """
         return examples["ctx"]
 
-    def get_target(self, examples: _HellaSwagBatch | Dataset) -> list[str]:
+    def get_target(self, examples: _HellaSwagBatch | Dataset | LazyBatch) -> list[str]:
         """Extracts the correct ending based on the label.
 
         Args:
