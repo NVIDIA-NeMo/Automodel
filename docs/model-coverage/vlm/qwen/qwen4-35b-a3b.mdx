@@ -155,10 +155,6 @@ measurement of learned routing.
   attention stay inside the document. Video inputs, and image inputs combined
   with context parallelism or pipeline parallelism, are rejected with an
   error.
-- `model.backend.attn=fa4` builds a route byte mask of shape
-  `[local queries, global keys]` that is limited to 2^31 entries per call. A
-  131,072-token pack therefore needs at most 8,192 tokens per context-parallel
-  rank (`cp_size >= 16`).
 - Full-parameter SFT keeps weights, gradients, and optimizer state for 55.5B
   trainable parameters: about 65 GiB per GPU on 8 GPUs and 32 GiB on 16. The
   full-parameter recipes therefore use two nodes.
