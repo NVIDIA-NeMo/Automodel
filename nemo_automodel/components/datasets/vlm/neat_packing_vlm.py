@@ -928,8 +928,15 @@ class NeatPackConfig:
     length_workers: int = 0
     """Processes that estimate sample lengths at startup, per rank. 0 or 1 estimates in the
     main process. The packs are the same for any number."""
+    pack_groups: int = 1
+    """Pack sample ``i`` only with samples of the same ``i % pack_groups``. Samples of similar length tend
+    to share a pack, so the copies that a ``sample_ratio`` above 1 makes of a record, which are neighbors
+    in a meta dataset, mostly land in one pack. With at least as many groups as a record has copies, they
+    land in different packs, which shuffling then spreads over the epoch."""
 
     def __post_init__(self) -> None:
+        if self.pack_groups < 1:
+            raise ValueError(f"pack_groups must be at least 1, got {self.pack_groups}")
         if self.length_workers < 0:
             raise ValueError(f"length_workers must not be negative, got {self.length_workers}")
         if self.packing_format not in ("neat", "thd"):
@@ -984,6 +991,7 @@ class NeatPackConfig:
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
             length_workers=self.length_workers,
+            pack_groups=self.pack_groups,
         )
 
 
@@ -1001,6 +1009,7 @@ def neat_pack_dataset_vlm(
     sequence_alignment: int = 1,
     raw_image_token_budget: int | None = None,
     length_workers: int = 0,
+    pack_groups: int = 1,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -1040,6 +1049,8 @@ def neat_pack_dataset_vlm(
             knapsack capacity and lazy materialization.
         length_workers: Processes that estimate sample lengths; 0 or 1 estimates in this
             process. The result does not depend on it. Unused for samples counted beforehand.
+        pack_groups: Pack sample ``i`` only with samples of the same ``i % pack_groups``, which keeps
+            up to that many neighboring samples, such as copies of one record, in different packs.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -1048,6 +1059,8 @@ def neat_pack_dataset_vlm(
         raise ValueError("raw_image_token_budget must be positive")
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
+    if pack_groups < 1:
+        raise ValueError(f"pack_groups must be at least 1, got {pack_groups}")
     if get_rope_index is not None and sequence_alignment > 1:
         raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
@@ -1150,28 +1163,32 @@ def neat_pack_dataset_vlm(
     # ── Stage 2: knapsack ────────────────────────────────────────
     has_visual = any(vt > 0 for vt in estimated_media_tokens)
     use_vt_balanced = balance_media_tokens and has_visual
-
-    if use_vt_balanced:
-        logger.info(
-            "Neat packing VLM: running VT-balanced knapsack on %d samples...",
-            len(estimated_lengths),
-        )
-        t1 = time.perf_counter()
-        bins_local = greedy_knapsack_vt_balanced(
-            estimated_lengths,
-            knapsack_capacity,
-            estimated_media_tokens,
-        )
-        knapsack_elapsed = time.perf_counter() - t1
-        logger.info("  VT-balanced knapsack done in %.1fs.", knapsack_elapsed)
-    else:
-        if balance_media_tokens and not has_visual:
-            logger.info("Neat packing VLM: no visual samples detected, using standard knapsack.")
-        logger.info("Neat packing VLM: running greedy knapsack on %d samples...", len(estimated_lengths))
-        t1 = time.perf_counter()
-        bins_local = greedy_knapsack(estimated_lengths, knapsack_capacity)
-        knapsack_elapsed = time.perf_counter() - t1
-        logger.info("  Greedy knapsack done in %.1fs.", knapsack_elapsed)
+    if balance_media_tokens and not has_visual:
+        logger.info("Neat packing VLM: no visual samples detected, using standard knapsack.")
+    logger.info(
+        "Neat packing VLM: running %s knapsack on %d samples in %d group(s)...",
+        "VT-balanced" if use_vt_balanced else "greedy",
+        len(estimated_lengths),
+        pack_groups,
+    )
+    t1 = time.perf_counter()
+    groups: list[list[int]] = [[] for _ in range(pack_groups)]
+    for j, i in enumerate(valid_indices):
+        groups[i % pack_groups].append(j)
+    bins_local: list[list[int]] = []
+    for group in groups:
+        lengths = [estimated_lengths[j] for j in group]
+        if use_vt_balanced:
+            group_bins = greedy_knapsack_vt_balanced(
+                lengths, knapsack_capacity, [estimated_media_tokens[j] for j in group]
+            )
+        else:
+            group_bins = greedy_knapsack(lengths, knapsack_capacity)
+        bins_local.extend([group[k] for k in group_bin] for group_bin in group_bins)
+    if use_vt_balanced and pack_groups > 1:
+        # Consecutive packs should have similar visual work across groups too.
+        bins_local.sort(key=lambda group_bin: sum(estimated_media_tokens[j] for j in group_bin))
+    logger.info("  Knapsack done in %.1fs.", time.perf_counter() - t1)
 
     # Convert local bin indices back to real dataset indices
     bins = [[valid_indices[j] for j in bin_local] for bin_local in bins_local]

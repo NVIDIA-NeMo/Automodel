@@ -140,6 +140,10 @@ pack length. To build it on several nodes, run `--part I --parts N` for every pa
 `--merge --parts N`. Rebuild it after changing the data or the recipe's processor section;
 training stops with an error if it does not fit them.
 
+A source with a `sample_ratio` above 1 repeats its records, and packing tends to put a record's
+copies in the same pack. Set `packed_sequence.pack_groups` to at least the largest `sample_ratio`,
+rounded up, to keep them in different packs.
+
 ### Image Size
 
 Images keep their own size, at one token per 40-pixel patch. `processor.max_image_pixels` shrinks

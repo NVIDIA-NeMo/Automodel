@@ -105,6 +105,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
                     "packing_ratio": 0.9,
                     "raw_image_token_budget": 500,
                     "length_workers": 4,
+                    "pack_groups": 8,
                     "collate_max_length": 128,
                     "packing_format": "thd",
                 },
@@ -125,6 +126,7 @@ def test_recipe_config_separates_vlm_dataset_wrapper_and_packing_fields():
     assert config.packing.packing_ratio == 0.9
     assert config.packing.raw_image_token_budget == 500
     assert config.packing.length_workers == 4
+    assert config.packing.pack_groups == 8
     assert config.packing.collate_max_length == 128
     assert config.packing.packing_format == "thd"
 
