@@ -301,7 +301,7 @@ _ImageT = TypeVar("_ImageT")
 
 class _GroupedRetrievalBatch(TypedDict, Generic[_ImageT]):
     question: Sequence[str]
-    doc_text: Sequence[Sequence[str]]
+    doc_text: Sequence[Sequence[str | None]]
     doc_image: Sequence[Sequence[_ImageT]]
     reasoning: NotRequired[Sequence[str | None]]
     global_query: NotRequired[Sequence[str | None]]
@@ -309,7 +309,7 @@ class _GroupedRetrievalBatch(TypedDict, Generic[_ImageT]):
 
 class _FlatRetrievalBatch(TypedDict, Generic[_ImageT]):
     question: list[str]
-    doc_text: list[str]
+    doc_text: list[str | None]
     doc_image: list[_ImageT]
     num_labels: list[int]
     reasoning: NotRequired[list[str | None]]
