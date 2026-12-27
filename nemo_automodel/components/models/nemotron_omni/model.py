@@ -31,7 +31,7 @@ from typing import Any, List, Tuple, Union
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModel
-from transformers.activations import FastGELUActivation, GELUActivation
+from transformers.activations import GELUActivation
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -498,7 +498,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         # Megatron Bridge uses Core's tanh fast_gelu in RADIO, while the checkpoint uses exact GELU.
         for name, module in self.vision_model.named_modules():
             if isinstance(module, (nn.GELU, GELUActivation)):
-                self.vision_model.set_submodule(name, FastGELUActivation())
+                self.vision_model.set_submodule(name, nn.GELU(approximate="tanh"))
 
         # WAR for transformers issue 38358
         if hasattr(self.vision_model, "model") and hasattr(self.vision_model.model, "_init_weights"):
