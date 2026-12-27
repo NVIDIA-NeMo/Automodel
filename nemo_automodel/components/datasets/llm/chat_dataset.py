@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, Union
 
-from datasets import ReadInstruction, VerificationMode, load_dataset
+from datasets import DatasetDict, ReadInstruction, VerificationMode, load_dataset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -59,7 +59,7 @@ def _as_iter(val: Union[str, Sequence[str]]) -> Iterator[str]:
 _SPLIT_SLICE_RE = re.compile(r"^(\w+)\[(-?\d+%?)?:(-?\d+%?)?\]$")
 
 
-def _parse_split_slice(split: str | None):
+def _parse_split_slice(split: str | None) -> tuple[None, None] | tuple[str, tuple[str | None, str | None] | None]:
     """Parse a split string like ``"train[1024:]"`` into ``(base_split, bounds | None)``.
 
     ``bounds`` is a ``(start, stop)`` pair of the raw bound strings (``None`` when a
@@ -125,6 +125,9 @@ def _load_openai_messages(
             dataset = dataset.shuffle(seed=shuffle_seed)
 
         if sl is not None:
+            assert split is not None and base_split is not None
+            # A named split returns a single dataset, never a mapping of splits.
+            assert not isinstance(dataset, DatasetDict)
             dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
 
         return dataset
@@ -143,7 +146,7 @@ def _load_openai_messages(
             load_path = str(p.parent) if is_parquet_file else str(p)
             # Cached Parquet datasets (from prefilter_dataset.py) are saved as a single
             # split. Default to "train" when split is unspecified or was stripped to
-            # extract a slice (e.g. "train[:128]" → base_split="train", sl=slice(None,128)).
+            # extract a slice (e.g. "train[:128]" → base_split="train", sl=(None, "128")).
             dataset = load_dataset(
                 load_path,
                 name=name,
@@ -155,6 +158,7 @@ def _load_openai_messages(
             if shuffle_seed is not None:
                 dataset = dataset.shuffle(seed=shuffle_seed)
             if sl is not None:
+                assert split is not None and base_split is not None
                 dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
             return dataset
 
@@ -202,6 +206,7 @@ def _load_openai_messages(
     # branches do. Local rows are not shuffled, so the slice is in file order.
     base_split, sl = _parse_split_slice(split)
     if sl is not None:
+        assert split is not None and base_split is not None
         rows = [rows[i] for i in _split_slice_indices(split, base_split, len(rows))]
     elif split is not None and "[" in split:
         # Returning every row here would silently turn a validation slice into
