@@ -16,11 +16,14 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.inkling2 import layers, triton_activation
+from nemo_automodel.components.models.inkling2.backend import Inkling2BackendConfig, SwiGLUBackward
 from nemo_automodel.components.models.inkling2.layers import Inkling2MoE, capped_swiglu
 from nemo_automodel.components.models.inkling2.triton_activation import capped_swiglu_gradient
 
@@ -122,7 +125,7 @@ def test_no_tokens() -> None:
 
 
 @needs_gpu
-def test_activation_uses_the_kernel_only_with_compiled_chains(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_standalone_activation_auto_follows_compiled_chains(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     real = triton_activation.capped_swiglu_gradient
     monkeypatch.setattr(layers, "_one_pass_swiglu_gradient", lambda *args: (calls.append(1), real(*args))[1])
@@ -140,11 +143,34 @@ def test_activation_uses_the_kernel_only_with_compiled_chains(monkeypatch: pytes
 
 
 @needs_gpu
+@pytest.mark.parametrize(
+    "mode,compile_norm,uses_kernel",
+    [("auto", False, False), ("auto", True, True), ("triton", False, True), ("tiled", True, False), ("eager", True, False)],
+)
+def test_expert_backward_selection(
+    mode: SwiGLUBackward, compile_norm: bool, uses_kernel: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the model's activation hook independently of process-wide compilation."""
+    backend = Inkling2BackendConfig(swiglu_backward=mode, compile_norm=compile_norm)
+    moe = Inkling2MoE(tiny_config(), backend, dtype=torch.float32)
+    monkeypatch.setattr(layers, "_ACTIVATION_COMPILED", not compile_norm)
+    gate_up, weights, upstream = _case(9, 20, torch.float32)
+    expected = _reference(gate_up, weights, upstream, GATE_CAP, UP_CAP)
+    out = moe.experts.expert_activation_grouped(gate_up.requires_grad_(), weights.requires_grad_())
+    with patch.object(layers, "_one_pass_swiglu_gradient", wraps=capped_swiglu_gradient) as kernel:
+        got = torch.autograd.grad(out, (gate_up, weights), upstream)
+        assert kernel.call_count == int(uses_kernel)
+    assert _close(got[0], expected[0], torch.float32)
+    torch.testing.assert_close(got[1].double(), expected[1], rtol=1e-4, atol=1e-5)
+
+
+@needs_gpu
 @pytest.mark.parametrize("compiled", [False, True])
-def test_experts_without_a_routed_token_differentiate(compiled: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_experts_without_a_routed_token_differentiate(compiled: bool) -> None:
     """A rank whose tokens are all padding still runs its expert projections, on one zero row."""
-    monkeypatch.setattr(layers, "_ACTIVATION_COMPILED", compiled)
-    backend = BackendConfig(attn="eager", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="torch")
+    backend = BackendConfig(
+        attn="eager", linear="torch", rms_norm="torch", experts="torch_mm", dispatcher="torch", compile_norm=compiled
+    )
     torch.manual_seed(0)
     moe = Inkling2MoE(tiny_config(), backend, dtype=torch.float32).cuda()
     with torch.no_grad():

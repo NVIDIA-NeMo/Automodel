@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TypeAlias, cast
+from typing import Protocol, TypeAlias, cast
 
 import torch
 from torch import nn
@@ -34,8 +34,10 @@ from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExperts
 from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.utils.compile_utils import configure_torch_dynamo
 
+from .backend import Inkling2BackendConfig, SwiGLUBackward
 from .config import Inkling2TextConfig
 from .context_parallel import convolution_prefix
+from .triton_activation import HAVE_TRITON as _HAVE_TRITON_ACTIVATION
 from .triton_activation import capped_swiglu_gradient as _one_pass_swiglu_gradient
 from .triton_convolution import HAVE_TRITON as _HAVE_TRITON
 from .triton_convolution import static_convolution as _tiled_static_convolution
@@ -690,6 +692,7 @@ def capped_swiglu(
     *,
     gate_softcap: float,
     up_softcap: float,
+    backward_backend: SwiGLUBackward = "auto",
 ) -> torch.Tensor:
     """Apply the interleaved capped activation, with routing before the down GEMM.
 
@@ -698,45 +701,71 @@ def capped_swiglu(
         weights: Tensor of shape [tokens, 1], containing selected expert weights.
         gate_softcap: Positive gate tanh cap; sigmoid still receives the raw gate.
         up_softcap: Positive up tanh cap.
+        backward_backend: Derivative selected by the owning MoE. Standalone calls
+            with ``auto`` follow the compilation state of the activation.
 
     Returns:
         Tensor of shape [tokens, intermediate], in gate_up's dtype.
     """
-    return _CappedSwiGLU.apply(gate_up, weights, gate_softcap, up_softcap)
+    if backward_backend == "auto":
+        backward_backend = "triton" if _ACTIVATION_COMPILED else "tiled"
+    return _CappedSwiGLU.apply(gate_up, weights, gate_softcap, up_softcap, backward_backend)
+
+
+class _SwiGLUContext(Protocol):
+    saved_tensors: tuple[torch.Tensor, torch.Tensor]
+    needs_input_grad: tuple[bool, ...]
+    caps: tuple[float, float]
+    backward_backend: SwiGLUBackward
+
+    def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
 
 
 class _CappedSwiGLU(torch.autograd.Function):
-    """Capped activation that keeps only its inputs for backward and runs one pass per direction."""
+    """Capped activation that keeps only its inputs and derivative settings for backward."""
 
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _SwiGLUContext,
         gate_up: torch.Tensor,
         weights: torch.Tensor,
         gate_softcap: float,
         up_softcap: float,
+        backward_backend: SwiGLUBackward,
     ) -> torch.Tensor:
-        """Return the activation [tokens, intermediate] of gate_up [tokens, 2 * intermediate]."""
+        """Weight interleaved gate/up [tokens, 2 * intermediate] by routing scores [tokens, 1].
+
+        Returns the activation [tokens, intermediate] in the input dtype.
+        """
         ctx.save_for_backward(gate_up, weights)
         ctx.caps = (gate_softcap, up_softcap)
+        ctx.backward_backend = backward_backend
         return _swiglu(gate_up, weights, gate_softcap, up_softcap)
 
     @staticmethod
     def backward(
-        ctx: torch.autograd.function.FunctionCtx, grad_output: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None, None, None]:
-        """Return the gradients of gate_up and of the weights [tokens, 1]."""
+        ctx: _SwiGLUContext, grad_output: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None, None, None, None]:
+        """Map grad_output [tokens, intermediate] to gate/up [tokens, 2 * intermediate]
+        and optional weight gradients [tokens, 1]. The caps and backend have no gradients.
+        """
         gate_up, weights = ctx.saved_tensors
         gate_softcap, up_softcap = ctx.caps
-        # With the compiled chains on a CUDA device the derivative is one Triton pass over the inputs.
-        # Experts without a routed token pass one row without the token axis, which the kernel does not take.
-        differentiate = _swiglu_grad_tiled
-        if gate_up.is_cuda and gate_up.ndim == 2 and _ACTIVATION_COMPILED and _HAVE_TRITON:
+        # Empty experts can pass a single row without a token axis. The kernel
+        # requires a two-dimensional input and one routing weight per row.
+        differentiate = _swiglu_grad_core if ctx.backward_backend == "eager" else _swiglu_grad_tiled
+        if (
+            ctx.backward_backend == "triton"
+            and _HAVE_TRITON_ACTIVATION
+            and gate_up.is_cuda
+            and gate_up.ndim == 2
+            and weights.shape == (gate_up.shape[0], 1)
+        ):
             differentiate = _one_pass_swiglu_gradient
         grad_gate_up, grad_weights = differentiate(
             gate_up, weights, grad_output, gate_softcap, up_softcap, ctx.needs_input_grad[1]
         )
-        return grad_gate_up, grad_weights, None, None
+        return grad_gate_up, grad_weights, None, None, None
 
 
 MoEOverrideValue: TypeAlias = bool | int | float | str | torch.dtype | None
@@ -849,10 +878,15 @@ class Inkling2MoE(MoE):
         _validate_moe_config(config, resolved_moe_config)
         super().__init__(resolved_moe_config, backend)
         self.moe_config = resolved_moe_config
+        # Resolve auto per model, before another model can rebind the shared compiled chains.
+        backward_backend = backend.swiglu_backward if isinstance(backend, Inkling2BackendConfig) else "auto"
+        if backward_backend == "auto":
+            backward_backend = "triton" if backend.compile_norm else "tiled"
         activation = partial(
             capped_swiglu,
             gate_softcap=config.mlp_gate_softcap,
             up_softcap=config.mlp_up_softcap,
+            backward_backend=backward_backend,
         )
         # The shared factory uses different activation hooks for HybridEP and
         # ordinary grouped experts (including the world-size-one fallback).

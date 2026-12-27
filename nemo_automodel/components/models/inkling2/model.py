@@ -45,6 +45,7 @@ from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str
 
 from .attention import AttentionSources, Inkling2Attention
+from .backend import Inkling2BackendConfig
 from .config import Inkling2Config, Inkling2TextConfig, resolve_quantization_config
 from .context_parallel import CPBatch, prepare_cp_inputs, unpack_row_layout, validate_document_positions
 from .layers import (
@@ -290,13 +291,7 @@ class Inkling2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             text_config.name_or_path = config.name_or_path
             text_config.architectures = [type(self).__name__]
             config = text_config
-        backend = backend or BackendConfig(
-            attn="eager",
-            linear="torch",
-            rms_norm="torch",
-            experts="torch",
-            dispatcher="torch",
-        )
+        backend = backend or Inkling2BackendConfig()
         if (
             (
                 backend.linear,
