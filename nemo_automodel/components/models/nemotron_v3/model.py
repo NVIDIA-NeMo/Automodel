@@ -169,6 +169,7 @@ class NemotronV3Model(nn.Module):
                 moe_inter_dim=_global_or_first("moe_intermediate_size", "moe_inter_dim"),  # For routed experts
                 norm_topk_prob=config.norm_topk_prob,
                 router_bias=False,
+                router_weights_fp32=True,
                 expert_bias=config.mlp_bias,
                 expert_activation="relu2",  # NemotronV3 uses ReLU² activation
                 dtype=config.torch_dtype,
