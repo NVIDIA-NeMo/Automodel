@@ -14,6 +14,8 @@
 
 """Tests for dLLM loss functions (MDLMCrossEntropyLoss, DFlashDecayLoss, SCDDLoss)."""
 
+import math
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -1804,6 +1806,27 @@ class TestUnoPlusDistillLoss:
         torch.testing.assert_close(out.draft_correct_per_pos, expected)
         torch.testing.assert_close(out.draft_count_per_pos, torch.bincount(positions, minlength=4).float())
 
+    @pytest.mark.parametrize("positions", [[7], [0, 1, 2, 7, 0, 3]])
+    def test_position_decay_weights_only_tv(self, positions):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = self._inputs(rows=len(positions))
+        inputs["block_positions"] = torch.tensor(positions)
+        inputs["confidence_mask"].fill_(True)
+        metrics = {}
+        loss_fn = UnoPlusDistillLoss(confidence_weight=2.0, chunk_size=2, tv_loss_type="position_decay")
+        out = loss_fn(**inputs, block_size=8, loss_scale=0.5, metrics=metrics)
+        tv, reference = self._reference(**inputs)
+        weights = torch.tensor([math.exp(-j / 7) for j in positions])
+        weighted_tv = (tv * weights).sum() / weights.sum()
+        expected = 0.5 * (reference - tv.mean() + weighted_tv)
+        torch.testing.assert_close(out.total_loss, expected)
+        torch.testing.assert_close(out.dllm_loss, 0.5 * tv.mean().detach())
+        torch.testing.assert_close(metrics["position_decay_tv_loss"], 0.5 * weighted_tv.detach())
+        assert not metrics["position_decay_tv_loss"].requires_grad
+        params = [inputs[k] for k in ("student_logits", "correction", "confidence_logits")]
+        torch.testing.assert_close(torch.autograd.grad(out.total_loss, params), torch.autograd.grad(expected, params))
+
     def test_correction_reaches_only_rectified_rows(self):
         from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
 
@@ -1813,11 +1836,12 @@ class TestUnoPlusDistillLoss:
         assert grad[~inputs["rectify"]].abs().sum() == 0
         assert grad[inputs["rectify"]].abs().sum() > 0
 
-    def test_empty_microbatch_gives_zero_loss_that_backpropagates(self):
+    @pytest.mark.parametrize("tv_loss_type", ["uniform", "position_decay"])
+    def test_empty_microbatch_gives_zero_loss_that_backpropagates(self, tv_loss_type):
         from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
 
         inputs = {k: v[:0].detach().requires_grad_(v.requires_grad) for k, v in self._inputs().items()}
-        out = UnoPlusDistillLoss()(**inputs, block_size=4, loss_scale=1.0)
+        out = UnoPlusDistillLoss(tv_loss_type=tv_loss_type)(**inputs, block_size=4, loss_scale=1.0)
         out.total_loss.backward()
         assert out.total_loss.item() == 0.0
         assert inputs["student_logits"].grad is not None

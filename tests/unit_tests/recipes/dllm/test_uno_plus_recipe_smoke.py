@@ -110,6 +110,7 @@ def _setup(dllm_cfg: dict | None = None, *, max_steps: int = 6):
         lr_scheduler=[_Scheduler()],
         step_scheduler=types.SimpleNamespace(step=0, max_steps=max_steps),
         _dllm_loss_buffer=[],
+        _position_decay_tv_buffer=[],
         _dflash_correct_per_pos_buffer=[],
         _dflash_count_per_pos_buffer=[],
         _get_dp_group_size=lambda include_cp=True: 1,
@@ -135,6 +136,31 @@ def _train_step(strategy, recipe, step: int) -> dict:
     loss_buffer = []
     strategy.forward_backward(recipe, 0, batch, loss_buffer=loss_buffer, num_diffusion_tokens=num_noise, num_batches=1)
     return {"loss": loss_buffer[0].item(), "noisy": noisy}
+
+
+def test_uno_plus_position_decay_step():
+    strategy, recipe = _setup({"block_length": 8, "tv_loss_type": "position_decay", "rectifier_rank": 8})
+    _train_step(strategy, recipe, step=0)
+    assert len(recipe._position_decay_tv_buffer) == 1
+    assert torch.isfinite(recipe._position_decay_tv_buffer[0])
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        {"block_length": 1},
+        {"block_curriculum": {"schedule": "balanced", "choices": [4, 1]}},
+        {"block_curriculum": {"tokens_per_step": 8, "stages": [{"block_size": 1, "tokens": 8}]}},
+    ],
+)
+def test_uno_plus_position_decay_requires_valid_block_sizes(cfg):
+    with pytest.raises(ValueError, match="block sizes >= 2"):
+        get_dllm_strategy("uno_plus").create_loss_fn({**cfg, "tv_loss_type": "position_decay"})
+
+
+def test_uno_plus_rejects_unknown_tv_loss_type():
+    with pytest.raises(ValueError, match="tv_loss_type"):
+        get_dllm_strategy("uno_plus").create_loss_fn({"block_length": 8, "tv_loss_type": "unknown"})
 
 
 def test_uno_plus_attaches_heads_to_model_and_optimizer():

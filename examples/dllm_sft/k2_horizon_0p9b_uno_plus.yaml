@@ -19,10 +19,10 @@
 # model and is the teacher of the total-variation loss. The rectifier adds a low-rank correction W2 W1[x_0[i]]
 # to the draft logits, and the confidence head learns the per-token acceptance 1 - TV/2 for the sampler.
 #
-# Hyperparameters follow the released K2-Horizon-0.9B Uno-Plus recipe:
-#   LoRA r=128, alpha=2048 on all 7 projections; rectifier rank 256; confidence weight 1.0; AdamW lr 5e-5,
+# Training settings follow https://github.com/MBZUAI-IFM/uno-plus/blob/2a3986c/scripts/k2h-0.9b/train.sh
+#   LoRA r=128, alpha=2048 on all 7 projections in 15 layers, rectifier rank 256; confidence weight 1.0; AdamW lr 5e-5,
 #   betas (0.9, 0.95), 100 warmup steps from 1e-4 x lr, then constant; global batch 128 x 4096 tokens;
-#   9375 steps with block sizes 2 -> 4 -> 8 in equal thirds, restarting the optimizer and warmup each stage.
+#   9375 steps at block size 8 with position-weighted TV.
 #
 # The release trained on the base model's own completions of the OpenThoughts3 prompts; point `dataset` at
 # such rollouts to reproduce it. The checkpoint's model/ directory holds the PEFT adapter and the heads
@@ -38,9 +38,9 @@ recipe: DiffusionLMSFTRecipe
 step_scheduler:
   global_batch_size: 128    # per-device 4 x 32 GPUs
   local_batch_size: 4
-  ckpt_every_steps: 3125    # one curriculum stage
+  ckpt_every_steps: 3125
   val_every_steps: 100000
-  max_steps: 9375           # last curriculum stage end
+  max_steps: 9375
   num_epochs: 1
 
 dist_env:
@@ -56,11 +56,26 @@ model:
   revision: f7bbede7eb6240fe5159dfee50a3d7e487af2ddd  # pragma: allowlist secret
   trust_remote_code: true
   torch_dtype: float32      # fp32 master weights, bf16 compute via mp_policy
-  attn_implementation: sdpa
+  attn_implementation: flex_attention
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
-  target_modules: ["*_proj"]   # q, k, v, o, gate, up, down
+  target_modules:  # Even layers and the final layer (27).
+    - "*.layers.0.*_proj"
+    - "*.layers.2.*_proj"
+    - "*.layers.4.*_proj"
+    - "*.layers.6.*_proj"
+    - "*.layers.8.*_proj"
+    - "*.layers.10.*_proj"
+    - "*.layers.12.*_proj"
+    - "*.layers.14.*_proj"
+    - "*.layers.16.*_proj"
+    - "*.layers.18.*_proj"
+    - "*.layers.20.*_proj"
+    - "*.layers.22.*_proj"
+    - "*.layers.24.*_proj"
+    - "*.layers.26.*_proj"
+    - "*.layers.27.*_proj"
   dim: 128
   alpha: 2048
   dropout: 0.0
@@ -78,7 +93,7 @@ distributed:
   cp_size: 1                 # the block-diffusion mask rules out context parallelism
   pp_size: 1
   sequence_parallel: false
-  activation_checkpointing: true
+  activation_checkpointing: false
   mp_policy:
     param_dtype: bfloat16
     reduce_dtype: float32
@@ -89,12 +104,9 @@ dllm:
   mode: uno_plus
   rectifier_rank: 256
   confidence_weight: 1.0
-  block_curriculum:          # 3125 steps per stage
-    tokens_per_step: 524288  # global_batch_size * seq_length
-    stages:
-      - {block_size: 2, tokens: 1638400000}
-      - {block_size: 4, tokens: 1638400000}
-      - {block_size: 8, tokens: 1638400000}
+  block_length: 8
+  tv_loss_type: position_decay
+  loss_chunk_size: 256
 
 loss_fn:
   _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy

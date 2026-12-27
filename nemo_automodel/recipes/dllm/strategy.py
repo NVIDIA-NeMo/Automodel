@@ -974,10 +974,17 @@ class UnoPlusStrategy(UnoStrategy):
         self._reset_optimizer_each_stage = (
             bool(curriculum.get("reset_optimizer_each_stage", True)) if curriculum is not None else True
         )
-        return UnoPlusDistillLoss(
+        loss_fn = UnoPlusDistillLoss(
+            tv_loss_type=dllm_cfg.get("tv_loss_type", "uniform"),
             confidence_weight=float(dllm_cfg.get("confidence_weight", 1.0)),
             chunk_size=dllm_cfg.get("loss_chunk_size", 1024),
         )
+        if (
+            loss_fn.tv_loss_type == "position_decay"
+            and min(self._block_choices or self._stage_block_sizes or [self.block_size]) < 2
+        ):
+            raise ValueError("position_decay requires block sizes >= 2.")
+        return loss_fn
 
     def setup_extra(self, recipe) -> None:
         """Run the Uno checks, then attach the heads to the model and add them to the optimizer."""
@@ -1086,7 +1093,8 @@ class UnoPlusStrategy(UnoStrategy):
         block_positions = (torch.arange(seq_len, device=rows.device) % self.block_size).expand_as(rows)[rows]
         correction, confidence_logits = self.heads(self._lm_head_input[:, :seq_len][rows], clean_input_ids[rows])
         self._lm_head_input = None
-        return recipe.dllm_loss_fn(
+        metrics = {}
+        result = recipe.dllm_loss_fn(
             logits[:, :seq_len][rows],
             logits[:, seq_len:][rows].detach(),
             correction,
@@ -1096,7 +1104,11 @@ class UnoPlusStrategy(UnoStrategy):
             block_positions,
             block_size=self.block_size,
             loss_scale=1.0 / (self._num_microbatches * recipe._get_dp_group_size(include_cp=True)),
+            metrics=metrics,
         )
+        if "position_decay_tv_loss" in metrics:
+            recipe._position_decay_tv_buffer.append(metrics["position_decay_tv_loss"])
+        return result
 
 
 class DFlashStrategy(DLLMStrategy):

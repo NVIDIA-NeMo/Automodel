@@ -230,6 +230,7 @@ The following table describes the key configuration fields for dLLM fine-tuning:
 | `dllm.block_curriculum` | Block-size curriculum. Supports token-budget `tokens_per_step` plus `stages` of `{block_size, tokens}`, or Uno-Plus step-based `schedule` (`staged` or `balanced`) with `choices` (for example `[2, 4, 8, 16]`) and optional `choice_seed` (`balanced`) or `reset_optimizer_each_stage` (Uno-Plus stages only, default `true`). Uno and Uno-Plus modes; replaces `block_length`. |
 | `dllm.draft_window` | Optional maximum clean-prefix distance `q_pos - kv_pos` that noisy `x_t` tokens can cross-attend in `M_OBC` (default `0`, disabled). Supported by I-DLM, Uno, and Uno-Plus modes for both `sdpa` and `flex_attention`. |
 | `dllm.tv_weight` / `dllm.kl_weight` | Weights of the total-variation and reverse-KL terms (defaults `1.0` and `0.0`). Uno mode only. |
+| `dllm.tv_loss_type` | Use `uniform` (default) or `position_decay` to give earlier draft tokens more weight. Position decay requires every block size to be at least 2. Uno-Plus mode only. |
 | `dllm.loss_chunk_size` | Positions per checkpointed chunk of the total-variation loss (default `1024`). This setting bounds the live fp32 `[chunk, vocab]` probabilities. Uno and Uno-Plus modes. |
 | `dllm.rectifier_rank` | Rank of the rectifier factorization (default `256`). Uno-Plus mode only. |
 | `dllm.confidence_weight` / `dllm.confidence_with_rectifier` / `dllm.detach_confidence_features` | Confidence-head loss weight (default `1.0`), whether to concatenate `W1[x_0[i]]` with hidden states (default `true`), and whether to detach confidence features (default `true`). Uno-Plus mode only. |
@@ -398,27 +399,19 @@ The implementation follows the released Uno-Qwen3-8B recipe where it differs fro
 
 [Uno-Plus](https://github.com/MBZUAI-IFM/uno-plus) extends Uno with two small heads trained next to the adapter. The rectifier adds a low-rank correction `W2 W1[x_0[i]]` to the draft logits at position `i`, conditioned on the clean token at that position, and the confidence head learns each draft token's acceptance probability `1 - TV/2` from the detached final hidden state and `W1[x_0[i]]`. The loss is the per-microbatch mean total variation over response tokens, plus `confidence_weight` times the binary cross-entropy of the confidence head.
 
-Refer to [`k2_horizon_0p9b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) for the full configuration of the released K2-Horizon-0.9B recipe. The following example shows the key Uno-Plus-specific sections:
+Refer to [`k2_horizon_0p9b_uno_plus.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) for the full configuration of the released K2-Horizon-0.9B recipe. The [official launcher](https://github.com/MBZUAI-IFM/uno-plus/blob/2a3986c73bc03f7d492d4c80908441ca30bed4fe/scripts/k2h-0.9b/train.sh) uses LoRA on the even-numbered layers and layer 27, with a fixed block size of 8.
 
 ```yaml
-peft:
-  _target_: nemo_automodel.components._peft.lora.PeftConfig
-  target_modules: ["*_proj"]
-  dim: 128
-  alpha: 2048
-  lora_A_init: uniform
-
 dllm:
   mode: uno_plus
   rectifier_rank: 256
   confidence_weight: 1.0
-  block_curriculum:
-    tokens_per_step: 524288      # global_batch_size * seq_length
-    stages:
-      - {block_size: 2, tokens: 1638400000}
-      - {block_size: 4, tokens: 1638400000}
-      - {block_size: 8, tokens: 1638400000}
+  block_length: 8
+  tv_loss_type: position_decay
+  loss_chunk_size: 256
 ```
+
+With `position_decay`, the TV weight at zero-based block offset `j` is `exp(-j / (block_length - 1))`. The trainer divides the weighted sum by the sum of weights over response tokens in each microbatch. The confidence loss and acceptance metrics use the original per-token TV. Compare `position_decay_tv_loss` with `dllm_loss`, which tracks the unweighted TV.
 
 Uno-Plus has the same requirements as Uno and follows the reference Uno-Plus trainer where the two differ: the adapter is gated on for the noisy response tokens only; replacement tokens are drawn uniformly from the full vocabulary; the rectifier applies at position `i` only when position `i + 1` is a response token and `i` is not the last position of its block; and each curriculum stage restarts the optimizer state and the learning-rate warmup (configurable via `block_curriculum.reset_optimizer_each_stage`). The heads are attached to the model as `uno_plus_heads`, so they are saved in the checkpoint's `model/` directory next to the adapter and restored on resume. On save, Automodel also exports standalone `rectifier_config.json`, `rectifier_model.safetensors`, `confidence_config.json`, and `confidence_model.safetensors` files in `model/`. The Uno-Plus SGLang server loads the rectifier files. It does not read the confidence files. The logged `draft_acc_k{k}` is the mean `1 - TV/2` at block offset `k - 1`.
 
