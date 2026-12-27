@@ -1264,15 +1264,15 @@ def neat_pack_dataset_vlm(
     if use_vt_balanced and pack_groups > 1:
         # Consecutive packs should have similar visual work across groups too.
         bins_local.sort(key=lambda group_bin: sum(estimated_media_tokens[j] for j in group_bin))
+    if max_packs is not None:
+        bins_local = bins_local[:max_packs]
     if match_attention_work:
+        # After the cap, which would otherwise keep only the packs with the least work.
         bins_local.sort(key=lambda group_bin: sum(estimated_lengths[j] ** 2 for j in group_bin))
     logger.info("  Knapsack done in %.1fs.", time.perf_counter() - t1)
 
     # Convert local bin indices back to real dataset indices
     bins = [[valid_indices[j] for j in bin_local] for bin_local in bins_local]
-
-    if max_packs is not None:
-        bins = bins[:max_packs]
 
     # ── Packing statistics ──────────────────────────────────────
     total_est_tokens = sum(estimated_lengths)

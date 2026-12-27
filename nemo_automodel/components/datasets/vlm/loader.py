@@ -225,9 +225,10 @@ class RankLocalSampler(Sampler[int]):
             generator = torch.Generator()
             generator.manual_seed(self.seed + self.epoch)
             # Shuffling range(dataset_len) would give ranks of different lengths unrelated orders. Shuffle
-            # num_samples evenly spaced places instead; the offset varies which samples are left out.
+            # num_samples evenly spaced places instead. The offset, up to dataset_len, varies which samples
+            # are left out and lets every sample be drawn.
             places = torch.randperm(self.num_samples, generator=generator)
-            offset = int(torch.randint(max(self.num_samples, 1), (1,), generator=generator))
+            offset = int(torch.randint(max(self.dataset_len, 1), (1,), generator=generator))
             order = ((places * self.dataset_len + offset) // max(self.num_samples, 1)).tolist()
         else:
             order = list(range(self.num_samples))

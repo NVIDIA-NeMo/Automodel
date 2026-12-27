@@ -44,7 +44,7 @@ def _raw(records: int) -> list[dict]:
     return [line for line in lines for _ in range(COPIES)]
 
 
-def _bins(raw: list[dict], groups: int, **options: bool) -> list[list[int]]:
+def _bins(raw: list[dict], groups: int, **options: int) -> list[list[int]]:
     config = NeatPackConfig(pack_size=160, drop_long_samples=True, pack_groups=groups, **options)
     inner = SimpleNamespace(inject_fake_images=False)
     return config.build(dataset=inner, padding_idx=0, ds_raw=raw, processor=_Counter()).bins
@@ -79,6 +79,15 @@ def test_packs_can_be_ordered_by_attention_work(groups: int, balance_media_token
     assert work == sorted(work) and work[0] < work[-1]
     # Only the order changes, not what is packed together.
     assert sorted(map(sorted, bins)) == sorted(map(sorted, _bins(raw, groups)))
+
+
+@pytest.mark.parametrize("groups", [1, 16])
+def test_a_cap_keeps_the_same_packs_in_either_order(groups: int) -> None:
+    raw = _raw(400)
+    capped = _bins(raw, groups, max_packs=50)
+    by_work = _bins(raw, groups, max_packs=50, match_attention_work=True)
+    assert len(capped) == 50 and by_work != capped
+    assert sorted(map(sorted, by_work)) == sorted(map(sorted, capped))
 
 
 def _meta_bins(meta: MetaSamples, groups: int) -> list[list[int]]:

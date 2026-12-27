@@ -155,6 +155,19 @@ def test_the_samples_left_out_change_between_epochs() -> None:
     assert len(left_out) > 3
 
 
+@pytest.mark.parametrize("length", [20, 25, 30, 100])
+def test_every_sample_is_drawn_in_some_epoch(length: int) -> None:
+    # Also when a rank holds two or more times as many samples as it draws in an epoch.
+    sampler = RankLocalSampler(length, 10)
+    drawn = set()
+    for epoch in range(200):
+        sampler.set_epoch(epoch)
+        order = list(sampler)
+        assert len(set(order)) == 10
+        drawn |= set(order)
+    assert drawn == set(range(length))
+
+
 def test_rank_local_sampler_with_nothing_to_sample() -> None:
     assert list(RankLocalSampler(3, 0)) == []
 
