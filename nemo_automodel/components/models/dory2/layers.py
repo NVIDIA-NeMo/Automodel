@@ -202,6 +202,9 @@ class Dory2Attention(nn.Module):
             generation: Cache state.
             slot: Cache slot.
         """
+        slot, write_kv = generation.cache.attention_slot(self.layer_idx, slot)
+        if not write_kv:
+            return
         rows, new = generation.rows, generation.new_tokens
         padded_key = key.new_zeros(rows, new, *key.shape[1:])
         padded_value = value.new_zeros(rows, new, *value.shape[1:])
@@ -230,7 +233,15 @@ class Dory2Attention(nn.Module):
             """Tensor of shape [rows * new_tokens, heads, head_dim] as [rows, heads, new_tokens, head_dim]."""
             return t.view(rows, new, *t.shape[1:]).transpose(1, 2)
 
-        keys, values = generation.cache.update(rows_first(key), rows_first(value), slot)
+        slot, write_kv = generation.cache.attention_slot(self.layer_idx, slot)
+        if write_kv:
+            keys, values = generation.cache.update(rows_first(key), rows_first(value), slot)
+        else:
+            # Earlier passes read the previous final pass's prefix and their own new tokens.
+            # Leave the prefix unchanged until the final pass appends this chunk.
+            prefix = generation.cache.layers[slot]
+            keys = torch.cat((prefix.keys, rows_first(key)), dim=2)
+            values = torch.cat((prefix.values, rows_first(value)), dim=2)
         total = keys.shape[2]
         causal = torch.ones(new, total, dtype=torch.bool, device=query.device).tril(total - new)
         mask = causal[None, None] & generation.key_mask[:, None, None, :]

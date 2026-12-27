@@ -15,7 +15,7 @@
 """Token-stream layout, generation cache and context-parallel batch handling of Dory2.
 
 Every Dory2 layer works on a flat token stream ``[tokens, hidden]`` with sequence boundaries ``cu_seqlens``. This
-module builds that stream from packed THD batches, padded batches and document-id batches, keeps the per-loop
+module builds that stream from packed THD batches, padded batches and document-id batches, keeps the
 generation cache, and shards packed batches for context parallelism.
 """
 
@@ -109,11 +109,12 @@ class _Stream:
 
 
 class Dory2Cache(DoryCache):
-    """Generation cache with one slot per layer execution: recurrent layers have one slot per loop.
+    """Generation cache with per-loop GDP state and optionally shared attention history.
 
     Slot ``layer_idx + loop * num_hidden_layers`` holds the keys and values of an attention layer (in the
-    ``DynamicCache`` layers) or the convolution and recurrent states of a GDP layer. Rows are left-padded; the padded
-    keys are masked with the attention mask that ``generate`` passes.
+    ``DynamicCache`` layers) or the convolution and recurrent states of a GDP layer. In ``last_loop`` mode each
+    attention layer stores only its final pass's keys and values in slot ``layer_idx``. Rows are left-padded;
+    the padded keys are masked with the attention mask that ``generate`` passes.
     """
 
     def __init__(self) -> None:
@@ -122,6 +123,44 @@ class Dory2Cache(DoryCache):
         self.conv_states: dict[int, torch.Tensor] = {}
         self.recurrent_states: dict[int, torch.Tensor] = {}
         self.tokens = 0
+        self._loop_settings: tuple[int, str] | None = None
+        self._last_loop_slots: dict[int, int] = {}
+
+    def bind_loops(self, config: Dory2Config, num_loops: int) -> None:
+        """Fix the cache layout and conditioning budget before any layer updates its state.
+
+        Args:
+            config: Model configuration specifying the recurrent block and cache mode.
+            num_loops: Effective loop count for this forward, including any request override.
+
+        Raises:
+            ValueError: If an existing prefix was computed with different loop settings.
+        """
+        settings = (num_loops, config.recurrent_kv_cache_mode)
+        if self.tokens:
+            if self._loop_settings != settings:
+                raise ValueError("Use a fresh Dory2Cache when changing num_loops or recurrent_kv_cache_mode")
+            return
+        self._loop_settings = settings
+        self._last_loop_slots.clear()
+        if config.recurrent_kv_cache_mode == "last_loop":
+            start = config.n_input_layers
+            offset = (num_loops - 1) * config.num_hidden_layers
+            self._last_loop_slots = {i: i + offset for i in range(start, start + config.n_recurrent_layers)}
+
+    def attention_slot(self, layer_idx: int, slot: int) -> tuple[int, bool]:
+        """Resolve the retained KV slot and whether this execution should append to it.
+
+        Args:
+            layer_idx: Physical attention layer index.
+            slot: Per-loop execution index.
+
+        Returns:
+            The cache slot and a flag indicating whether to commit the current keys and values.
+        """
+        if layer_idx in self._last_loop_slots:
+            return layer_idx, slot == self._last_loop_slots[layer_idx]
+        return slot, True
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         """Return the number of cached tokens per row (including left padding).

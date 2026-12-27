@@ -166,8 +166,8 @@ class Dory2Model(nn.Module):
             group) outputs, else None.
 
         Raises:
-            ValueError: If ``num_loops < 1``, or ``checkpoint_group_size`` is set in training while the trainer's
-                activation checkpointing also wraps layers.
+            ValueError: If ``num_loops < 1``, a populated cache has different loop settings, or
+                ``checkpoint_group_size`` is set in training while the trainer's activation checkpointing also wraps layers.
         """
         if (
             self.checkpoint_group_size
@@ -182,6 +182,8 @@ class Dory2Model(nn.Module):
         num_loops = c.n_recurrent_loops if num_loops is None else int(num_loops)
         if num_loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {num_loops}")
+        if stream.generation is not None:
+            stream.generation.cache.bind_loops(c, num_loops)
         n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
         conds = self.loop_conditions(num_loops)
         all_hidden = [] if output_hidden_states else None
@@ -524,7 +526,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             attention_mask: Tensor of shape [batch, total_sequence] (1 = valid token, including cached tokens);
                 document ids (``> 1``) split a row into documents. Ignored for packed THD input.
             position_ids: Unused (the model has no positional embedding).
-            past_key_values: A :class:`Dory2Cache` when generating.
+            past_key_values: A :class:`Dory2Cache` when generating. Start a fresh cache when changing
+                ``num_loops`` or ``config.recurrent_kv_cache_mode``.
             inputs_embeds: Tensor of shape [batch, sequence, hidden] (or packed [1, tokens, hidden]); replaces
                 ``input_ids``.
             labels: Target ids of the shape of ``input_ids``, shifted inside; ``-100`` is ignored.

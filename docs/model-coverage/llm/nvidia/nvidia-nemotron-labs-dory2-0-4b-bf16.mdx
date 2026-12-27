@@ -92,7 +92,21 @@ model:
 
 ## Generation
 
-`generate()` keeps a per-loop cache: attention keys and values, GDP states, and convolution histories for every layer and loop. Each new token costs one step of every layer instead of a full recompute.
+By default, `generate()` keeps separate attention keys and values for each pass through the recurrent block
+(`recurrent_kv_cache_mode="per_loop"`). To reduce memory use, set `last_loop` before starting generation.
+
+```python
+model.config.recurrent_kv_cache_mode = "last_loop"
+outputs = model.generate(**inputs, num_loops=4, use_cache=True, max_new_tokens=64)
+```
+
+Each pass reads the previous step's final attention history and attends to its own new tokens.
+Only the last pass extends the stored history. At four loops the 4B model retains 6 attention histories
+instead of 15, reducing attention KV storage by 60%. Both modes keep separate GDP states and convolution
+histories for each loop.
+
+With multiple loops, `last_loop` can change predictions. Processing a prompt in chunks can also give
+different results from processing it all at once. Start with a fresh cache when changing the loop count or cache mode.
 
 ## Model Reference
 

@@ -70,10 +70,9 @@ class Dory2Config(PretrainedConfig):
     max_position_embeddings: int = 262144
     # Standard deviation of freshly initialized weights (not stored in the released checkpoint).
     initializer_range: float = 0.0162
-    # KV cache of the recurrent block's attention during generation: "per_loop" keeps one cache per loop (the
-    # only mode implemented here). ``Literal`` makes ``@strict`` reject other values, including ones that
-    # ``from_pretrained`` sets after construction.
-    recurrent_kv_cache_mode: Literal["per_loop"] = "per_loop"
+    # "last_loop" retains only the final pass's attention KV for use by all passes of the next generation step.
+    # GDP and convolution states remain independent across loops in both modes.
+    recurrent_kv_cache_mode: Literal["per_loop", "last_loop"] = "per_loop"
     tie_word_embeddings: bool = False
 
     def __post_init__(self, **kwargs: Any) -> None:
