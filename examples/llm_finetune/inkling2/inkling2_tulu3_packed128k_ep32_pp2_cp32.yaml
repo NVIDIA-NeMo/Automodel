@@ -24,7 +24,8 @@ model:
   dtype: bfloat16
   use_liger_kernel: false
   backend:
-    _target_: nemo_automodel.components.models.common.BackendConfig
+    _target_: nemo_automodel.components.models.inkling2.backend.Inkling2BackendConfig
+    swiglu_backward: triton
     attn: flex
     linear: torch
     rms_norm: torch
