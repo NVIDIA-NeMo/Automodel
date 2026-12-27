@@ -130,6 +130,35 @@ def test_rank_local_sampler_reshuffles_each_epoch() -> None:
         RankLocalSampler(3, 4)
 
 
+@pytest.mark.parametrize("epoch", [0, 1])
+def test_ranks_are_at_the_same_place_of_their_datasets(epoch: int) -> None:
+    # Packs are sorted by cost, so ranks only get similar ones together if their orders agree,
+    # even though their datasets differ in length.
+    lengths, fewest = [1000, 1003, 1041], 1000
+    orders = []
+    for length in lengths:
+        sampler = RankLocalSampler(length, fewest)
+        sampler.set_epoch(epoch)
+        order = list(sampler)
+        assert len(set(order)) == fewest and 0 <= min(order) and max(order) < length
+        orders.append([index / length for index in order])
+    for places in zip(*orders):
+        assert max(places) - min(places) < 2 / fewest
+
+
+def test_the_samples_left_out_change_between_epochs() -> None:
+    sampler = RankLocalSampler(13, 10)
+    left_out = set()
+    for epoch in range(40):
+        sampler.set_epoch(epoch)
+        left_out |= set(range(13)) - set(sampler)
+    assert len(left_out) > 3
+
+
+def test_rank_local_sampler_with_nothing_to_sample() -> None:
+    assert list(RankLocalSampler(3, 0)) == []
+
+
 def _fewest_worker(rank: int, folder: str) -> None:
     dist.init_process_group(
         "gloo",

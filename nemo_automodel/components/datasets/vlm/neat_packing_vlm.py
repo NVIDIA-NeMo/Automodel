@@ -972,6 +972,12 @@ class NeatPackConfig:
     has copies, they land in different packs, which shuffling then spreads over the epoch. Copies are
     known for meta datasets; in other datasets, neighboring samples go to different groups."""
 
+    match_attention_work: bool = False
+    """Order the packs by attention work, the sum of their documents' squared lengths, instead of by
+    media tokens. ``RankLocalSampler`` gives all data-parallel ranks packs of the same place in the order
+    at the same time, so with this set none waits long for a rank whose pack holds a much longer
+    document. For models whose full-attention layers dominate the spread in pack cost."""
+
     def __post_init__(self) -> None:
         if self.pack_groups < 1:
             raise ValueError(f"pack_groups must be at least 1, got {self.pack_groups}")
@@ -1035,6 +1041,7 @@ class NeatPackConfig:
             sequence_alignment=sequence_alignment,
             length_workers=self.length_workers,
             pack_groups=self.pack_groups,
+            match_attention_work=self.match_attention_work,
             saved_counts=saved_counts,
             record_ids=record_ids,
         )
@@ -1066,6 +1073,7 @@ def neat_pack_dataset_vlm(
     raw_image_token_budget: int | None = None,
     length_workers: int = 0,
     pack_groups: int = 1,
+    match_attention_work: bool = False,
     saved_counts: SavedTokenCounts | None = None,
     record_ids: Sequence[int] | None = None,
 ) -> PackedDatasetWrapper:
@@ -1112,6 +1120,8 @@ def neat_pack_dataset_vlm(
         saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
         record_ids: A number for each of ``ds_raw``'s samples that only copies of a record share, for
             ``pack_groups``. None if copies are neighbors.
+        match_attention_work: Order the packs by the sum of their documents' squared lengths instead of
+            by media tokens. The packs themselves stay the same.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -1254,6 +1264,8 @@ def neat_pack_dataset_vlm(
     if use_vt_balanced and pack_groups > 1:
         # Consecutive packs should have similar visual work across groups too.
         bins_local.sort(key=lambda group_bin: sum(estimated_media_tokens[j] for j in group_bin))
+    if match_attention_work:
+        bins_local.sort(key=lambda group_bin: sum(estimated_lengths[j] ** 2 for j in group_bin))
     logger.info("  Knapsack done in %.1fs.", time.perf_counter() - t1)
 
     # Convert local bin indices back to real dataset indices

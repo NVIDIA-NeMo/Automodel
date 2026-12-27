@@ -149,6 +149,11 @@ A source with a `sample_ratio` above 1 repeats its records, and packing tends to
 copies in the same pack. Set `packed_sequence.pack_groups` to at least the largest `sample_ratio`,
 rounded up, to keep them in different packs.
 
+With long packs on many GPUs, also set `packed_sequence.match_attention_work: true`. The cost of the
+global-attention layers grows with the square of a document's length, and data-parallel ranks wait for
+the slowest one. This gives them packs with similar document lengths at the same time. It needs
+`shard_data: true` and changes the order of the packs, so set it before a run starts.
+
 ### Image Size
 
 Images keep their own size, at one token per 40-pixel patch. `processor.max_image_pixels` shrinks

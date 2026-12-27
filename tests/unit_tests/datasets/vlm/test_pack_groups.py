@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pack groups keep the copies of a record in different packs."""
+"""Pack groups keep the copies of a record in different packs, and packs can be ordered by their cost."""
 
 import json
 import math
@@ -44,8 +44,8 @@ def _raw(records: int) -> list[dict]:
     return [line for line in lines for _ in range(COPIES)]
 
 
-def _bins(raw: list[dict], groups: int) -> list[list[int]]:
-    config = NeatPackConfig(pack_size=160, drop_long_samples=True, pack_groups=groups)
+def _bins(raw: list[dict], groups: int, **options: bool) -> list[list[int]]:
+    config = NeatPackConfig(pack_size=160, drop_long_samples=True, pack_groups=groups, **options)
     inner = SimpleNamespace(inject_fake_images=False)
     return config.build(dataset=inner, padding_idx=0, ds_raw=raw, processor=_Counter()).bins
 
@@ -68,6 +68,17 @@ def test_copies_of_a_record_go_to_different_packs(groups: int) -> None:
     # Packs stay in order of their media tokens, so that ranks get similar visual work.
     media = [sum(_Counter().estimate_packed_tokens(raw[i]["conversation"])[1] for i in pack) for pack in grouped]
     assert media == sorted(media)
+
+
+@pytest.mark.parametrize("groups", [1, 16])
+@pytest.mark.parametrize("balance_media_tokens", [True, False])
+def test_packs_can_be_ordered_by_attention_work(groups: int, balance_media_tokens: bool) -> None:
+    raw = _raw(400)
+    bins = _bins(raw, groups, match_attention_work=True, balance_media_tokens=balance_media_tokens)
+    work = [sum((len(raw[i]["conversation"][0]["content"]) - 1) ** 2 for i in pack) for pack in bins]
+    assert work == sorted(work) and work[0] < work[-1]
+    # Only the order changes, not what is packed together.
+    assert sorted(map(sorted, bins)) == sorted(map(sorted, _bins(raw, groups)))
 
 
 def _meta_bins(meta: MetaSamples, groups: int) -> list[list[int]]:
