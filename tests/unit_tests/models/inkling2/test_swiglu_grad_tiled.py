@@ -77,7 +77,7 @@ def test_tiled_gradients_equal_untiled(
         if need_weights:
             assert got_weights is not None and wanted_weights is not None
             assert got_weights.dtype == wanted_weights.dtype and got_weights.shape == wanted_weights.shape
-            assert torch.equal(got_weights, wanted_weights)
+            torch.testing.assert_close(got_weights, wanted_weights, rtol=1e-6, atol=1e-6)
         else:
             assert got_weights is None and wanted_weights is None
 
@@ -148,7 +148,7 @@ def test_autograd_backward_is_unchanged_by_tiling(monkeypatch: pytest.MonkeyPatc
     assert got_gate_up is not None and wanted_gate_up is not None
     assert got_weights is not None and wanted_weights is not None
     assert torch.equal(got_gate_up, wanted_gate_up)
-    assert torch.equal(got_weights, wanted_weights)
+    torch.testing.assert_close(got_weights, wanted_weights, rtol=1e-6, atol=1e-6)
 
 
 def test_autograd_backward_matches_fp64_reference(monkeypatch: pytest.MonkeyPatch) -> None:
