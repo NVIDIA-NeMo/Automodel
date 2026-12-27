@@ -19,7 +19,8 @@ Packing is split into two phases:
 1. **Plan** — scan raw dataset for estimated token lengths, run
    ``greedy_knapsack`` to assign samples to bins.  No media loading, and no
    tokenization unless the processor counts tokens exactly; ``length_workers``
-   spreads that counting over processes.
+   spreads that counting over processes, and a sample index (``sample_index.py``)
+   replaces it with counts made beforehand.
 2. **Materialize** (lazy, in ``__getitem__``) — when the DataLoader
    requests pack *k*, load + tokenize + shift + concat the samples
    assigned to bin *k*.  Runs in DataLoader worker processes, fully
@@ -32,6 +33,7 @@ tokenization + media loading is distributed across ``num_workers``.
 from __future__ import annotations
 
 import gc
+import hashlib
 import io
 import logging
 import multiprocessing
@@ -40,8 +42,9 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol, TypeAlias, cast
 
+import numpy as np
 import torch
 import torch.utils.data
 from datasets import Dataset as HfDataset
@@ -369,21 +372,104 @@ def _estimate_sample_length(
 
 
 @dataclass(frozen=True)
-class _LengthEstimator:
+class SavedTokenCounts:
+    """Token counts of a raw dataset's samples that were made beforehand, such as a sample index's."""
+
+    total_tokens: np.ndarray
+    """Each sample's token count before the label shift, of shape ``[samples]``."""
+    media_tokens: np.ndarray
+    """The media tokens within it, of shape ``[samples]``."""
+    fingerprint: str
+    """What the counts depend on; see :meth:`LengthEstimator.fingerprint`."""
+
+    def check(self, fingerprint: str | None) -> None:
+        """Raise unless the counts were made with the settings that ``fingerprint`` identifies."""
+        if fingerprint != self.fingerprint:
+            raise ValueError(
+                "The sample index was built with another processor, chat template, effort level or image "
+                "setting than this recipe uses, so its token counts may be wrong. Rebuild it with "
+                "python -m nemo_automodel.recipes.vlm.sample_index RECIPE --overwrite"
+            )
+
+
+class ExactTokenCounter(Protocol):
+    """A processor that counts a conversation's packed tokens exactly, without decoding pixels."""
+
+    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]], **template_kwargs: Any) -> tuple[int, int]:
+        """Return the conversation's total tokens before the label shift, and the media tokens within them."""
+        ...
+
+    def packing_fingerprint(self) -> str | None:
+        """Identify everything besides a conversation that the counts depend on.
+
+        None if the processor cannot, in which case its counts cannot be saved for later runs.
+        """
+        ...
+
+
+def _exact_token_counter(processor: "ProcessorMixin | None") -> ExactTokenCounter | None:
+    """Return the processor if it counts its own token expansion exactly, using image headers.
+
+    TODO: Clean up the processor/packing token-counting contract to replace this runtime method
+    lookup, the only one, with an explicit interface.
+    """
+    if getattr(processor, "estimate_packed_tokens", None) is None:
+        return None
+    return cast(ExactTokenCounter, processor)
+
+
+@dataclass(frozen=True)
+class LengthEstimator:
     """Estimates the length of one raw sample at a time, in this process or a worker."""
 
-    ds_raw: HfDataset | torch.utils.data.Dataset | Sequence[ConversationSample]
     processor: "ProcessorMixin | None"
-    token_counter: Callable[..., tuple[int, int]] | None
+    token_counter: ExactTokenCounter | None
     inject_fake_images: bool
     image_cfg: dict | None
     video_cfg: dict | None
     count_image_tokens: Callable[[int, int], int | None] | None
     raw_image_token_budget: int | None
 
-    def __call__(self, index: int) -> _SampleLengthEstimate:
-        """Estimate sample ``index`` of the raw dataset."""
-        example = self.ds_raw[index]
+    @classmethod
+    def for_processor(
+        cls, processor: "ProcessorMixin | None", *, inject_fake_images: bool, raw_image_token_budget: int | None = None
+    ) -> "LengthEstimator":
+        """Choose how to count for a processor.
+
+        Args:
+            processor: The model's processor, or None to estimate without one.
+            inject_fake_images: Whether samples without media get a fake image when tokenized.
+            raw_image_token_budget: Fixed count per image without media metadata; exact processor
+                counts take precedence.
+        """
+        return cls(
+            processor=processor,
+            # Keep the generic resize/character heuristic for processors without exact counts.
+            token_counter=_exact_token_counter(processor),
+            inject_fake_images=inject_fake_images,
+            image_cfg=LengthGroupedSampler._extract_image_config(processor) if processor is not None else None,
+            video_cfg=LengthGroupedSampler._extract_video_config(processor) if processor is not None else None,
+            count_image_tokens=_image_token_counter(processor),
+            raw_image_token_budget=raw_image_token_budget,
+        )
+
+    def fingerprint(self) -> str | None:
+        """Identify everything besides the sample that exact counts depend on.
+
+        None unless the processor counts exactly and can identify what its counts depend on.
+        """
+        settings = None if self.token_counter is None else self.token_counter.packing_fingerprint()
+        if settings is None:
+            return None
+        return hashlib.sha256(f"{settings}|fake images: {self.inject_fake_images}".encode()).hexdigest()
+
+    def estimate(self, example: ConversationSample, index: int = 0) -> _SampleLengthEstimate:
+        """Estimate one raw sample.
+
+        Args:
+            example: The sample.
+            index: Its dataset index, which seeds its image augmentation unless it has an ``augment_key``.
+        """
         if self.token_counter is None:
             return _estimate_sample_length(
                 example,
@@ -394,46 +480,61 @@ class _LengthEstimator:
             )
         conversation = example["conversation"]
         if example.get("data_augment"):
-            conversation = attach_image_augment_seeds(conversation, index, self.processor)
+            conversation = attach_image_augment_seeds(conversation, example.get("augment_key", index), self.processor)
         # Exact counts include the fake image the wrapper adds to media-free samples.
         if self.inject_fake_images and not _conversation_has_media(conversation):
             conversation, _ = inject_fake_image(conversation, self.processor)
         # Per-sample chat template options (tools, reasoning effort) change the rendering.
-        total, media = self.token_counter(conversation, **(example.get("chat_template_kwargs") or {}))
+        total, media = self.token_counter.estimate_packed_tokens(
+            conversation, **(example.get("chat_template_kwargs") or {})
+        )
         return _SampleLengthEstimate(total, media, 0)
 
 
-# The estimator of a length-counting worker process, set when the worker starts.
-_worker_estimator: _LengthEstimator | None = None
+_RawSamples: TypeAlias = HfDataset | torch.utils.data.Dataset | Sequence[ConversationSample]
+
+# The estimator and samples of a length-counting worker process, set when the worker starts.
+_worker_state: tuple[LengthEstimator, _RawSamples] | None = None
 
 
-def _start_length_worker(estimator: _LengthEstimator) -> None:
-    global _worker_estimator
+def _start_length_worker(estimator: LengthEstimator, ds_raw: _RawSamples) -> None:
+    global _worker_state
     # Collecting garbage would write to, and so copy, the dataset's pages shared with the parent.
     gc.freeze()
-    _worker_estimator = estimator
+    _worker_state = estimator, ds_raw
 
 
 def _estimate_in_worker(index: int) -> _SampleLengthEstimate:
-    assert _worker_estimator is not None
-    return _worker_estimator(index)
+    assert _worker_state is not None
+    estimator, ds_raw = _worker_state
+    return estimator.estimate(ds_raw[index], index)
 
 
-def _estimate_lengths(estimator: _LengthEstimator, count: int, workers: int) -> Iterator[_SampleLengthEstimate]:
-    """Yield the estimates of samples ``0..count-1`` in order.
+def _estimate_lengths(
+    estimator: LengthEstimator, ds_raw: _RawSamples, workers: int, saved_counts: SavedTokenCounts | None = None
+) -> Iterator[_SampleLengthEstimate]:
+    """Yield the estimates of every sample in order.
 
     Args:
-        estimator: Estimates one sample by index.
-        count: Number of samples.
+        estimator: Estimates one sample.
+        ds_raw: The samples.
         workers: Processes to spread the work over; 0 or 1 estimates in this process. Workers
             are forked, so they share the dataset's memory instead of receiving a copy.
+        saved_counts: The samples' counts if they were made beforehand, used instead of counting.
     """
+    if saved_counts is not None:
+        saved_counts.check(estimator.fingerprint())
+        for total_tokens, media_tokens in zip(saved_counts.total_tokens.tolist(), saved_counts.media_tokens.tolist()):
+            yield _SampleLengthEstimate(total_tokens, media_tokens, 0)
+        return
+    count = len(ds_raw)
     workers = min(workers, count)
     if workers > 1 and "fork" not in multiprocessing.get_all_start_methods():
         logger.warning("Neat packing VLM: length_workers needs process forking; estimating in one process.")
         workers = 1
     if workers <= 1:
-        yield from map(estimator, range(count))
+        for index in range(count):
+            yield estimator.estimate(ds_raw[index], index)
         return
     # Small chunks keep workers evenly busy: one sample can be 1000 times longer than another.
     chunk = max(1, min(64, count // (workers * 4)))
@@ -442,7 +543,7 @@ def _estimate_lengths(estimator: _LengthEstimator, count: int, workers: int) -> 
         workers,
         mp_context=multiprocessing.get_context("fork"),
         initializer=_start_length_worker,
-        initargs=(estimator,),
+        initargs=(estimator, ds_raw),
     ) as executor:
         yield from executor.map(_estimate_in_worker, range(count), chunksize=chunk)
 
@@ -864,8 +965,16 @@ class NeatPackConfig:
     length_workers: int = 0
     """Processes that estimate sample lengths at startup, per rank. 0 or 1 estimates in the
     main process. The packs are the same for any number."""
+    pack_groups: int = 1
+    """Split the samples into this many groups and pack each on its own, with the copies that a
+    ``sample_ratio`` above 1 makes of a record in different groups. Samples of similar length tend to
+    share a pack, so otherwise most copies land in one pack. With at least as many groups as a record
+    has copies, they land in different packs, which shuffling then spreads over the epoch. Copies are
+    known for meta datasets; in other datasets, neighboring samples go to different groups."""
 
     def __post_init__(self) -> None:
+        if self.pack_groups < 1:
+            raise ValueError(f"pack_groups must be at least 1, got {self.pack_groups}")
         if self.length_workers < 0:
             raise ValueError(f"length_workers must not be negative, got {self.length_workers}")
         if self.packing_format not in ("neat", "thd"):
@@ -880,6 +989,8 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
+        saved_counts: SavedTokenCounts | None = None,
+        record_ids: Sequence[int] | None = None,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -892,6 +1003,9 @@ class NeatPackConfig:
             processor: Optional HuggingFace processor for accurate media token estimation.
             cp_size: Runtime context-parallel size. THD packing aligns every
                 document to ``2 * cp_size`` when greater than one.
+            saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
+            record_ids: A number for each of ``ds_raw``'s samples that only copies of a record share,
+                for ``pack_groups``. None if copies are neighbors.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
@@ -920,23 +1034,40 @@ class NeatPackConfig:
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
             length_workers=self.length_workers,
+            pack_groups=self.pack_groups,
+            saved_counts=saved_counts,
+            record_ids=record_ids,
         )
 
 
+def _pack_groups_of_samples(count: int, pack_groups: int, record_ids: Sequence[int] | None) -> list[int]:
+    """Return each sample's group: up to ``pack_groups`` copies of a record all get different ones."""
+    if record_ids is None or pack_groups == 1:
+        return [i % pack_groups for i in range(count)]
+    # Dealing the samples out in record order separates a record's copies, wherever they are in the dataset.
+    group_of = [0] * count
+    for position, i in enumerate(sorted(range(count), key=record_ids.__getitem__)):
+        group_of[i] = position % pack_groups
+    return group_of
+
+
 def neat_pack_dataset_vlm(
-    dataset,
+    dataset: PreTokenizedDatasetWrapper,
     pack_size: int,
     padding_idx: int = 0,
     drop_long_samples: bool = False,
     max_packs: int | None = None,
-    get_rope_index: Callable | None = None,
-    ds_raw=None,
+    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ds_raw: _RawSamples | None = None,
     packing_ratio: float = 1.0,
-    processor=None,
+    processor: ProcessorMixin | None = None,
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
     raw_image_token_budget: int | None = None,
     length_workers: int = 0,
+    pack_groups: int = 1,
+    saved_counts: SavedTokenCounts | None = None,
+    record_ids: Sequence[int] | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -975,7 +1106,12 @@ def neat_pack_dataset_vlm(
         sequence_alignment: Per-document token alignment included in both
             knapsack capacity and lazy materialization.
         length_workers: Processes that estimate sample lengths; 0 or 1 estimates in this
-            process. The result does not depend on it.
+            process. The result does not depend on it. Unused for samples counted beforehand.
+        pack_groups: Split the samples into this many groups and pack each on its own, with up to
+            that many copies of a record in different groups; see ``NeatPackConfig``.
+        saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
+        record_ids: A number for each of ``ds_raw``'s samples that only copies of a record share, for
+            ``pack_groups``. None if copies are neighbors.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -984,25 +1120,30 @@ def neat_pack_dataset_vlm(
         raise ValueError("raw_image_token_budget must be positive")
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
+    if pack_groups < 1:
+        raise ValueError(f"pack_groups must be at least 1, got {pack_groups}")
+    if saved_counts is not None and (ds_raw is None or len(saved_counts.total_tokens) != len(ds_raw)):
+        raise ValueError("saved_counts needs ds_raw, and one count for each of its samples")
+    if record_ids is not None and (ds_raw is None or len(record_ids) != len(ds_raw)):
+        raise ValueError("record_ids needs ds_raw, and one number for each of its samples")
     if get_rope_index is not None and sequence_alignment > 1:
         raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
-    # A processor may count its own token expansion exactly using image headers.
-    # Keep the generic resize/character heuristic for processors without it.
-    # TODO: Clean up the processor/packing token-counting contract to replace
-    # this runtime method lookup with an explicit interface.
-    token_counter = getattr(processor, "estimate_packed_tokens", None)
-    # Extract processor configs for accurate media token estimation
-    image_cfg = LengthGroupedSampler._extract_image_config(processor) if processor is not None else None
-    video_cfg = LengthGroupedSampler._extract_video_config(processor) if processor is not None else None
-    count_image_tokens = _image_token_counter(processor)
-    if token_counter is not None:
+    # Lengths are only estimated from raw samples, which come with a tokenizing dataset.
+    estimator = LengthEstimator.for_processor(
+        processor,
+        inject_fake_images=ds_raw is not None and dataset.inject_fake_images,
+        raw_image_token_budget=raw_image_token_budget,
+    )
+    if saved_counts is not None:
+        logger.info("Neat packing VLM: using token counts made beforehand.")
+    elif estimator.token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
     elif raw_image_token_budget is not None:
         logger.info("Neat packing VLM: budgeting %d tokens per image without media metadata.", raw_image_token_budget)
-    elif image_cfg is not None or video_cfg is not None:
+    elif estimator.image_cfg is not None or estimator.video_cfg is not None:
         logger.info("Neat packing VLM: using processor configs for media token estimation.")
-    elif count_image_tokens is not None:
+    elif estimator.count_image_tokens is not None:
         logger.info("Neat packing VLM: using the processor's per-image token count.")
     else:
         logger.warning(
@@ -1032,19 +1173,9 @@ def neat_pack_dataset_vlm(
         dropped_count = 0
         unsized_media = 0
         log_interval = max(1, N // 10)  # log every 10%
-        estimator = _LengthEstimator(
-            ds_raw=ds_raw,
-            processor=processor,
-            token_counter=token_counter,
-            inject_fake_images=dataset.inject_fake_images,
-            image_cfg=image_cfg,
-            video_cfg=video_cfg,
-            count_image_tokens=count_image_tokens,
-            raw_image_token_budget=raw_image_token_budget,
-        )
         t0 = time.perf_counter()
 
-        for i, estimate in enumerate(_estimate_lengths(estimator, N, length_workers)):
+        for i, estimate in enumerate(_estimate_lengths(estimator, ds_raw, length_workers, saved_counts)):
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
             if est_len > pack_size:
@@ -1097,28 +1228,33 @@ def neat_pack_dataset_vlm(
     # ── Stage 2: knapsack ────────────────────────────────────────
     has_visual = any(vt > 0 for vt in estimated_media_tokens)
     use_vt_balanced = balance_media_tokens and has_visual
-
-    if use_vt_balanced:
-        logger.info(
-            "Neat packing VLM: running VT-balanced knapsack on %d samples...",
-            len(estimated_lengths),
-        )
-        t1 = time.perf_counter()
-        bins_local = greedy_knapsack_vt_balanced(
-            estimated_lengths,
-            knapsack_capacity,
-            estimated_media_tokens,
-        )
-        knapsack_elapsed = time.perf_counter() - t1
-        logger.info("  VT-balanced knapsack done in %.1fs.", knapsack_elapsed)
-    else:
-        if balance_media_tokens and not has_visual:
-            logger.info("Neat packing VLM: no visual samples detected, using standard knapsack.")
-        logger.info("Neat packing VLM: running greedy knapsack on %d samples...", len(estimated_lengths))
-        t1 = time.perf_counter()
-        bins_local = greedy_knapsack(estimated_lengths, knapsack_capacity)
-        knapsack_elapsed = time.perf_counter() - t1
-        logger.info("  Greedy knapsack done in %.1fs.", knapsack_elapsed)
+    if balance_media_tokens and not has_visual:
+        logger.info("Neat packing VLM: no visual samples detected, using standard knapsack.")
+    logger.info(
+        "Neat packing VLM: running %s knapsack on %d samples in %d group(s)...",
+        "VT-balanced" if use_vt_balanced else "greedy",
+        len(estimated_lengths),
+        pack_groups,
+    )
+    t1 = time.perf_counter()
+    groups: list[list[int]] = [[] for _ in range(pack_groups)]
+    group_of = _pack_groups_of_samples(N, pack_groups, record_ids)
+    for j, i in enumerate(valid_indices):
+        groups[group_of[i]].append(j)
+    bins_local: list[list[int]] = []
+    for group in groups:
+        lengths = [estimated_lengths[j] for j in group]
+        if use_vt_balanced:
+            group_bins = greedy_knapsack_vt_balanced(
+                lengths, knapsack_capacity, [estimated_media_tokens[j] for j in group]
+            )
+        else:
+            group_bins = greedy_knapsack(lengths, knapsack_capacity)
+        bins_local.extend([group[k] for k in group_bin] for group_bin in group_bins)
+    if use_vt_balanced and pack_groups > 1:
+        # Consecutive packs should have similar visual work across groups too.
+        bins_local.sort(key=lambda group_bin: sum(estimated_media_tokens[j] for j in group_bin))
+    logger.info("  Knapsack done in %.1fs.", time.perf_counter() - t1)
 
     # Convert local bin indices back to real dataset indices
     bins = [[valid_indices[j] for j in bin_local] for bin_local in bins_local]

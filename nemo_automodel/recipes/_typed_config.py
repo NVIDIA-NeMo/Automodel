@@ -692,6 +692,7 @@ class RecipeConfig:
                 "balance_media_tokens",
                 "raw_image_token_budget",
                 "length_workers",
+                "pack_groups",
                 "collate_max_length",
                 "attn_implementation",
                 "packing_format",
@@ -718,6 +719,7 @@ class RecipeConfig:
                 balance_media_tokens=packing_node.get("balance_media_tokens", True),
                 raw_image_token_budget=packing_node.get("raw_image_token_budget"),
                 length_workers=packing_node.get("length_workers", 0),
+                pack_groups=packing_node.get("pack_groups", 1),
                 collate_max_length=packing_node.get("collate_max_length", None),
                 packing_format=packing_node.get("packing_format", "neat"),
             )

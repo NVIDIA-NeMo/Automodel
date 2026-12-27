@@ -1753,6 +1753,10 @@ class MistralCommonBackend(PreTrainedTokenizerBase):
             )
             return outputs
 
+    def packing_fingerprint(self) -> None:
+        """Return None: token counts of this processor cannot be saved in a sample index yet."""
+        return None
+
     def estimate_packed_tokens(self, conversation: list[dict[str, Any]]) -> tuple[int, int]:
         """Count a chat's tokens exactly, reading local images' sizes from their headers only.
 

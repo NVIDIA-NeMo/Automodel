@@ -53,6 +53,8 @@ class ConversationSample(TypedDict, total=False):
     mm_inputs_meta: dict[str, MediaValue]
     _text_tokens: int
     data_augment: bool
+    # Seeds this sample's image augmentation; unset, the sample's index in the dataset does.
+    augment_key: int
     train_on_last_turn_only: bool
     # Extra keyword arguments for this sample's chat template, such as tools or reasoning_effort.
     chat_template_kwargs: dict[str, MediaValue]

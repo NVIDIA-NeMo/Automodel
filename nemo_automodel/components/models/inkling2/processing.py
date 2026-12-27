@@ -18,8 +18,10 @@
 
 """Released Inkling2 image/chat preprocessing for the shared VLM collator."""
 
+import hashlib
 import io
 import json
+import math
 import os
 import random
 from collections.abc import Callable, Mapping, Sequence
@@ -370,6 +372,7 @@ class Inkling2Processor(ProcessorMixin):
         *,
         reasoning_effort: float | str | None = None,
         effort_without_reasoning: float | str | None = None,
+        max_image_pixels: int | None = None,
     ) -> None:
         """Wrap a released Inkling2 tokenizer.
 
@@ -385,10 +388,15 @@ class Inkling2Processor(ProcessorMixin):
                 assistant message has reasoning_content beyond whitespace. Set to 0 so the
                 effort line tells thinking turns from direct answers, as a thinking switch
                 would; None renders such conversations at ``reasoning_effort`` too.
+            max_image_pixels: Shrink an image with more pixels than this, keeping its shape;
+                None keeps every image at its own size, as the released preprocessing does.
         """
+        if max_image_pixels is not None and max_image_pixels < 1:
+            raise ValueError(f"max_image_pixels must be positive, got {max_image_pixels}")
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
         self.reasoning_effort = reasoning_effort
         self.effort_without_reasoning = effort_without_reasoning
+        self.max_image_pixels = max_image_pixels
         self.tokenizer.chat_template = self.chat_template
         self.tokenizer.padding_side = "right"
         self.tokenizer.pad_token = "<|content_model_end_sampling|>"
@@ -426,13 +434,15 @@ class Inkling2Processor(ProcessorMixin):
         *,
         reasoning_effort: float | str | None = None,
         effort_without_reasoning: float | str | None = None,
+        max_image_pixels: int | None = None,
         **kwargs: Any,
     ) -> "Inkling2Processor":
         """Load the released tokenizer and verify its image preprocessing contract.
 
         Conversations render through the published template whether or not the checkpoint
-        has a chat_template.jinja; Inkling-2-Mini-Base has none. ``reasoning_effort`` and
-        ``effort_without_reasoning`` are passed to the processor; see ``__init__``.
+        has a chat_template.jinja; Inkling-2-Mini-Base has none. ``reasoning_effort``,
+        ``effort_without_reasoning`` and ``max_image_pixels`` are passed to the processor;
+        see ``__init__``.
         """
         path = Path(pretrained_model_name_or_path) / "image_preprocessing.json"
         if path.is_file():
@@ -459,7 +469,12 @@ class Inkling2Processor(ProcessorMixin):
         )
         if not isinstance(tokenizer, PreTrainedTokenizerBase):
             raise TypeError("Inkling2 requires a Hugging Face tokenizer")
-        return cls(tokenizer, reasoning_effort=reasoning_effort, effort_without_reasoning=effort_without_reasoning)
+        return cls(
+            tokenizer,
+            reasoning_effort=reasoning_effort,
+            effort_without_reasoning=effort_without_reasoning,
+            max_image_pixels=max_image_pixels,
+        )
 
     # HF annotates this method as returning str even when return_dict=True.
     # Our SFT contract also keeps template controls keyword-only.
@@ -517,13 +532,12 @@ class Inkling2Processor(ProcessorMixin):
         prepared, all_patches, all_grids, counts = [], [], [], []
 
         def add_image(item: _ImageItem) -> int:
-            image, augment_seed = item.get("image"), item.get("augment_seed")
+            image = item.get("image")
             if not isinstance(image, Image.Image):
                 raise TypeError("Inkling2 images must be decoded PIL images")
-            if augment_seed is not None:
-                height, width = self.augmented_image_size(image.height, image.width, augment_seed)
-                if (height, width) != (image.height, image.width):
-                    image = image.resize((width, height), Image.Resampling.BICUBIC)
+            height, width = self._used_image_size(image.height, image.width, item.get("augment_seed"))
+            if (height, width) != (image.height, image.width):
+                image = image.resize((width, height), Image.Resampling.BICUBIC)
             patches, grid = image_patches(image)
             all_patches.append(patches)
             all_grids.append(grid)
@@ -627,7 +641,7 @@ class Inkling2Processor(ProcessorMixin):
         Sequence packing calls this for every sample before training to fill packs.
         Each image costs ceil(height / 40) * ceil(width / 40) body tokens plus its header,
         at its own size unless its item's ``augment_seed`` resizes it as
-        augmented_image_size decides. An image item's own ``height`` and ``width``, when
+        augmented_image_size decides, or it exceeds ``max_image_pixels``. An image item's own ``height`` and ``width``, when
         both are positive integers, give its size, so the image is not opened; otherwise
         only the image's header is read. The count includes the template's thinking-effort
         line and reasoning blocks, at the level the conversation renders at unless
@@ -655,11 +669,7 @@ class Inkling2Processor(ProcessorMixin):
                     size = _image_size(item.get("image"))
                 except (OSError, ValueError, Image.DecompressionBombError):
                     return 0
-            height, width = size
-            augment_seed = item.get("augment_seed")
-            if augment_seed is not None:
-                height, width = self.augmented_image_size(height, width, augment_seed)
-            rows, columns = image_grid(height, width)
+            rows, columns = image_grid(*self._used_image_size(*size, item.get("augment_seed")))
             media_tokens += rows * columns
             return rows * columns
 
@@ -667,6 +677,33 @@ class Inkling2Processor(ProcessorMixin):
         options = self._template_kwargs(conversation) | template_kwargs
         ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **options)
         return len(ids), media_tokens
+
+    def packing_fingerprint(self) -> str:
+        """Identify everything besides a conversation that estimate_packed_tokens depends on.
+
+        Token counts saved in a sample index are only used by a processor with the same value.
+        """
+        vocabulary = json.loads(self.tokenizer.backend_tokenizer.to_str())
+        for key in ("padding", "truncation"):  # Set by each call, and not by counting.
+            vocabulary.pop(key, None)
+        settings = {
+            "tokenizer": hashlib.sha256(json.dumps(vocabulary, sort_keys=True).encode()).hexdigest(),
+            "chat_template": self.chat_template,
+            "reasoning_effort": self.reasoning_effort,
+            "effort_without_reasoning": self.effort_without_reasoning,
+            "max_image_pixels": self.max_image_pixels,
+            "image_augment": [self.image_augment_probability, self.image_augment_step],
+        }
+        return json.dumps(settings, sort_keys=True)
+
+    def _used_image_size(self, height: int, width: int, augment_seed: int | None) -> tuple[int, int]:
+        """Return the (height, width) an image is patched at: augmented, then at most max_image_pixels."""
+        if augment_seed is not None:
+            height, width = self.augmented_image_size(height, width, augment_seed)
+        if self.max_image_pixels is not None and height * width > self.max_image_pixels:
+            scale = math.sqrt(self.max_image_pixels / (height * width))
+            height, width = max(1, math.floor(height * scale)), max(1, math.floor(width * scale))
+        return height, width
 
     def augmented_image_size(self, height: int, width: int, seed: int) -> tuple[int, int]:
         """Return the size an image is resized to under data_augment, as (height, width).
@@ -676,7 +713,7 @@ class Inkling2Processor(ProcessorMixin):
         stretching the image: half of the time a side that keeps at least one step
         shrinks, either one at random when both do; otherwise a random side grows. A
         side shorter than twice the step never shrinks, so no image is cut to a strip.
-        Inkling2 has no image-token budget, so growth always applies.
+        Growth always applies; ``max_image_pixels`` may shrink the result again.
 
         Args:
             height: Image height in pixels.

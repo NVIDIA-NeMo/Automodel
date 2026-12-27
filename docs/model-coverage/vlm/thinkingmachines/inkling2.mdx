@@ -115,8 +115,44 @@ loss. Once one message has the flag, every assistant message in the record needs
 }
 ```
 
-Packing counts every record's tokens at startup. For large datasets, set
-`packed_sequence.length_workers` to spread the count over that many processes per rank.
+### Large Datasets
+
+Packing needs every record's token count, so by default each rank loads its share of the data
+and counts it at every start. `packed_sequence.length_workers` spreads the count over that many
+processes per rank. When that is still too slow, or the share does not fit in memory, build a
+sample index once, on CPUs, and name it in the recipe:
+
+```yaml
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_meta_dataset
+  path_or_dataset: /data/meta.json
+  shard_data: true
+  index_dir: /data/index
+```
+
+```bash
+python -m nemo_automodel.recipes.vlm.sample_index recipe.yaml
+```
+
+The index holds each record's position and token count. Training then packs from the saved
+counts and reads records from disk as it uses them. One index serves any number of GPUs and any
+pack length. To build it on several nodes, run `--part I --parts N` for every part and then
+`--merge --parts N`. `--overwrite` replaces an index, and refuses a directory that holds anything else.
+
+Rebuild the index after changing the data or the recipe's processor section. Training stops with an
+error at startup if the processor or a source's settings changed, or if a data file has another size
+or checksum. The checksum covers all of a file up to 64 KB and 16 evenly spread blocks of a larger one,
+so a small edit that keeps a larger file's size can go unnoticed. Images are not checked: rebuild
+after replacing one whose size its record does not state.
+
+A source with a `sample_ratio` above 1 repeats its records, and packing tends to put a record's
+copies in the same pack. Set `packed_sequence.pack_groups` to at least the largest `sample_ratio`,
+rounded up, to keep them in different packs.
+
+### Image Size
+
+Images keep their own size, at one token per 40-pixel patch. `processor.max_image_pixels` shrinks
+images with more pixels than that, keeping their shape.
 
 ## Model Reference
 

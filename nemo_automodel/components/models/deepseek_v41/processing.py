@@ -449,6 +449,10 @@ class DeepseekV41Processor(ProcessorMixin):
             data["image_grid_hws"] = torch.tensor(all_grids, dtype=torch.long)
         return BatchFeature(data=data, tensor_type=return_tensors)
 
+    def packing_fingerprint(self) -> None:
+        """Return None: token counts of this processor cannot be saved in a sample index yet."""
+        return None
+
     def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]]) -> tuple[int, int]:
         """Count unshifted chat and image tokens without decoding image pixels.
 
