@@ -14,17 +14,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, TypedDict
 
 from datasets import load_dataset
 
 from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_limit
 
 if TYPE_CHECKING:
+    from datasets import Dataset
     from transformers import PreTrainedTokenizerBase
 
 from nemo_automodel.components.datasets.utils import SFTSingleTurnPreprocessor
+
+
+class _HellaSwagBatch(TypedDict):
+    ctx: Sequence[str]
+    endings: Sequence[Sequence[str]]
+    label: Sequence[str | int]
+
+
+class _TokenizedExample(TypedDict):
+    input_ids: list[int]
+    attention_mask: list[int]
+    labels: list[int]
+    loss_mask: list[int]
 
 
 @dataclass
@@ -103,29 +118,29 @@ class HellaSwag:
         processor.pad_to_max_length = pad_to_max_length
         self.dataset = processor.process(raw_datasets, self)
 
-    def get_context(self, examples):
+    def get_context(self, examples: _HellaSwagBatch | Dataset) -> Sequence[str]:
         """Extracts the context part of each example.
 
         Args:
             examples (dict): A dictionary containing example data with a "ctx" key.
 
         Returns:
-            list[str]: List of context strings.
+            Sequence[str]: Context strings in batch order.
         """
         return examples["ctx"]
 
-    def get_target(self, examples):
+    def get_target(self, examples: _HellaSwagBatch | Dataset) -> list[str]:
         """Extracts the correct ending based on the label.
 
         Args:
-            examples (dict): A dictionary with "endings" (list of strings) and "label" (index of correct ending).
+            examples (dict): A dictionary with "endings" (choices per row) and "label" (one index per row).
 
         Returns:
             list[str]: The gold target strings based on the label index.
         """
         return [endings[int(lbl)] for endings, lbl in zip(examples["endings"], examples["label"], strict=False)]
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> _TokenizedExample:
         """Get a processed example by index.
 
         Args:
@@ -137,7 +152,7 @@ class HellaSwag:
         ans = self.dataset[index]
         return ans
 
-    def __len__(self):
+    def __len__(self) -> int:
         """Get the number of examples in the dataset.
 
         Returns:
