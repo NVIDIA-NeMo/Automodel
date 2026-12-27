@@ -200,14 +200,15 @@ dataset:
   - Template requirement example for `reasoning_content`:
 ```jinja
 {%- if message.reasoning_content %}
-{% generation %}
-{{ "<think>\n" + message.reasoning_content + "\n</think>\n" }}
-{% endgeneration %}
+{%- generation %}
+{{- "<think>\n" + message.reasoning_content + "\n</think>\n" }}
+{%- endgeneration %}
 {%- endif %}
-{% generation %}
-{{ message.content }}
-{% endgeneration %}
+{%- generation %}
+{{- message.content }}
+{%- endgeneration %}
 ```
+  - Keep the `-` in these tags. Without it, the line breaks between them become extra newlines in the training text.
   - For single-turn tool calling (one tool call per conversation), omit the tool response and final assistant message:
 ```json
 {
