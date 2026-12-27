@@ -164,7 +164,9 @@ class MLA(nn.Module):
                 )
             else:  # pragma: no cover - torch.compile path exercised on GPU benchmark runs only
                 logger.warning("compile MLA forward: torch.compile(fullgraph=True) the MLA forward (attn=sdpa).")
-                self._compiled_forward = torch.compile(self._forward_impl, fullgraph=True, dynamic=False)
+                self._compiled_forward = torch.compile(
+                    self._forward_impl, fullgraph=True, dynamic=False, options={"batch_invariant": True}
+                )
 
     def forward(
         self,

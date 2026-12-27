@@ -436,7 +436,7 @@ def _compiled_flex_attention():
     if _COMPILED_FLEX_ATTENTION[0] is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        _COMPILED_FLEX_ATTENTION[0] = torch.compile(flex_attention, dynamic=True)
+        _COMPILED_FLEX_ATTENTION[0] = torch.compile(flex_attention, dynamic=True, options={"batch_invariant": True})
     return _COMPILED_FLEX_ATTENTION[0]
 
 

@@ -122,17 +122,21 @@ def _ssm_gate(a: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor) -> to
     return -a_log.float().exp() * F.softplus(a.float() + dt_bias)
 
 
-_zero_centered_rms_norm_compiled = torch.compile(_zero_centered_rms_norm, dynamic=True)
-_ssm_gate_compiled = torch.compile(_ssm_gate, dynamic=True)
+_zero_centered_rms_norm_compiled = torch.compile(
+    _zero_centered_rms_norm, dynamic=True, options={"batch_invariant": True}
+)
+_ssm_gate_compiled = torch.compile(_ssm_gate, dynamic=True, options={"batch_invariant": True})
 # These chains round an intermediate to a low-precision dtype; emulating the cast keeps
 # the fused kernel's rounding identical to eager.
 _add_zero_centered_rms_norm_compiled = torch.compile(
-    _add_zero_centered_rms_norm, dynamic=True, options={"emulate_precision_casts": True}
+    _add_zero_centered_rms_norm, dynamic=True, options={"emulate_precision_casts": True, "batch_invariant": True}
 )
 _rms_norm_gated_silu_compiled = torch.compile(
-    _rms_norm_gated_silu, dynamic=True, options={"emulate_precision_casts": True}
+    _rms_norm_gated_silu, dynamic=True, options={"emulate_precision_casts": True, "batch_invariant": True}
 )
-_silu_mul_compiled = torch.compile(_silu_mul, dynamic=True, options={"emulate_precision_casts": True})
+_silu_mul_compiled = torch.compile(
+    _silu_mul, dynamic=True, options={"emulate_precision_casts": True, "batch_invariant": True}
+)
 
 
 def _fusable(*tensors: torch.Tensor) -> bool:

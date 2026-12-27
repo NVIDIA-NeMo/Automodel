@@ -121,7 +121,7 @@ def test_compile_dispatch_is_instance_local_and_preserves_state(
     def fake_compile(function, **kwargs):
         assert kwargs["dynamic"] is False
         assert kwargs["options"]["emulate_precision_casts"] is True
-        assert kwargs["options"] == optimized_kernels._compile_options()
+        assert kwargs["options"] == {**optimized_kernels._compile_options(), "batch_invariant": True}
         compiled_names.append(function.__name__)
 
         def wrapped(*args):

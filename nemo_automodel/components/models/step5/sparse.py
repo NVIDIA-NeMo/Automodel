@@ -189,7 +189,7 @@ def _gather_region_payload(
     return packed_keys, packed_logits
 
 
-_compiled_gather_region_payload = torch.compile(_gather_region_payload, dynamic=True)
+_compiled_gather_region_payload = torch.compile(_gather_region_payload, dynamic=True, options={"batch_invariant": True})
 
 
 def gather_region_payload(

@@ -85,7 +85,7 @@ build for GB200 (SM100) and GB300 (SM103). Pass `--build-arg MOK_ARCH=SM100` or
 `--build-arg MOK_ARCH=SM103` to build for a single target. MoK recipes require
 Blackwell GPUs; H100 GPUs are unsupported.
 Outside the image, install it with `MOK_ARCH=ALL uv sync --extra mok` on Linux
-with Python 3.12+, CUDA-enabled PyTorch 2.10+ and the matching CUDA 13 toolkit.
+with Python 3.12+, CUDA-enabled PyTorch 2.13+ and the matching CUDA 13 toolkit.
 Use `MOK_ARCH=SM100` or `MOK_ARCH=SM103` for a single target. Run
 `uv cache clean mixture-of-kittens` before switching architectures in an existing
 installation, then add
@@ -205,6 +205,16 @@ newer Transformers. Run it in the project environment with:
 
 ```bash
 python tools/lint_transformers_pin.py
+```
+
+`tools/lint_torch_compile.py` requires every `torch.compile` call outside `tests/` to pass
+`options={"batch_invariant": True}`. Without it, each GPU times several launch configurations
+of a reduction kernel on first use and keeps the fastest; they sum in different orders, so
+ranks and runs round differently. `torch.compile` takes `mode` or `options`, not both: spell a
+mode as `options={**torch._inductor.list_mode_options(mode), "batch_invariant": True}`. Run it with:
+
+```bash
+python tools/lint_torch_compile.py
 ```
 
 ## Python annotation coverage

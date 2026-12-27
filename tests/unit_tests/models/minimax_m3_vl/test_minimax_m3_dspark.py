@@ -241,7 +241,11 @@ def test_minimax_m3_flex_attention_compiles_with_dynamic_shapes(monkeypatch):
     try:
         importlib.reload(minimax_m3_dspark)
         assert captured["fn"] is minimax_m3_dspark.flex_attention
-        assert captured["kwargs"] == {"mode": "max-autotune-no-cudagraphs", "dynamic": True}
+        # The max-autotune-no-cudagraphs mode, spelled as its options so that batch_invariant can go with it.
+        assert captured["kwargs"] == {
+            "options": {"max_autotune": True, "coordinate_descent_tuning": True, "batch_invariant": True},
+            "dynamic": True,
+        }
     finally:
         monkeypatch.undo()
         importlib.reload(minimax_m3_dspark)

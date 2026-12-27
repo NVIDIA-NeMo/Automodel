@@ -75,9 +75,9 @@ def _compile_router_weight_cores() -> None:
     global _rw_fwd_dispatch, _rw_bwd_x_dispatch, _rw_bwd_probs_dispatch, _RW_CORES_COMPILED
     if _RW_CORES_COMPILED:
         return
-    _rw_fwd_dispatch = torch.compile(_rw_fwd_core, dynamic=True)
-    _rw_bwd_x_dispatch = torch.compile(_rw_bwd_x_core, dynamic=True)
-    _rw_bwd_probs_dispatch = torch.compile(_rw_bwd_probs_core, dynamic=True)
+    _rw_fwd_dispatch = torch.compile(_rw_fwd_core, dynamic=True, options={"batch_invariant": True})
+    _rw_bwd_x_dispatch = torch.compile(_rw_bwd_x_core, dynamic=True, options={"batch_invariant": True})
+    _rw_bwd_probs_dispatch = torch.compile(_rw_bwd_probs_core, dynamic=True, options={"batch_invariant": True})
     _RW_CORES_COMPILED = True
 
 

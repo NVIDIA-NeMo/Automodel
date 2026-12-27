@@ -81,7 +81,10 @@ class TestQwen3MoeCompileAttn:
             attn = self._build(mock_lin, mock_rms, mock_attn, backend)
         assert attn._compiled_forward is None
         assert [call.args[0].__name__ for call in compile_fn.call_args_list] == ["_project_qkv", "_project_output"]
-        assert all(call.kwargs == {"fullgraph": True, "dynamic": False} for call in compile_fn.call_args_list)
+        assert all(
+            call.kwargs == {"fullgraph": True, "dynamic": False, "options": {"batch_invariant": True}}
+            for call in compile_fn.call_args_list
+        )
 
     @pytest.mark.parametrize("option", [{"linear": "te"}, {"rms_norm": "te"}])
     def test_fa4_rejects_uncompilable_projection_settings(

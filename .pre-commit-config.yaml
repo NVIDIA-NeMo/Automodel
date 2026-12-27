@@ -99,3 +99,9 @@ repos:
         entry: python tools/lint_transformers_pin.py
         files: '^(nemo_automodel|tests)/.*\.py$'
         types: [python]
+      - id: torch-compile-batch-invariant
+        name: "Require batch_invariant on torch.compile"
+        language: system
+        entry: python tools/lint_torch_compile.py
+        files: '^(nemo_automodel|tools|scripts|examples|tutorials)/.*\.py$|^app\.py$'
+        types: [python]

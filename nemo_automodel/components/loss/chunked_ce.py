@@ -206,7 +206,11 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
         self.reduction = reduction
         self._compute_loss: Callable[
             [torch.Tensor, torch.Tensor, torch.Tensor, int, torch.dtype | None], torch.Tensor
-        ] = torch.compile(_linear_cross_entropy, dynamic=True) if compile else _linear_cross_entropy
+        ] = (
+            torch.compile(_linear_cross_entropy, dynamic=True, options={"batch_invariant": True})
+            if compile
+            else _linear_cross_entropy
+        )
 
     @staticmethod
     def validate_lm_head(lm_head: nn.Module | None, *, model_config: PretrainedConfig | None = None) -> nn.Linear:

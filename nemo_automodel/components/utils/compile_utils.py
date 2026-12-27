@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Protocol, TypeAlias, TypedDict
 
 import torch
+import torch._inductor
 import torch.nn as nn
 
 logger = logging.getLogger(__name__)
@@ -231,6 +232,10 @@ def _resolve_compile_kwargs(config: CompileConfig) -> tuple[_CompileKwargs, dict
     ``CompileConfig.options`` therefore replaces ``mode``, and combining
     options with a non-default mode is an explicit error.
 
+    The Inductor backend always compiles with ``batch_invariant``, which keeps one launch configuration per
+    reduction kernel instead of timing candidates that round differently on each GPU. It is an option, so
+    Inductor receives the mode as the options that mode stands for. Other backends do not take Inductor options.
+
     Returns:
         The keyword arguments other than ``options``, and the options to pass when non-empty.
     """
@@ -239,12 +244,14 @@ def _resolve_compile_kwargs(config: CompileConfig) -> tuple[_CompileKwargs, dict
         "fullgraph": config.fullgraph,
         "dynamic": config.dynamic,
     }
-    if options:
-        if config.mode and config.mode != "default":
-            raise ValueError(
-                "CompileConfig.mode and CompileConfig.options are mutually exclusive in torch.compile; set only one."
-            )
-    else:
+    if options and config.mode and config.mode != "default":
+        raise ValueError(
+            "CompileConfig.mode and CompileConfig.options are mutually exclusive in torch.compile; set only one."
+        )
+    if config.backend is None or config.backend == "inductor":
+        mode_options = torch._inductor.list_mode_options(config.mode or "default", config.dynamic)
+        options = {**mode_options, **options, "batch_invariant": True}
+    elif not options:
         compile_kwargs["mode"] = config.mode
     if config.backend is not None:
         compile_kwargs["backend"] = config.backend

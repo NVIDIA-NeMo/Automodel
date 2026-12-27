@@ -53,7 +53,9 @@ def _compile_for_cuda(fn: Callable[_P, torch.Tensor]) -> Callable[_P, torch.Tens
     limit, then run eagerly. ``emulate_precision_casts`` rounds wherever the eager operations do,
     in the generated backward too.
     """
-    return torch.compile(fn, dynamic=False, fullgraph=True, options={"emulate_precision_casts": True})
+    return torch.compile(
+        fn, dynamic=False, fullgraph=True, options={"emulate_precision_casts": True, "batch_invariant": True}
+    )
 
 
 def _mark_token_dims(*tensors: torch.Tensor, dimensions: int | list[int] = 0) -> None:

@@ -120,7 +120,7 @@ def _compiled_flex_attention(attention_module: torch.nn.Module):
     if compiled is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        compiled = torch.compile(flex_attention, dynamic=True)
+        compiled = torch.compile(flex_attention, dynamic=True, options={"batch_invariant": True})
         attention_module._gemma4_cp_compiled_flex_attn = compiled
     return compiled
 

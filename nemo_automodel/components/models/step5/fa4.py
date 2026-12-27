@@ -180,7 +180,7 @@ def _block_lists(
 
 
 # Packed document boundaries change the number of regions between microbatches.
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, options={"batch_invariant": True})
 def _region_tiles(
     ids: torch.Tensor,
     token_regions: torch.Tensor,
@@ -220,7 +220,7 @@ def _region_tiles(
     return grids[0], grids[1]
 
 
-@torch.compile(dynamic=False)
+@torch.compile(dynamic=False, options={"batch_invariant": True})
 def _compact_selected_tiles(present: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Compact a boolean block grid into FA4 partial-block counts and indices."""
     columns = torch.arange(present.shape[-1], device=present.device, dtype=torch.int32)
@@ -256,7 +256,7 @@ def _provider_heads(tensor: torch.Tensor, *, batch: int, heads_per_group: int) -
     return tensor.unflatten(0, (batch, -1)).squeeze(2).repeat_interleave(heads_per_group, dim=1)
 
 
-@torch.compile(dynamic=False)
+@torch.compile(dynamic=False, options={"batch_invariant": True})
 def _split_forward_full_blocks(
     counts: torch.Tensor, indices: torch.Tensor, *, prefix_length: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -306,7 +306,7 @@ class _BackwardBlockPartition(NamedTuple):
     full_indices: torch.Tensor
 
 
-@torch.compile(dynamic=False)
+@torch.compile(dynamic=False, options={"batch_invariant": True})
 def _split_backward_full_blocks(
     counts: torch.Tensor, indices: torch.Tensor, *, prefix_length: int
 ) -> _BackwardBlockPartition:

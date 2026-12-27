@@ -117,7 +117,7 @@ def compile_norm_core() -> None:
         return
     options = _compile_options()
     if options is not None:
-        _rms_norm = torch.compile(_rms_norm_core, dynamic=False, options=options)
+        _rms_norm = torch.compile(_rms_norm_core, dynamic=False, options={**options, "batch_invariant": True})
     _NORM_COMPILED = True
 
 
@@ -132,8 +132,8 @@ def compile_hc_cores() -> None:
         return
     options = _compile_options()
     if options is not None:
-        _hc_collapse = torch.compile(_hc_collapse_core, dynamic=False, options=options)
-        _hc_expand = torch.compile(_hc_expand_core, dynamic=False, options=options)
+        _hc_collapse = torch.compile(_hc_collapse_core, dynamic=False, options={**options, "batch_invariant": True})
+        _hc_expand = torch.compile(_hc_expand_core, dynamic=False, options={**options, "batch_invariant": True})
     _HC_COMPILED = True
 
 

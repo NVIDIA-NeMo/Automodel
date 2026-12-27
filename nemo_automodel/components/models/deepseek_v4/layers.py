@@ -1425,9 +1425,9 @@ class DeepseekV4HyperConnection(nn.Module):
         if compile_hc:
             # PP deep-copies modules before materializing their meta parameters.
             # Compile a pure function: a bound-method closure would retain the source module.
-            self._project = torch.compile(self._project, dynamic=False)
-            self.collapse = torch.compile(self.collapse, dynamic=False)
-            self.expand = torch.compile(self._expand_fused, dynamic=False)
+            self._project = torch.compile(self._project, dynamic=False, options={"batch_invariant": True})
+            self.collapse = torch.compile(self.collapse, dynamic=False, options={"batch_invariant": True})
+            self.expand = torch.compile(self._expand_fused, dynamic=False, options={"batch_invariant": True})
 
     @torch.no_grad()
     def init_weights(self, init_std: float) -> None:

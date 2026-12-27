@@ -42,7 +42,7 @@ ModulationDtype = Literal["bfloat16", "float32", "mixed"]
 # Automatic dynamic shapes: the sequence length changes with the prompt length, and a static
 # compile would hit the recompile limit and fall back to eager flex attention, which
 # materializes the dense attention matrix.
-_compiled_flex_attention = torch.compile(flex_attention)
+_compiled_flex_attention = torch.compile(flex_attention, options={"batch_invariant": True})
 
 
 def modulate(x: Tensor, shift: Tensor, scale: Tensor, dtype: ModulationDtype) -> Tensor:

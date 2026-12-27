@@ -29,6 +29,7 @@ bandit -r app.py nemo_automodel examples scripts tools tutorials -t B614
 python tools/lint_numpy_pickle.py # requires explicit allow_pickle=False on NumPy load/save, including tests
 python tools/lint_no_globals.py   # exits non-zero on globals() / module-namespace mutation
 python tools/lint_transformers_pin.py # exits non-zero on a transformers reference the pinned release lacks, including tests
+python tools/lint_torch_compile.py # exits non-zero on a torch.compile call without options={"batch_invariant": True}
 ```
 
 To lint a single file or directory:
@@ -53,6 +54,7 @@ ruff check --fix nemo_automodel/components/models/llama/
 | No pickle | S301/S403 | Security: forbids `pickle.load` |
 | Restricted PyTorch load | B614 | Requires explicit `weights_only=True` for `torch.load` |
 | No module-namespace mutation | `tools/lint_no_globals.py` | Bans `globals()`, module-scope `vars()`, `sys.modules[__name__].__dict__` and `setattr(sys.modules[__name__], ...)`; only the PEP 562 cache `globals()[name] = ...` inside a module-level `__getattr__(name)` is exempt |
+| Batch-invariant `torch.compile` | `tools/lint_torch_compile.py` | Requires `options={"batch_invariant": True}` on every `torch.compile` call, so ranks and runs launch reduction kernels with the same configuration; `tests/` is not checked |
 | Ambiguous variable names | E741 | Error (e.g., `l`, `O`, `I`) |
 
 Tests (`tests/`) are excluded from Ruff, Bandit and the module-namespace

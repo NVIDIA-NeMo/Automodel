@@ -67,7 +67,7 @@ def _rms_norm(hidden: torch.Tensor, weight: torch.Tensor, eps: float, output_dty
 @torch.compile(
     fullgraph=True,
     dynamic=True,
-    options={"emulate_precision_casts": True},
+    options={"emulate_precision_casts": True, "batch_invariant": True},
 )
 def _residual_rms_norm(
     hidden: torch.Tensor, weight: torch.Tensor, eps: float, output_dtype: torch.dtype
@@ -78,7 +78,7 @@ def _residual_rms_norm(
 @torch.compile(
     fullgraph=True,
     dynamic=True,
-    options={"emulate_precision_casts": True},
+    options={"emulate_precision_casts": True, "batch_invariant": True},
 )
 def _activation_rms_norm(
     hidden: torch.Tensor, weight: torch.Tensor, eps: float, output_dtype: torch.dtype
@@ -92,7 +92,7 @@ def _activation_rms_norm(
 @torch.compile(
     fullgraph=True,
     dynamic=True,
-    options={"emulate_precision_casts": True},
+    options={"emulate_precision_casts": True, "batch_invariant": True},
 )
 def _grouped_rms_norm(
     hidden: torch.Tensor, weight: torch.Tensor, eps: float, output_dtype: torch.dtype
@@ -291,7 +291,7 @@ def fused_attention(
 region_replay: RecomputeReplay[RegionSelection] = RecomputeReplay("Step5 CSA route")
 
 
-@torch.compile(fullgraph=True)
+@torch.compile(fullgraph=True, options={"batch_invariant": True})
 def clamped_swiglu(gate: torch.Tensor, up: torch.Tensor, limit: float) -> torch.Tensor:
     """Fuse FP32 SwiGLU and its derivative without FP32 activation temporaries.
 

@@ -208,8 +208,8 @@ def test_compiled_create_block_mask_is_cached(monkeypatch):
     sentinel = object()
     calls = []
 
-    def compile_fn(fn, dynamic):
-        calls.append((fn, dynamic))
+    def compile_fn(fn, dynamic, options):
+        calls.append((fn, dynamic, options))
         return sentinel
 
     monkeypatch.setattr(dflash_mask, "_compiled_create_block_mask", None)
@@ -218,7 +218,7 @@ def test_compiled_create_block_mask_is_cached(monkeypatch):
     assert dflash_mask._get_compiled_create_block_mask() is sentinel
     assert dflash_mask._get_compiled_create_block_mask() is sentinel
     # dynamic=True: rationale at the compile site in dflash_mask.py.
-    assert calls == [(dflash_mask.create_block_mask, True)]
+    assert calls == [(dflash_mask.create_block_mask, True, {"batch_invariant": True})]
 
 
 def test_block_mask_uncompiled_cpu_smoke():

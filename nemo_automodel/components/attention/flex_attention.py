@@ -15,6 +15,7 @@
 from typing import Any, Callable, ClassVar
 
 import torch
+import torch._inductor
 from torch.nn.attention.flex_attention import (
     BlockMask,
     _mask_mod_signature,
@@ -49,7 +50,11 @@ class FlexAttention(torch.nn.Module):
 
     # We registered flex_attention related attributes as class variables as we
     # need to amortize the cost of compilation.
-    flex_attn: ClassVar[Callable[..., Any]] = torch.compile(flex_attention, mode="max-autotune-no-cudagraphs")
+    # torch.compile takes a mode or options, not both: pass the mode as its options.
+    flex_attn: ClassVar[Callable[..., Any]] = torch.compile(
+        flex_attention,
+        options={**torch._inductor.list_mode_options("max-autotune-no-cudagraphs"), "batch_invariant": True},
+    )
     # Cache key to the created BlockMask. Matching layers can share a mask,
     # while different tensor geometries and devices receive distinct masks.
     block_masks: ClassVar[dict[FLEX_ATTN_MASK_T, BlockMask]] = {}

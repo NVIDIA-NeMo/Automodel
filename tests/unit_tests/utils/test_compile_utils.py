@@ -319,7 +319,9 @@ class TestCompileModel:
 
         mock_configure.assert_called_once_with(cache_size_limit=512)
         mock_fa_fix.assert_called_once()
-        mock_torch_compile.assert_called_once_with(self.model, mode="default", fullgraph=False, dynamic=False)
+        mock_torch_compile.assert_called_once_with(
+            self.model, fullgraph=False, dynamic=False, options={"batch_invariant": True}
+        )
         assert result is mock_compiled_model
 
     @patch("nemo_automodel.components.utils.compile_utils.configure_torch_dynamo")
@@ -335,8 +337,18 @@ class TestCompileModel:
 
         mock_configure.assert_called_once_with(cache_size_limit=256)
         mock_fa_fix.assert_called_once()
+        # Inductor takes the mode as the options it stands for, next to batch_invariant.
         mock_torch_compile.assert_called_once_with(
-            self.model, mode="max-autotune", fullgraph=False, dynamic=False, backend="inductor"
+            self.model,
+            fullgraph=False,
+            dynamic=False,
+            backend="inductor",
+            options={
+                "max_autotune": True,
+                "triton.cudagraphs": True,
+                "coordinate_descent_tuning": True,
+                "batch_invariant": True,
+            },
         )
         assert result is mock_compiled_model
 
@@ -368,9 +380,28 @@ class TestCompileModel:
         result = compile_model(self.model, config)
 
         mock_torch_compile.assert_called_once_with(
-            self.model, fullgraph=True, dynamic=True, options={"some_option": "value"}
+            self.model, fullgraph=True, dynamic=True, options={"some_option": "value", "batch_invariant": True}
         )
         assert result is mock_compiled_model
+
+    @patch("nemo_automodel.components.utils.compile_utils.configure_torch_dynamo")
+    @patch("nemo_automodel.components.utils.compile_utils.apply_flash_attention_compile_fix")
+    @patch("nemo_automodel.components.utils.compile_utils.torch.compile")
+    def test_other_backend_gets_no_inductor_option(self, mock_torch_compile, mock_fa_fix, mock_configure):
+        """batch_invariant is an Inductor option; another backend keeps the mode and receives no options."""
+        mock_torch_compile.return_value = MagicMock(spec=nn.Module)
+
+        compile_model(self.model, CompileConfig(enabled=True, mode="reduce-overhead", backend="aot_eager"))
+
+        mock_torch_compile.assert_called_once_with(
+            self.model, mode="reduce-overhead", fullgraph=False, dynamic=False, backend="aot_eager"
+        )
+
+    def test_user_option_cannot_disable_batch_invariant(self):
+        from nemo_automodel.components.utils.compile_utils import _resolve_compile_kwargs
+
+        _, options = _resolve_compile_kwargs(CompileConfig(enabled=True, options={"batch_invariant": False}))
+        assert options == {"batch_invariant": True}
 
     def test_options_with_non_default_mode_raises(self):
         """torch.compile treats mode and options as mutually exclusive; reject the combination."""
@@ -410,7 +441,17 @@ class TestCompileModuleInplace:
                 module,
                 CompileConfig(enabled=True, mode="max-autotune", fullgraph=True, dynamic=True, backend="inductor"),
             )
-        mock_compile.assert_called_once_with(mode="max-autotune", fullgraph=True, dynamic=True, backend="inductor")
+        mock_compile.assert_called_once_with(
+            fullgraph=True,
+            dynamic=True,
+            backend="inductor",
+            options={
+                "max_autotune": True,
+                "triton.cudagraphs": True,
+                "coordinate_descent_tuning": True,
+                "batch_invariant": True,
+            },
+        )
 
 
 class _YamlOptions:
@@ -435,7 +476,10 @@ class TestYamlBackedCompileOptions:
         compile_model(model, config)
 
         mock_torch_compile.assert_called_once_with(
-            model, fullgraph=False, dynamic=False, options={"max_autotune": True, "mode_tag": "x"}
+            model,
+            fullgraph=False,
+            dynamic=False,
+            options={"max_autotune": True, "mode_tag": "x", "batch_invariant": True},
         )
 
     def test_config_node_option_with_unsupported_value_raises(self):

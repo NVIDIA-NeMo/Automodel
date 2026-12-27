@@ -157,9 +157,11 @@ def _losses_and_logit_gradients_core(
 
 
 # Compiled for static shapes first: a symbolic vocabulary width makes the generated kernels divide per element.
-_compiled_token_losses = torch.compile(_token_losses_core, fullgraph=True)
-_compiled_logit_gradients = torch.compile(_logit_gradients_core, fullgraph=True)
-_compiled_losses_and_logit_gradients = torch.compile(_losses_and_logit_gradients_core, fullgraph=True)
+_compiled_token_losses = torch.compile(_token_losses_core, fullgraph=True, options={"batch_invariant": True})
+_compiled_logit_gradients = torch.compile(_logit_gradients_core, fullgraph=True, options={"batch_invariant": True})
+_compiled_losses_and_logit_gradients = torch.compile(
+    _losses_and_logit_gradients_core, fullgraph=True, options={"batch_invariant": True}
+)
 
 
 def _wide_head(weight: torch.Tensor) -> torch.Tensor:

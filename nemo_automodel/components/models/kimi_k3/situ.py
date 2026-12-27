@@ -345,14 +345,18 @@ def _compile_situ_cores() -> None:
     global _weighted_situ_fwd_fused_dispatch, _weighted_situ_bwd_fused_dispatch, _dense_situ_dispatch
     if _SITU_CORES_COMPILED:
         return
-    _situ_fwd_core = torch.compile(_situ_fwd_core, dynamic=True)
-    _situ_bwd_core = torch.compile(_situ_bwd_core, dynamic=True)
-    _attn_res_core = torch.compile(_attn_res_core, dynamic=True)
+    _situ_fwd_core = torch.compile(_situ_fwd_core, dynamic=True, options={"batch_invariant": True})
+    _situ_bwd_core = torch.compile(_situ_bwd_core, dynamic=True, options={"batch_invariant": True})
+    _attn_res_core = torch.compile(_attn_res_core, dynamic=True, options={"batch_invariant": True})
     # Whole-tensor fused passes used by _WeightedSiTUFunction instead of the chunk loop,
     # and the dense / shared-expert activation (SituAndMul).
-    _weighted_situ_fwd_fused_dispatch = torch.compile(_weighted_situ_fwd_fused, dynamic=True)
-    _weighted_situ_bwd_fused_dispatch = torch.compile(_weighted_situ_bwd_fused, dynamic=True)
-    _dense_situ_dispatch = torch.compile(_dense_situ_core, dynamic=True)
+    _weighted_situ_fwd_fused_dispatch = torch.compile(
+        _weighted_situ_fwd_fused, dynamic=True, options={"batch_invariant": True}
+    )
+    _weighted_situ_bwd_fused_dispatch = torch.compile(
+        _weighted_situ_bwd_fused, dynamic=True, options={"batch_invariant": True}
+    )
+    _dense_situ_dispatch = torch.compile(_dense_situ_core, dynamic=True, options={"batch_invariant": True})
     _SITU_CORES_COMPILED = True
 
 
@@ -389,7 +393,7 @@ def _compile_norm_core() -> None:
     global _rms_norm_dispatch, _RMS_NORM_COMPILED
     if _RMS_NORM_COMPILED:
         return
-    _rms_norm_dispatch = torch.compile(_rms_norm_core, dynamic=True)
+    _rms_norm_dispatch = torch.compile(_rms_norm_core, dynamic=True, options={"batch_invariant": True})
     _RMS_NORM_COMPILED = True
 
 

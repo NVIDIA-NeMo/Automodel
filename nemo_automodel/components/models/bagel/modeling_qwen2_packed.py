@@ -343,7 +343,7 @@ def apply_rotary_pos_emb(
 # ---------------------------------------------------------------------------
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, options={"batch_invariant": True})
 def _bagel_fused_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Fused SwiGLU gate: ``silu(gate) * up`` in a single compiled pointwise kernel.
 
@@ -355,7 +355,7 @@ def _bagel_fused_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.silu(gate) * up
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, options={"batch_invariant": True})
 def _bagel_fused_rope(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> Tuple[torch.Tensor, torch.Tensor]:

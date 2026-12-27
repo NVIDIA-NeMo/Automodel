@@ -52,7 +52,8 @@ def test_compiled_qwen_fa4_packed_forward_backward(mask_form: str, activation_ch
     compile_function = torch.compile
     with patch(
         "nemo_automodel.components.models.qwen3_moe.layers.torch.compile",
-        side_effect=lambda function, **options: compile_function(function, backend=counter, **options),
+        # The counting backend takes no Inductor options.
+        side_effect=lambda function, options, **kwargs: compile_function(function, backend=counter, **kwargs),
     ):
         candidate = Qwen3MoeForCausalLM(
             config, backend=BackendConfig(attn="fa4", compile_attn=True, **backend_options)

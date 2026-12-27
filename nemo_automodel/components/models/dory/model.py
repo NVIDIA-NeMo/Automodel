@@ -296,7 +296,7 @@ def _apply_output_gate_eager(x: torch.Tensor, gate: torch.Tensor) -> torch.Tenso
     return (x * torch.sigmoid(gate.float())).to(x.dtype)
 
 
-_apply_output_gate_compiled = torch.compile(_apply_output_gate_eager)
+_apply_output_gate_compiled = torch.compile(_apply_output_gate_eager, options={"batch_invariant": True})
 
 
 def _apply_output_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:

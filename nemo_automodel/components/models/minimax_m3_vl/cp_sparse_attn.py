@@ -58,7 +58,7 @@ def _get_compiled_flex_attention():
     if _COMPILED_FLEX_ATTENTION is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True)
+        _COMPILED_FLEX_ATTENTION = torch.compile(flex_attention, dynamic=True, options={"batch_invariant": True})
     return _COMPILED_FLEX_ATTENTION
 
 
@@ -76,7 +76,7 @@ def _get_compiled_flash_attention() -> Callable[..., torch.Tensor]:
     if _COMPILED_FLASH_ATTENTION is None:
         from torch.nn.attention.flex_attention import flex_attention
 
-        _COMPILED_FLASH_ATTENTION = torch.compile(flex_attention, dynamic=False)
+        _COMPILED_FLASH_ATTENTION = torch.compile(flex_attention, dynamic=False, options={"batch_invariant": True})
     return _COMPILED_FLASH_ATTENTION
 
 

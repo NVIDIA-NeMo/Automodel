@@ -222,9 +222,9 @@ def hc_cores(compiled: bool) -> HcCores:
     if options is None:
         return HcCores(project=project_core, collapse=collapse_core, expand=expand_core)
     return HcCores(
-        project=torch.compile(project_core, dynamic=False, options=options),
-        collapse=torch.compile(collapse_core, dynamic=False, options=options),
-        expand=torch.compile(_expand_core_four_streams, dynamic=False, options=options),
+        project=torch.compile(project_core, dynamic=False, options={**options, "batch_invariant": True}),
+        collapse=torch.compile(collapse_core, dynamic=False, options={**options, "batch_invariant": True}),
+        expand=torch.compile(_expand_core_four_streams, dynamic=False, options={**options, "batch_invariant": True}),
     )
 
 
@@ -234,7 +234,7 @@ def rms_norm_core(compiled: bool) -> NormCore:
     options = _compile_options() if compiled else None
     if options is None:
         return norm_core
-    return torch.compile(norm_core, dynamic=False, options=options)
+    return torch.compile(norm_core, dynamic=False, options={**options, "batch_invariant": True})
 
 
 @cache
@@ -243,4 +243,4 @@ def rms_norm_gated_core(compiled: bool) -> GatedNormCore:
     options = _compile_options() if compiled else None
     if options is None:
         return gated_norm_core
-    return torch.compile(gated_norm_core, dynamic=False, options=options)
+    return torch.compile(gated_norm_core, dynamic=False, options={**options, "batch_invariant": True})

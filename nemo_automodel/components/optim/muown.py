@@ -185,7 +185,7 @@ def _newton_schulz(update: Tensor, epsilon: float | Tensor, *, matrix_transposed
     return (value.mT if matrix_transposed else value).contiguous()
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def _prepare_direction(
     weight: Tensor, magnitude: Tensor, norm: Tensor, gradient: Tensor, axis: int
 ) -> tuple[Tensor, Tensor, Tensor]:
@@ -211,7 +211,7 @@ def _prepare_direction(
     return direction, magnitude_gradient, direction_gradient
 
 
-@torch.compile
+@torch.compile(options={"batch_invariant": True})
 def _recompose(weight: Tensor, magnitude: Tensor, direction: Tensor, axis: int) -> Tensor:
     """Compose effective weights with reference-compatible fused arithmetic.
 

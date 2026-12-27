@@ -1223,7 +1223,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         self.apply(partial(_init_weights, buffer_device=buffer_device, init_std=init_std))
 
 
-@torch.compile(fullgraph=True, options={"max_autotune": True})
+@torch.compile(fullgraph=True, options={"max_autotune": True, "batch_invariant": True})
 def quick_geglu_deepep(
     x,
     permuted_probs,
@@ -1243,7 +1243,7 @@ def quick_geglu_deepep(
     return (inter * permuted_probs).to(x.dtype)
 
 
-@torch.compile(fullgraph=True, options={"max_autotune": True})
+@torch.compile(fullgraph=True, options={"max_autotune": True, "batch_invariant": True})
 def swiglu_oai_deepep(x, permuted_probs, alpha: float = 1.702, limit: float = 7.0):
     """SwiGLU-OAI (GPT-OSS / MiniMax-M3) activation for grouped experts.
 
@@ -1266,7 +1266,7 @@ def swiglu_oai_deepep(x, permuted_probs, alpha: float = 1.702, limit: float = 7.
     return (inter * permuted_probs).to(x.dtype)
 
 
-@torch.compile(fullgraph=True, options={"max_autotune": True})
+@torch.compile(fullgraph=True, options={"max_autotune": True, "batch_invariant": True})
 def relu2_deepep(x, permuted_probs):
     """ReLU² activation for DeepEP: relu(x)^2
 
@@ -1277,7 +1277,7 @@ def relu2_deepep(x, permuted_probs):
     return (inter * permuted_probs).to(x.dtype)
 
 
-@torch.compile(fullgraph=True, options={"max_autotune": True})
+@torch.compile(fullgraph=True, options={"max_autotune": True, "batch_invariant": True})
 def _swiglu_clamped_deepep_compiled(
     x: torch.Tensor,
     permuted_probs: torch.Tensor,

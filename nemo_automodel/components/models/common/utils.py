@@ -1210,7 +1210,7 @@ _float32_rms_norm_impl.register_autograd(
 )
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, options={"batch_invariant": True})
 def _float32_rms_norm_fwd(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Compiled fp32 RMSNorm forward — standalone function to minimize dynamo guards.
 
