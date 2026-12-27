@@ -639,7 +639,10 @@ class TestDionFamilyConfigs:
     @pytest.mark.cpu_only
     def test_muon_uneven_and_empty_shards_match_unsharded(self, tmp_path):
         pytest.importorskip("dion")
-        torch.multiprocessing.spawn(_muon_uneven_worker, args=(3, (tmp_path / "rendezvous").as_uri()), nprocs=3)
+        # Other tests disable Dynamo at collection. Dion's fullgraph kernels need it even with the eager backend.
+        with pytest.MonkeyPatch.context() as worker_env:
+            worker_env.delenv("TORCH_COMPILE_DISABLE", raising=False)
+            torch.multiprocessing.spawn(_muon_uneven_worker, args=(3, (tmp_path / "rendezvous").as_uri()), nprocs=3)
 
     @pytest.mark.parametrize("adjust_lr", ["spectral_norm", "rms_norm"])
     def test_muon_transposed_experts_match_independent_matrices(self, adjust_lr, eager_dion):
