@@ -45,7 +45,7 @@ from __future__ import annotations
 import logging
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -90,16 +90,9 @@ def get_active_cp_group() -> "dist.ProcessGroup" | None:
 
 # Active mask spec for the custom-model attn_func (set per step by the caller;
 # None -> plain causal self-key). Keyed implicitly by the single active cp_group.
-_ACTIVE_ATTN_SPEC: "AttnMaskSpec" | None = None
+_ACTIVE_ATTN_SPEC: _AttnSpecGuard | None = None
 # id(cp_group) -> (spec_fingerprint, built_key), so all layers in a step reuse one key.
 _FLEX_KEY_CACHE: dict = {}
-
-# Consumption guard for the per-step AttnMaskSpec. A spec is "armed" when stamped on the
-# attention modules and "consumed" when a magi attention forward actually reads it. If a
-# spec is armed but never consumed, the model silently used a non-magi attention (e.g.
-# flash_attention_2 / sdpa) and the mask would be dropped -- we raise instead.
-_SPEC_ARMED: bool = False
-_SPEC_CONSUMED: bool = False
 
 
 @dataclass
@@ -192,15 +185,53 @@ class AttnMaskSpec:
         return cls(q_ranges, k_ranges, mask_types, total), sample_token_ranges
 
 
-def set_active_attn_spec(spec: "AttnMaskSpec" | None) -> None:
+_Output = TypeVar("_Output")
+
+
+@dataclass
+class _AttnSpecGuard:
+    """Track just one model's use of one batch mask, independently of the cached key."""
+
+    spec: AttnMaskSpec
+    consumed: bool = False
+    finished: bool = False
+
+    def check(self) -> None:
+        if not self.consumed:
+            raise RuntimeError(
+                "A magi AttnMaskSpec was activated but no magi attention consumed it. "
+                "Set model.attn_implementation='magi' on an HF-style model, or "
+                "model.backend.attn='magi' on a factory-based custom model."
+            )
+
+    def watch(self, model: torch.nn.Module) -> None:
+        """Check before loss/backward, including on the final batch. Leave the mask in place for recompute."""
+
+        def begin_forward(_model: torch.nn.Module, _args: tuple[torch.Tensor, ...]) -> None:
+            # Another factory call between batch preparation and this forward cannot count.
+            self.consumed = False
+
+        def check_forward(_model: torch.nn.Module, _args: tuple[torch.Tensor, ...], output: _Output | None) -> None:
+            before.remove()
+            after.remove()
+            # A failed forward must not poison the next batch or hide the original error.
+            self.finished = True
+            if output is not None:
+                self.check()
+
+        before = model.register_forward_pre_hook(begin_forward)
+        after = model.register_forward_hook(check_forward, always_call=True)
+
+
+def set_active_attn_spec(spec: AttnMaskSpec | None) -> None:
     """Set the mask spec the custom-model magi attn_func should apply this step."""
     global _ACTIVE_ATTN_SPEC
-    _ACTIVE_ATTN_SPEC = spec
+    _ACTIVE_ATTN_SPEC = _AttnSpecGuard(spec) if spec is not None else None
 
 
-def get_active_attn_spec() -> "AttnMaskSpec" | None:
+def get_active_attn_spec() -> AttnMaskSpec | None:
     """Return the active mask spec (None -> plain causal self-key)."""
-    return _ACTIVE_ATTN_SPEC
+    return _ACTIVE_ATTN_SPEC.spec if _ACTIVE_ATTN_SPEC is not None else None
 
 
 def build_flex_key(
@@ -229,6 +260,8 @@ def _flex_key_for(
     cp_group, spec, *, num_heads_q, num_heads_kv, head_dim
 ):  # pragma: no cover - requires GPU + magi_attention
     """Return the flex key for ``spec``, rebuilding only when the mask changes."""
+    # Magi's most recent key will now be a flex key, even for the same length.
+    _MAGI_SELF_KEY_LEN.pop(id(cp_group), None)
     fp = spec.fingerprint()
     cached = _FLEX_KEY_CACHE.get(id(cp_group))
     if cached is not None and cached[0] == fp:
@@ -365,7 +398,6 @@ def make_magi_attn_func(softmax_scale: float | None = None):  # pragma: no cover
         if spec is None:
             spec = get_active_attn_spec()
         if spec is not None:
-            _mark_attn_spec_consumed()
             key = _flex_key_for(
                 cp_group,
                 spec,
@@ -383,6 +415,8 @@ def make_magi_attn_func(softmax_scale: float | None = None):  # pragma: no cover
                 device=qf.device,
             )
         o = calc_attn(qf, kf, vf, key, softmax_scale=softmax_scale)[0].to(dtype)
+        if _ACTIVE_ATTN_SPEC is not None and spec is _ACTIVE_ATTN_SPEC.spec:
+            _ACTIVE_ATTN_SPEC.consumed = True
         if bshd:
             o = rearrange(o, "(b s) nh hd -> b s nh hd", b=b)
         return o
@@ -443,22 +477,17 @@ def register_magi_attention() -> None:  # pragma: no cover - requires GPU + magi
                 **kwargs,
             )
 
-        attn_spec = getattr(module, "_magi_attn_spec", None)
-        if attn_spec is not None:
-            # Arbitrary AttnSlice mask (packing / sliding-window / prefix-tree) carried on
-            # the module by :func:`set_attn_spec_on_attention`. The mask rides on ``module``
-            # (already in the HF attention signature) rather than a process-global, so the
-            # HF-registered forward honors it exactly as the custom-model attn_func does --
-            # giving attn_implementation="magi" the same mask support as backend.attn="magi".
-            # cp_size==1 (no dispatch); the flex key encodes the full mask.
+        guard = _module_attn_spec(module)
+        if guard is not None:
+            if cp_group.size() != 1:
+                raise NotImplementedError("HF magi AttnMaskSpec requires cp_size==1.")
             magi_attn_key = _flex_key_for(
                 cp_group,
-                attn_spec,
+                guard.spec,
                 num_heads_q=query.shape[1],
                 num_heads_kv=key.shape[1],
                 head_dim=query.shape[3],
             )
-            _mark_attn_spec_consumed()
         elif getattr(module, "_magi_self_key", False):
             # VLM (cp_size==1) path: the post-image-merge LM sequence length is only
             # known here (query dim 2: [b, nh, s, hd]) and may differ from input_ids
@@ -487,6 +516,8 @@ def register_magi_attention() -> None:  # pragma: no cover - requires GPU + magi
         # scale (Llama, Qwen, ...) ``scaling`` matches FFA's default, but models with a
         # non-default scale (e.g. Cohere) would otherwise be computed with the wrong one.
         o = calc_attn(q, k, v, magi_attn_key, softmax_scale=scaling)[0]
+        if guard is not None:
+            guard.consumed = True
         # ((b s), nh, hd) -> (b, s, nh*hd)
         o = rearrange(o, "(b s) nh hd -> b s (nh hd)", b=b).to(dtype)
         return o, None
@@ -523,45 +554,28 @@ def _get_head_config(model) -> tuple[int, int, int]:
 
 
 def _set_cp_group_on_attention(model, cp_group) -> None:
-    """Stamp ``cp_group`` on every attention sub-module so the FFA forward finds the key."""
+    """Bind the dispatched key and clear any mask from the previous HF batch."""
     for module in model.modules():
         if "Attention" in type(module).__name__:
             module.cp_group = cp_group
+            module._magi_attn_spec = None
 
 
-def _set_attn_spec_on_attention(model, spec: "AttnMaskSpec" | None) -> None:
-    """Stamp the per-step :class:`AttnMaskSpec` on every attention sub-module.
-
-    The HF-registered magi forward reads the spec from ``module`` (a carrier already in
-    the attention call signature) rather than a process-global, so the mask is scoped to
-    this model's attention modules and the HF interface stays signature-clean. Call every
-    step with ``spec`` (or ``None`` to clear). Arms the consumption guard: if the previous
-    step's spec was never consumed by a magi forward, the model silently fell back to a
-    non-magi attention and the mask was dropped -- raise rather than train on the wrong mask.
-
-    Args:
-        model: the (possibly FSDP-wrapped) model whose attention modules to stamp.
-        spec: the mask spec for this step, or ``None`` for plain causal / no mask.
-    """
-    global _SPEC_ARMED, _SPEC_CONSUMED
-    if _SPEC_ARMED and not _SPEC_CONSUMED:
-        raise RuntimeError(
-            "A magi AttnMaskSpec was activated for the previous step but no magi attention "
-            "consumed it: the model is not routing attention through magi (it silently used "
-            "its default attention, e.g. flash_attention_2). Set model.attn_implementation='magi' "
-            "on an HF-style model, or model.backend.attn='magi' on a factory-based custom model."
-        )
-    for module in model.modules():
-        if "Attention" in type(module).__name__:
-            module._magi_attn_spec = spec
-    _SPEC_ARMED = spec is not None
-    _SPEC_CONSUMED = False
+def _module_attn_spec(module: torch.nn.Module) -> _AttnSpecGuard | None:
+    """HF attention modules have no mask attribute until their first Magi batch."""
+    return getattr(module, "_magi_attn_spec", None)
 
 
-def _mark_attn_spec_consumed() -> None:
-    """Record that a magi attention forward read the active :class:`AttnMaskSpec`."""
-    global _SPEC_CONSUMED
-    _SPEC_CONSUMED = True
+def _set_attn_spec_on_attention(model: torch.nn.Module, spec: AttnMaskSpec | None) -> None:
+    """Stamp the language backbone for this step, or clear it for plain causal attention."""
+    guard = _AttnSpecGuard(spec) if spec is not None else None
+    for module in _iter_language_model_attention(model):
+        previous = _module_attn_spec(module)
+        if previous is not None and not previous.finished:
+            previous.check()
+        module._magi_attn_spec = guard
+    if guard is not None:
+        guard.watch(model)
 
 
 def magi_prepare_batch(  # pragma: no cover - requires GPU + magi_attention
@@ -814,36 +828,30 @@ class MagiState:
         ``get_position_ids``), None otherwise; the framework installs it on
         the magi ContextParallelSharder for the token-tensor verbs.
         """
-        # cp=1 prefix-tree mask: the datasets layer cannot import this module (component
-        # independence), so the collate attaches the tree structure and the spec is built
-        # and activated here, out-of-band, for the magi attn_func. Setting it every step
-        # (a spec or None) is self-clearing, so a stale spec never leaks into the next
-        # batch; plain batches omit "prefix_tree".
         prefix_tree = batch.pop("prefix_tree", None)
-        if prefix_tree is not None and self.hf_dispatch:
-            # The prefix-tree mask is handed to the attn_func out-of-band (the HF
-            # attention interface has a fixed signature and cannot receive a custom
-            # mask spec argument). Only the custom-model attn_func reads it; the HF
-            # magi backend uses the plain causal varlen key from magi_prepare_batch
-            # and would silently drop the prefix-tree mask. Fail loudly instead.
-            raise NotImplementedError(
-                "The prefix-tree attention mask is only supported on the custom-model magi "
-                "backend (model.backend.attn='magi'), not the HF magi backend "
-                "(model.attn_implementation='magi'). HF's attention interface cannot receive "
-                "the out-of-band AttnMaskSpec, so the mask would be silently dropped. Load a "
-                "model registered in MODEL_ARCH_MAPPING and set model.backend.attn='magi'."
-            )
-        node_lengths, sample_paths = prefix_tree if prefix_tree is not None else (None, None)
-        spec = AttnMaskSpec.prefix_tree(node_lengths, sample_paths)[0] if prefix_tree is not None else None
-        set_active_attn_spec(spec)
-        local_indices = None
+        if prefix_tree is not None and self.cp_size != 1:
+            raise NotImplementedError("The prefix-tree attention mask requires cp_size==1.")
+        spec = AttnMaskSpec.prefix_tree(*prefix_tree)[0] if prefix_tree is not None else None
         if self.hf_dispatch:
-            # HF path: dispatch the (single causal) sequence across the CP group.
-            batch, _ = magi_prepare_batch(model, batch, self.cp_group)
-            # The dispatched position_ids ARE magi's get_position_ids(key): the
-            # global stream position of every local token.
-            local_indices = batch["position_ids"]
-        elif self.custom and self.cp_size > 1 and is_thd:
+            if spec is None:
+                batch, _ = magi_prepare_batch(model, batch, self.cp_group)
+                return nullcontext, batch, batch["position_ids"]
+
+            # Keep the collator's flat layout and per-completion RoPE positions.
+            # Causal dispatch would replace these positions and can pad the sequence.
+            if self.cp_group is None:
+                raise RuntimeError("HF magi prefix-tree attention requires a CP process group of size 1.")
+            if batch["input_ids"].shape != (1, spec.total_seqlen):
+                raise ValueError(f"HF magi prefix-tree attention requires input_ids of shape [1, {spec.total_seqlen}].")
+            _set_cp_group_on_attention(model, self.cp_group)
+            _set_attn_spec_on_attention(model, spec)
+            return nullcontext, batch, None
+
+        set_active_attn_spec(spec)
+        if _ACTIVE_ATTN_SPEC is not None and model is not None:
+            _ACTIVE_ATTN_SPEC.watch(model)
+        local_indices = None
+        if self.custom and self.cp_size > 1 and is_thd:
             # Custom-model CP packed path: build the *global* THD layout (no TE
             # sharding) then dispatch it with magi's own load-balancing solver.
             batch = make_cp_batch_for_te(None, batch, qkv_format="thd", padding_token_id=pad_id, num_chunks=1)
