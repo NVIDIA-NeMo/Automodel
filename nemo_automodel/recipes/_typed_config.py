@@ -693,6 +693,7 @@ class RecipeConfig:
                 "raw_image_token_budget",
                 "length_workers",
                 "pack_groups",
+                "match_attention_work",
                 "collate_max_length",
                 "attn_implementation",
                 "packing_format",
@@ -720,6 +721,7 @@ class RecipeConfig:
                 raw_image_token_budget=packing_node.get("raw_image_token_budget"),
                 length_workers=packing_node.get("length_workers", 0),
                 pack_groups=packing_node.get("pack_groups", 1),
+                match_attention_work=packing_node.get("match_attention_work", False),
                 collate_max_length=packing_node.get("collate_max_length", None),
                 packing_format=packing_node.get("packing_format", "neat"),
             )

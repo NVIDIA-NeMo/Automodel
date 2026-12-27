@@ -196,6 +196,10 @@ class RankLocalSampler(Sampler[int]):
     This sampler yields ``num_samples`` of the local indices instead, reshuffled each
     epoch when ``shuffle`` is set; ``num_samples`` is the fewest any rank holds, so
     every rank takes the same number of steps.
+
+    The shuffled order is the same on every rank relative to its dataset's length: at any
+    step, all ranks are at the same fraction of their datasets. Packs are sorted by their
+    cost, so ranks train on packs of similar cost together and wait less for each other.
     """
 
     def __init__(self, dataset_len: int, num_samples: int, *, shuffle: bool = True, seed: int = 0) -> None:
@@ -220,7 +224,12 @@ class RankLocalSampler(Sampler[int]):
         if self.shuffle:
             generator = torch.Generator()
             generator.manual_seed(self.seed + self.epoch)
-            order = torch.randperm(self.dataset_len, generator=generator)[: self.num_samples].tolist()
+            # Shuffling range(dataset_len) would give ranks of different lengths unrelated orders. Shuffle
+            # num_samples evenly spaced places instead. The offset, up to dataset_len, varies which samples
+            # are left out and lets every sample be drawn.
+            places = torch.randperm(self.num_samples, generator=generator)
+            offset = int(torch.randint(max(self.dataset_len, 1), (1,), generator=generator))
+            order = ((places * self.dataset_len + offset) // max(self.num_samples, 1)).tolist()
         else:
             order = list(range(self.num_samples))
         return iter(order)
