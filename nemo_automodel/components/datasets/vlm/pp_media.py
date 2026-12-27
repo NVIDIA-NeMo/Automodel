@@ -20,11 +20,11 @@ from typing import Any
 import torch
 
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
-from nemo_automodel.shared.microbatch import MicrobatchValue
 
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
 _GRID_KEYS = ("grid_thws", "image_grid_hws", "image_grid_thw", "image_sizes", "image_position_ids")
+_Media = torch.Tensor | list[torch.Tensor]
 
 _VLM_MEDIA_KEYS = (
     "pixel_values",
@@ -40,12 +40,12 @@ _VLM_MEDIA_KEYS = (
 
 
 def chunk_vlm_media(
-    pixel_values: MicrobatchValue,
+    pixel_values: _Media,
     image_grid: torch.Tensor,
     batch_size: int,
     n_microbatches: int,
     n_images_per_sample: torch.Tensor | None = None,
-) -> tuple[list[MicrobatchValue], list[torch.Tensor]]:
+) -> tuple[list[_Media], list[torch.Tensor]]:
     """Split VLM pixel values and media metadata into PP microbatch chunks.
 
     Explicit image counts take precedence over a coincidental equality between
@@ -70,7 +70,7 @@ def chunk_vlm_media(
         references. Inputs are never mutated.
     """
     n_images = image_grid.shape[0]
-    pixel_values_chunks: list[MicrobatchValue] = []
+    pixel_values_chunks: list[_Media] = []
     image_grid_chunks: list[torch.Tensor] = []
 
     if isinstance(pixel_values, list) or (
@@ -278,7 +278,7 @@ def prepare_vlm_media_for_pp(
     video_grid_thw = batch.pop("video_grid_thw", None)
     n_videos_per_sample = batch.pop("n_videos_per_sample", None)
 
-    pp_media: dict[str, Sequence[MicrobatchValue]] = {}
+    pp_media: dict[str, Sequence[_Media]] = {}
 
     if pixel_values is not None and grid_key is None:
         step3_media = chunk_step3_media(
@@ -373,7 +373,7 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def vlm_microbatch_kwargs(chunks: Mapping[str, Sequence[MicrobatchValue]]) -> list[dict[str, MicrobatchValue]] | None:
+def vlm_microbatch_kwargs(chunks: Mapping[str, Sequence[_Media]]) -> list[dict[str, _Media]] | None:
     """Map media columns to first-stage kwargs, retaining empty microbatches.
 
     Args:

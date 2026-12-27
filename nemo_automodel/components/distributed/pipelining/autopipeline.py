@@ -41,9 +41,10 @@ from nemo_automodel.components.distributed.pipelining.runtime import (
     collect_pipeline_runtime_initializers,
 )
 from nemo_automodel.shared.import_utils import safe_import
-from nemo_automodel.shared.microbatch import MicrobatchValue
 
 logger = logging.getLogger(__name__)
+
+MicrobatchValue = torch.Tensor | list[torch.Tensor]
 
 
 def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
