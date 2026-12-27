@@ -306,6 +306,56 @@ def _swiglu_grad_core(
     return grad_gate_up, grad_weights
 
 
+# Upper bound on the routed rows one eager backward tile covers, counted in output features.
+# 8 Mi elements keeps the FP32 temporaries of a tile near a few hundred MiB at most.
+_SWIGLU_GRAD_TILE_ELEMENTS = 8 * 1024**2
+
+
+def _swiglu_grad_tiled(
+    gate_up: torch.Tensor,
+    weights: torch.Tensor,
+    grad_output: torch.Tensor,
+    gate_softcap: float,
+    up_softcap: float,
+    weights_need_grad: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Run the eager capped-activation backward over tiles of independent token rows.
+
+    The eager backward holds several FP32 temporaries the size of the routed rows, so its
+    scratch grows with the token count. Rows do not interact, so computing the same
+    derivative a tile of rows at a time gives the same gradients with scratch bounded by
+    the tile. Inputs that are not two-dimensional routed rows, or that fit in one tile,
+    take the untiled path unchanged.
+
+    Args:
+        gate_up: Tensor of shape [tokens, 2 * intermediate], interleaved gate/up.
+        weights: Tensor of shape [tokens, 1], containing selected expert weights.
+        grad_output: Gradient of the activation output, shape [tokens, intermediate].
+        gate_softcap: Positive gate tanh cap.
+        up_softcap: Positive up tanh cap.
+        weights_need_grad: Whether to return the gradient of the weights.
+
+    Returns:
+        The gradient of gate_up in its dtype and layout, and the gradient of the weights
+        [tokens, 1] in their dtype (None when not needed).
+    """
+    rows_per_tile = max(1, _SWIGLU_GRAD_TILE_ELEMENTS // max(1, grad_output.shape[-1]))
+    if gate_up.ndim != 2 or gate_up.shape[0] <= rows_per_tile or tuple(weights.shape) != (gate_up.shape[0], 1):
+        return _swiglu_grad_core(gate_up, weights, grad_output, gate_softcap, up_softcap, weights_need_grad)
+
+    grad_gate_up = torch.empty_like(gate_up, memory_format=torch.contiguous_format)
+    grad_weights = torch.empty_like(weights) if weights_need_grad else None
+    for start in range(0, gate_up.shape[0], rows_per_tile):
+        rows = slice(start, start + rows_per_tile)
+        tile_gate_up, tile_weights = _swiglu_grad_core(
+            gate_up[rows], weights[rows], grad_output[rows], gate_softcap, up_softcap, weights_need_grad
+        )
+        grad_gate_up[rows].copy_(tile_gate_up)
+        if grad_weights is not None and tile_weights is not None:
+            grad_weights[rows].copy_(tile_weights)
+    return grad_gate_up, grad_weights
+
+
 def _static_convolution_core(
     x: torch.Tensor,
     valid: torch.Tensor,
@@ -680,7 +730,7 @@ class _CappedSwiGLU(torch.autograd.Function):
         gate_softcap, up_softcap = ctx.caps
         # With the compiled chains on a CUDA device the derivative is one Triton pass over the inputs.
         # Experts without a routed token pass one row without the token axis, which the kernel does not take.
-        differentiate = _swiglu_grad_core
+        differentiate = _swiglu_grad_tiled
         if gate_up.is_cuda and gate_up.ndim == 2 and _ACTIVATION_COMPILED and _HAVE_TRITON:
             differentiate = _one_pass_swiglu_gradient
         grad_gate_up, grad_weights = differentiate(
