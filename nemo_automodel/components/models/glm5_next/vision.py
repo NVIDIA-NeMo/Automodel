@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 import torch.nn.functional as F
@@ -236,8 +237,21 @@ class Glm5NextVisionModel(nn.Module):
         """Return the patch embedding dtype."""
         return self.patch_embed.proj.weight.dtype
 
-    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> Glm5NextVisionOutput:
-        """Encode flattened patches using grid metadata ``[images, (t,h,w)]``."""
+    def forward(
+        self, pixel_values: torch.Tensor, grid_thw: torch.Tensor, *, return_dict: Literal[True] = True
+    ) -> Glm5NextVisionOutput:
+        """Encode the images assigned to this rank.
+
+        Args:
+            pixel_values: Flattened patch pixels [patches, channels * temporal_patch * patch_size**2].
+            grid_thw: Patch counts [images, 3] ordered by time, height and width.
+            return_dict: The CP vision sharder requests a structured output.
+
+        Returns:
+            Downsampled hidden states and projected features, each [merged_tokens, text_hidden].
+        """
+        if not return_dict:
+            raise ValueError("The GLM vision encoder only returns structured outputs.")
         positions = _vision_position_ids(grid_thw, self.spatial_merge_size)
         cu_seqlens = _vision_cu_seqlens(grid_thw)
         hidden_states = self.patch_embed(pixel_values)

@@ -81,6 +81,7 @@ dataset:
   truncation: true
   seq_length: 4096
   padding: false
+  chat_template: examples/llm_finetune/glm/glm5_3_training_chat_template.jinja
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: zai-org/GLM-5.3
@@ -113,6 +114,8 @@ wandb:
   resume: never
 
 ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100
   # pp4 with ep64 requires 256 ranks.
   recipe_owner: huiyingl
   nodes: 32
@@ -123,3 +126,5 @@ ci:
     HF_HUB_OFFLINE: "0"
     FINETUNE_ARGS: "--wandb.enable=true"
     REQUIRE_FINITE_METRICS: "true"
+  perf_testing:
+    schedule: nightly

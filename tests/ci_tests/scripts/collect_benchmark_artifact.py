@@ -51,9 +51,21 @@ def parse_log(log_path: str) -> dict:
         if m:
             results[key] = float(m.group(1))
 
-    m = re.search(r"TFLOPs/GPU:\s+([\d.]+)", content)
+    # Match a log-message/field boundary so an earlier "MTP TFLOPs/..."
+    # diagnostic cannot supply the full model's count. Accept the legacy label
+    # for old logs; it historically held global-step FLOPs despite its name.
+    m = re.search(r"(?:^|\|)\s*TFLOPs/GPU(?:/step)?:\s+([\d.]+)", content, re.MULTILINE)
     if m:
         results["tflops_per_gpu"] = float(m.group(1))
+
+    m = re.search(r"(?:^|\|)\s*TFLOPs/global step:\s+([\d.]+)", content, re.MULTILINE)
+    if m:
+        results["tflops_total"] = float(m.group(1))
+
+    # The recipe detects the peak from the device and the training precision.
+    m = re.search(r"MFU peak:\s+([\d.]+)\s+TFLOPs/s", content)
+    if m:
+        results["peak_tflops"] = float(m.group(1))
 
     m = re.search(r"TFLOPS multiplier for PEFT:.*?=\s+([\d.]+)", content)
     if m:
@@ -92,7 +104,6 @@ def parse_config(config_path: str) -> dict:
     benchmark = cfg.get("benchmark", {})
     config["num_nodes"] = benchmark.get("num_nodes")
     config["warmup_steps"] = benchmark.get("warmup_steps")
-    config["peak_tflops"] = benchmark.get("peak_tflops")
 
     step = cfg.get("step_scheduler", {})
     config["global_batch_size"] = step.get("global_batch_size")
@@ -138,6 +149,7 @@ def main():
 
     log_data = parse_log(args.log)
     config_data = parse_config(args.config)
+    config_data["peak_tflops"] = log_data["results"].pop("peak_tflops", None)
 
     # Merge trainable/total params into peft section if present
     if config_data.get("peft") and "trainable_params" in log_data["results"]:

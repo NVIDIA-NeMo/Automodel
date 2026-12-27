@@ -578,170 +578,191 @@ class TestKimiVLStateDictAdapter:
         assert "model.vision_tower.patch_embed.proj.weight" in restored
 
 
+class TestKimiVLStateDictAdapterConvertSingleTensor:
+    """Tests for KimiVLStateDictAdapter.convert_single_tensor_to_hf."""
+
+    # dim=32, moe_inter_dim=48, 4 experts: every dimension differs so a transposed shape is detectable.
+    DIM = 32
+    MOE_INTER = 48
+    N_EXPERTS = 4
+
+    @pytest.fixture
+    def adapter(self):
+        from nemo_automodel.components.models.common import BackendConfig
+        from nemo_automodel.components.models.kimivl.model import KimiVLStateDictAdapter
+        from nemo_automodel.components.moe.config import MoEConfig
+
+        config = KimiVLConfig(
+            vision_config=MoonViTConfig(hidden_size=self.DIM),
+            text_config=DeepseekV3Config(
+                hidden_size=self.DIM,
+                num_hidden_layers=1,
+                n_routed_experts=self.N_EXPERTS,
+                n_group=2,
+                topk_group=2,
+            ),
+        )
+        moe_config = MoEConfig(
+            dim=self.DIM,
+            inter_dim=64,
+            moe_inter_dim=self.MOE_INTER,
+            n_routed_experts=self.N_EXPERTS,
+            n_shared_experts=0,
+            n_activated_experts=2,
+            n_expert_groups=2,
+            n_limited_groups=2,
+            train_gate=True,
+            gate_bias_update_factor=1e-3,
+            aux_loss_coeff=0.0,
+            score_func="sigmoid",
+            route_scale=1.0,
+            norm_topk_prob=True,
+        )
+        return KimiVLStateDictAdapter(config, moe_config, BackendConfig(linear="torch", rms_norm="torch"))
+
+    @pytest.mark.parametrize(
+        "native_key, shape, hf_key",
+        [
+            (
+                "model.language_model.model.embed_tokens.weight",
+                (100, 32),
+                "language_model.model.embed_tokens.weight",
+            ),
+            (
+                "model.language_model.model.layers.0.self_attn.q_proj.weight",
+                (32, 32),
+                "language_model.model.layers.0.self_attn.q_proj.weight",
+            ),
+            (
+                "model.vision_tower.patch_embed.proj.weight",
+                (32, 3, 14, 14),
+                "vision_tower.patch_embed.proj.weight",
+            ),
+            (
+                "model.multi_modal_projector.linear_1.weight",
+                (64, 128),
+                "multi_modal_projector.linear_1.weight",
+            ),
+            ("lm_head.weight", (100, 32), "language_model.lm_head.weight"),
+        ],
+    )
+    def test_single_output_keys(self, adapter, native_key, shape, hf_key):
+        tensor = torch.randn(*shape)
+        out = adapter.convert_single_tensor_to_hf(native_key, tensor)
+        assert len(out) == 1
+        assert out[0][0] == hf_key
+        assert out[0][1] is tensor
+
+    def test_grouped_expert_weight_splits_per_expert(self, adapter):
+        # gate_and_up_projs is [experts, dim, 2 * moe_inter]; HF stores each projection as [moe_inter, dim].
+        gate_up = torch.randn(4, 32, 96)
+        out = dict(
+            adapter.convert_single_tensor_to_hf(
+                "model.language_model.model.layers.0.mlp.experts.gate_and_up_projs", gate_up
+            )
+        )
+        prefix = "language_model.model.layers.0.mlp.experts"
+        expected_keys = {f"{prefix}.{i}.{proj}.weight" for i in range(4) for proj in ("gate_proj", "up_proj")}
+        assert set(out) == expected_keys
+        assert all(v.shape == (48, 32) for v in out.values())
+        assert torch.equal(out[f"{prefix}.2.gate_proj.weight"], gate_up[2, :, :48].T)
+        assert torch.equal(out[f"{prefix}.2.up_proj.weight"], gate_up[2, :, 48:].T)
+
+        # down_projs is [experts, moe_inter, dim]; HF stores each as [dim, moe_inter].
+        down = torch.randn(4, 48, 32)
+        out = dict(
+            adapter.convert_single_tensor_to_hf("model.language_model.model.layers.0.mlp.experts.down_projs", down)
+        )
+        assert set(out) == {f"{prefix}.{i}.down_proj.weight" for i in range(4)}
+        assert all(v.shape == (32, 48) for v in out.values())
+        assert torch.equal(out[f"{prefix}.3.down_proj.weight"], down[3].T)
+
+    def test_model_model_key_is_dropped(self, adapter):
+        out = adapter.convert_single_tensor_to_hf("model.model.layers.0.weight", torch.randn(2, 2))
+        assert out == []
+
+    def test_exclude_key_regex(self, adapter):
+        regex = r"model\.vision_tower\."
+        assert (
+            adapter.convert_single_tensor_to_hf("model.vision_tower.a.weight", torch.randn(2), exclude_key_regex=regex)
+            == []
+        )
+        out = adapter.convert_single_tensor_to_hf(
+            "model.multi_modal_projector.a.weight", torch.randn(2), exclude_key_regex=regex
+        )
+        assert [k for k, _ in out] == ["multi_modal_projector.a.weight"]
+
+        # The regex also filters converted language-model keys, so expert splits can be excluded.
+        out = adapter.convert_single_tensor_to_hf(
+            "model.language_model.model.layers.0.mlp.experts.down_projs",
+            torch.randn(4, 48, 32),
+            exclude_key_regex=r".*experts.*",
+        )
+        assert out == []
+
+    def test_merged_per_tensor_results_equal_to_hf(self, adapter):
+        state_dict = {
+            "model.language_model.model.embed_tokens.weight": torch.randn(100, 32),
+            "model.language_model.model.layers.0.self_attn.q_proj.weight": torch.randn(32, 32),
+            "model.language_model.model.layers.0.mlp.experts.gate_and_up_projs": torch.randn(4, 32, 96),
+            "model.language_model.model.layers.0.mlp.experts.down_projs": torch.randn(4, 48, 32),
+            "model.language_model.model.norm.weight": torch.randn(32),
+            "model.vision_tower.patch_embed.proj.weight": torch.randn(32, 3, 14, 14),
+            "model.multi_modal_projector.linear_1.weight": torch.randn(64, 128),
+            "model.model.dropped.weight": torch.randn(2),
+            "lm_head.weight": torch.randn(100, 32),
+        }
+        for kwargs in ({}, {"exclude_key_regex": r".*norm\..*"}):
+            merged = {}
+            for fqn, tensor in state_dict.items():
+                for k, v in adapter.convert_single_tensor_to_hf(fqn, tensor, **kwargs):
+                    merged[k] = v
+            expected = adapter.to_hf(state_dict, **kwargs)
+            assert set(merged) == set(expected)
+            for k in expected:
+                assert torch.equal(merged[k], expected[k]), k
+
+
 class TestKimiVLPipelineParallelismChunking:
-    """Tests for VLM chunking logic used in pipeline parallelism.
+    """Exercise the actual wrapper, with its decoder replaced by a local probe."""
 
-    These tests verify the chunking logic directly without instantiating
-    the full model to avoid CUDA code in MoE layers.
-    """
+    def test_text_then_image_consumes_staged_media_in_schedule_order(self):
+        from types import SimpleNamespace
 
-    def _simulate_pp_chunking_logic(
-        self,
-        pixel_values,
-        input_ids,
-        media_placeholder_token_id,
-        vlm_pixel_values_chunks,
-        vlm_image_grid_hws_chunks,
-        vlm_chunk_idx,
-    ):
-        """Simulate the PP chunking logic from KimiVLForConditionalGeneration.forward.
+        class RecordingBackbone(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.language_model = torch.nn.Module()
+                self.language_model.lm_head = torch.nn.Linear(3, 5, bias=False)
+                self.calls = []
 
-        Returns (pixel_values, image_grid_hws, new_chunk_idx).
-        """
-        image_grid_hws = None
+            def forward(self, **kwargs):
+                self.calls.append(kwargs)
+                return torch.zeros((*kwargs["input_ids"].shape, 3))
 
-        if (
-            pixel_values is None
-            and vlm_pixel_values_chunks is not None
-        ):
-            has_media_tokens = (
-                input_ids is not None
-                and media_placeholder_token_id is not None
-                and (input_ids == media_placeholder_token_id).any()
-            )
-            if has_media_tokens:
-                if vlm_chunk_idx < len(vlm_pixel_values_chunks):
-                    pixel_values = vlm_pixel_values_chunks[vlm_chunk_idx]
-                    image_grid_hws = vlm_image_grid_hws_chunks[vlm_chunk_idx]
-                    vlm_chunk_idx = vlm_chunk_idx + 1
+        model = KimiVLForConditionalGeneration.__new__(KimiVLForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(text_config=SimpleNamespace(output_hidden_states=False))
+        model.model = RecordingBackbone()
+        pixels = torch.randn(4, 3, 2, 2)
+        grid = torch.tensor([[2, 2]])
+        model._vlm_pixel_values_chunks = [pixels[:0], pixels]
+        model._vlm_image_grid_hws_chunks = [grid[:0], grid]
+        model._vlm_chunk_idx = 0
+        ids = torch.tensor([[1, 2, 3]])
 
-        return pixel_values, image_grid_hws, vlm_chunk_idx
-
-    def test_pp_chunking_retrieves_when_media_tokens_present(self):
-        """Test chunking retrieves pixel_values when input has media tokens."""
-        chunk1 = torch.randn(1, 3, 56, 56)
-        chunk2 = torch.randn(1, 3, 56, 56)
-        grid1 = torch.tensor([[4, 4]])
-        grid2 = torch.tensor([[4, 4]])
-
-        input_ids = torch.tensor([[1, 2, 99, 3, 4]])  # 99 is media token
-
-        pixel_values, grid_hws, new_idx = self._simulate_pp_chunking_logic(
-            pixel_values=None,
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=[chunk1, chunk2],
-            vlm_image_grid_hws_chunks=[grid1, grid2],
-            vlm_chunk_idx=0,
-        )
-
-        assert pixel_values is chunk1
-        assert grid_hws is grid1
-        assert new_idx == 1
-
-    def test_pp_chunking_increments_idx_per_call(self):
-        """Test chunk_idx increments with each simulated forward."""
-        chunks = [torch.randn(1, 3, 56, 56) for _ in range(3)]
-        grids = [torch.tensor([[4, 4]]) for _ in range(3)]
-        input_ids = torch.tensor([[1, 99, 2]])
-
-        idx = 0
-        for i in range(3):
-            _, _, idx = self._simulate_pp_chunking_logic(
-                pixel_values=None,
-                input_ids=input_ids,
-                media_placeholder_token_id=99,
-                vlm_pixel_values_chunks=chunks,
-                vlm_image_grid_hws_chunks=grids,
-                vlm_chunk_idx=idx,
-            )
-            assert idx == i + 1
-
-    def test_pp_chunking_skipped_when_no_media_tokens(self):
-        """Test chunking is skipped when input has no media tokens."""
-        chunk1 = torch.randn(1, 3, 56, 56)
-        grid1 = torch.tensor([[4, 4]])
-        input_ids = torch.tensor([[1, 2, 3, 4, 5]])  # No 99
-
-        pixel_values, grid_hws, new_idx = self._simulate_pp_chunking_logic(
-            pixel_values=None,
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=[chunk1],
-            vlm_image_grid_hws_chunks=[grid1],
-            vlm_chunk_idx=0,
-        )
-
-        assert pixel_values is None
-        assert grid_hws is None
-        assert new_idx == 0
-
-    def test_pp_chunking_bypassed_when_pixel_values_provided(self):
-        """Test explicit pixel_values bypasses chunking logic."""
-        chunk1 = torch.randn(1, 3, 56, 56)
-        grid1 = torch.tensor([[4, 4]])
-        explicit_pv = torch.randn(1, 3, 56, 56)
-        input_ids = torch.tensor([[1, 99, 2]])
-
-        pixel_values, grid_hws, new_idx = self._simulate_pp_chunking_logic(
-            pixel_values=explicit_pv,  # Explicit pixel_values provided
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=[chunk1],
-            vlm_image_grid_hws_chunks=[grid1],
-            vlm_chunk_idx=0,
-        )
-
-        # Should return the explicit pixel_values, not from chunks
-        assert pixel_values is explicit_pv
-        assert grid_hws is None
-        assert new_idx == 0
-
-    def test_pp_chunking_stops_at_end_of_chunks(self):
-        """Test chunking stops incrementing when all chunks consumed."""
-        chunk1 = torch.randn(1, 3, 56, 56)
-        grid1 = torch.tensor([[4, 4]])
-        input_ids = torch.tensor([[1, 99, 2]])
-
-        # First call
-        _, _, idx = self._simulate_pp_chunking_logic(
-            pixel_values=None,
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=[chunk1],
-            vlm_image_grid_hws_chunks=[grid1],
-            vlm_chunk_idx=0,
-        )
-        assert idx == 1
-
-        # Second call - no more chunks
-        pixel_values, _, idx = self._simulate_pp_chunking_logic(
-            pixel_values=None,
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=[chunk1],
-            vlm_image_grid_hws_chunks=[grid1],
-            vlm_chunk_idx=1,  # Already at end
-        )
-        assert pixel_values is None  # No chunk available
-        assert idx == 1  # Stays at 1
-
-    def test_pp_chunking_not_triggered_without_chunks(self):
-        """Test chunking not triggered when chunks is None."""
-        input_ids = torch.tensor([[1, 99, 2]])
-
-        pixel_values, grid_hws, new_idx = self._simulate_pp_chunking_logic(
-            pixel_values=None,
-            input_ids=input_ids,
-            media_placeholder_token_id=99,
-            vlm_pixel_values_chunks=None,  # No chunks set
-            vlm_image_grid_hws_chunks=None,
-            vlm_chunk_idx=0,
-        )
-
-        assert pixel_values is None
-        assert grid_hws is None
-        assert new_idx == 0
+        model(ids)
+        assert model.model.calls[-1]["pixel_values"] is None
+        assert model._vlm_chunk_idx == 1
+        model(ids)
+        assert model.model.calls[-1]["pixel_values"] is pixels
+        assert model.model.calls[-1]["image_grid_hws"] is grid
+        assert model._vlm_chunk_idx == 2
+        # Explicit media bypasses the side channel and leaves its frontier intact.
+        model(ids, pixel_values=pixels, image_grid_hws=grid)
+        assert model._vlm_chunk_idx == 2
+        with pytest.raises(ValueError, match="chunks exhausted"):
+            model(ids)
 
 
 class TestKimiVLRegistration:

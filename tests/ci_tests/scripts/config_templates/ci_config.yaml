@@ -128,6 +128,12 @@ fixture_keys:
     # caused by numerically fragile router choices. Currently implemented only
     # for GLM 4.7 Flash.
     - capture_router_diagnostics
+    # Run every phase with strict torch.use_deterministic_algorithms(True) and
+    # require bitwise-equal gradients at the first resumed step of Phase 4.
+    # Without it, Phase 4 tolerates the last-bit gradient differences of
+    # nondeterministic backward kernels (for example SDPA memory-efficient
+    # attention) and stops gating the losses that follow them.
+    - deterministic_algorithms
     # Optional HF self-comparison across sequence lengths, used to distinguish
     # shape-sensitive numerics from a cross-framework loading or parity bug. A
     # shorter cross-framework gate measures its gate length automatically.

@@ -75,15 +75,17 @@ def map_qwen3_5_mtp_to_hf_key(key: str) -> str:
 class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
     """Adapter that hides the ``_fp32_params`` wrapping in saved checkpoints."""
 
-    _supports_write_through_checkpoint_load = True
+    _supports_low_memory_dcp_load = True
 
     def __init__(self, *, route_linear_attn_fp32_params: bool = True) -> None:
         self.route_linear_attn_fp32_params = route_linear_attn_fp32_params
 
-    def to_hf(self, state_dict: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    def to_hf(self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, **kwargs: Any) -> dict[str, Any]:
         hf_state_dict: dict[str, Any] = {}
         for key, value in state_dict.items():
             hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(key))
+            if exclude_key_regex and re.match(exclude_key_regex, hf_key):
+                continue
             hf_state_dict[hf_key] = upcast_gated_delta_net_fp32_state_tensor(hf_key, value)
         return hf_state_dict
 
@@ -102,6 +104,9 @@ class Qwen3_5DenseStateDictAdapter(StateDictAdapter):
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
         hf_key = map_qwen3_5_mtp_to_hf_key(_strip_fp32_prefix(fqn))
+        exclude_key_regex = kwargs.get("exclude_key_regex")
+        if exclude_key_regex and re.match(exclude_key_regex, hf_key):
+            return []
         return [(hf_key, upcast_gated_delta_net_fp32_state_tensor(hf_key, tensor))]
 
     def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:

@@ -72,6 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="automodel",
         description=("CLI for NeMo AutoModel recipes. The YAML config specifies both the recipe and the launcher."),
+        # --benchmark is not an option of this parser: like any other --dotted.key it reaches the workers unchanged,
+        # where it overrides the YAML's `benchmark` switch, so `--benchmark false` and `--benchmark=true` work too.
+        epilog=(
+            "Other --dotted.key value arguments override the YAML. --benchmark (or `benchmark: true` in the YAML) "
+            "applies ci.perf_testing runtime controls to the canonical training recipe (50 steps by default); "
+            "--benchmark false turns it off."
+        ),
     )
     parser.add_argument(
         "config",

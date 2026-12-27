@@ -114,8 +114,8 @@ class LengthGroupedSampler(Sampler):
         # rare case where the heuristic underestimates the true tokenized length.
         all_indices = range(len(dataset))
         if max_length is not None:
-            # Use 1.2x headroom: the estimated length is a heuristic, so only
-            # drop samples that are clearly overlong.  Borderline samples are
+            # Fixed 512-token headroom: the estimated length is a heuristic, so
+            # only drop samples that are clearly overlong.  Borderline samples are
             # left to PreTokenizedDatasetWrapper's precise tokenize-and-retry.
             filter_threshold = max_length + 512
             kept = [i for i in all_indices if self.lengths[i] <= filter_threshold]
@@ -123,7 +123,7 @@ class LengthGroupedSampler(Sampler):
             if n_dropped:
                 logger.info(
                     "LengthGroupedSampler: pre-filtered %d/%d samples with "
-                    "estimated length > %.0f tokens (1.2 * max_length %d).",
+                    "estimated length > %d tokens (max_length %d + 512 headroom).",
                     n_dropped,
                     len(dataset),
                     filter_threshold,
@@ -218,6 +218,9 @@ class LengthGroupedSampler(Sampler):
         if ip is None:
             return None
         patch_size = getattr(ip, "patch_size", 14)
+        if not isinstance(patch_size, int):
+            # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
+            return None
         merge_size = getattr(ip, "merge_size", 2)
         # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
         # fall back to ip.size dict with both Qwen-style and HF-style keys.
@@ -305,8 +308,11 @@ class LengthGroupedSampler(Sampler):
         else:
             nframes = max(1, int(duration * cfg["fps"]))
 
-        nframes = min(total_frames, cfg["max_frames"], nframes)
-        nframes = max(cfg["min_frames"], nframes)
+        # Raise to min_frames first, then cap by max_frames and the frames the clip has,
+        # as Qwen3-VL's sample_frames does; a clip shorter than min_frames keeps all of its frames.
+        nframes = min(max(nframes, cfg["min_frames"]), cfg["max_frames"])
+        if total_frames > 0:
+            nframes = min(nframes, total_frames)
 
         tp = cfg["temporal_patch_size"]
         if nframes % tp != 0:

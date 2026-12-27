@@ -194,7 +194,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         lora = match.group("lora") or ""
         return f"{match.group('prefix')}.mlp.experts.{match.group('expert')}.{projection}{lora}.weight"
 
-    def map_peft_target_module_to_hf(self, name: str) -> str:
+    def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
         """Convert a native PEFT target-module path to the checkpoint layout.
 
         adapter_config.json's target_modules must name modules that exist in the
@@ -203,6 +203,13 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         block_sparse_moe, and the other MoE-owned children (shared_experts,
         routed_expert_*, gate) move from mlp. to block_sparse_moe. as well.
         Dense-layer mlp paths pass through unchanged.
+
+        Args:
+            name: A target-module name in native layout.
+            v4_compatible: Legacy export selection; K3 uses the same module names in both formats.
+
+        Returns:
+            Target-module name in the HF K3 layout.
         """
         # Same segment renames as _native_moe_key_to_hf, but target-module paths
         # can END at the segment (e.g. ...mlp.routed_expert_up_proj), which the
@@ -453,7 +460,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         """
         from torch.distributed._tensor.placement_types import Replicate, Shard
 
-        from nemo_automodel.components.moe.state_dict_utils import get_submesh, is_dtensor
+        from nemo_automodel.components.moe.state_dict_utils import get_sharded_expert_range, get_submesh, is_dtensor
 
         if not is_dtensor(weight) or "ep" in weight.device_mesh.mesh_dim_names:
             return super()._split_experts_weights(weight, n_experts)
@@ -472,14 +479,8 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             else:
                 mesh_rank = weight.device_mesh.get_local_rank()
                 mesh_size = weight.device_mesh.size()
-            experts_per_rank = n_experts // mesh_size
-            remainder = n_experts % mesh_size
-            if mesh_rank < remainder:
-                local_n_experts = experts_per_rank + 1
-                start_expert = mesh_rank * local_n_experts
-            else:
-                local_n_experts = experts_per_rank
-                start_expert = remainder * (experts_per_rank + 1) + (mesh_rank - remainder) * experts_per_rank
+            start_expert, end_expert = get_sharded_expert_range(n_experts, mesh_size, mesh_rank)
+            local_n_experts = end_expert - start_expert
         else:
             start_expert = 0
             local_n_experts = local_tensor.shape[0]

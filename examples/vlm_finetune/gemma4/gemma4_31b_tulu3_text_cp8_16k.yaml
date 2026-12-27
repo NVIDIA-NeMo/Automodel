@@ -74,6 +74,9 @@ dataset:
   path_or_dataset: allenai/tulu-3-sft-mixture
   split: train
   truncate: false
+  # Text-only data: no fake image. It would add 258 tokens to every document that the
+  # packing length estimate does not count.
+  inject_fake_images: false
 
 packed_sequence:
   pretokenize: true
@@ -97,7 +100,6 @@ optimizer:
   betas: [0.9, 0.95]
 
 freeze_config:
-  freeze_embeddings: true
   freeze_vision_tower: true
   freeze_audio_tower: true
   freeze_language_model: false
@@ -110,6 +112,8 @@ wandb:
   dir: <your_wandb_save_dir>
 
 ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100
   time: "01:00:00"
   env_vars:
     # CP backward fragments the allocator; NCCL then cannot get its connection buffers, leads to OOM.

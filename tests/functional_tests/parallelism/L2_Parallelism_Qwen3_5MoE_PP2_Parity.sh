@@ -31,10 +31,10 @@ RUN_DIR=$(mktemp -d)
 LOG_FILE="$RUN_DIR/pp2.log"
 cleanup() { rm -rf "$RUN_DIR"; }
 trap cleanup EXIT
+source tests/functional_tests/parallelism/parity_legs.sh
 
 COMMON_ARGS=(
     --config tests/functional_tests/parallelism/qwen3_5_moe_proxy.yaml
-    --step_scheduler.max_steps 6
     --step_scheduler.global_batch_size 4
     --step_scheduler.local_batch_size 2
     --distributed.tp_size 1
@@ -43,19 +43,20 @@ COMMON_ARGS=(
 )
 
 # --- Baseline: single rank, no parallelism ---
-TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --nproc_per_node=1 --nnodes=1 -m coverage run \
+start_leg baseline env TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --standalone --nproc_per_node=1 --nnodes=1 -m coverage run \
     examples/llm_finetune/finetune.py \
     "${COMMON_ARGS[@]}" \
     --checkpoint.checkpoint_dir "$RUN_DIR/baseline" \
     --distributed.pp_size 1
 
 # --- Pipeline parallel: 2 ranks ---
-TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --nproc_per_node=2 --nnodes=1 -m coverage run \
+start_leg pp2 env TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --standalone --nproc_per_node=2 --nnodes=1 -m coverage run \
     examples/llm_finetune/finetune.py \
     "${COMMON_ARGS[@]}" \
     --checkpoint.checkpoint_dir "$RUN_DIR/pp2" \
-    --distributed.pp_size 2 \
-    2>&1 | tee "$LOG_FILE"
+    --distributed.pp_size 2
+
+wait_legs
 
 # Guard against the `_precompute_stage_shapes` bug from PR #2983. Assert the
 # static path positively as well: if the precompute is skipped outright, the
@@ -71,8 +72,11 @@ fi
 
 # Loss here is ~10.9 (random init over a 32k vocab) and both legs compute it in
 # bf16, whose ~0.4% relative resolution at that magnitude is already ~0.04
-# absolute. 0.10 sits above that floor; a tighter absolute bound would be
-# measuring bf16, not pipeline parallelism.
+# absolute. The legs also do not start from identical weights: the recipe seeds
+# the RNG per rank before from_config init, so the pp2 run's second stage is
+# drawn from a different seed than the baseline's last layers. That alone moves
+# the step-0 loss by ~0.1, so the bound is 0.20; a tighter absolute bound would
+# be measuring init variance and bf16, not pipeline parallelism.
 #
 # Gradient norm is the sensitive half of this check and is compared relatively,
 # so it is unaffected by the loss magnitude. The bound stays loose because the
@@ -82,5 +86,5 @@ python tests/functional_tests/parallelism/compare_parallel_parity.py \
     "$RUN_DIR/baseline/training.jsonl" \
     "$RUN_DIR/pp2/training.jsonl" \
     --axis pp \
-    --loss-tol 0.10 \
+    --loss-tol 0.20 \
     --grad-norm-rtol 0.20

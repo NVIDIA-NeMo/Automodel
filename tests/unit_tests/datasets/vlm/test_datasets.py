@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import copy
 import io
 import json
 from types import SimpleNamespace
@@ -207,6 +208,44 @@ def test_make_medpix_dataset(monkeypatch):
         assistant_turn = conversation[1]
         assert assistant_turn["role"] == "assistant"
         assert assistant_turn["content"][0] == {"type": "text", "text": answers[i]}
+
+
+@pytest.mark.parametrize("seed", [None, 0, 1234])
+def test_medpix_config_preserves_pairs_and_lazy_images(monkeypatch: pytest.MonkeyPatch, seed: int | None) -> None:
+    """A pinned, shuffled Arrow dataset keeps questions, answers and images paired."""
+    from unittest.mock import Mock
+
+    from datasets import Dataset, Features, Value
+    from datasets import Image as HFImage
+
+    images = [Image.new("RGB", (3, 5), (i, 0, 0)) for i in range(12)]
+    source = Dataset.from_dict(
+        {"image_id": images, "question": [f"q{i}" for i in range(12)], "answer": [f"a{i}" for i in range(12)]},
+        features=Features({"image_id": HFImage(), "question": Value("string"), "answer": Value("string")}),
+    )
+    loader = Mock(return_value=source)
+    monkeypatch.setattr(ds, "load_dataset", loader)
+    config = ds.MedPixDatasetConfig(path_or_dataset="medpix-fixture", split="train", revision="pinned", seed=seed)
+
+    def forbid_pixel_decode(image: Image.Image) -> None:
+        raise AssertionError("Dataset building and row formatting must not decode image pixels")
+
+    with monkeypatch.context() as lazy:
+        lazy.setattr(Image.Image, "load", forbid_pixel_decode)
+        result = config.build()
+        rows = [result[i]["conversation"] for i in range(len(result))]
+    loader.assert_called_once_with("medpix-fixture", split="train", revision="pinned")
+
+    expected = source if seed is None else source.shuffle(seed=seed)
+    questions = list(expected["question"])
+    assert [row[0]["content"][1]["text"] for row in rows] == questions
+    for row, question in zip(rows, questions, strict=True):
+        index = int(question[1:])
+        assert row[1]["content"][0]["text"] == f"a{index}"
+        assert row[0]["content"][0]["image"].getpixel((0, 0)) == (index, 0, 0)
+    assert list(source["question"]) == [f"q{i}" for i in range(12)]
+    repeated = config.build()
+    assert [repeated[i]["conversation"][0]["content"][1]["text"] for i in range(12)] == questions
 
 
 class _FakeHFDataset:
@@ -1321,6 +1360,29 @@ class TestPreloadMedia:
         assert isinstance(loaded, Image.Image)
         assert loaded.mode == "RGB"
 
+    def test_does_not_modify_input_example(self, tmp_path):
+        """Decoded media goes into a copy; the caller's record keeps its path."""
+        img_path = tmp_path / "img.png"
+        Image.new("RGB", (4, 4), color="red").save(str(img_path))
+        example = {
+            "conversation": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": str(img_path)},
+                        {"type": "text", "text": "Describe."},
+                    ],
+                },
+                {"role": "assistant", "content": "A red square."},
+            ],
+        }
+        snapshot = copy.deepcopy(example)
+
+        result = vlm_utils._preload_media(example)
+
+        assert isinstance(result["conversation"][0]["content"][0]["image"], Image.Image)
+        assert example == snapshot
+
     @pytest.fixture
     def _mock_decord(self, monkeypatch):
         """Mock decord so video tests don't need real files."""
@@ -1788,6 +1850,22 @@ class TestRobustDatasetWrapperPreload:
         result = wrapper[0]
         assert result["conversation"][0]["content"][0]["image"] == str(img_path)
 
+    def test_preload_leaves_stored_records_unchanged(self, tmp_path):
+        """Decoded images and injected fake images must not be written back into the dataset."""
+        img_path = tmp_path / "img.png"
+        Image.new("RGB", (4, 4), color="green").save(str(img_path))
+        data = [
+            {"conversation": [{"role": "user", "content": [{"type": "image", "image": str(img_path)}]}]},
+            {"conversation": [{"role": "user", "content": [{"type": "text", "text": "no image"}]}]},
+        ]
+        snapshot = copy.deepcopy(data)
+        wrapper = ds.RobustDatasetWrapper(data)
+        wrapper.preload_media = True
+
+        assert isinstance(wrapper[0]["conversation"][0]["content"][0]["image"], Image.Image)
+        assert wrapper[1]["_injected_fake"] is True
+        assert data == snapshot
+
     def test_preload_failure_retries(self):
         """When preload fails on one sample, retry picks a different sample."""
         good_img = Image.new("RGB", (4, 4), color="red")
@@ -2009,6 +2087,54 @@ class TestPreTokenizedDatasetWrapperInjectFakeImages:
 
         assert wrapper.inject_fake_images is False
 
+    def test_native_preprocessing_preserves_original_image_sizes(self, monkeypatch):
+        import torch
+
+        self._patch_pipeline(monkeypatch)
+        sizes = torch.tensor([[8, 12], [12, 8]])
+        pixels = torch.ones(2, 3, 12, 12)
+
+        class SizedImageProcessor(_FakeProcessor):
+            def __call__(self, **kwargs):
+                return {**super().__call__(**kwargs), "image_sizes": sizes, "pixel_values": pixels}
+
+        wrapper = ds.PreTokenizedDatasetWrapper(
+            self._make_dataset(), SizedImageProcessor(), inject_fake_images=False, max_retries=1
+        )
+        encoded = wrapper[0]
+        assert encoded["image_sizes"] is sizes
+        assert encoded["pixel_values"] is pixels
+
+
+def test_pretokenized_getitem_leaves_stored_record_unchanged(tmp_path, monkeypatch):
+    """Decoded images must not be written back into the wrapped dataset's records.
+
+    A list-backed dataset is copied into every DataLoader worker; writing the decoded
+    image back would keep one image per visited sample alive in each worker.
+    """
+    import nemo_automodel.components.datasets.vlm.collate_fns as collate_fns
+
+    monkeypatch.setattr(
+        collate_fns,
+        "build_labels_from_template",
+        lambda input_ids, conversations, processor: input_ids.clone(),
+    )
+    img_path = tmp_path / "img.png"
+    Image.new("RGB", (4, 4), color="green").save(str(img_path))
+    records = [
+        {
+            "conversation": [
+                {"role": "user", "content": [{"type": "image", "image": str(img_path)}, {"type": "text", "text": "?"}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "green"}]},
+            ]
+        }
+    ]
+    snapshot = copy.deepcopy(records)
+    wrapper = ds.PreTokenizedDatasetWrapper(records, _FakeProcessor(), max_retries=1)
+
+    assert wrapper[0]["input_ids"].tolist() == [1, 2, 3, 4]
+    assert records == snapshot
+
 
 def _shopify_hf_dataset(n=3):
     """A real in-memory HF dataset so ``with_transform`` is actually exercised."""
@@ -2092,3 +2218,147 @@ def test_shopify_product_catalogue_dataset_config_build(monkeypatch):
 
     assert captured == {"path_or_dataset": "Shopify/product-catalogue", "split": "test"}
     assert len(dataset) == 2
+
+
+class _LengthByTextProcessor:
+    """Processor whose token count depends on the rendered text: ``LONG`` -> 10 tokens
+    (over the test max_length), anything else -> 4 tokens whose ids encode the sample."""
+
+    def apply_chat_template(self, conversations, tokenize=False):
+        return [conversations[0][0]["content"][0]["text"]]
+
+    def __call__(self, **kwargs):
+        import torch
+
+        text = kwargs["text"][0]
+        if text == "LONG":
+            ids = list(range(100, 110))
+        else:
+            ids = [int(text)] * 4
+        return {
+            "input_ids": torch.tensor([ids]),
+            "attention_mask": torch.ones(1, len(ids), dtype=torch.long),
+        }
+
+
+class TestPreTokenizedDatasetWrapperReplacementDeterminism:
+    """Over-long (or otherwise unusable) samples are replaced by a substitute chosen
+    from a per-sample RNG, never from the process-global ``random`` state.
+
+    Regression test: with the global RNG, ranks whose ``random`` stream had
+    advanced differently (e.g. the per-node dataset-building rank) substituted a
+    different document, so context-parallel ranks of one CP group saw different
+    packs / ``cu_seqlens`` for the same microbatch and TE's ring-attention gradient
+    accumulation produced inf/nan (or silently wrong) dk/dv.
+    """
+
+    def _stub_pipeline(self, monkeypatch):
+        import torch
+
+        import nemo_automodel.components.datasets.vlm.collate_fns as collate_fns
+        import nemo_automodel.components.datasets.vlm.fake_image as fake_image
+
+        monkeypatch.setattr(ds, "_preload_media", lambda example, processor, **kw: example)
+        monkeypatch.setattr(ds, "_build_video_metadata", lambda conversation: None)
+        monkeypatch.setattr(fake_image, "_conversation_has_media", lambda conversation: False)
+        monkeypatch.setattr(collate_fns, "_extract_media_from_conversations", lambda conversations: ([], []))
+        monkeypatch.setattr(
+            collate_fns,
+            "build_labels_from_template",
+            lambda input_ids, conversations, processor: torch.zeros_like(input_ids),
+        )
+
+    def _make_dataset(self, n=64):
+        def conv(text):
+            return {
+                "conversation": [
+                    {"role": "user", "content": [{"type": "text", "text": text}]},
+                    {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                ]
+            }
+
+        return [conv("LONG")] + [conv(str(i)) for i in range(1, n)]
+
+    def test_substitute_is_independent_of_global_random_state(self, monkeypatch):
+        import random
+
+        self._stub_pipeline(monkeypatch)
+        wrapper = ds.PreTokenizedDatasetWrapper(
+            self._make_dataset(), _LengthByTextProcessor(), max_length=4, truncate=False, inject_fake_images=False
+        )
+
+        random.seed(1)
+        first = wrapper[0]["input_ids"].tolist()
+        random.seed(2)
+        second = wrapper[0]["input_ids"].tolist()
+        random.seed(3)
+        third = wrapper[0]["input_ids"].tolist()
+
+        assert first != list(range(100, 110)), "the over-long sample must have been replaced"
+        assert first == second == third, "the substitute must not depend on the process-global RNG state"
+
+    def test_different_samples_get_different_substitute_streams(self):
+        draws = {ds._replacement_rng(idx).randint(0, 10**9) for idx in range(32)}
+        assert len(draws) > 1
+
+
+class _FakeSqlDataset:
+    """Minimal stand-in for an Arrow ``Dataset`` with ``map`` / ``column_names``."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.column_names = list(rows[0].keys()) if rows else []
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def map(self, fn, remove_columns=None):
+        return [fn(r) for r in self.rows]
+
+
+def test_spider_schema_to_ddl_renders_tables_keys_and_underscored_names():
+    row = {
+        "db_id": "perpetrator",
+        "Schema (values (type))": "perpetrator : Perpetrator_ID (number) , People_ID (number) | people : People_ID (number) , Home Town (text)",
+        "Primary Keys": "perpetrator : Perpetrator_ID | people : People_ID",
+        "Foreign Keys": "perpetrator : People_ID equals people : People_ID",
+    }
+    ddl = ds.spider_schema_to_ddl(row)
+    assert ddl.splitlines() == [
+        "CREATE TABLE perpetrator (Perpetrator_ID NUMBER, People_ID NUMBER, PRIMARY KEY (Perpetrator_ID), "
+        "FOREIGN KEY (People_ID) REFERENCES people(People_ID))",
+        "CREATE TABLE people (People_ID NUMBER, Home_Town TEXT, PRIMARY KEY (People_ID))",
+    ]
+
+
+def test_make_spider_dataset_joins_schema_and_collapses_query_whitespace(monkeypatch):
+    spider_rows = [
+        {"db_id": "perpetrator", "question": "How many perpetrators?", "query": "SELECT  count(*)  FROM perpetrator"}
+    ]
+    schema_rows = [
+        {
+            "db_id": "perpetrator",
+            "Schema (values (type))": "perpetrator : Perpetrator_ID (number)",
+            "Primary Keys": "perpetrator : Perpetrator_ID",
+            "Foreign Keys": "",
+        }
+    ]
+    calls = []
+
+    def fake_load_dataset(*args, **kwargs):
+        calls.append((args, kwargs))
+        return _FakeSqlDataset(schema_rows if "schema" in str(args) + str(kwargs) else spider_rows)
+
+    monkeypatch.setattr(ds, "load_dataset", fake_load_dataset)
+
+    result = ds.make_spider_dataset(split="validation[:1]")
+
+    assert calls[0] == (("xlangai/spider",), {"split": "validation[:1]"})
+    assert calls[1] == (("richardr1126/spider-schema",), {"split": "train"})
+    user_turn, assistant_turn = result[0]["conversation"]
+    assert (
+        "CREATE TABLE perpetrator (Perpetrator_ID NUMBER, PRIMARY KEY (Perpetrator_ID))"
+        in user_turn["content"][0]["text"]
+    )
+    assert "How many perpetrators?" in user_turn["content"][0]["text"]
+    assert assistant_turn["content"][0]["text"] == "SELECT count(*) FROM perpetrator"

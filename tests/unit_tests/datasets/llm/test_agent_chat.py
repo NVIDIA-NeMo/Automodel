@@ -11,6 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
 import json
 import logging
 
@@ -49,6 +50,20 @@ def test_sharegpt_to_chatml_rejects_unknown_role():
     [
         {"messages": [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}]},
         {"conversations": [{"from": "human", "value": "question"}, {"from": "gpt", "value": "answer"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "question"},
+                {"role": "tool_call", "content": '{"name":"f","arguments":{}}'},
+                {"role": "tool_response", "content": "result"},
+            ]
+        },
+        {
+            "conversations": [
+                {"from": "human", "value": "question"},
+                {"from": "function_call", "value": '{"name":"f","arguments":{}}'},
+                {"from": "observation", "value": "result"},
+            ]
+        },
     ],
 )
 def test_has_assistant_message_accepts_supported_schemas(example):
@@ -77,6 +92,20 @@ def test_trim_after_last_assistant_removes_incomplete_tail():
     ]
 
     assert agent_chat._trim_after_last_assistant(messages) == messages[:2]
+
+
+def test_trim_after_last_assistant_keeps_trailing_tool_call():
+    messages = [
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "follow-up"},
+        {"role": "tool_call", "content": '{"name":"f","arguments":{}}'},
+        {"role": "tool_call", "content": '{"name":"g","arguments":{}}'},
+        {"role": "tool_response", "content": "f result"},
+        {"role": "tool_response", "content": "g result"},
+    ]
+
+    assert agent_chat._trim_after_last_assistant(messages) == messages[:5]
 
 
 def test_trim_after_last_assistant_leaves_user_only_trace_unchanged():
@@ -348,6 +377,36 @@ def test_format_example_trims_incomplete_last_turn(monkeypatch):
     agent_chat._format_example(example, Tok(), 0, 0, trim_incomplete_last_turn=True)
 
     assert captured["formatted_text"] == example["messages"][:2]
+
+
+def test_format_example_trim_keeps_sharegpt_tool_call_target(monkeypatch):
+    captured = {}
+
+    def fake_format_chat_template(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(agent_chat, "format_chat_template", fake_format_chat_template)
+
+    class Tok:
+        eos_token_id = 0
+        pad_token_id = 0
+
+    example = {
+        "conversations": [
+            {"from": "human", "value": "question"},
+            {"from": "gpt", "value": "answer"},
+            {"from": "human", "value": "follow-up"},
+            {"from": "function_call", "value": '{"name":"f","arguments":{}}'},
+            {"from": "observation", "value": "result"},
+        ]
+    }
+
+    agent_chat._format_example(example, Tok(), 0, 0, trim_incomplete_last_turn=True)
+
+    formatted = captured["formatted_text"]
+    assert [m["role"] for m in formatted] == ["user", "assistant", "user", "assistant"]
+    assert formatted[-1]["tool_calls"][0]["function"]["name"] == "f"
 
 
 def test_format_example_rejects_missing_messages_and_conversations():
@@ -770,6 +829,70 @@ def test_format_example_forwards_mask_reasoning_content(monkeypatch):
 
     agent_chat._format_example(example, Tok(), 0, 0, mask_reasoning_content=True)
     assert captured["mask_reasoning_content"] is True
+
+
+def test_format_example_forwards_mask_generation_prompt(monkeypatch):
+    captured = {}
+
+    def fake_format_chat_template(**kwargs):
+        captured.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(agent_chat, "format_chat_template", fake_format_chat_template)
+
+    class Tok:
+        eos_token_id = 0
+        pad_token_id = 0
+
+    example = {"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]}
+
+    agent_chat._format_example(example, Tok(), 0, 0)
+    assert captured["mask_generation_prompt"] is False
+
+    agent_chat._format_example(example, Tok(), 0, 0, mask_generation_prompt=True)
+    assert captured["mask_generation_prompt"] is True
+
+
+def test_agent_chat_config_forwards_mask_generation_prompt(monkeypatch):
+    captured = {}
+
+    def fake_make(tokenizer, **kwargs):
+        captured.update(kwargs)
+        return "dataset"
+
+    monkeypatch.setattr(agent_chat, "make_agent_chat_dataset", fake_make)
+    cfg = agent_chat.AgentChatConfig(dataset_name="x", mask_generation_prompt=True)
+    assert cfg.build(tokenizer=object()) == "dataset"
+    assert captured["mask_generation_prompt"] is True
+    assert agent_chat.AgentChatConfig(dataset_name="x").mask_generation_prompt is False
+
+
+def test_agent_chat_config_positional_layout_is_unchanged():
+    # The dataclass is not keyword-only, so the new field must come after every pre-existing
+    # one: a positional construction written against the old layout keeps its meaning.
+    cfg = agent_chat.AgentChatConfig(
+        "x",  # dataset_name
+        None,  # path
+        "train",  # split
+        None,  # revision
+        False,  # filter_no_assistant
+        False,  # filter_overlong
+        False,  # trim_incomplete_last_turn
+        None,  # chat_template
+        64,  # seq_length
+        None,  # limit_dataset_samples
+        False,  # padding
+        False,  # truncation
+        False,  # mask_reasoning_content
+        True,  # train_on_last_turn_only
+        True,  # drop_history_reasoning_content
+        True,  # truncate_history
+    )
+    assert cfg.train_on_last_turn_only is True
+    assert cfg.drop_history_reasoning_content is True
+    assert cfg.truncate_history is True
+    assert cfg.mask_generation_prompt is False
+    assert [f.name for f in dataclasses.fields(agent_chat.AgentChatConfig)][-1] == "mask_generation_prompt"
 
 
 def test_convert_messages_drops_history_reasoning_keeps_last():

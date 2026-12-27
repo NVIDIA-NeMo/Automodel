@@ -13,12 +13,18 @@
 # limitations under the License.
 
 
+import math
+
 import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.moe.config import MoEConfig
+
+# Over the default 5s budget on purpose: CUDA Mamba kernels compile on their first invocation.
+# Reduce cold compiler startup before lowering this further.
+pytestmark = pytest.mark.timeout(70)
 
 skip_if_no_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for GPU operations")
 
@@ -76,6 +82,9 @@ class MockNemotronV3Config:
         self.moe_intermediate_size = 128
         self.norm_topk_prob = False
         self.moe_shared_expert_intermediate_size = 128
+
+        self.num_nextn_predict_layers = 0
+        self.mtp_hybrid_override_pattern = "*"
 
         # Apply overrides
         for key, value in overrides.items():
@@ -403,6 +412,29 @@ class TestNemotronHForCausalLM:
         assert hasattr(model, "lm_head")
         assert model.config == config
 
+    def test_mixed_checkpoint_rejects_unquantized_attention_target(self, backend: BackendConfig) -> None:
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        # An attention-only Lightning model packs its LM head and leaves its Q projection dense.
+        q_proj = "backbone.layers.0.mixer.q_proj"
+        w4 = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+        group = {"weights": {"dynamic": False, "num_bits": 4, "type": "float", "group_size": 16}, "targets": ["lm_head"]}
+        manifest = {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+            "quantized_layers": {"lm_head": w4, q_proj: w4},
+            "config_groups": {"packed": group},
+        }
+        config = MockNemotronV3Config(num_hidden_layers=1, layers_block_type=["attention"], quantization_config=manifest)
+        with pytest.raises(ValueError, match="quantized_layers does not match"):
+            NemotronHForCausalLM(config, backend=backend)
+
+        del manifest["quantized_layers"][q_proj]
+        group["targets"].append(q_proj)
+        with pytest.raises(ValueError, match="config_groups disagrees with quantized_layers"):
+            NemotronHForCausalLM(config, backend=backend)
+
     def test_causal_lm_lm_head_shape(self, config, backend):
         """Test that lm_head has correct shape."""
         from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
@@ -634,6 +666,99 @@ class TestNemotronHForCausalLM:
         assert hasattr(model, "generation_config")
         assert isinstance(model.generation_config, GenerationConfig)
 
+    def test_causal_lm_generation_config_takes_stop_tokens_from_config(self, config, backend):
+        """Seeded from the model config like PreTrainedModel, not a bare GenerationConfig()."""
+        from transformers import PretrainedConfig
+
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        hf_config = PretrainedConfig(is_encoder_decoder=False, bos_token_id=3, eos_token_id=1, pad_token_id=0)
+        for attr, val in vars(config).items():
+            setattr(hf_config, attr, val)
+
+        model = NemotronHForCausalLM(hf_config, backend=backend)
+
+        assert model.generation_config.bos_token_id == 3
+        assert model.generation_config.eos_token_id == 1
+        assert model.generation_config.pad_token_id == 0
+
+    @staticmethod
+    def _tiny_nemotron_h_config():
+        """A real NemotronHConfig small enough to build on CPU (one Mamba and one MLP layer)."""
+        from transformers.models.nemotron_h.configuration_nemotron_h import NemotronHConfig
+
+        return NemotronHConfig(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            hybrid_override_pattern="M-",
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            mamba_num_heads=2,
+            mamba_head_dim=8,
+            ssm_state_size=8,
+            conv_kernel=4,
+            n_groups=1,
+            bos_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            tie_word_embeddings=False,
+        )
+
+    def test_causal_lm_from_pretrained_restores_and_exports_checkpoint_generation_config(self, backend, tmp_path):
+        """The checkpoint's generation_config.json survives the load and the consolidated export.
+
+        Hub Nemotron-3 checkpoints list their extra stop token and sampling defaults
+        only there. Exporting a blank generation_config.json instead used to leave
+        the exported model with no stop token, since that file beats config.json
+        on reload.
+        """
+        from transformers import GenerationConfig
+
+        from nemo_automodel.components.checkpoint.addons import _save_generated_hf_assets
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        checkpoint_dir = tmp_path / "checkpoint"
+        self._tiny_nemotron_h_config().save_pretrained(checkpoint_dir)
+        GenerationConfig(
+            bos_token_id=1, eos_token_id=[2, 11], pad_token_id=0, do_sample=True, temperature=0.7
+        ).save_pretrained(checkpoint_dir)
+
+        model = NemotronHForCausalLM.from_pretrained(str(checkpoint_dir), backend=backend)
+
+        assert model.generation_config.eos_token_id == [2, 11]
+        assert model.generation_config.do_sample is True
+        assert model.generation_config.temperature == 0.7
+
+        export_dir = tmp_path / "export"
+        export_dir.mkdir()
+        _save_generated_hf_assets(model, None, str(export_dir), tokenizer=None, v4_compatible=False)
+        exported = GenerationConfig.from_pretrained(export_dir)
+
+        assert exported.eos_token_id == [2, 11]
+        assert exported.do_sample is True
+
+    def test_causal_lm_from_pretrained_without_generation_file_keeps_config_stop_tokens(self, backend, tmp_path):
+        """With no generation_config.json in the checkpoint, the export still carries config.json's eos."""
+        from transformers import GenerationConfig
+
+        from nemo_automodel.components.checkpoint.addons import _save_generated_hf_assets
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        checkpoint_dir = tmp_path / "checkpoint"
+        self._tiny_nemotron_h_config().save_pretrained(checkpoint_dir)
+
+        model = NemotronHForCausalLM.from_pretrained(str(checkpoint_dir), backend=backend)
+
+        assert model.generation_config.eos_token_id == 2
+
+        export_dir = tmp_path / "export"
+        export_dir.mkdir()
+        _save_generated_hf_assets(model, None, str(export_dir), tokenizer=None, v4_compatible=False)
+
+        assert GenerationConfig.from_pretrained(export_dir).eos_token_id == 2
+
     def test_causal_lm_forward_returns_causal_lm_output(self, config, backend):
         """Test that forward returns CausalLMOutputWithPast."""
         from transformers.modeling_outputs import CausalLMOutputWithPast
@@ -820,6 +945,9 @@ class TestNemotronHForCausalLM:
         model = NemotronHForCausalLM(hf_config, backend=backend)
         model = model.to(torch.bfloat16)
         model.eval()
+        experts_implementation = model.get_experts_implementation()
+        assert experts_implementation == {"": hf_config._experts_implementation}
+        model.set_experts_implementation(experts_implementation)
 
         batch_size, prompt_len = 1, 4
         max_new_tokens = 3
@@ -868,6 +996,50 @@ class TestNemotronHForCausalLM:
 
         assert output_ids.shape[0] == batch_size
         assert prompt_len <= output_ids.shape[1] <= prompt_len + max_new_tokens
+
+
+def _generate_logits(model, input_ids, attention_mask, prompt, max_new_tokens=4):
+    """Return the logits of every generated step, shape [batch, max_new_tokens, vocab]."""
+    prompt_values = input_ids if prompt == "input_ids" else model.get_input_embeddings()(input_ids)
+    output = model.generate(
+        **{prompt: prompt_values},
+        attention_mask=attention_mask,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        output_logits=True,
+        return_dict_in_generate=True,
+    )
+    return torch.stack(output.logits, dim=1)
+
+
+def _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device, tolerance, prompt="input_ids"):
+    """Generate from a two-row batch whose second row is left-padded, and from each row alone."""
+    from transformers import PretrainedConfig
+
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    # No EOS token, so every row generates the same number of steps.
+    hf_config = PretrainedConfig(is_encoder_decoder=False, eos_token_id=None, pad_token_id=0)
+    for attr, val in vars(config).items():
+        setattr(hf_config, attr, val)
+    hf_config.torch_dtype = "float32"
+
+    torch.manual_seed(0)
+    model = NemotronHForCausalLM(hf_config, backend=backend).to(device=device, dtype=torch.float32).eval()
+
+    input_ids = torch.randint(2, config.vocab_size, (2, 8), device=device)
+    attention_mask = torch.ones_like(input_ids)
+    input_ids[1, :pad_len] = 0
+    attention_mask[1, :pad_len] = 0
+
+    with torch.no_grad():
+        prefill = model(**model.prepare_inputs_for_generation(input_ids, attention_mask=attention_mask)).logits
+    assert torch.isfinite(prefill).all()  # at the padded positions too
+
+    batched = _generate_logits(model, input_ids, attention_mask, prompt)
+    for row, start in ((0, 0), (1, pad_len)):
+        alone = _generate_logits(model, input_ids[row : row + 1, start:], attention_mask[row : row + 1, start:], prompt)
+        torch.testing.assert_close(batched[row : row + 1], alone, rtol=tolerance, atol=tolerance)
 
 
 class TestNemotronV3KVCache:
@@ -1013,6 +1185,75 @@ class TestNemotronV3KVCache:
         min_len = min(output_cached.shape[1], generated.shape[1])
         assert torch.equal(output_cached[:, :min_len], generated[:, :min_len])
 
+    @pytest.mark.parametrize("pad_len", [0, 4])
+    @pytest.mark.parametrize("prompt", ["input_ids", "inputs_embeds"])
+    def test_generate_left_padded_batch_matches_rows_alone(self, config, backend, prompt, pad_len):
+        """A left-padded row must generate the same logits as the row alone, in prefill and in every decode step."""
+        _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device="cpu", tolerance=1e-4, prompt=prompt)
+
+    def test_right_padding_keeps_prefill_logits(self, config, backend):
+        """Right padding comes after the real tokens, so their prefill logits must not change."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        config.torch_dtype = "float32"
+        torch.manual_seed(0)
+        model = NemotronHForCausalLM(config, backend=backend).to(torch.float32).eval()
+        input_ids = torch.randint(2, config.vocab_size, (1, 8))
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[:, 5:] = 0
+
+        with torch.no_grad():
+            padded = model(**model.prepare_inputs_for_generation(input_ids, attention_mask=attention_mask)).logits
+            alone = model(**model.prepare_inputs_for_generation(input_ids[:, :5])).logits
+        assert torch.isfinite(padded).all()
+        torch.testing.assert_close(padded[:, :5], alone, rtol=1e-4, atol=1e-4)
+
+    def test_mamba_prefill_keeps_padding_out_of_the_scan(self, config, monkeypatch):
+        """Padded positions must reach the SSM scan as zeros although the convolution has a bias.
+
+        The Mamba kernels are replaced, so this runs with or without mamba_ssm and causal_conv1d installed.
+        """
+        import sys
+        import types
+
+        from nemo_automodel.components.models.nemotron_v3.cache import NemotronHybridCache
+        from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Mamba2Mixer
+
+        scan_inputs = []
+
+        def causal_conv1d_fn(x, weight, bias, activation):
+            out = torch.nn.functional.conv1d(x, weight[:, None], bias, padding=weight.shape[1] - 1, groups=x.shape[1])
+            return torch.nn.functional.silu(out[..., : x.shape[-1]])
+
+        def mamba_chunk_scan_combined(x, dt, A, B, C, **kwargs):
+            scan_inputs.append(torch.cat([part.flatten(2) for part in (x, B, C)], dim=-1))
+            return x, None
+
+        for name, function in (
+            ("causal_conv1d", causal_conv1d_fn),
+            ("mamba_ssm.ops.triton.ssd_combined", mamba_chunk_scan_combined),
+        ):
+            module = types.ModuleType(name)
+            setattr(module, function.__name__, function)
+            monkeypatch.setitem(sys.modules, name, module)
+
+        torch.manual_seed(0)
+        mixer = NemotronV3Mamba2Mixer(config, layer_idx=0).to(torch.float32)
+        monkeypatch.setattr(mixer.norm, "forward", lambda hidden_states, gate=None: hidden_states)
+        assert mixer.conv1d.bias.abs().max() > 0
+
+        pad_len, seq_len = 3, 8
+        hidden = torch.randn(1, seq_len, config.hidden_size)
+        attention_mask = torch.ones(1, seq_len, dtype=torch.long)
+        attention_mask[:, :pad_len] = 0
+        for states, mask in ((hidden, attention_mask), (hidden[:, pad_len:], None)):
+            cache = NemotronHybridCache(config, 1, torch.float32, torch.device("cpu"))
+            mixer(states, attention_mask=mask, past_key_values=cache, cache_position=torch.arange(states.shape[1]))
+
+        padded, alone = scan_inputs
+        assert (padded[:, :pad_len] == 0).all()
+        torch.testing.assert_close(padded[:, pad_len:], alone)
+
     def test_cache_get_seq_length_empty(self, config):
         """Test get_seq_length returns 0 when cache is empty."""
         from nemo_automodel.components.models.nemotron_v3.cache import NemotronHybridCache
@@ -1150,6 +1391,13 @@ class TestNemotronV3MambaCacheGPU:
         assert output_ids.shape[0] == batch_size
         assert output_ids.shape[1] >= prompt_len
         assert output_ids.shape[1] <= prompt_len + max_new_tokens
+
+    @skip_if_no_mamba
+    @pytest.mark.parametrize("pad_len", [0, 4])
+    @pytest.mark.triton_autotune
+    def test_hybrid_generate_left_padded_batch_matches_rows_alone(self, config, backend, pad_len):
+        """The same check as the CPU test, with Mamba layers and the real kernels."""
+        _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device="cuda", tolerance=1e-3)
 
     # @skip_if_no_mamba
     @pytest.mark.skip
@@ -1332,3 +1580,302 @@ class TestNemotronV3ModelWithMoE:
         # Shared experts should not have gate_proj (relu2 is non-gated)
         assert shared_experts.gate_proj is None
         assert shared_experts.up_proj is not None
+
+
+def test_response_only_hidden_states_match_dense_logits_and_keep_mtp():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    config = MockNemotronV3Config(torch_dtype="float32", num_nextn_predict_layers=1, mtp_hybrid_override_pattern="*")
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    model = NemotronHForCausalLM(config, backend=backend).float()
+    model.train()
+    ids = torch.tensor([[1, 2, 3, 4]])
+    native_keys = set(model.state_dict())
+    dense = model(ids, compute_mtp=False, output_hidden_states=True)
+    native = model(ids, compute_logits=False, compute_mtp=False, output_hidden_states=True)
+    assert native.logits.shape == (1, 4, 0)
+    assert native.mtp_per_depth_h is None
+    assert model.mtp is not None
+    assert set(model.state_dict()) == native_keys
+    torch.testing.assert_close(model.lm_head(native.hidden_states[-1]), dense.logits)
+    native.hidden_states[-1].sum().backward()
+    assert any(parameter.grad is not None for parameter in model.model.parameters())
+    assert all(parameter.grad is None for parameter in model.mtp.parameters())
+
+
+def test_parameter_freezing_survives_materialization_with_intrinsic_fp32(tmp_path):
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(
+            MockNemotronV3Config(torch_dtype="float32", layers_block_type=["mamba", "moe"]), backend=backend
+        )
+    before_buffers = {name: b.dtype for name, b in model.named_buffers()}
+    from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
+    from nemo_automodel.components.utils.model_utils import FreezeConfig, apply_parameter_freezing
+
+    apply_parameter_freezing(model, FreezeConfig(freeze_parameters=("model.layers.0.mixer.in_proj.weight",)))
+    prepare_frozen_parameters_for_sharding(model, torch.bfloat16)
+    before = {name: p.dtype for name, p in model.named_parameters()}
+    Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+    assert {name: p.dtype for name, p in model.named_parameters()} == before
+    assert all(not p.is_meta for p in model.parameters())
+    assert dict(model.named_parameters())["model.layers.0.mixer._fp32_params.A_log"].dtype == torch.float32
+    assert {name: b.dtype for name, b in model.named_buffers()} == before_buffers
+    bias_name = next(name for name in before_buffers if name.endswith("e_score_correction_bias"))
+    assert before_buffers[bias_name] == torch.float32
+    intrinsic = "model.layers.0.mixer._fp32_params.A_log"
+    values = torch.full_like(dict(model.named_parameters())[intrinsic], 0.1234567)
+    bias_values = torch.full_like(dict(model.named_buffers())[bias_name], 0.2345678)
+    from torch.distributed.checkpoint import load, save
+
+    save({intrinsic: values, bias_name: bias_values}, checkpoint_id=tmp_path / "weights")
+    targets = {intrinsic: dict(model.named_parameters())[intrinsic], bias_name: dict(model.named_buffers())[bias_name]}
+    load(targets, checkpoint_id=tmp_path / "weights")
+    torch.testing.assert_close(targets[intrinsic], values, rtol=0, atol=0)
+    torch.testing.assert_close(targets[bias_name], bias_values, rtol=0, atol=0)
+    assert targets[bias_name].dtype == torch.float32
+
+
+@pytest.mark.cpu_only
+def test_random_initialization_of_a_meta_built_model_sets_every_mamba_mixer_parameter():
+    """A model built on the meta device keeps no constructor values; the production initializer supplies them."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    config = MockNemotronV3Config(
+        torch_dtype="float32", layers_block_type=["mamba", "moe"], mamba_num_heads=8, n_groups=2
+    )
+    with torch.device("meta"):
+        model = NemotronHForCausalLM(config, backend=backend)
+    Checkpointer.initialize_model_weights(model, torch.device("cpu"))
+
+    mixer = model.model.layers["0"].mixer
+    intermediate = config.mamba_num_heads * config.mamba_head_dim
+    out_bound = 1.0 / math.sqrt(intermediate) / math.sqrt(config.num_hidden_layers)
+    conv_bound = 1.0 / math.sqrt(config.conv_kernel)
+    for name, weight, bound in (
+        ("in_proj.weight", mixer.in_proj.weight, 1.0 / math.sqrt(config.hidden_size)),
+        ("out_proj.weight", mixer.out_proj.weight, out_bound),
+        ("conv1d.weight", mixer.conv1d.weight, conv_bound),
+        ("conv1d.bias", mixer.conv1d.bias, conv_bound),
+    ):
+        # A uniform(-bound, bound) sample: inside the bound, with standard deviation bound / sqrt(3).
+        assert float(weight.detach().abs().max()) <= bound, name
+        assert float(weight.detach().std()) == pytest.approx(bound / math.sqrt(3), rel=0.2), name
+    torch.testing.assert_close(mixer.norm.weight.detach(), torch.ones(intermediate))
+    torch.testing.assert_close(mixer.D.detach(), torch.ones(config.mamba_num_heads))
+    torch.testing.assert_close(mixer.A_log.detach(), torch.log(torch.arange(1, config.mamba_num_heads + 1).float()))
+    step_size = torch.nn.functional.softplus(mixer.dt_bias.detach())
+    assert float(step_size.min()) >= config.time_step_floor
+    assert float(step_size.max()) <= config.time_step_max * 1.001
+
+
+@skip_if_no_mamba
+def test_first_backward_after_random_initialization_reaches_every_mamba_block_parameter():
+    """Zero-filled storage stands in for a fresh allocation; the production initializer must make the block train."""
+    from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    config = MockNemotronV3Config(layers_block_type=["mamba", "attention"], mamba_num_heads=8, n_groups=2)
+    model = NemotronHForCausalLM(config, backend=backend).to(torch.bfloat16).cuda()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    Checkpointer.initialize_model_weights(model, torch.device("cuda"))
+
+    input_ids = torch.randint(0, config.vocab_size, (2, 16), device="cuda")
+    logits = model(input_ids).logits
+    assert torch.isfinite(logits).all()
+    logits.float().square().mean().backward()
+
+    mamba_block = dict(model.model.layers["0"].named_parameters())
+    assert set(mamba_block) == {
+        "norm.weight",
+        "mixer.in_proj.weight",
+        "mixer.conv1d.weight",
+        "mixer.conv1d.bias",
+        "mixer._fp32_params.dt_bias",
+        "mixer._fp32_params.A_log",
+        "mixer._fp32_params.D",
+        "mixer.norm.weight",
+        "mixer.out_proj.weight",
+    }
+    for name, parameter in mamba_block.items():
+        assert parameter.grad is not None, name
+        assert torch.isfinite(parameter.grad).all(), name
+        assert float(parameter.grad.abs().max()) > 0.0, name
+
+
+@skip_if_no_gpu
+def test_factory_freezes_only_explicit_parameters_on_one_rank(tmp_path):
+    """Unlisted parameters retain FP32 storage and trainability when FSDP is skipped."""
+    from transformers import PretrainedConfig
+
+    from nemo_automodel import NeMoAutoModelForCausalLM
+    from nemo_automodel.components.utils.model_utils import FreezeConfig
+
+    config = PretrainedConfig(**MockNemotronV3Config().to_dict())
+    config.architectures = ["NemotronHForCausalLM"]
+    model = NeMoAutoModelForCausalLM.from_config(
+        config,
+        backend=BackendConfig(linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch"),
+        dtype=torch.float32,
+        use_liger_kernel=False,
+        use_sdpa_patching=False,
+        attn_implementation="sdpa",
+        freeze_config=FreezeConfig(freeze_parameters=("model.layers.0.norm.weight",)),
+    )
+    assert {name for name, p in model.named_parameters() if not p.requires_grad} == {"model.layers.0.norm.weight"}
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+    ids = torch.tensor([[1, 2, 3]], device="cuda")
+    output = model(ids)
+    assert torch.isfinite(output.logits).all()
+    output.logits.square().mean().backward()
+    assert model.model.layers["0"].norm.weight.grad is None
+    assert model.model.layers["1"].norm.weight.grad is not None
+
+
+@skip_if_no_gpu
+def test_factory_preserves_intrinsic_fp32_without_a_trainable_surface(tmp_path):
+    from safetensors.torch import save_file
+    from transformers import PretrainedConfig
+
+    from nemo_automodel import NeMoAutoModelForCausalLM
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    config = PretrainedConfig(**MockNemotronV3Config(layers_block_type=["mamba", "moe"]).to_dict())
+    config.architectures = ["NemotronHForCausalLM"]
+    config.name_or_path = str(tmp_path)
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch", enable_hf_state_dict_adapter=False
+    )
+    from nemo_automodel._transformers.model_init import local_torch_dtype
+
+    with local_torch_dtype(torch.bfloat16, "NemotronHForCausalLM"):
+        seed = NemotronHForCausalLM(config, backend=backend)
+    seed.initialize_weights(dtype=torch.bfloat16)
+    weights = {name: value.detach().clone() for name, value in seed.state_dict().items()}
+    intrinsic = "model.layers.0.mixer._fp32_params.A_log"
+    assert weights[intrinsic].dtype == torch.float32
+    weights[intrinsic].fill_(0.1234567)
+    bias_name = next(name for name in weights if name.endswith("e_score_correction_bias"))
+    assert weights[bias_name].dtype == torch.float32
+    assert weights["model.layers.0.norm.weight"].dtype == torch.bfloat16
+    weights[bias_name].fill_(0.2345678)
+    assert not torch.equal(weights[bias_name], weights[bias_name].bfloat16().float())
+    save_file(weights, tmp_path / "model.safetensors")
+    model = NeMoAutoModelForCausalLM.from_config(
+        config,
+        backend=backend,
+        torch_dtype=torch.bfloat16,
+        use_liger_kernel=False,
+        use_sdpa_patching=False,
+        attn_implementation="sdpa",
+        load_base_model=True,
+    )
+    parameters = dict(model.named_parameters())
+    assert parameters[intrinsic].dtype == torch.float32
+    torch.testing.assert_close(parameters[intrinsic].detach().cpu(), weights[intrinsic], rtol=0, atol=0)
+    bias = dict(model.named_buffers())[bias_name]
+    assert bias.dtype == torch.float32
+    torch.testing.assert_close(bias.detach().cpu(), weights[bias_name], rtol=0, atol=0)
+    assert parameters["model.layers.0.norm.weight"].dtype == torch.bfloat16
+    assert all(p.requires_grad for p in parameters.values())
+
+
+def _per_layer_moe_config(**overrides) -> MockNemotronV3Config:
+    """Config whose MoE layers declare their own shape in ``block_configs`` and have no global MoE fields."""
+    config = MockNemotronV3Config(
+        num_hidden_layers=3,
+        layers_block_type=["moe", "attention", "moe"],
+        block_configs=[
+            {"block_type": "moe", "n_routed_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 64},
+            {"block_type": "attention"},
+            {"block_type": "moe", "n_routed_experts": 6, "num_experts_per_tok": 3, "moe_intermediate_size": 96},
+        ],
+        **overrides,
+    )
+    for global_field in ("n_routed_experts", "num_experts_per_tok", "moe_intermediate_size"):
+        delattr(config, global_field)
+    return config
+
+
+def _torch_backend() -> BackendConfig:
+    return BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+        enable_hf_state_dict_adapter=False,
+    )
+
+
+def test_model_builds_each_moe_layer_with_its_own_shape():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    model = NemotronV3Model(_per_layer_moe_config(), backend=_torch_backend())
+
+    assert sorted(model.moe_config.layer_configs) == [0, 2]
+    assert model.moe_config.routed_expert_counts == [4, 6]
+    for layer_idx, n_experts, top_k, width in ((0, 4, 2, 64), (2, 6, 3, 96)):
+        layer_config = model.moe_config.for_layer(layer_idx)
+        assert layer_config.n_routed_experts == n_experts
+        assert layer_config.n_activated_experts == top_k
+        assert layer_config.moe_inter_dim == width
+        assert layer_config.layer_configs is None
+        experts = model.layers[str(layer_idx)].mixer.experts
+        assert experts.gate_and_up_projs.shape == (n_experts, 256, width)
+        assert experts.down_projs.shape == (n_experts, width, 256)
+
+
+def test_model_with_global_moe_shape_has_no_layer_configs():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    config = MockNemotronV3Config(layers_block_type=["moe", "attention"])
+    model = NemotronV3Model(config, backend=_torch_backend())
+
+    assert model.moe_config.layer_configs is None
+    assert model.moe_config.for_layer(0) is model.moe_config
+    assert model.layers["0"].mixer.experts.gate_and_up_projs.shape[0] == config.n_routed_experts
+
+
+def test_model_without_global_or_per_layer_moe_shape_raises():
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    config = MockNemotronV3Config(layers_block_type=["moe", "attention"])
+    del config.n_routed_experts
+
+    with pytest.raises(AttributeError, match="n_routed_experts"):
+        NemotronV3Model(config, backend=_torch_backend())
+
+
+def test_model_reads_per_layer_moe_shape_from_block_config_objects():
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronV3Model
+
+    # The released config class turns each block_configs entry into an object with attributes.
+    config = _per_layer_moe_config()
+    config.block_configs = [SimpleNamespace(**block) for block in config.block_configs]
+    model = NemotronV3Model(config, backend=_torch_backend())
+
+    assert sorted(model.moe_config.layer_configs) == [0, 2]
+    for layer_idx, n_experts, top_k, width in ((0, 4, 2, 64), (2, 6, 3, 96)):
+        assert model.layers[str(layer_idx)].mixer.gate.topk == top_k
+        experts = model.layers[str(layer_idx)].mixer.experts
+        assert experts.gate_and_up_projs.shape == (n_experts, 256, width)
+        assert experts.down_projs.shape == (n_experts, width, 256)

@@ -242,6 +242,29 @@ class TestAdapter:
         assert out[0][0] == "model.language_model.layers.0.linear_attn.A_log"
         assert out[0][1].dtype == torch.float32
 
+    def test_convert_single_tensor_to_hf_honours_exclude_key_regex(self):
+        regex = r".*_extra_state.*"
+        t = torch.ones(4)
+        for key in (
+            "model.language_model.layers.0.mlp.gate_proj._extra_state",
+            "model.language_model.layers.0.self_attn.q_proj._extra_state",
+            "model.language_model.layers.0.self_attn.attn_module._extra_state",
+        ):
+            assert self.adapter.convert_single_tensor_to_hf(key, t, exclude_key_regex=regex) == []
+        out = self.adapter.convert_single_tensor_to_hf(
+            "model.language_model.layers.0.linear_attn._fp32_params.A_log", t, exclude_key_regex=regex
+        )
+        assert out == [("model.language_model.layers.0.linear_attn.A_log", t)]
+
+    def test_to_hf_honours_exclude_key_regex(self):
+        t = torch.ones(4)
+        sd = {
+            "model.language_model.layers.0.mlp.gate_proj._extra_state": t,
+            "model.language_model.layers.0.linear_attn._fp32_params.A_log": t,
+        }
+        out = self.adapter.to_hf(sd, exclude_key_regex=r".*_extra_state.*")
+        assert list(out) == ["model.language_model.layers.0.linear_attn.A_log"]
+
     def test_convert_single_tensor_passthrough(self):
         t = torch.zeros(2, 2)
         out = self.adapter.convert_single_tensor_to_hf("model.language_model.embed_tokens.weight", t)

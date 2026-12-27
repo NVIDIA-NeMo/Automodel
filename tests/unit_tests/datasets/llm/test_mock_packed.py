@@ -14,8 +14,13 @@
 # ========================================================================
 # test_gaussian_packer.py
 # ========================================================================
+import random
+
 import numpy as np
 import pytest
+import torch
+
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset
 
 # ------------------------------------------------------------------------
 # System-under-test
@@ -24,7 +29,9 @@ from nemo_automodel.components.datasets.llm.mock_packed import (
     build_packed_dataset,  # main API
     gen_sentence_ids,  # helper (for distribution test)
     make_vocab,  # helper
+    mock_packed_thd_collater,
 )
+from nemo_automodel.components.datasets.mockable import MockSamples
 
 
 # ------------------------------------------------------------------------
@@ -95,3 +102,45 @@ def test_gaussian_length_distribution():
     # empirical mean / std should be close (within ≈⅓ σ)
     assert abs(mu_emp - MEAN) < STD / 3
     assert abs(sigma_emp - STD) < STD / 3
+
+
+@pytest.mark.cpu_only
+def test_mock_thd_documents_are_independent_of_batch_order() -> None:
+    """A CP replica or a different local batch must see identical documents for each row."""
+    data = GPTDataset.mocked(MockSamples(151936, 65, num_samples=2))
+    rows = [data[0], data[1]]
+    state = random.getstate()
+    batch = mock_packed_thd_collater(rows)
+    reverse = mock_packed_thd_collater(rows[::-1])
+    assert random.getstate() == state
+    assert batch["qkv_format"] == "thd"
+    assert torch.equal(batch["seq_lens"], batch["seq_lens_padded"])
+    assert (batch["seq_lens"] == -1000).any()
+    for i, row in enumerate(rows):
+        single = mock_packed_thd_collater([row])
+        assert torch.equal(batch["input_ids"][i], row["input_ids"])
+        for key in ("input_ids", "labels", "position_ids"):
+            assert torch.equal(batch[key][i], single[key][0])
+            assert torch.equal(batch[key][i], reverse[key][1 - i])
+        lengths = [n for n in batch["seq_lens"][i].tolist() if n != -1000]
+        assert lengths == single["seq_lens"][0].tolist()
+        assert 2 <= len(lengths) <= 8 and min(lengths) > 0 and sum(lengths) == 64
+        start = 0
+        for n in lengths:
+            end = start + n
+            assert torch.equal(batch["position_ids"][i, start:end], torch.arange(n))
+            assert torch.equal(batch["labels"][i, start : end - 1], row["input_ids"][start + 1 : end])
+            assert batch["labels"][i, end - 1] == -100
+            start = end
+        assert all(torch.equal(tensor, data[i][key]) for key, tensor in row.items())
+
+
+@pytest.mark.cpu_only
+def test_mock_thd_allows_single_token_documents() -> None:
+    """A singleton contributes no target, and every row needs at least one valid target."""
+    row = GPTDataset.mocked(MockSamples(16, 4))[0]
+    batch = mock_packed_thd_collater([row])
+    assert sorted(batch["seq_lens"][0].tolist()) == [1, 2]
+    assert (batch["labels"] == -100).sum() == 2
+    with pytest.raises(ValueError, match="three tokens"):
+        mock_packed_thd_collater([{key: tensor[:2] for key, tensor in row.items()}])

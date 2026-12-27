@@ -52,6 +52,7 @@ from nemo_automodel.components.models.nemotron_v3.model import (
     NemotronHForCausalLM as NemotronV3ForCausalLM,
 )
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
+from nemo_automodel.shared.import_utils import safe_import
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 from .state_dict_adapter import NemotronOmniStateDictAdapter
@@ -88,6 +89,47 @@ class RMSNorm(nn.Module):
         return (self.weight.to(torch.float32) * hidden_states).to(input_dtype)
 
 
+def _pixel_shuffle(x: torch.Tensor, scale_factor: float, ps_version: str) -> torch.Tensor:
+    """Rearrange spatial patches into channels with the checkpoint layout.
+
+    Args:
+        x: Features shaped [batch, grid_height, grid_width, hidden_size].
+        scale_factor: Spatial downsampling ratio.
+        ps_version: Pixel-shuffle layout version.
+
+    Returns:
+        Features with downsampled spatial axes and expanded channels.
+    """
+    n, w, h, c = x.size()
+    x = x.view(n, w, int(h * scale_factor), int(c / scale_factor))
+    x = x.permute(0, 2, 1, 3).contiguous()
+    x = x.view(
+        n,
+        int(h * scale_factor),
+        int(w * scale_factor),
+        int(c / (scale_factor * scale_factor)),
+    )
+    if ps_version == "v1":
+        warnings.warn(
+            "In ps_version 'v1', the height and width have not been swapped back, which results in a transposed image."
+        )
+    else:
+        x = x.permute(0, 2, 1, 3).contiguous()
+    return x
+
+
+def _has_vision_final_layernorm(config: Any) -> bool:
+    """Return whether the checkpoint stores a final vision LayerNorm ahead of the projector.
+
+    A config that sets ``vision_final_layernorm`` decides for itself (a checkpoint with it False
+    ships no such weights); otherwise the norm is inferred from the architecture name.
+    """
+    explicit = getattr(config, "vision_final_layernorm", None)
+    if explicit is not None:
+        return bool(explicit)
+    return "NemotronH_Omni_Reasoning_V3" in (getattr(config, "architectures", None) or [])
+
+
 class VisionProjector(nn.Module):
     """MLP projector from vision encoder to LLM hidden space.
 
@@ -97,7 +139,8 @@ class VisionProjector(nn.Module):
         mlp1.3.weight  ->  Linear2 weight  (llm_hidden_size, projector_hidden_size)
 
     Between linear1 and linear2 there is a SquaredReLU activation (index 2 in Sequential,
-    but it has no weight).
+    but it has no weight). Super 3.5 also stores a vision_final_layernorm here;
+    forward applies it before pixel shuffle.
     """
 
     def __init__(
@@ -106,15 +149,66 @@ class VisionProjector(nn.Module):
         projector_hidden_size: int,
         llm_hidden_size: int,
         downsample_ratio: float = 0.5,
-    ):
+        *,
+        vision_final_layernorm_eps: float | None = None,
+    ) -> None:
+        """Build the projector and optional checkpoint-owned vision LayerNorm.
+
+        Args:
+            vit_hidden_size: Feature width before pixel shuffle.
+            projector_hidden_size: Hidden width of the projector MLP.
+            llm_hidden_size: Output width of the language model.
+            downsample_ratio: Spatial scale applied by pixel shuffle.
+            vision_final_layernorm_eps: LayerNorm epsilon, or None for models
+                without a final vision norm.
+        """
         super().__init__()
+        self.vision_final_layernorm = (
+            nn.LayerNorm(vit_hidden_size, eps=vision_final_layernorm_eps)
+            if vision_final_layernorm_eps is not None
+            else None
+        )
+        self.downsample_ratio = downsample_ratio
         pixel_shuffle_channels = vit_hidden_size * int(1 / downsample_ratio) ** 2
         self.norm = RMSNorm(pixel_shuffle_channels, eps=1e-5)
         self.linear1 = nn.Linear(pixel_shuffle_channels, projector_hidden_size, bias=False)
         self.activation = SquaredReLU()
         self.linear2 = nn.Linear(projector_hidden_size, llm_hidden_size, bias=False)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        patch_grid_shapes: list[tuple[int, int]] | None = None,
+        ps_version: str = "v2",
+    ) -> torch.Tensor:
+        """Normalize raw patch features, shuffle each image, then project.
+
+        Args:
+            x: Raw features [batch, sum_patches, vit_hidden_size] when
+                patch_grid_shapes is provided; otherwise already shuffled
+                features [batch, image_tokens, pixel_shuffle_channels].
+            patch_grid_shapes: Per-image (height, width) in patches.
+            ps_version: Checkpoint pixel-shuffle layout version.
+
+        Returns:
+            Projected features [batch, image_tokens, llm_hidden_size].
+        """
+        # Keep all projector-owned parameters inside this forward so FSDP
+        # materializes the final LayerNorm weights before they are accessed.
+        if patch_grid_shapes is not None:
+            if self.vision_final_layernorm is not None:
+                x = self.vision_final_layernorm(x)
+            chunks = torch.split(x, [h * w for h, w in patch_grid_shapes], dim=1)
+            x = torch.cat(
+                [
+                    _pixel_shuffle(chunk.reshape(chunk.shape[0], h, w, -1), self.downsample_ratio, ps_version).flatten(
+                        1, 2
+                    )
+                    for chunk, (h, w) in zip(chunks, patch_grid_shapes)
+                ],
+                dim=1,
+            )
         x = self.norm(x)
         x = self.linear1(x)
         x = self.activation(x)
@@ -252,6 +346,13 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
     """
 
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
+    # Same fp32 keep-list as NemotronHForCausalLM: ``cast_model_to_dtype`` reads these
+    # attributes from the *outermost* module, so without them the wrapper-level cast in
+    # ``initialize_weights`` turns the router's ``e_score_correction_bias`` buffers into
+    # bf16. The checkpoint stores them in fp32 (values ~3.97 +- 0.024, none bf16-exact) and
+    # the bf16 rounding (ulp 0.0156 at 4.0) is larger than the sigmoid routing margins, so
+    # top-k expert selection diverged from the HF reference on ~85% of tokens.
+    _keep_in_fp32_modules_strict = ["e_score_correction_bias", "_fp32_params"]
     # CP submesh, installed by the MoE parallelizer's apply_cp when context
     # parallelism is active; None means the forward embeds and shards nothing for CP.
     cp_mesh = None
@@ -264,6 +365,9 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         supports_cp: bool = True
         supports_pp: bool = False
         supports_ep: bool = True
+        # MTP under CP delegates to the NemotronV3 LM's globally-prepared per-depth
+        # targets (prepare_mtp_inputs_for_cp) sharded by the same sharder as the inputs.
+        supports_mtp_cp: bool = True
 
     @classmethod
     def from_config(
@@ -369,14 +473,40 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         from timm.layers.config import set_fused_attn as _timm_set_fused_attn
 
         _timm_set_fused_attn(False)
-        self.vision_model = AutoModel.from_config(vision_config, trust_remote_code=True)
+        # Resolve RadioModel directly from THIS checkpoint's own remote-code module rather
+        # than through the generic `AutoModel.from_config(..., trust_remote_code=True)`
+        # factory. That factory dispatches on `model_type` ("radio") through a *global*
+        # registry: with multiple RADIO/omni checkpoints' remote code cached under the same
+        # $HF_HOME (each with its own "radio" registration -- e.g. a legacy timm-based
+        # implementation for NemotronH_Nano_Omni_Reasoning_V3 vs. the newer
+        # transformers-native embeddings/encoder RadioModel some checkpoints ship, such as
+        # NemotronH_Omni_Reasoning_V3), whichever module happened to register "radio" first
+        # in this process wins -- nondeterministically resolving the wrong class/module tree
+        # for the checkpoint actually being loaded. Explicit dynamic-module resolution is
+        # deterministic and always matches the checkpoint's own weights.
+        try:
+            from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+            radio_model_cls = get_class_from_dynamic_module("modeling_radio.RadioModel", config.name_or_path)
+            self.vision_model = radio_model_cls(vision_config)
+        except (ImportError, OSError, AttributeError):
+            # Checkpoints that don't ship a "modeling_radio.RadioModel" module/class under
+            # this exact name/path fall back to the generic, registry-based resolution.
+            self.vision_model = AutoModel.from_config(vision_config, trust_remote_code=True)
         _timm_set_fused_attn(True)  # Restore default for any subsequent timm usage
         # WAR for transformers issue 38358
         if hasattr(self.vision_model, "model") and hasattr(self.vision_model.model, "_init_weights"):
             self.vision_model.model._initialize_weights = self.vision_model.model._init_weights
-        # Make preprocessor external (required by RADIO)
+        # Make preprocessor external (required by RADIO): the image processor already
+        # normalizes pixel values, so the model-side input conditioner must become an
+        # Identity -- exactly what the checkpoint's own NemotronH_Omni_Reasoning_V3.__init__
+        # does. Legacy checkpoints expose it under `radio_model`; the transformers-native
+        # RadioModel exposes it directly. Leaving it active normalizes twice and corrupts
+        # the vision features (RADIO output cosine ~0.32 vs the HF reference).
         if hasattr(self.vision_model, "radio_model"):
             self.vision_model.radio_model.make_preprocessor_external()
+        elif hasattr(self.vision_model, "make_preprocessor_external"):
+            self.vision_model.make_preprocessor_external()
 
         # 3D patch projector for temporally-packed video frames. Only present when the
         # checkpoint ships a `patch_generator.video_embedder` weight (i.e. v3+).
@@ -388,6 +518,26 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 out_features=pg.embed_dim,
                 bias=False,
             )
+
+        # The native RadioModel's RadioLayerScale always creates a learnable
+        # `lambda1` parameter, even when `layerscale_value == 1.0` (a pure
+        # multiplicative no-op: `x * 1.0 == x`). Checkpoints trained with
+        # layerscale disabled (this value) never save these tensors, so
+        # checkpoint loading would otherwise fail with a spurious "missing key"
+        # error for a parameter whose only correct value is the identity.
+        # Replacing with nn.Identity() is exact (not an approximation) and
+        # removes both the memory and the checkpoint-key requirement.
+        if hasattr(self.vision_model, "encoder") and getattr(vision_config, "layerscale_value", None) == 1.0:
+            num_replaced = 0
+            for layer in self.vision_model.encoder.layer:
+                if hasattr(layer, "layer_scale1"):
+                    layer.layer_scale1 = nn.Identity()
+                    num_replaced += 1
+                if hasattr(layer, "layer_scale2"):
+                    layer.layer_scale2 = nn.Identity()
+                    num_replaced += 1
+            if num_replaced:
+                logger.info(f"NemotronOmni: Replaced {num_replaced} no-op RADIO layer_scale modules with nn.Identity()")
 
         self.vision_model = self.vision_model.to(dtype)
 
@@ -404,6 +554,9 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             projector_hidden_size=projector_hidden_size,
             llm_hidden_size=llm_hidden_size,
             downsample_ratio=self.downsample_ratio,
+            # This norm belongs to the pretrained Super 3.5 vision architecture.
+            # Disabling the language MTP objective must not remove it.
+            vision_final_layernorm_eps=(vision_config.layer_norm_eps if _has_vision_final_layernorm(config) else None),
         ).to(dtype)
         logger.info(
             f"NemotronOmni: Vision projector created "
@@ -482,6 +635,16 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 moe_config=self.language_model.model.moe_config,
                 backend=self.backend,
                 dtype=dtype,
+                # Checkpoints whose remote code ships the transformers-native RadioModel
+                # (embeddings/encoder module tree, e.g. NemotronH_Omni_Reasoning_V3) save
+                # weights under the older timm-style `radio_model.model.blocks` naming and
+                # need the same key-rename + fused-QKV split transformers itself applies via
+                # `register_checkpoint_conversion_mapping("radio", ...)` during
+                # `from_pretrained`. Checkpoints whose remote code ships the legacy
+                # `radio_model`-wrapped class (identified by `hasattr(self.vision_model,
+                # "radio_model")`, e.g. NemotronH_Nano_Omni_Reasoning_V3) already match the
+                # checkpoint's native layout and need no remap.
+                vision_uses_native_radio=not hasattr(self.vision_model, "radio_model"),
             )
             logger.info("NemotronOmni: State dict adapter created")
 
@@ -555,23 +718,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         Returns:
             Shuffled tensor [N, W*scale, H*scale, C/(scale^2)]
         """
-        n, w, h, c = x.size()
-        x = x.view(n, w, int(h * scale_factor), int(c / scale_factor))
-        x = x.permute(0, 2, 1, 3).contiguous()
-        x = x.view(
-            n,
-            int(h * scale_factor),
-            int(w * scale_factor),
-            int(c / (scale_factor * scale_factor)),
-        )
-        if self.ps_version == "v1":
-            warnings.warn(
-                "In ps_version 'v1', the height and width have not been swapped back, "
-                "which results in a transposed image."
-            )
-        else:
-            x = x.permute(0, 2, 1, 3).contiguous()
-        return x
+        return _pixel_shuffle(x, scale_factor, self.ps_version)
 
     def extract_feature(self, pixel_values: "torch.Tensor | list[torch.Tensor]") -> "torch.Tensor | list[torch.Tensor]":
         """Extract vision features from pixel values through RADIO + projector.
@@ -597,31 +744,70 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         self.vision_model.eval()
         try:
             if isinstance(pixel_values, (list, tuple)):
-                # RADIO only accepts a dense (B, C, H, W) tensor, so variable
-                # resolutions have to be run one at a time.
-                return [self._extract_feature_dense(pv[None] if pv.dim() == 3 else pv) for pv in pixel_values]
+                if not pixel_values:
+                    return []
+                raw_features: list[torch.Tensor] = []
+                patch_grids: list[tuple[int, int]] = []
+                tile_counts: list[int] = []
+                token_counts: list[int] = []
+                for pixels in pixel_values:
+                    pixels = pixels[None] if pixels.dim() == 3 else pixels
+                    features, (height, width) = self._extract_raw_vision_features(pixels)
+                    tiles = features.shape[0]
+                    raw_features.append(features.reshape(1, -1, features.shape[-1]))
+                    patch_grids.extend([(height, width)] * tiles)
+                    tile_counts.append(tiles)
+                    token_counts.append(
+                        tiles * int(height * self.downsample_ratio) * int(width * self.downsample_ratio)
+                    )
+                # Packed DP batches may contain different numbers of images.
+                # One projector call keeps its FSDP all-gathers in the same
+                # order on every rank, using the existing multi-image path.
+                projected = self.vision_projector(
+                    torch.cat(raw_features, dim=1), patch_grid_shapes=patch_grids, ps_version=self.ps_version
+                )
+                return [
+                    features.reshape(tiles, -1, projected.shape[-1])
+                    for features, tiles in zip(projected.split(token_counts, dim=1), tile_counts)
+                ]
             return self._extract_feature_dense(pixel_values)
         finally:
             if was_training:
                 self.vision_model.train()
 
     def _extract_feature_dense(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """RADIO + pixel-shuffle + projector for one dense [B, C, H, W] batch."""
-        vit_embeds = self.vision_model(pixel_values).features
-        vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
+        """Encode a dense image batch, applying the final norm before pixel shuffle.
+
+        Args:
+            pixel_values: Images shaped [batch, channels, height, width].
+
+        Returns:
+            Projected features shaped [batch, image_tokens, llm_hidden_size].
+        """
+        vit_embeds, patch_grid = self._extract_raw_vision_features(pixel_values)
+        return self.vision_projector(vit_embeds, patch_grid_shapes=[patch_grid], ps_version=self.ps_version)
+
+    def _extract_raw_vision_features(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Encode a dense image batch before projector-owned normalization.
+
+        Args:
+            pixel_values: Images shaped [tiles, channels, height, width].
+
+        Returns:
+            BF16 features [tiles, patches, vision_hidden] and their (height, width)
+            grid in patches, preserving each tile's patch order and gradients.
+        """
+        vit_embeds = self.vision_model(pixel_values).features.to(dtype=torch.bfloat16)
 
         # Patch grid comes from input dims so non-square dynamic-res tiles also work.
-        patch_size = self.vision_model.radio_model.model.patch_generator.patch_size
-        B, _, H, W = pixel_values.shape
-        h = H // patch_size
-        w = W // patch_size
-        vit_embeds = vit_embeds.reshape(B, h, w, -1)
-        vit_embeds = self.pixel_shuffle(vit_embeds, scale_factor=self.downsample_ratio)
-        vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], -1, vit_embeds.shape[-1])
-
-        vit_embeds = self.vision_projector(vit_embeds)
-
-        return vit_embeds
+        # Native RadioModel (embeddings/encoder tree) exposes `patch_size` directly; the
+        # legacy `radio_model`-wrapped class only has it nested under patch_generator.
+        if hasattr(self.vision_model, "radio_model"):
+            patch_size = self.vision_model.radio_model.model.patch_generator.patch_size
+        else:
+            patch_size = self.vision_model.patch_size
+        _, _, H, W = pixel_values.shape
+        return vit_embeds, (H // patch_size, W // patch_size)
 
     def extract_feature_dynamic(
         self,
@@ -695,13 +881,12 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         if was_training:
             self.vision_model.train()
 
-        # Concatenate per-image features along the sequence dim so
-        # `_pixel_shuffle_dynamic_res` can split-and-shuffle them per image.
         vit_embeds = torch.cat(per_image_feats, dim=-2)
-        vit_embeds = self._pixel_shuffle_dynamic_res(vit_embeds, imgs_sizes_list)
-        vit_embeds = self.vision_projector(vit_embeds)
-
-        return vit_embeds
+        return self.vision_projector(
+            vit_embeds,
+            patch_grid_shapes=[(h // self.patch_size, w // self.patch_size) for h, w in imgs_sizes_list],
+            ps_version=self.ps_version,
+        )
 
     def _pixel_shuffle_dynamic_res(self, x: torch.Tensor, imgs_sizes: list[tuple[int, int]]) -> torch.Tensor:
         """Per-image pixel-shuffle for dynamic-resolution outputs.
@@ -725,13 +910,21 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         return torch.cat(out, dim=-2)
 
     def extract_video_feature(self, pixel_values_videos: torch.Tensor) -> torch.Tensor:
-        """Pack ``T = video_temporal_patch_dim`` frames into channels and run the ViT.
+        """Encode consecutive frame groups with the checkpoint's temporal projector.
 
-        Returns embeddings shaped like ``extract_feature`` output, but with
-        ``ceil(N_frames / T)`` rows instead of one row per frame.
+        Args:
+            pixel_values_videos: Tensor of shape [frames, channels, height, width].
+                Frames belong to one video and share a spatial grid. The final
+                frame is repeated to complete a temporal group when necessary.
+
+        Returns:
+            Tensor of shape [groups, image_tokens, llm_hidden], where groups is
+            ceil(frames / video_temporal_patch_dim) and image_tokens is the
+            spatial patch count after pixel shuffle.
         """
-        assert self.video_temporal_patch_dim is not None, "video_temporal_patch_size missing from config"
-        pg = self.vision_model.radio_model.model.patch_generator
+        if self.video_temporal_patch_dim is None:
+            raise ValueError("Video encoding requires video_temporal_patch_size in the model config.")
+        pixel_values_videos = pixel_values_videos.to(dtype=next(self.vision_model.parameters()).dtype)
         T = self.video_temporal_patch_dim
         N, C, H, W = pixel_values_videos.shape
 
@@ -741,30 +934,33 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             N = pixel_values_videos.shape[0]
         num_groups = N // T
 
-        # Per-patch feature order ends up `[t=0,c=0..C-1, t=1,c=0..C-1, ...]`, which is
-        # the layout the checkpoint's `video_embedder.weight` expects.
+        # Each spatial patch contains consecutive frames in [time, channel] order.
         x = pixel_values_videos.reshape(num_groups, T * C, H, W)
 
         was_training = self.vision_model.training
         self.vision_model.eval()
-        orig_embedder = pg.embedder
-        pg.embedder = pg.video_embedder
         try:
-            vit_embeds = self.vision_model(x).features
+            if hasattr(self.vision_model, "radio_model"):
+                # Legacy timm RADIO selects its temporal projection by swapping
+                # the patch embedder; native RADIO exposes a forward argument.
+                pg = self.vision_model.radio_model.model.patch_generator
+                patch_size = pg.patch_size
+                orig_embedder = pg.embedder
+                pg.embedder = pg.video_embedder
+                try:
+                    vit_embeds = self.vision_model(x).features
+                finally:
+                    pg.embedder = orig_embedder
+            else:
+                patch_size = self.vision_model.patch_size
+                vit_embeds = self.vision_model(x, use_video_patch_projection=True).features
         finally:
-            pg.embedder = orig_embedder
-            if was_training:
-                self.vision_model.train()
+            self.vision_model.train(was_training)
 
         vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-        patch_size = pg.patch_size
-        h = H // patch_size
-        w = W // patch_size
-        vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], h, w, -1)
-        vit_embeds = self.pixel_shuffle(vit_embeds, scale_factor=self.downsample_ratio)
-        vit_embeds = vit_embeds.reshape(vit_embeds.shape[0], -1, vit_embeds.shape[-1])
-        vit_embeds = self.vision_projector(vit_embeds)
-        return vit_embeds
+        return self.vision_projector(
+            vit_embeds, patch_grid_shapes=[(H // patch_size, W // patch_size)], ps_version=self.ps_version
+        )
 
     def extract_sound_feature(
         self,
@@ -795,6 +991,33 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
     # Context parallelism pre-processing
     # ------------------------------------------------------------------
 
+    @property
+    def mtp(self):
+        """The LM's MTP head (so the MoE parallelizer / FSDP block iteration find its MoE sublayers)."""
+        return getattr(self.language_model, "mtp", None)
+
+    @property
+    def mtp_config(self):
+        """MTP head configuration of the wrapped NemotronV3 LM (drives ``supports.mtp_enabled``)."""
+        return getattr(self.language_model, "mtp_config", None)
+
+    @property
+    def compute_mtp_in_eval(self) -> bool:
+        """Whether the wrapped NemotronV3 LM computes MTP outputs during ``model.eval()``."""
+        return getattr(self.language_model, "compute_mtp_in_eval", False)
+
+    @compute_mtp_in_eval.setter
+    def compute_mtp_in_eval(self, value: bool) -> None:
+        self.language_model.compute_mtp_in_eval = value
+
+    def prepare_mtp_inputs_for_cp(self, batch: dict[str, Any], *, ignore_index: int = -100):
+        """Globally ordered MTP future-token inputs/targets, prepared before CP sharding.
+
+        Delegates to the NemotronV3 LM (the batch is still the full text-token stream;
+        media placeholders are ordinary tokens at this stage).
+        """
+        return self.language_model.prepare_mtp_inputs_for_cp(batch, ignore_index=ignore_index)
+
     def prepare_model_inputs_for_cp(
         self,
         batch: dict[str, Any],
@@ -817,13 +1040,167 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 sequence]``); left intact.
             num_chunks: Accepted for hook-signature parity; unused (round-robin CP).
         """
-        del batch, num_chunks
+        del num_chunks
+        if batch.get("qkv_format") == "thd":
+            # Packed THD: defer to the framework TE THD sharder, which partitions
+            # input_ids/labels/position_ids per document (tex.thd_get_partitioned_indices)
+            # before embedding -- the layout TE's THD CP attention and the Mamba CP
+            # helpers require. Media inputs stay full-length; record which GLOBAL
+            # positions are media placeholders so forward can pick this rank's
+            # slice of the encoder features (see _select_local_media_features).
+            input_ids = batch.get("input_ids")
+            if input_ids is None:
+                return {}
+            flat = input_ids.reshape(-1)
+            prepared = {"_nemotron_omni_global_image_mask": flat == self.img_context_token_id}
+            if self.sound_context_token_id is not None:
+                prepared["_nemotron_omni_global_sound_mask"] = flat == self.sound_context_token_id
+            return prepared
         return {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=shard_batch_aux_only,
                 local_token_global_indices=round_robin_local_indices,
             )
         }
+
+    @staticmethod
+    def _packed_cp_token_indices(
+        cu_seqlens: torch.Tensor,
+        *,
+        total_tokens: int,
+        cp_size: int,
+        cp_rank: int,
+    ) -> torch.Tensor:
+        """Recover a packed partition when the sharder did not supply it.
+
+        Args:
+            cu_seqlens: Tensor of shape [documents + 1] or [1, documents + 1],
+                containing global physical boundaries and optional -1000 padding.
+            total_tokens: Number of physical tokens in the global stream.
+            cp_size: Number of CP ranks.
+            cp_rank: Rank within the CP group.
+
+        Returns:
+            Int64 Tensor of shape [local_tokens] in TE head-tail order.
+        """
+        has_te, tex = safe_import("transformer_engine_torch")
+        if not has_te:
+            raise ImportError("Packed NemotronOmni context parallelism requires Transformer Engine")
+        cu = cu_seqlens.reshape(-1)
+        cu = cu[cu >= 0].to(dtype=torch.int32).contiguous()
+        return tex.thd_get_partitioned_indices(cu, total_tokens, cp_size, cp_rank).to(torch.long)
+
+    def _embed_mtp_inputs(
+        self,
+        per_depth_input_ids: tuple[torch.Tensor, ...],
+        *,
+        local_token_indices: torch.Tensor | None,
+        media_features: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        per_depth_valid_masks: tuple[torch.Tensor, ...] | None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Embed local future tokens and restore their encoded media features.
+
+        Args:
+            per_depth_input_ids: Globally shifted, boundary-masked token IDs,
+                each shaped [local_tokens] for THD or [batch, local_sequence].
+            local_token_indices: Int64 Tensor of shape [local_tokens], mapping
+                the flattened local layout to the original global token stream.
+                Required only when media_features is nonempty.
+            media_features: Maps each media placeholder token ID to a pair of
+                encoded features [global_media_tokens, hidden] and Int64 feature
+                ordinals [global_tokens]. Both follow the original global token
+                order and are computed once per forward; features retain the
+                encoder's autograd graph.
+            per_depth_valid_masks: Optional Boolean tensors with the same shapes
+                as per_depth_input_ids; false entries cannot consume media.
+
+        Returns:
+            Per-depth tensors shaped [..., hidden], matching each ID tensor's
+            leading dimensions. Encoder and text-embedding gradients are retained.
+        """
+        if per_depth_valid_masks is not None and len(per_depth_valid_masks) != len(per_depth_input_ids):
+            raise ValueError("MTP valid-mask count must match the future-token depth count")
+        embed = self.language_model.get_input_embeddings()
+        embeddings: list[torch.Tensor] = []
+        for depth, ids in enumerate(per_depth_input_ids, start=1):
+            future = embed(ids)
+            if media_features:
+                if local_token_indices is None:
+                    raise ValueError("MTP media features require global token indices")
+                flat = future.reshape(-1, future.shape[-1])
+                for token_id, (encoded_features, feature_index_by_token) in media_features.items():
+                    selected = ids.reshape(-1) == token_id
+                    if per_depth_valid_masks is not None:
+                        selected = selected & per_depth_valid_masks[depth - 1].reshape(-1)
+                    positions = selected.nonzero(as_tuple=True)[0]
+                    if positions.numel() == 0:
+                        continue
+                    source_positions = local_token_indices.index_select(0, positions) + depth
+                    feature_indices = feature_index_by_token.index_select(0, source_positions)
+                    features = encoded_features.index_select(0, feature_indices).to(dtype=flat.dtype)
+                    # Do not mutate an embedding output/view owned by FSDP hooks.
+                    flat = flat.index_copy(0, positions, features)
+                future = flat.reshape(future.shape)
+            embeddings.append(future)
+        return tuple(embeddings)
+
+    @staticmethod
+    def _select_local_media_features(
+        features: torch.Tensor,
+        global_mask: torch.Tensor,
+        local_selected: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        cp_size: int,
+        cp_rank: int,
+        *,
+        local_indices: torch.Tensor | None = None,
+        feature_index_by_token: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Pick this CP rank's slice of full-sequence media features (packed THD CP).
+
+        The framework TE THD sharder hands forward an ``input_ids`` shard (TE's
+        per-document partition) while the media encoders ran on every image /
+        clip, so ``features`` is ordered by GLOBAL placeholder position. Map each
+        local token to its global position, then to its feature row.
+
+        Args:
+            features: Tensor of shape [num_global_media_tokens, hidden], ordered by
+                media-placeholder position in the global packed sequence.
+            global_mask: Boolean Tensor of shape [global_tokens], flattened from the
+                global packed sequence, with true entries at media placeholders.
+            local_selected: Boolean Tensor of shape [local_tokens], with true entries
+                at media placeholders in this rank's TE THD partition.
+            cu_seqlens: Int32 Tensor of shape [num_documents + 1] containing cumulative
+                physical document boundaries for the global packed sequence.
+            cp_size: Number of context-parallel ranks.
+            cp_rank: This rank's zero-based index in the context-parallel group.
+            local_indices: Optional Tensor of shape [local_tokens] with the
+                partition already computed by the native THD sharder.
+            feature_index_by_token: Optional Int64 Tensor of shape [global_tokens]
+                containing cached global media-feature ordinals.
+
+        Returns:
+            Tensor of shape [num_local_media_tokens, hidden] containing this rank's
+            media-feature rows in local placeholder order.
+        """
+        if local_indices is None:
+            local_indices = NemotronOmniForConditionalGeneration._packed_cp_token_indices(
+                cu_seqlens, total_tokens=global_mask.numel(), cp_size=cp_size, cp_rank=cp_rank
+            )
+        local_selected = local_selected.reshape(-1)
+        if local_indices.numel() != local_selected.numel():
+            raise ValueError(
+                f"NemotronOmni packed CP: {local_indices.numel()} partition indices for "
+                f"{local_selected.numel()} local tokens."
+            )
+        if feature_index_by_token is None:
+            feature_index_by_token = (
+                global_mask.reshape(-1).to(device=local_indices.device, dtype=torch.long).cumsum(0) - 1
+            )
+        local_feature_indices = feature_index_by_token.index_select(0, local_indices)[
+            local_selected.to(local_indices.device)
+        ]
+        return features.index_select(0, local_feature_indices.to(features.device))
 
     def forward(
         self,
@@ -857,12 +1234,16 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
 
         Args:
             pixel_values: Image pixel values [num_tiles, C, H, W]
-            input_ids: Input token IDs [batch, seq_len]
+            input_ids: Token IDs of shape [batch, sequence] before BSHD CP
+                sharding, or [local_tokens] after packed THD sharding.
             attention_mask: Attention mask [batch, seq_len]
-            position_ids: Position IDs (unused, for API compat)
+            position_ids: Position IDs (ignored by the RoPE-free backbone; forwarded to the MTP head)
             image_flags: Flags indicating real images vs padding [num_tiles, 1]
             labels: Token IDs for loss computation [batch, seq_len]
-            inputs_embeds: Pre-computed input embeddings (optional)
+            inputs_embeds: Optional precomputed embeddings of shape [batch,
+                local_sequence, hidden] or [local_tokens, hidden]. With CP MTP,
+                this entry point supports text only: media futures require the
+                original IDs and media inputs to preserve global features.
             use_cache: Whether to use caching (not used in training)
             output_hidden_states: Whether the returned output should carry the
                 final decoder hidden states (required for fused linear
@@ -889,6 +1270,117 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         # context_parallel sharded the tensors). In that case skip the embed +
         # multimodal-replacement block entirely; the shards are already correct.
         _embeds_pre_built = inputs_embeds is not None
+        mtp_per_depth_input_ids: tuple[torch.Tensor, ...] | None = kwargs.pop("mtp_per_depth_input_ids", None) or None
+        mtp_valid_masks: tuple[torch.Tensor, ...] | None = kwargs.pop("mtp_per_depth_valid_masks", None)
+        mtp_media_features: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        local_token_indices: torch.Tensor | None = None
+        # Packed THD under CP: input_ids arrive already partitioned per document by
+        # the framework TE THD sharder (cu_seqlens/cp_size/cp_rank come with it);
+        # media features must be narrowed to this rank's placeholders.
+        _global_image_mask = kwargs.pop("_nemotron_omni_global_image_mask", None)
+        _global_sound_mask = kwargs.pop("_nemotron_omni_global_sound_mask", None)
+        _thd_cp = (
+            kwargs.get("qkv_format") == "thd"
+            and kwargs.get("cu_seqlens") is not None
+            and int(kwargs.get("cp_size", 1)) > 1
+        )
+
+        physical_cu_seqlens: torch.Tensor | None = kwargs.get("cu_seqlens_padded")
+        if physical_cu_seqlens is None:
+            physical_cu_seqlens = kwargs.get("cu_seqlens")
+
+        if _embeds_pre_built and mtp_per_depth_input_ids is not None and kwargs.get("compute_mtp", True):
+            # Pre-fused local embeddings have lost remote media features. Keep
+            # text-only callers supported, but never silently re-embed media IDs.
+            has_media = pixel_values is not None or pixel_values_videos is not None or sound_features is not None
+            if not has_media:
+                media_checks = [mask.any() for mask in (_global_image_mask, _global_sound_mask) if mask is not None]
+                for ids in mtp_per_depth_input_ids:
+                    media_checks.append((ids == self.img_context_token_id).any())
+                    if self.sound_context_token_id is not None:
+                        media_checks.append((ids == self.sound_context_token_id).any())
+                has_media = bool(torch.stack(media_checks).any())
+            if has_media:
+                raise ValueError(
+                    "Multimodal CP MTP requires input_ids and media inputs so future media features can be preserved; "
+                    "precomputed inputs_embeds do not provide the global media features"
+                )
+
+        def _local_media(
+            features: torch.Tensor,
+            global_mask: torch.Tensor | None,
+            selected: torch.Tensor,
+            token_id: int,
+        ) -> torch.Tensor:
+            """Select local packed-THD media rows when context parallelism is active.
+
+            Args:
+                features: Tensor of shape [num_global_media_tokens, hidden].
+                global_mask: Optional Boolean Tensor of shape [global_tokens] marking
+                    media placeholders in the global packed sequence.
+                selected: Boolean Tensor of shape [local_tokens] for THD CP,
+                    or [batch * sequence] before BSHD sharding.
+                token_id: Placeholder token represented by these features.
+
+            Returns:
+                Tensor of shape [num_local_media_tokens, hidden] for packed THD CP,
+                or ``features`` unchanged outside that path.
+            """
+            nonlocal local_token_indices
+            feature_index_by_token = None
+            if _thd_cp:
+                assert physical_cu_seqlens is not None
+                if global_mask is None:
+                    if mtp_per_depth_input_ids is not None:
+                        raise ValueError(
+                            "Packed CP MTP requires the global media mask from prepare_model_inputs_for_cp"
+                        )
+                    return features
+                if local_token_indices is None:
+                    local_token_indices = kwargs.get("_thd_local_indices")
+                    if local_token_indices is None:
+                        local_token_indices = self._packed_cp_token_indices(
+                            physical_cu_seqlens,
+                            total_tokens=global_mask.numel(),
+                            cp_size=int(kwargs["cp_size"]),
+                            cp_rank=int(kwargs["cp_rank"]),
+                        )
+                    local_token_indices = local_token_indices.to(dtype=torch.long)
+            elif mtp_per_depth_input_ids is not None:
+                global_mask = selected
+                if local_token_indices is None:
+                    if input_ids.ndim == 1:
+                        # Unsharded THD callers may also supply explicit futures.
+                        local_token_indices = torch.arange(input_ids.numel(), device=input_ids.device)
+                    else:
+                        batch_size, sequence = input_ids.shape
+                        cp_size = self.cp_mesh.size() if self.cp_mesh is not None else 1
+                        padded_sequence = mtp_per_depth_input_ids[0].shape[-1] * cp_size
+                        columns = (
+                            round_robin_local_indices(self.cp_mesh, padded_sequence, input_ids.device)
+                            if cp_size > 1
+                            else torch.arange(sequence, device=input_ids.device)
+                        )
+                        # Use original row strides: media ordinals index the unpadded
+                        # stream. Invalid padded/cross-document futures are excluded
+                        # by the globally prepared future IDs and validity masks.
+                        row_offsets = torch.arange(batch_size, device=input_ids.device) * sequence
+                        local_token_indices = (row_offsets[:, None] + columns[None, :]).reshape(-1)
+            if mtp_per_depth_input_ids is not None:
+                feature_index_by_token = global_mask.reshape(-1).to(dtype=torch.long).cumsum(0) - 1
+                mtp_media_features[token_id] = (features, feature_index_by_token)
+            if not _thd_cp:
+                return features
+            return self._select_local_media_features(
+                features,
+                global_mask,
+                selected,
+                physical_cu_seqlens,
+                int(kwargs["cp_size"]),
+                int(kwargs["cp_rank"]),
+                local_indices=local_token_indices,
+                feature_index_by_token=feature_index_by_token,
+            )
 
         # Get text embeddings
         if inputs_embeds is None:
@@ -909,16 +1401,19 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         # When both are None (or pixel_values is None), we skip image
         # injection and run the LM path on text embeddings only.
         if not _embeds_pre_built and pixel_values is not None and imgs_sizes is not None:
-            B, N, C = inputs_embeds.shape
-            inputs_embeds = inputs_embeds.reshape(B * N, C)
-            input_ids_flat = input_ids.reshape(B * N)
+            _embeds_shape = inputs_embeds.shape  # [B, N, C] or THD-flattened [T, C]
+            C = _embeds_shape[-1]
+            inputs_embeds = inputs_embeds.reshape(-1, C)
+            input_ids_flat = input_ids.reshape(-1)
             selected = input_ids_flat == self.img_context_token_id
 
             # Vision/audio encoders are not CP-sharded; suspend the ring dispatcher
             # so their non-causal attention is not intercepted by the CP ring SDPA.
             with cp_dispatcher_suspended(self.cp_mesh):
                 vit_embeds = self.extract_feature_dynamic(pixel_values, imgs_sizes)
-            vit_embeds = vit_embeds.reshape(-1, C)
+            vit_embeds = _local_media(
+                vit_embeds.reshape(-1, C), _global_image_mask, selected, self.img_context_token_id
+            )
 
             if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
                 logger.info(
@@ -939,13 +1434,19 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 n_token = int(selected.sum().item())
                 inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + vit_embeds[:n_token]
 
-            inputs_embeds = inputs_embeds.reshape(B, N, C)
-        elif not _embeds_pre_built and pixel_values is not None and image_flags is not None:
-            image_flags = image_flags.squeeze(-1)
+            inputs_embeds = inputs_embeds.reshape(_embeds_shape)
+        elif not _embeds_pre_built and pixel_values is not None:
+            if image_flags is None:
+                # Packed samples carry pixel_values without tile flags: every image is real.
+                n_imgs = len(pixel_values) if isinstance(pixel_values, (list, tuple)) else pixel_values.shape[0]
+                image_flags = torch.ones(n_imgs, dtype=torch.long, device=inputs_embeds.device)
+            image_flags = image_flags.reshape(-1)
 
-            B, N, C = inputs_embeds.shape
-            inputs_embeds = inputs_embeds.reshape(B * N, C)
-            input_ids_flat = input_ids.reshape(B * N)
+            _embeds_shape = inputs_embeds.shape  # [B, N, C] or THD-flattened [T, C]
+            C = _embeds_shape[-1]
+            B = _embeds_shape[0] if inputs_embeds.dim() == 3 else 1
+            inputs_embeds = inputs_embeds.reshape(-1, C)
+            input_ids_flat = input_ids.reshape(-1)
 
             selected = input_ids_flat == self.img_context_token_id
 
@@ -960,7 +1461,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 logger.info(
                     f"NemotronOmni: dynamic ViT batch size: {vit_batch_size}, "
                     f"images per sample: {vit_batch_size / B}, "
-                    f"dynamic token length: {N}"
+                    f"tokens: {inputs_embeds.shape[0]}"
                 )
 
             # Filter by image_flags (1 = real image, 0 = padding)
@@ -971,6 +1472,9 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 vit_embeds = torch.cat(kept, dim=0) if kept else vit_embeds[0].new_zeros((0, C))
             else:
                 vit_embeds = vit_embeds[image_flags == 1]
+            vit_embeds = _local_media(
+                vit_embeds.reshape(-1, C), _global_image_mask, selected, self.img_context_token_id
+            )
 
             try:
                 inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + vit_embeds.reshape(-1, C)
@@ -984,19 +1488,23 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 n_token = selected.sum()
                 inputs_embeds[selected] = inputs_embeds[selected] * 0.0 + vit_embeds[:n_token]
 
-            inputs_embeds = inputs_embeds.reshape(B, N, C)
+            inputs_embeds = inputs_embeds.reshape(_embeds_shape)
 
         # Image and video both expand to `img_context_token_id` in the prompt, so a
         # single sample can carry only one of `pixel_values` / `pixel_values_videos`.
         if not _embeds_pre_built and pixel_values_videos is not None:
             assert pixel_values is None, "pixel_values and pixel_values_videos are mutually exclusive"
-            B_v, N_v, C_v = inputs_embeds.shape
-            inputs_embeds = inputs_embeds.reshape(B_v * N_v, C_v)
-            video_selected = input_ids.reshape(B_v * N_v) == self.img_context_token_id
+            _embeds_shape_v = inputs_embeds.shape
+            C_v = _embeds_shape_v[-1]
+            inputs_embeds = inputs_embeds.reshape(-1, C_v)
+            video_selected = input_ids.reshape(-1) == self.img_context_token_id
             with cp_dispatcher_suspended(self.cp_mesh):
                 video_embeds = self.extract_video_feature(pixel_values_videos)
-            inputs_embeds[video_selected] = inputs_embeds[video_selected] * 0.0 + video_embeds.reshape(-1, C_v)
-            inputs_embeds = inputs_embeds.reshape(B_v, N_v, C_v)
+            video_embeds = _local_media(
+                video_embeds.reshape(-1, C_v), _global_image_mask, video_selected, self.img_context_token_id
+            )
+            inputs_embeds[video_selected] = inputs_embeds[video_selected] * 0.0 + video_embeds
+            inputs_embeds = inputs_embeds.reshape(_embeds_shape_v)
 
         # --- Sound/audio token replacement ---
         has_sound = (
@@ -1006,14 +1514,15 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             and self.sound_context_token_id is not None
         )
         if has_sound:
-            B_s, N_s, C_s = inputs_embeds.shape
-            inputs_embeds = inputs_embeds.reshape(B_s * N_s, C_s)
-            input_ids_flat_sound = input_ids.reshape(B_s * N_s)
+            _embeds_shape_s = inputs_embeds.shape
+            C_s = _embeds_shape_s[-1]
+            inputs_embeds = inputs_embeds.reshape(-1, C_s)
+            input_ids_flat_sound = input_ids.reshape(-1)
 
             sound_selected = input_ids_flat_sound == self.sound_context_token_id
             num_sound_tokens = sound_selected.sum().item()
 
-            if num_sound_tokens > 0:
+            if num_sound_tokens > 0 or mtp_per_depth_input_ids is not None:
                 # Move sound features to correct device/dtype
                 target_dtype = inputs_embeds.dtype
                 sound_features = sound_features.to(dtype=target_dtype, device=inputs_embeds.device)
@@ -1023,7 +1532,9 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 # Extract and project sound features
                 with cp_dispatcher_suspended(self.cp_mesh):
                     sound_embeds = self.extract_sound_feature(sound_features, sound_attention_mask)
-                sound_embeds_flat = sound_embeds.reshape(-1, C_s)
+                sound_embeds_flat = _local_media(
+                    sound_embeds.reshape(-1, C_s), _global_sound_mask, sound_selected, self.sound_context_token_id
+                )
 
                 if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
                     logger.info(
@@ -1048,7 +1559,40 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
 
                 del sound_embeds, sound_embeds_flat
 
-            inputs_embeds = inputs_embeds.reshape(B_s, N_s, C_s)
+            inputs_embeds = inputs_embeds.reshape(_embeds_shape_s)
+
+        # packed_sequence_thd_vlm_collater / packed_sequence_thd_collater emit
+        # seq_lens/seq_lens_padded (not cu_seqlens): the generic TE-THD CP sharder
+        # that would normally derive cu_seqlens (thd_utils.process_input_for_thd)
+        # never runs for this model, since prepare_model_inputs_for_cp's aux-only
+        # sharder takes priority once CP is active. Without cu_seqlens, TE's
+        # DotProductAttention falls back to its constructor-default qkv_format
+        # ("bshd") and rejects the THD-squeezed 2D/3D q/k/v downstream. Derive the
+        # GLOBAL (pre-CP-shard) cu_seqlens here so TE's ring/P2P CP attention -
+        # configured on this model's attention layers via MoE parallelizer's
+        # apply_cp (block.self_attn) - gets real sequence-boundary metadata.
+        if kwargs.get("qkv_format") == "thd" and "cu_seqlens" not in kwargs and "seq_lens" in kwargs:
+            _seq_lens = kwargs.pop("seq_lens")
+            _seq_lens_padded = kwargs.pop("seq_lens_padded", None)
+            _seq_lens_flat = _seq_lens.reshape(-1)
+            _valid_seq_lens = _seq_lens_flat[_seq_lens_flat != -1000].to(torch.int32)
+            _cu_seqlens = torch.cat(
+                [torch.zeros(1, dtype=torch.int32, device=_valid_seq_lens.device), _valid_seq_lens.cumsum(0)]
+            ).to(torch.int32)
+            kwargs["cu_seqlens"] = _cu_seqlens
+            if _seq_lens_padded is not None:
+                _seq_lens_padded_flat = _seq_lens_padded.reshape(-1)
+                _valid_seq_lens_padded = _seq_lens_padded_flat[_seq_lens_padded_flat != -1000].to(torch.int32)
+                _cu_seqlens_padded = torch.cat(
+                    [
+                        torch.zeros(1, dtype=torch.int32, device=_valid_seq_lens_padded.device),
+                        _valid_seq_lens_padded.cumsum(0),
+                    ]
+                ).to(torch.int32)
+                if not torch.equal(_cu_seqlens_padded, _cu_seqlens):
+                    kwargs["cu_seqlens_padded"] = _cu_seqlens_padded
+            if _cu_seqlens.numel() > 1:
+                kwargs["max_seqlen"] = (_cu_seqlens[1:] - _cu_seqlens[:-1]).max().to(torch.int32)
 
         # Context-parallel: keep this rank's round-robin chunk pair of the freshly
         # embedded + spliced full sequence (aux streams aligned by
@@ -1056,16 +1600,47 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         # pre-embed and stays differentiable. Skipped when inputs_embeds is pre-sharded.
         cp_size = self.cp_mesh.size() if self.cp_mesh is not None else 1
         if cp_size > 1 and not _embeds_pre_built:
-            inputs_embeds, _, _ = shard_sequence_for_cp_round_robin(self.cp_mesh, inputs_embeds, seq_dim=1)
+            if not _thd_cp:
+                # BSHD: ring-SDPA / all-gather CP uses the whole-row head-tail layout.
+                # (Packed THD is already this rank's per-document shard: the framework
+                # TE THD sharder partitioned input_ids before embedding.)
+                inputs_embeds, _, _ = shard_sequence_for_cp_round_robin(self.cp_mesh, inputs_embeds, seq_dim=1)
+            # shard_sequence_for_cp_round_robin only shards inputs_embeds; a THD/packed
+            # attention_mask (still the pre-shard, full-length seq_idx/padding tensor)
+            # would now mismatch the sharded sequence length. qkv_format="thd" (set by
+            # packed_sequence_thd_vlm_collater / packed_sequence_thd_collater) plus
+            # seq_lens/seq_lens_padded already fully describe packing structure, so drop
+            # the stale mask rather than let it desync the THD-vs-BSHD branch in the
+            # LLM's attention layers.
+            if kwargs.get("qkv_format") == "thd" or "cu_seqlens" in kwargs or "cu_seqlens_q" in kwargs:
+                attention_mask = None
 
         # Forward through the LLM. ``logits_to_keep`` gates the lm_head projection
         # (0 -> all positions; N -> last N) and ``output_hidden_states`` makes the
         # returned NemotronHCausalLMOutputWithPast carry the final, full-sequence
         # decoder hidden states (consumed by fused linear cross-entropy / cut-CE).
-        outputs = self.language_model(
-            input_ids=None,  # We pass inputs_embeds instead
+        kwargs.pop("seq_lens", None)
+        kwargs.pop("seq_lens_padded", None)
+        # The globally shifted IDs preserve packed boundaries. Reuse this
+        # forward's encoded media at their future positions instead of embedding
+        # placeholders; only local future embeddings are materialized.
+        mtp_embed_inputs: tuple[torch.Tensor, ...] = ()
+        if mtp_per_depth_input_ids is not None:
+            mtp_embed_inputs = self._embed_mtp_inputs(
+                mtp_per_depth_input_ids,
+                local_token_indices=local_token_indices,
+                media_features=mtp_media_features,
+                per_depth_valid_masks=mtp_valid_masks,
+            )
+            # Frozen encoders need not keep their full global feature outputs
+            # alive during the LM forward once local futures have been formed.
+            mtp_media_features.clear()
+        if mtp_valid_masks is not None:
+            kwargs["mtp_per_depth_valid_masks"] = mtp_valid_masks
+        lm_kwargs = dict(
             inputs_embeds=inputs_embeds,
             attention_mask=attention_mask,
+            position_ids=position_ids,  # unused by the RoPE-free backbone; consumed by the MTP head
             labels=labels,
             use_cache=use_cache,
             output_hidden_states=output_hidden_states,
@@ -1073,6 +1648,11 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             logits_to_keep=logits_to_keep,
             **kwargs,
         )
+        if mtp_embed_inputs:
+            # NemotronV3 takes the per-depth MTP embeddings as positional varargs after input_ids.
+            outputs = self.language_model(None, *mtp_embed_inputs, **lm_kwargs)
+        else:
+            outputs = self.language_model(input_ids=None, **lm_kwargs)  # inputs_embeds carry the tokens
 
         return outputs
 
@@ -1099,7 +1679,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
 
         # Vision model and projectors are loaded from checkpoint
         # Cast everything to target dtype
-        cast_model_to_dtype(self, dtype)
+        cast_model_to_dtype(self, dtype, skip_modules=("_fp32_params",))
 
 
 ModelClass = NemotronOmniForConditionalGeneration

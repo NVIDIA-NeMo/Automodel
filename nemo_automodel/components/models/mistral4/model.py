@@ -18,15 +18,17 @@ from typing import Any, Union
 import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
+from transformers.models.mistral3.configuration_mistral3 import Mistral3Config
 
+from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import (
     BackendConfig,
-    compute_lm_head_logits,
+    LMHead,
     get_rope_config,
-    initialize_linear_module,
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -38,11 +40,14 @@ from nemo_automodel.components.models.deepseek_v3.rope_utils import (
     apply_rotary_emb_qk,
     freqs_cis_from_position_ids,
     precompute_freqs_cis,
+    yarn_get_mscale,
 )
+from nemo_automodel.components.models.mistral4.configuration import Mistral4Config
 from nemo_automodel.components.models.mistral4.state_dict_adapter import (
     Mistral4MultimodalStateDictAdapter,
     Mistral4StateDictAdapter,
 )
+from nemo_automodel.components.models.pixtral.compat import apply_pixtral_forward_backport
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE
@@ -65,12 +70,18 @@ class Mistral4MLA(MLA):
 
     def __init__(self, config, backend: BackendConfig):
         super().__init__(config, backend, latent_norm_eps=1e-6)
-        # DeepSeek V3 folds YaRN's mscale into the attention softmax scale. Mistral 4
-        # instead keeps the standard qk head-dimension scale and applies its separate
-        # Llama 4 position-dependent multiplier directly to the query.
         from nemo_automodel.components.attention.utils import initialize_attn_module_and_func
 
+        # Transformers 5.15 applies YaRN's all-dimension multiplier in addition to
+        # the position-dependent Llama 4 query scaling. Use mscale_all_dim here;
+        # mscale controls the rotary dimensions and need not have the same value.
+        rope_parameters = config.rope_parameters if hasattr(config, "rope_parameters") else config.rope_scaling
         self.softmax_scale = self.qk_head_dim**-0.5
+        if rope_parameters and rope_parameters.get("rope_type", rope_parameters.get("type", "default")) != "default":
+            mscale_all_dim = rope_parameters.get("mscale_all_dim", 0)
+            if mscale_all_dim:
+                mscale = yarn_get_mscale(rope_parameters["factor"], mscale_all_dim)
+                self.softmax_scale *= mscale * mscale
         self.attn_module, self.attn_func = initialize_attn_module_and_func(
             attn_impl=backend.attn,
             num_attention_heads=self.n_heads,
@@ -78,7 +89,6 @@ class Mistral4MLA(MLA):
             num_v_channels=self.v_head_dim,
             softmax_scale=self.softmax_scale,
         )
-        rope_parameters = config.rope_parameters if hasattr(config, "rope_parameters") else config.rope_scaling
         self.llama_4_scaling_beta = rope_parameters.get("llama_4_scaling_beta") if rope_parameters else None
         self.llama_4_orig_max_pos = rope_parameters.get("original_max_position_embeddings") if rope_parameters else None
 
@@ -203,11 +213,19 @@ def _build_moe_config(config, moe_overrides: dict | None = None) -> MoEConfig:
         n_expert_groups=config.n_group,
         n_limited_groups=config.topk_group,
         train_gate=True,
-        gate_bias_update_factor=1e-3,
+        # HF and vLLM use bias-free Mistral4 routing. Learning a DeepSeek-style
+        # correction changes routing after export because HF ignores that tensor.
+        gate_bias_update_factor=0.0,
+        # Preserve the buffer when reading older AutoModel checkpoints; new
+        # training keeps it zero unless bias updates are explicitly requested.
+        force_e_score_correction_bias=True,
         score_func="softmax_with_bias",
         route_scale=config.routed_scaling_factor,
         aux_loss_coeff=0,
         norm_topk_prob=config.norm_topk_prob,
+        # vLLM's Mistral router retains FP32 selected probabilities. Preserve
+        # our FP32 scoring result through dispatch instead of rounding to BF16.
+        router_weights_fp32=True,
         dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
     )
     if moe_overrides:
@@ -267,6 +285,35 @@ class Mistral4Model(nn.Module):
         padding_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
+        """Run the decoder layers on padded or packed (THD) input.
+
+        Packed input arrives batched and is squeezed to [tokens, ...] for the layers, which TE's packed kernels
+        take; the hidden states come back batched.
+
+        Args:
+            input_ids: Token IDs of shape [batch, sequence], or packed token IDs of shape [1, tokens]. Later
+                pipeline stages pass hidden states of shape [batch, sequence, hidden] or [1, tokens, hidden].
+            inputs_embeds: Optional embeddings of shape [batch, sequence, hidden] used instead of input_ids,
+                or packed [tokens, hidden] from a caller that already squeezed packed input.
+            position_ids: Optional positions of shape [batch, sequence]; packed input requires them, as
+                [1, tokens].
+            attention_mask: Optional Tensor of shape [batch, sequence], 1 at valid tokens and 0 at padding, or,
+                with SDPA and an explicit padding_mask, a dense mask of shape [batch, 1, sequence, sequence];
+                packed input ignores it.
+            padding_mask: Optional bool mask of shape [batch, sequence] or [1, tokens], true at padding.
+            **attn_kwargs: Backend metadata. Packed input sets ``qkv_format="thd"`` and passes int32
+                ``cu_seqlens`` and ``cu_seqlens_padded`` of shape [1, documents + 1], padded with -1000, and
+                ``max_seqlen``.
+
+        Returns:
+            Hidden states of shape [batch, sequence, hidden], or [1, tokens, hidden] for packed input.
+        """
+        if attn_kwargs.get("qkv_format") == "thd":  # TE's packed kernels take [tokens, ...]
+            input_ids, position_ids, padding_mask, attn_kwargs = squeeze_input_for_thd(
+                input_ids, position_ids, padding_mask, attn_kwargs
+            )
+            attention_mask = None
+
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
 
@@ -303,12 +350,12 @@ class Mistral4Model(nn.Module):
             )
 
         h = self.norm(h) if self.norm else h
-        return h
+        return h.unsqueeze(0) if h.dim() == 2 else h  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
 
     def update_moe_gate_bias(self) -> None:
         with torch.no_grad():
             for _, block in self.layers.named_children():
-                if isinstance(block.mlp, MoE):
+                if isinstance(block.mlp, MoE) and block.mlp.gate.bias_update_factor > 0:
                     block.mlp.gate.update_bias()
 
     @torch.no_grad()
@@ -373,10 +420,12 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
     def __init__(
         self,
-        config,
+        config: Mistral4Config | Mistral3Config,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs,
+        *,
+        logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict | None = None,
     ):
         super().__init__()
         # Reject an unsupported tied request on the controlling top-level flag
@@ -386,7 +435,6 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config = getattr(config, "text_config", config)
         self.config = config
         self.backend = backend or BackendConfig()
-        moe_overrides = kwargs.pop("moe_overrides", None)
         self.model = Mistral4Model(
             config,
             backend=self.backend,
@@ -394,9 +442,7 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             moe_overrides=moe_overrides,
         )
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear, config.hidden_size, config.vocab_size, bias=False, dtype=model_dtype
-        )
+        self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = Mistral4StateDictAdapter(
                 self.config, self.model.moe_config, self.backend, dtype=model_dtype
@@ -425,18 +471,39 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         output_hidden_states: bool | None = None,
         **attn_kwargs: Any,
     ) -> CausalLMOutputWithPast:
+        """Run the decoder and project the kept positions to vocabulary logits.
+
+        Args:
+            input_ids: Token IDs of shape [batch, sequence], or packed (THD) IDs of shape [1, tokens], which the
+                decoder squeezes to [tokens]. Later pipeline stages pass hidden states of shape
+                [batch, sequence, hidden] or [1, tokens, hidden].
+            position_ids: Optional positions of shape [batch, sequence], or [1, tokens] for packed input, which
+                requires them. They also set the Llama 4 query scaling when the config enables it.
+            attention_mask: Optional Tensor of shape [batch, sequence], 1 at valid tokens and 0 at padding, or,
+                with SDPA and an explicit padding_mask, a dense mask of shape [batch, 1, sequence, sequence];
+                packed input ignores it.
+            padding_mask: Optional bool Tensor of shape [batch, sequence], or [1, tokens] when packed, true at
+                padding; when None, the MoE layers derive it from attention_mask.
+            logits_to_keep: ``0`` keeps every position, a positive int keeps the last N positions, and an integer
+                Tensor of shape [kept] keeps those positions.
+            output_hidden_states: Whether the output carries the final hidden states; None reads
+                ``config.output_hidden_states``.
+            **attn_kwargs: Backend metadata for the decoder. Packed input sets ``qkv_format="thd"`` and passes
+                int32 ``cu_seqlens`` and ``cu_seqlens_padded`` of shape [1, documents + 1], padded with -1000, and
+                ``max_seqlen``.
+
+        Returns:
+            CausalLMOutputWithPast whose ``logits`` have shape [batch, kept, vocab], or [1, kept, vocab] for packed
+            input, in the head's ``logits_dtype`` when set and otherwise in its weight dtype, which autocast may
+            lower; on a pipeline stage without the head, ``logits`` holds the hidden states instead.
+            ``hidden_states``, when requested, are the final hidden states of shape [batch, sequence, hidden], or
+            [1, tokens, hidden] for packed input.
+        """
         output_hidden_states = (
             output_hidden_states
             if output_hidden_states is not None
             else getattr(self.config, "output_hidden_states", False)
         )
-
-        is_thd = attn_kwargs.get("qkv_format") == "thd"
-        if is_thd:
-            input_ids, position_ids, padding_mask, attn_kwargs = squeeze_input_for_thd(
-                input_ids, position_ids, padding_mask, attn_kwargs
-            )
-            attention_mask = None
 
         hidden_states = self.model(
             input_ids,
@@ -446,14 +513,15 @@ class Mistral4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             **attn_kwargs,
         )
 
-        return compute_lm_head_logits(
-            self.lm_head, hidden_states, logits_to_keep, is_thd=is_thd, output_hidden_states=output_hidden_states
+        logits = (
+            hidden_states if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
         )
+        return CausalLMOutputWithPast(logits=logits, hidden_states=hidden_states if output_hidden_states else None)
 
     def update_moe_gate_bias(self) -> None:
         with torch.no_grad():
             for _, block in self.model.layers.named_children():
-                if isinstance(block.mlp, MoE):
+                if isinstance(block.mlp, MoE) and block.mlp.gate.bias_update_factor > 0:
                     block.mlp.gate.update_bias()
 
     @torch.no_grad()
@@ -518,11 +586,12 @@ if _HF_MISTRAL3_AVAILABLE:
 
         def __init__(
             self,
-            config,
+            config: Mistral4Config,
             backend: BackendConfig,
             *,
             moe_config: MoEConfig | None = None,
             moe_overrides: dict | None = None,
+            logits_dtype: torch.dtype | None = None,
         ):
             super().__init__()
             if moe_config is not None and moe_overrides is not None:
@@ -536,12 +605,11 @@ if _HF_MISTRAL3_AVAILABLE:
             self.moe_config = self.model.moe_config
             # lm_head lives inside language_model (like KimiVLLanguageModelBackend)
             # so the parallelizer wraps it as part of _model, matching the Kimi pattern.
-            self.lm_head = initialize_linear_module(
-                backend.linear,
+            self.lm_head = LMHead(
                 config.hidden_size,
                 config.vocab_size,
-                bias=False,
                 dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
+                logits_dtype=logits_dtype,
             )
 
         @property
@@ -711,7 +779,9 @@ if _HF_MISTRAL3_AVAILABLE:
         # Head lives in the Mistral4 text backbone (separate lm_head, no tie
         # mechanism); the controlling flag is on the nested text_config.
         tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
-        _keep_in_fp32_modules_strict = ["e_score_correction_bias"]
+        # The checkpoint initializer casts the whole wrapper to the parameter dtype.
+        # Preserve rotary frequencies before that cast; upcasting afterward loses precision.
+        _keep_in_fp32_modules_strict = ["e_score_correction_bias", "freqs_cis"]
 
         @dataclass(frozen=True)
         class ModelCapabilities:
@@ -752,17 +822,19 @@ if _HF_MISTRAL3_AVAILABLE:
 
         def __init__(
             self,
-            config,
+            config: Mistral3Config,
             moe_config: MoEConfig | None = None,
             backend: BackendConfig | None = None,
-            **kwargs,
+            *,
+            logits_dtype: torch.dtype | None = None,
+            num_hidden_layers: int | None = None,
+            moe_overrides: dict | None = None,
         ):
             super().__init__()
             # Read the nested text_config flag: the composite Mistral3Config top-level
             # defaults to tie=True and does not reflect the untied Mistral4 backbone.
             reject_unsupported_tie_word_embeddings(type(self), config.text_config)
             backend = backend or BackendConfig()
-            num_hidden_layers = kwargs.pop("num_hidden_layers", None)
             if num_hidden_layers is not None:
                 config.text_config.num_hidden_layers = num_hidden_layers
 
@@ -784,13 +856,14 @@ if _HF_MISTRAL3_AVAILABLE:
 
             # Build components: vision tower from HF, projector from HF, text from our backend
             vision_tower = AutoModel.from_config(config.vision_config)
+            apply_pixtral_forward_backport(vision_tower)
             multi_modal_projector = Mistral3MultiModalProjector(config)
-            moe_overrides = kwargs.pop("moe_overrides", None)
             language_model = Mistral4TextModelBackend(
                 text_config,
                 backend=backend,
                 moe_config=moe_config,
                 moe_overrides=moe_overrides,
+                logits_dtype=logits_dtype,
             )
 
             self.model = Mistral3Model(
@@ -842,25 +915,30 @@ if _HF_MISTRAL3_AVAILABLE:
             inputs_embeds: torch.Tensor | None = None,
             **kwargs: Any,
         ) -> torch.Tensor:
-            # PP VLM support: retrieve pixel_values from stored chunks
-            if (
-                pixel_values is None
-                and hasattr(self, "_vlm_pixel_values_chunks")
-                and self._vlm_pixel_values_chunks is not None
-            ):
-                has_media_tokens = (
-                    input_ids is not None
-                    and self.image_token_index is not None
-                    and (input_ids == self.image_token_index).any()
-                )
-                if has_media_tokens:
-                    chunk_idx = getattr(self, "_vlm_chunk_idx", 0)
-                    if chunk_idx < len(self._vlm_pixel_values_chunks):
-                        pixel_values = self._vlm_pixel_values_chunks[chunk_idx]
-                        image_grid_hws = self._vlm_image_grid_hws_chunks[chunk_idx]
-                        if image_grid_hws is not None:
-                            image_sizes = image_grid_hws
-                        self._vlm_chunk_idx = chunk_idx + 1
+            """Run one text/image microbatch, consuming staged media when present.
+
+            Args:
+                input_ids: Token IDs [batch, sequence], or [tokens] for THD.
+                position_ids: Scalar coordinates with the same token axes.
+                attention_mask: Optional [batch, sequence] padding mask or
+                    [batch, 1, sequence, sequence] additive attention mask.
+                padding_mask: Optional boolean padding flags matching token axes.
+                pixel_values: Optional pixels [images, channels, height, width].
+                image_sizes: Optional original image sizes [images, 2].
+                inputs_embeds: Optional [batch, sequence, hidden] from a prior stage.
+                **kwargs: Packed attention metadata; cumulative token offsets are
+                    [segments + 1] and maximum segment lengths are scalars.
+
+            Returns:
+                Logits [batch, sequence, vocab], or hidden values with final
+                dimension hidden on a pipeline stage without the output head.
+            """
+            # Explicit media ownership advances for text-only microbatches too.
+            if pixel_values is None:
+                media = next_vlm_media_chunk(self)
+                if media is not None:
+                    pixel_values = media.pixel_values
+                    image_sizes = media.image_grid
 
             if "qkv_format" in kwargs and kwargs["qkv_format"] == "thd":
                 input_ids, position_ids, padding_mask, kwargs = squeeze_input_for_thd(
@@ -884,17 +962,13 @@ if _HF_MISTRAL3_AVAILABLE:
                 lm = self.lm_head
             except (AttributeError, TypeError):
                 lm = None
-            logits = lm(hidden_states) if lm is not None else hidden_states
-
-            if "qkv_format" in kwargs and kwargs["qkv_format"] == "thd":
-                logits = logits.unsqueeze(0)
-
-            return logits
+            # The decoder restores the batch axis of packed (THD) input: hidden states are [1, tokens, hidden].
+            return lm(hidden_states) if lm is not None else hidden_states
 
         def update_moe_gate_bias(self) -> None:
             with torch.no_grad():
                 for _, block in self.model.language_model.layers.named_children():
-                    if isinstance(block.mlp, MoE):
+                    if isinstance(block.mlp, MoE) and block.mlp.gate.bias_update_factor > 0:
                         block.mlp.gate.update_bias()
 
         @torch.no_grad()

@@ -22,7 +22,7 @@
 #     ALLOW_NON_SM89=1 to run anyway for a PIPELINE-ONLY check; it will NOT be
 #     treated as discharging the validation debt and says so loudly.)
 #   * torchao installed (the fp8 path imports torchao.float8).
-#   * flash-attn (the draft uses flash_attention_2).
+#   * flash-attn (used by the packed target).
 #   * A local or hub Qwen3-8B target. Override with TARGET=/path/to/Qwen3-8B.
 #
 # USAGE (on an H100 node):
@@ -66,7 +66,7 @@ else:
 PY
 
 echo "### 1/5  CPU unit tests for the fp8 draft wiring (helper swap + recipe hook)"
-python -m pytest tests/unit_tests/recipes/llm/test_spec_draft_fp8_lora.py -q
+python -m pytest tests/unit_tests/recipes/speculative_decoding/test_spec_draft_fp8_lora.py -q
 
 echo "### 2/5  build $N_ROWS tiny smoke rows (OpenAI 'messages' jsonl)"
 python - "$WORK/train.jsonl" "$N_ROWS" <<'PY'
@@ -117,10 +117,10 @@ FP8_LOG="$WORK/fp8.log"
 BF16_LOG="$WORK/bf16.log"
 echo "  -- fp8 (real GEMM) ..."
 torchrun --standalone --nproc_per_node=1 \
-  -m nemo_automodel.recipes.llm.train_eagle3 -c "$WORK/smoke_fp8.yaml" 2>&1 | tee "$FP8_LOG"
+  -m nemo_automodel.recipes.speculative_decoding.train_eagle3 -c "$WORK/smoke_fp8.yaml" 2>&1 | tee "$FP8_LOG"
 echo "  -- bf16 baseline ..."
 torchrun --standalone --nproc_per_node=1 \
-  -m nemo_automodel.recipes.llm.train_eagle3 -c "$WORK/smoke_bf16.yaml" 2>&1 | tee "$BF16_LOG"
+  -m nemo_automodel.recipes.speculative_decoding.train_eagle3 -c "$WORK/smoke_bf16.yaml" 2>&1 | tee "$BF16_LOG"
 
 echo "### 5/5  assert: fp8 finite + decreasing, and tracks bf16 within TOL=$TOL"
 python - "$FP8_LOG" "$BF16_LOG" "$TOL" <<'PY'

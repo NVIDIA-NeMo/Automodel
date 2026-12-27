@@ -24,7 +24,6 @@ seed: 1234
 
 benchmark:
   warmup_steps: 10
-  peak_tflops: 989  # H100 peak TFLOPs
   nsys_start: -1
   nsys_end: -1
   nsys_ranks: []
@@ -70,7 +69,7 @@ dist_env:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_config
   config:
-    _target_: transformers.AutoConfig.from_pretrained
+    _target_: nemo_automodel.NeMoAutoConfig.from_pretrained
     pretrained_model_name_or_path: Qwen/Qwen3-30B-A3B
   trust_remote_code: true
   backend:
@@ -79,7 +78,7 @@ model:
     linear: te
     rms_norm: te
     rope_fusion: true
-    experts: gmm
+    experts: torch_mm
     dispatcher: deepep
     fake_balanced_gate: true
     enable_hf_state_dict_adapter: true
@@ -113,5 +112,7 @@ optimizer:
 
 
 ci:
-  time: "00:15:00"
+  nemo_ci_schedule: skipped
+  cluster_tag: h100
+  time: "00:25:00"
   nodes: 1

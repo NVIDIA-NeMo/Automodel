@@ -23,6 +23,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm4_moe.model import Block, Glm4MoeForCausalLM, Glm4MoeModel
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MLP, MoE
+from tests.unit_tests.models.passthrough_layers import run_with_passthrough_layers
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 
@@ -53,7 +54,7 @@ def glm_config():
         rms_norm_eps=1e-6,
         rope_theta=10000.0,
         use_qk_norm=True,
-        partial_rotary_factor=0.5,
+        rope_parameters={"rope_type": "default", "partial_rotary_factor": 0.5, "rope_theta": 10000.0},
         attention_bias=False,
         n_group=1,
         topk_group=1,
@@ -128,7 +129,10 @@ class TestBlock:
         batch, seq_len = 2, 4
         x = torch.randn(batch, seq_len, glm_config.hidden_size, device=device)
         freqs_cis = torch.randn(
-            batch, seq_len, int(glm_config.head_dim * glm_config.partial_rotary_factor), device=device
+            batch,
+            seq_len,
+            int(glm_config.head_dim * glm_config.rope_parameters["partial_rotary_factor"]),
+            device=device,
         )
 
         with (
@@ -146,7 +150,9 @@ class TestBlock:
         block = block.to(device)
 
         x = torch.randn(1, 3, glm_config.hidden_size, device=device)
-        freqs_cis = torch.randn(1, 3, int(glm_config.head_dim * glm_config.partial_rotary_factor), device=device)
+        freqs_cis = torch.randn(
+            1, 3, int(glm_config.head_dim * glm_config.rope_parameters["partial_rotary_factor"]), device=device
+        )
         attention_mask = torch.tensor([[1, 1, 0]], dtype=torch.bool, device=device)
 
         with (
@@ -167,7 +173,9 @@ class TestBlock:
         block = block.to(device)
 
         x = torch.randn(1, 3, glm_config.hidden_size, device=device)
-        freqs_cis = torch.randn(1, 3, int(glm_config.head_dim * glm_config.partial_rotary_factor), device=device)
+        freqs_cis = torch.randn(
+            1, 3, int(glm_config.head_dim * glm_config.rope_parameters["partial_rotary_factor"]), device=device
+        )
         attention_mask = torch.tensor([[1, 1, 0]], dtype=torch.bool, device=device)
         padding_mask = torch.tensor([[0, 0, 1]], dtype=torch.bool, device=device)
 
@@ -292,7 +300,7 @@ class TestGlm4MoeModel:
             ):
                 with patch("nemo_automodel.components.models.glm4_moe.model.position_ids_to_freqs_cis") as mock_freqs:
                     mock_freqs.return_value = torch.randn(
-                        batch, seq_len, int(glm_config.head_dim * glm_config.partial_rotary_factor)
+                        batch, seq_len, int(glm_config.head_dim * glm_config.rope_parameters["partial_rotary_factor"])
                     )
                     model(input_ids)
 
@@ -332,7 +340,7 @@ class TestGlm4MoeModel:
         ):
             with patch("nemo_automodel.components.models.glm4_moe.model.position_ids_to_freqs_cis") as mock_freqs:
                 mock_freqs.return_value = torch.randn(
-                    batch, seq_len, int(glm_config.head_dim * glm_config.partial_rotary_factor)
+                    batch, seq_len, int(glm_config.head_dim * glm_config.rope_parameters["partial_rotary_factor"])
                 )
                 with patch.object(Block, "forward", return_value=torch.zeros(batch, seq_len, glm_config.hidden_size)):
                     model(input_ids)
@@ -388,22 +396,13 @@ class TestGlm4MoeForCausalLM:
 
         batch, seq_len = 1, 5
         input_ids = torch.randint(0, glm_config.vocab_size, (batch, seq_len), device=device)
+        position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
 
-        with (
-            patch("nemo_automodel.components.models.glm4_moe.model.squeeze_input_for_thd") as mock_squeeze,
-            patch.object(
-                model.model,
-                "forward",
-                return_value=torch.randn(seq_len, glm_config.hidden_size, device=device).to(torch.bfloat16),
-            ),
-        ):
-            mock_squeeze.return_value = (input_ids.squeeze(0), None, None, {"qkv_format": "thd"})
-            out = model(input_ids, qkv_format="thd")
+        out, layer_inputs = run_with_passthrough_layers(model, input_ids, position_ids=position_ids, qkv_format="thd")
 
-        logits = out.logits
-        mock_squeeze.assert_called_once()
-        # Output should be unsqueezed back to batch dimension
-        assert logits.shape == (batch, seq_len, glm_config.vocab_size)
+        # The decoder squeezes the packed batch for its layers and restores it on the way out.
+        assert layer_inputs and all(shape == (seq_len, glm_config.hidden_size) for shape in layer_inputs)
+        assert out.logits.shape == (batch, seq_len, glm_config.vocab_size)
 
     def test_initialize_weights_invokes_submodules(self, glm_config, backend_config):
         model = Glm4MoeForCausalLM(glm_config, backend=backend_config)
@@ -498,7 +497,7 @@ class TestGlm4MoeModelClassmethods:
             routed_scaling_factor=1.0,
             norm_topk_prob=False,
             use_qk_norm=True,
-            partial_rotary_factor=0.5,
+            rope_parameters={"rope_type": "default", "partial_rotary_factor": 0.5, "rope_theta": 10000.0},
             attention_bias=False,
         )
 

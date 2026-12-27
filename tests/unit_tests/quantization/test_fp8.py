@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.quantization.fp8 import (
     FP8Config,
     _module_filter_fn,
@@ -26,6 +27,30 @@ from nemo_automodel.components.quantization.fp8 import (
     create_fp8_config_from_dict,
     verify_fp8_conversion,
 )
+
+
+class _GroupedLinear(nn.Linear):
+    """Block-diagonal linear: ``weight`` is [out_features, in_features_per_group], ``forward`` is a per-group bmm."""
+
+    def __init__(self, in_features_per_group: int, out_features: int, n_groups: int) -> None:
+        super().__init__(in_features_per_group, out_features, bias=False)
+        self.n_groups = n_groups
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Project each group with its own block of the weight.
+
+        Args:
+            x: Tensor of shape [batch, groups, in_features_per_group].
+
+        Returns:
+            Tensor of shape [batch, groups, out_features // groups].
+        """
+        w = self.weight.view(self.n_groups, -1, self.in_features)
+        return torch.bmm(x.transpose(0, 1), w.transpose(1, 2)).transpose(0, 1)
+
+
+class _PlainLinearSubclass(nn.Linear):
+    """``nn.Linear`` subclass that keeps ``nn.Linear.forward``."""
 
 
 class TestFP8Config:
@@ -139,6 +164,17 @@ class TestModuleFilter:
         good_linear = nn.Linear(32, 64)  # Divisible by 16
         assert _module_filter_fn(good_linear, "test.good", []) is True
 
+    def test_filter_linear_subclass_with_own_forward(self):
+        """Subclasses that override forward are skipped; subclasses that keep nn.Linear.forward are not."""
+        assert _module_filter_fn(nn.Linear(32, 64), "test.linear", []) is True
+        assert _module_filter_fn(_GroupedLinear(32, 64, n_groups=2), "test.grouped", []) is False
+        assert _module_filter_fn(_PlainLinearSubclass(32, 64), "test.plain_subclass", []) is True
+
+    def test_filter_quack_linear(self):
+        """quack's Linear (``backend.linear: quack``) overrides forward with the same projection, so it converts."""
+        quack_linear = pytest.importorskip("quack.linear", reason="quack-kernels is only installed on Linux")
+        assert _module_filter_fn(quack_linear.Linear(32, 64), "test.quack", []) is True
+
 
 class TestFP8Conversion:
     """Test FP8 model conversion."""
@@ -179,6 +215,61 @@ class TestFP8Conversion:
                 enable_fsdp_float8_all_gather=False,
                 emulate=False
             )
+
+    @pytest.mark.parametrize("recipe_name", ["tensorwise", "rowwise", "rowwise_with_gw_hp"])
+    @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')
+    def test_apply_fp8_recipe_emulate(self, mock_cuda_capability, recipe_name, monkeypatch):
+        """Test emulate=True is honored by every recipe on hardware without FP8 support."""
+        pytest.importorskip("torchao.float8", reason="torchao not available")
+        mock_cuda_capability.return_value = False
+        # The rowwise recipe sets this global inductor flag; restore it after the test
+        monkeypatch.setattr(
+            torch._inductor.config, "emulate_precision_casts", torch._inductor.config.emulate_precision_casts
+        )
+
+        model = self.create_test_model()
+        config = FP8Config(enabled=True, recipe_name=recipe_name, emulate=True)
+
+        result = apply_fp8_to_model(model, config=config)
+
+        assert verify_fp8_conversion(result)['fp8_count'] == 2
+        assert result.linear1.config.emulate is True
+
+    @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')
+    def test_apply_fp8_keeps_linear_subclass_with_own_forward(self, mock_cuda_capability):
+        """A grouped linear keeps its class and output; a plain nn.Linear next to it is still converted."""
+        pytest.importorskip("torchao.float8", reason="torchao not available")
+        from torchao.float8.float8_linear import Float8Linear
+
+        mock_cuda_capability.return_value = False
+        torch.manual_seed(0)
+        model = nn.ModuleDict({"grouped": _GroupedLinear(32, 64, n_groups=2), "proj": nn.Linear(32, 64)})
+        x = torch.randn(4, 2, 32)
+        expected = model["grouped"](x)
+
+        apply_fp8_to_model(model, config=FP8Config(enabled=True, recipe_name="tensorwise", emulate=True))
+
+        assert type(model["grouped"]) is _GroupedLinear
+        assert isinstance(model["proj"], Float8Linear)
+        out = model["grouped"](x)
+        assert out.shape == (4, 2, 32)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @pytest.mark.parametrize("recipe_name", ["rowwise", "rowwise_with_gw_hp"])
+    @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')
+    def test_apply_fp8_recipe_hardware_check_fail(self, mock_cuda_capability, recipe_name, monkeypatch):
+        """Test recipes without emulation still fail the hardware check."""
+        pytest.importorskip("torchao.float8", reason="torchao not available")
+        mock_cuda_capability.return_value = False
+        monkeypatch.setattr(
+            torch._inductor.config, "emulate_precision_casts", torch._inductor.config.emulate_precision_casts
+        )
+
+        model = self.create_test_model()
+        config = FP8Config(enabled=True, recipe_name=recipe_name, emulate=False)
+
+        with pytest.raises(ValueError, match="FP8 is only supported on SM89"):
+            apply_fp8_to_model(model, config=config)
 
     @patch('nemo_automodel.components.quantization.fp8._has_cuda_capability')
     @patch('nemo_automodel.components.quantization.fp8.HAVE_TORCHAO', False)
@@ -329,6 +420,16 @@ class TestFP8ConfigBuilders:
         assert config.enabled is False
         assert config.recipe_name is None
         assert config.filter_fqns == []
+
+    def test_build_fp8_config_from_config_node(self):
+        """Test build_fp8_config accepts the recipe's ConfigNode input."""
+        config_node = ConfigNode({"enabled": True, "recipe_name": "rowwise", "filter_fqns": ["lm_head"]})
+
+        config = build_fp8_config(config_node)
+
+        assert config.enabled is True
+        assert config.recipe_name == "rowwise"
+        assert config.filter_fqns == ["lm_head"]
 
 
 class TestIntegration:

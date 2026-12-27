@@ -18,6 +18,9 @@ This module contains optimized tensor parallel plans for different model archite
 including LLaMA, Qwen, Gemma3, and Ministral3 models.
 """
 
+from __future__ import annotations
+
+from functools import partial
 from typing import TYPE_CHECKING, Callable, Dict, Union, cast
 
 import torch
@@ -30,26 +33,89 @@ from torch.distributed.tensor.parallel import (
 )
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
-# Import model classes for type checking and parallel plan mapping
-from transformers.models.gemma3.modeling_gemma3 import (
-    Gemma3ForCausalLM,
-    Gemma3ForConditionalGeneration,
-)
-from transformers.models.llama.modeling_llama import LlamaForCausalLM
-from transformers.models.mistral3.modeling_mistral3 import Mistral3ForConditionalGeneration
-from transformers.models.phi.modeling_phi import PhiForCausalLM
-from transformers.models.phi3.modeling_phi3 import Phi3ForCausalLM
-from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
-from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM, Qwen3ForSequenceClassification
+from nemo_automodel.components.distributed.parallel_styles import ReplicatedWithGradAllReduce
 
-from nemo_automodel.components.models.baichuan.model import BaichuanForCausalLM
-from nemo_automodel.components.models.llama.model import LlamaForCausalLM as CustomLlamaForCausalLM
-from nemo_automodel.components.models.mistral3_vlm.model import Mistral3FP8VLMForConditionalGeneration
-from nemo_automodel.components.models.qwen2.model import Qwen2ForCausalLM as CustomQwen2ForCausalLM
-from nemo_automodel.components.models.qwen3.model import Qwen3ForCausalLM as CustomQwen3ForCausalLM
+__all__ = [
+    "LLAMA_NEMOTRON_SUPER_TP_PLAN_NAME",
+    "PARALLELIZE_FUNCTIONS",
+    "RotaryEmbedParallel",
+    "SequenceParallelAllGatherActivation",
+    "VocabParallelEmbedding",
+    "get_decilm_nemotron_tp_plan",
+    "get_llama_nemotron_super_tp_plan",
+    "is_nemotron_flash_config",
+    "validate_nemotron_nas_tp_mesh",
+    "validate_optimized_tp_mesh",
+]
 
+# These are needed only for annotations and for PARALLELIZE_FUNCTIONS keys. Importing
+# any one of them at module scope drags in the whole transformers model zoo --
+# transformers.models.gemma3 alone pulls sklearn -> pandas/scipy plus torchvision and
+# opentelemetry, which measured longer than `import torch` itself. The registry below
+# therefore spells the qualnames out as literals, the same trick already used for
+# qwen3_5 and falcon_h1.
 if TYPE_CHECKING:
+    from transformers.models.gemma3.modeling_gemma3 import (
+        Gemma3ForCausalLM,
+        Gemma3ForConditionalGeneration,
+    )
+    from transformers.models.llama.modeling_llama import LlamaForCausalLM
+    from transformers.models.phi.modeling_phi import PhiForCausalLM
+    from transformers.models.phi3.modeling_phi3 import Phi3ForCausalLM
+    from transformers.models.qwen2.modeling_qwen2 import Qwen2ForCausalLM
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM, Qwen3ForSequenceClassification
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+
+    # Same reason as above: these model modules import transformers' generation
+    # stack, which reaches sklearn. Only the qualnames are needed at runtime.
+    from nemo_automodel.components.models.baichuan.model import BaichuanForCausalLM
     from nemo_automodel.components.models.mistral3.model import Ministral3ForCausalLM
+    from nemo_automodel.components.models.qwen3_5.model import Qwen3_5ForCausalLM as NemoQwen3_5ForCausalLM
+
+
+def is_nemotron_flash_config(config) -> bool:
+    """Return whether a Transformers config identifies Nemotron-Flash."""
+    if config is None:
+        return False
+    if getattr(config, "model_type", None) == "nemotron_flash":
+        return True
+    if "NemotronFlashForCausalLM" in (getattr(config, "architectures", None) or ()):
+        return True
+    return "nemotron-flash" in (getattr(config, "name_or_path", "") or "").lower()
+
+
+def validate_nemotron_nas_tp_mesh(model, tp_size: int) -> None:
+    """Validate the heterogeneous attention layout of a Nemotron-NAS model."""
+    config = model.config
+    if config.num_attention_heads % tp_size:
+        raise ValueError("num_attention_heads in config does not match the TP size")
+    if len(config.block_configs) < config.num_hidden_layers:
+        raise ValueError("num_hidden_layers in config does not match the number of block configs")
+
+    for index, block in enumerate(config.block_configs[: config.num_hidden_layers]):
+        attention = block.attention
+        if attention.replace_with_linear:
+            continue
+        if attention.n_heads_in_group is not None:
+            num_key_value_heads = config.num_attention_heads // attention.n_heads_in_group
+            if num_key_value_heads % tp_size:
+                raise ValueError(f"layer {index}: num_key_value_heads in config does not match the TP size")
+        elif not attention.no_op:
+            raise ValueError(f"layer {index}: attention must define grouped heads, a linear replacement, or no_op")
+
+
+def validate_optimized_tp_mesh(model, tp_size: int) -> bool:
+    """Run a model-plan-specific TP validator, returning whether one matched."""
+    config = getattr(model, "config", None)
+    architectures = getattr(config, "architectures", None) or ()
+    if (
+        architectures
+        and architectures[0] == "DeciLMForCausalLM"
+        and getattr(config, "model_type", None) == "nemotron-nas"
+    ):
+        validate_nemotron_nas_tp_mesh(model, tp_size)
+        return True
+    return False
 
 
 class SequenceParallelAllGatherActivation(SequenceParallel):
@@ -176,6 +242,8 @@ def _parallelize_gemma3(
     sequence_parallel: bool = False,
 ) -> dict[str, ParallelStyle]:
     """Parallelizes a Gemma3ForCausalLM model across data and tensor parallel dimensions."""
+    from transformers.models.gemma3.modeling_gemma3 import Gemma3ForConditionalGeneration
+
     if isinstance(model, Gemma3ForConditionalGeneration):
         model_prefix = "model.language_model"
     else:
@@ -185,6 +253,8 @@ def _parallelize_gemma3(
         f"{model_prefix}.embed_tokens": VocabParallelEmbedding(input_layouts=Replicate()),
         f"{model_prefix}.layers.*.self_attn.q_proj": ColwiseParallel(),
         f"{model_prefix}.layers.*.self_attn.k_proj": ColwiseParallel(),
+        f"{model_prefix}.layers.*.self_attn.q_norm": ReplicatedWithGradAllReduce(),
+        f"{model_prefix}.layers.*.self_attn.k_norm": ReplicatedWithGradAllReduce(),
         f"{model_prefix}.layers.*.self_attn.v_proj": ColwiseParallel(),
         f"{model_prefix}.layers.*.self_attn.o_proj": RowwiseParallel(),
         f"{model_prefix}.layers.*.mlp.up_proj": ColwiseParallel(),
@@ -511,13 +581,14 @@ def _parallelize_qwen(
             "model.layers.*.input_layernorm": SequenceParallelAllGatherActivation(),
             "model.layers.*.self_attn.q_proj": ColwiseParallel(),
             "model.layers.*.self_attn.k_proj": ColwiseParallel(),
+            "model.layers.*.self_attn.q_norm": ReplicatedWithGradAllReduce(),
+            "model.layers.*.self_attn.k_norm": ReplicatedWithGradAllReduce(),
             "model.layers.*.self_attn.v_proj": ColwiseParallel(),
             "model.layers.*.self_attn.qkv_proj": ColwiseParallel(),
             # Rowwise projections reduce-scatter back to sequence-sharded activations.
             "model.layers.*.self_attn.o_proj": RowwiseParallel(output_layouts=Shard(1), use_local_output=False),
-            # NOTE: Qwen3 has `q_norm`/`k_norm` inside attention. These operate on the
-            # head-sharded outputs of q_proj/k_proj. Do NOT wrap them with SequenceParallel,
-            # which would incorrectly tag head-sharded activations as sequence-sharded.
+            # Qwen3 q_norm/k_norm operate independently on head-sharded Q/K.
+            # Their parameters stay replicated, while partial-head gradients sum.
             "model.layers.*.post_attention_layernorm": SequenceParallelAllGatherActivation(),
             "model.layers.*.mlp.up_proj": ColwiseParallel(),
             "model.layers.*.mlp.gate_proj": ColwiseParallel(),
@@ -533,6 +604,8 @@ def _parallelize_qwen(
             ),
             "model.layers.*.self_attn.q_proj": ColwiseParallel(),
             "model.layers.*.self_attn.k_proj": ColwiseParallel(),
+            "model.layers.*.self_attn.q_norm": ReplicatedWithGradAllReduce(),
+            "model.layers.*.self_attn.k_norm": ReplicatedWithGradAllReduce(),
             "model.layers.*.self_attn.v_proj": ColwiseParallel(),
             "model.layers.*.self_attn.qkv_proj": ColwiseParallel(),
             "model.layers.*.self_attn.o_proj": RowwiseParallel(),
@@ -578,6 +651,14 @@ def _parallelize_phi(
         "model.layers.*.mlp.fc2": RowwiseParallel(),
         "lm_head": ColwiseParallel(output_layouts=Shard(-1), use_local_output=False),
     }
+
+    if model.config.qk_layernorm:
+        base_model_tp_plan.update(
+            {
+                "model.layers.*.self_attn.q_layernorm": ReplicatedWithGradAllReduce(),
+                "model.layers.*.self_attn.k_layernorm": ReplicatedWithGradAllReduce(),
+            }
+        )
 
     if sequence_parallel:
         base_model_sp_plan: dict[str, ParallelStyle] = {
@@ -664,19 +745,28 @@ def _get_class_qualname(cls: type) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
-def _parallelize_qwen3_5_vlm(
-    model,
+def _parallelize_qwen3_5(
+    model: Qwen3_5ForConditionalGeneration | NemoQwen3_5ForCausalLM,
     sequence_parallel: bool = False,
-) -> Dict[str, ParallelStyle]:
-    """Parallelize Qwen3.5 VLM by reusing transformers' base_model_tp_plan.
+    *,
+    text_model_path: str,
+) -> dict[str, ParallelStyle]:
+    """Use the text decoder's projection plan and retain vocab-sharded logits."""
+    from nemo_automodel.components.distributed.parallelizer import translate_to_torch_parallel_style
 
-    Qwen3.5 has mixed attention: full self_attn (every 4th layer) + linear_attn
-    (GatedDeltaNet). The transformers-provided base_model_tp_plan covers only
-    self_attn + MLP — linear_attn is not TP-shardable with stock kernels.
-    """
-    from nemo_automodel.components.distributed.parallelizer import get_hf_tp_shard_plan
+    text_config = model.config.get_text_config()
+    plan = {
+        f"{text_model_path}.{name}": translate_to_torch_parallel_style(style)
+        for name, style in text_config.base_model_tp_plan.items()
+    }
+    # Use the same vocab-axis weight placement so TP can restore tied embeddings.
+    plan[f"{text_model_path}.embed_tokens"] = VocabParallelEmbedding(input_layouts=Replicate())
+    plan["lm_head"] = ColwiseParallel(output_layouts=Shard(-1), use_local_output=False)
+    return plan
 
-    return get_hf_tp_shard_plan(model)
+
+_parallelize_qwen3_5_vlm = partial(_parallelize_qwen3_5, text_model_path="model.language_model")
+_parallelize_qwen3_5_text = partial(_parallelize_qwen3_5, text_model_path="model")
 
 
 def _parallelize_falcon_h1(
@@ -722,16 +812,15 @@ def _parallelize_falcon_h1(
 
 # Keyed by qualified class name — see _get_class_qualname for why.
 PARALLELIZE_FUNCTIONS: Dict[str, Callable[..., Dict[str, ParallelStyle]]] = {
-    _get_class_qualname(BaichuanForCausalLM): _parallelize_baichuan,
-    _get_class_qualname(Qwen2ForCausalLM): _parallelize_qwen,
-    _get_class_qualname(Qwen3ForCausalLM): _parallelize_qwen,
-    _get_class_qualname(Qwen3ForSequenceClassification): _parallelize_qwen_classification,
+    "nemo_automodel.components.models.baichuan.model.BaichuanForCausalLM": _parallelize_baichuan,
+    "transformers.models.qwen2.modeling_qwen2.Qwen2ForCausalLM": _parallelize_qwen,
+    "transformers.models.qwen3.modeling_qwen3.Qwen3ForCausalLM": _parallelize_qwen,
+    "transformers.models.qwen3.modeling_qwen3.Qwen3ForSequenceClassification": _parallelize_qwen_classification,
     # Hard-coded qualname to avoid eagerly importing transformers.models.qwen3_5.
     "transformers.models.qwen3_5.modeling_qwen3_5.Qwen3_5ForConditionalGeneration": _parallelize_qwen3_5_vlm,
-    # NeMo-native Qwen3.5 dense (custom-model port): same plan — shard self_attn +
-    # MLP, leave the GatedDeltaNet (linear_attn) replicated.
+    # The native dense models use the same projection plan at their text decoder paths.
     "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForConditionalGeneration": _parallelize_qwen3_5_vlm,
-    "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForCausalLM": _parallelize_qwen3_5_vlm,
+    "nemo_automodel.components.models.qwen3_5.model.Qwen3_5ForCausalLM": _parallelize_qwen3_5_text,
     # Falcon-H1 (hybrid Transformer + Mamba2). HF ships only a minimal
     # _tp_plan ({"lm_head": "colwise_gather_output"}) and names its MLP
     # "feed_forward", so the generic fallback plan leaves feed_forward replicated
@@ -741,21 +830,22 @@ PARALLELIZE_FUNCTIONS: Dict[str, Callable[..., Dict[str, ParallelStyle]]] = {
     # whose module path carries a snapshot hash.
     "transformers.models.falcon_h1.modeling_falcon_h1.FalconH1ForCausalLM": _parallelize_falcon_h1,
     "FalconH1ForCausalLM": _parallelize_falcon_h1,
-    _get_class_qualname(LlamaForCausalLM): _parallelize_llama,
+    "transformers.models.llama.modeling_llama.LlamaForCausalLM": _parallelize_llama,
     "nemo_automodel.components.models.mistral3.model.Ministral3ForCausalLM": _parallelize_ministral3,
     # Mistral3 VLM (Pixtral + Ministral3) — native HF class plus the Automodel
     # FP8-VLM subclass that owns FP8 dequant.
-    _get_class_qualname(Mistral3ForConditionalGeneration): _parallelize_mistral3_vlm,
-    _get_class_qualname(Mistral3FP8VLMForConditionalGeneration): _parallelize_mistral3_vlm,
+    "transformers.models.mistral3.modeling_mistral3.Mistral3ForConditionalGeneration": _parallelize_mistral3_vlm,
+    "nemo_automodel.components.models.mistral3_vlm.model.Mistral3FP8VLMForConditionalGeneration": _parallelize_mistral3_vlm,
     # gemma-3-1b-it uses Gemma3ForCausalLM since it is a text-only model
-    _get_class_qualname(Gemma3ForCausalLM): _parallelize_gemma3,
+    "transformers.models.gemma3.modeling_gemma3.Gemma3ForCausalLM": _parallelize_gemma3,
     # The larger gemma models use Gemma3ForConditionalGeneration, which are for text-image input
-    _get_class_qualname(Gemma3ForConditionalGeneration): _parallelize_gemma3,
-    _get_class_qualname(PhiForCausalLM): _parallelize_phi,
-    _get_class_qualname(Phi3ForCausalLM): _parallelize_phi3,
-    _get_class_qualname(CustomLlamaForCausalLM): _parallelize_llama,
-    _get_class_qualname(CustomQwen2ForCausalLM): _parallelize_qwen,
-    _get_class_qualname(CustomQwen3ForCausalLM): _parallelize_qwen,
+    "transformers.models.gemma3.modeling_gemma3.Gemma3ForConditionalGeneration": _parallelize_gemma3,
+    "transformers.models.phi.modeling_phi.PhiForCausalLM": _parallelize_phi,
+    "transformers.models.phi3.modeling_phi3.Phi3ForCausalLM": _parallelize_phi3,
+    "nemo_automodel.components.models.llama.model.LlamaForCausalLM": _parallelize_llama,
+    # Register native Qwen classes without importing their checkpoint adapters into the distributed component.
+    "nemo_automodel.components.models.qwen2.model.Qwen2ForCausalLM": _parallelize_qwen,
+    "nemo_automodel.components.models.qwen3.model.Qwen3ForCausalLM": _parallelize_qwen,
     # trust_remote_code models — matched by bare class __name__ in parallelizer
     # because their qualname includes a snapshot-hash-bearing module path.
     "NemotronFlashForCausalLM": _parallelize_llama,

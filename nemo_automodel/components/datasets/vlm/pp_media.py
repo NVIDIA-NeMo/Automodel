@@ -20,6 +20,8 @@ from typing import Any
 
 import torch
 
+from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
+
 VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
 
 _VLM_MEDIA_KEYS = (
@@ -39,31 +41,73 @@ _VLM_MEDIA_KEYS = (
 
 
 def chunk_vlm_media(
-    pixel_values: torch.Tensor,
+    pixel_values: torch.Tensor | list[torch.Tensor],
     image_grid: torch.Tensor,
     batch_size: int,
     n_microbatches: int,
     n_images_per_sample: torch.Tensor | None = None,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+) -> tuple[list[torch.Tensor | list[torch.Tensor]], list[torch.Tensor]]:
     """Split VLM pixel values and media metadata into PP microbatch chunks.
 
-    Handles four layouts:
-    1. ``[N, C, H, W]`` with ``N == batch_size`` -- one full image per sample.
-    2. ``[N, max_patches, D]`` with ``N == batch_size`` -- padded patches per image.
-    3. Flat patches ``[total_patches, D]`` with per-sample media counts from
-       ``n_images_per_sample``.
-    4. Flat patches with ``n_images == batch_size`` -- legacy one-image-per-sample.
+    Explicit image counts take precedence over a coincidental equality between
+    the number of images and documents. Text-only documents own empty chunks.
+
+    Args:
+        pixel_values: Image-major pixels [images, channels, height, width],
+            padded patches [images, max_patches, features], flat patches
+            [total_patches, features] or [total_patches, channels, patch_height,
+            patch_width], or a list of [channels, height, width]
+            tensors with possibly different image sizes.
+        image_grid: Per-image metadata [images, coordinates]. For flat patches,
+            the product of each grid gives the corresponding patch count.
+        batch_size: Number of batch documents owning the media.
+        n_microbatches: Number of document-axis chunks used by the PP schedule.
+        n_images_per_sample: Optional image counts [batch]. Without counts,
+            exactly one image per document is assumed.
+
+    Returns:
+        Pixel and metadata lists in microbatch order, retaining each input's
+        trailing axes. Tensor chunks are views; list chunks retain their tensor
+        references. Inputs are never mutated.
     """
     n_images = image_grid.shape[0]
-    pixel_values_chunks: list[torch.Tensor] = []
+    pixel_values_chunks: list[torch.Tensor | list[torch.Tensor]] = []
     image_grid_chunks: list[torch.Tensor] = []
 
-    if pixel_values.shape[0] == batch_size and pixel_values.dim() in (3, 4):
+    if isinstance(pixel_values, list) or (
+        pixel_values.ndim == 4 and pixel_values.shape[0] == n_images and n_images_per_sample is not None
+    ):
+        # Complete images (possibly ragged), with explicit sample ownership.
+        # Counts take precedence even when total images happens to equal batch
+        # size: [0, 2] is not the same ownership as one image on each sample.
+        if len(pixel_values) != n_images:
+            raise ValueError("Complete image count must match image metadata")
+        counts = n_images_per_sample
+        if counts is None:
+            if n_images != batch_size:
+                raise ValueError("Multiple or missing images require n_images_per_sample")
+            counts = torch.ones(batch_size, dtype=torch.long)
+        counts = counts.to(dtype=torch.long).reshape(-1)
+        if counts.numel() != batch_size or bool((counts < 0).any()) or int(counts.sum()) != n_images:
+            raise ValueError("n_images_per_sample must partition complete images across the batch")
+        offsets = torch.nn.functional.pad(counts.cpu().cumsum(0), (1, 0))
+        samples_per_mb = -(-batch_size // n_microbatches)
+        for mb_idx in range(n_microbatches):
+            first = min(mb_idx * samples_per_mb, batch_size)
+            stop = min(first + samples_per_mb, batch_size)
+            begin, end = int(offsets[first]), int(offsets[stop])
+            pixel_values_chunks.append(pixel_values[begin:end])
+            image_grid_chunks.append(image_grid[begin:end])
+    elif (
+        pixel_values.shape[0] == batch_size
+        and pixel_values.dim() in (3, 4)
+        and (n_images_per_sample is None or bool(n_images_per_sample.eq(1).all()))
+    ):
         # 4D full-image tensors and 3D padded-patch tensors are indexed by sample.
         pixel_values_chunks = list(pixel_values.chunk(n_microbatches, dim=0))
         image_grid_chunks = list(image_grid.chunk(n_microbatches, dim=0))
-    elif pixel_values.dim() == 3 and n_images_per_sample is not None:
-        # Multi-image padded-patch layout: split by image counts per sample.
+    elif pixel_values.dim() in (3, 4) and pixel_values.shape[0] == n_images and n_images_per_sample is not None:
+        # Image-major layouts: explicit ownership also covers zero-image documents.
         cumsum_images = torch.cumsum(n_images_per_sample, dim=0)
         # Match torch.chunk-style uneven splits so trailing samples are not dropped.
         samples_per_mb = -(-batch_size // n_microbatches)
@@ -76,6 +120,7 @@ def chunk_vlm_media(
             image_grid_chunks.append(image_grid[img_start:img_end])
     elif n_images_per_sample is not None:
         # General flat-patch layout: map samples -> media entries -> patches.
+        # Four-dimensional Kimi pixels also have patches, not images, on axis 0.
         patch_counts = image_grid.prod(dim=1)
         cumsum_patches = torch.cumsum(patch_counts, dim=0)
         cumsum_images = torch.cumsum(n_images_per_sample, dim=0)
@@ -299,13 +344,37 @@ def wrap_vlm_collate_for_pp(
     collate_fn: Callable[[Any], MutableMapping[str, Any]],
     *,
     n_microbatches: int,
+    get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> Callable[[Any], MutableMapping[str, Any]]:
-    """Wrap a VLM collate function so it prepares media tensors for PP."""
+    """Wrap a VLM collate function so it prepares media tensors for PP.
+
+    Only the first pipeline stage receives the media, so a later stage cannot
+    build mRoPE positions in its forward. Given the model's ``get_rope_index``,
+    the wrapper builds every row's positions before the media is split into
+    microbatches, and the schedule passes them to every stage. A batch that
+    carries positions already, as a packed one does, keeps them. An audio batch
+    (Qwen-Omni, with ``feature_attention_mask``) gets none, as before, and the
+    model builds them itself: its builder takes each audio clip's length, and the
+    batch does not say which row owns which clip.
+
+    Args:
+        collate_fn: VLM collate function.
+        n_microbatches: Pipeline microbatches per batch.
+        get_rope_index: The model's mRoPE position builder, or ``None`` for a
+            model without mRoPE.
+
+    Returns:
+        The wrapped collate function.
+    """
 
     def wrapper(examples):
         batch = collate_fn(examples)
         if not isinstance(batch, MutableMapping):
             return batch
+        if get_rope_index is not None and "position_ids" not in batch and "feature_attention_mask" not in batch:
+            position_ids = compute_mrope_position_ids(batch, get_rope_index)
+            if position_ids is not None:
+                batch["position_ids"] = position_ids
         if not any(key in batch for key in _VLM_MEDIA_KEYS):
             return batch
         if "input_ids" not in batch:

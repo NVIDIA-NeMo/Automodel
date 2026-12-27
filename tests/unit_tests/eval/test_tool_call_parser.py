@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import time
+
 import pytest
 
 from nemo_automodel.components.eval.tool_call_parser import (
@@ -57,6 +59,68 @@ def test_parse_qwen_malformed_json_records_invalid():
     assert calls[0].arguments_valid_json is False
 
 
+# Qwen3-Coder / Qwen3.5 / Nemotron 3 write one tag per argument; GLM-4.5+ writes key/value pairs.
+FUNCTION_TAG_CALL = (
+    "<tool_call>\n<function=book>\n<parameter=city>\nNew York\n</parameter>\n<parameter=nights>\n3\n</parameter>\n"
+    '<parameter=refundable>\nTrue\n</parameter>\n<parameter=guests>\n[{"name": "Ana"}]\n</parameter>\n'
+    "<parameter=zip>\n10001\n</parameter>\n</function>\n</tool_call>"
+)
+ARG_KEY_CALL = (
+    "<tool_call>book\n<arg_key>city</arg_key>\n<arg_value>New York</arg_value>\n<arg_key>nights</arg_key>\n"
+    "<arg_value>3</arg_value>\n<arg_key>refundable</arg_key>\n<arg_value>true</arg_value>\n<arg_key>guests</arg_key>\n"
+    '<arg_value>[{"name": "Ana"}]</arg_value>\n<arg_key>zip</arg_key>\n<arg_value>10001</arg_value>\n</tool_call>'
+)
+BOOK_ARGUMENTS = {"city": "New York", "nights": 3, "refundable": True, "guests": [{"name": "Ana"}], "zip": "10001"}
+BOOK_TOOL = {
+    "name": "book",
+    "parameters": {"type": "object", "properties": {"nights": {"type": "integer"}, "zip": {"type": "string"}}},
+}
+
+
+@pytest.mark.parametrize("text", [FUNCTION_TAG_CALL, ARG_KEY_CALL, ARG_KEY_CALL.replace("\n", "")])
+@pytest.mark.parametrize("tool", [BOOK_TOOL, {"type": "function", "function": BOOK_TOOL}])
+def test_parse_tagged_arguments(text, tool):
+    calls = parse_tool_calls(text, tools=[tool])
+    assert calls == [ParsedToolCall(name="book", arguments=BOOK_ARGUMENTS, arguments_valid_json=True, raw=text)]
+    metrics = compute_sample_metrics(calls, [{"name": "book", "arguments": BOOK_ARGUMENTS}])
+    assert set(metrics.values()) == {1.0}
+
+
+def test_parse_tagged_arguments_without_a_schema_reads_values_as_json():
+    (call,) = parse_tool_calls(FUNCTION_TAG_CALL)
+    assert call.arguments == {**BOOK_ARGUMENTS, "zip": 10001}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tool_call>\n<function=now>\n</function>\n</tool_call>\n<tool_call>\n<function=today>\n</function>\n</tool_call>",
+        "<tool_call>now\n</tool_call>\n<tool_call>today</tool_call>",
+    ],
+)
+def test_parse_tagged_parallel_calls_without_arguments(text):
+    calls = parse_tool_calls(text)
+    assert [(c.name, c.arguments, c.arguments_valid_json) for c in calls] == [("now", {}, True), ("today", {}, True)]
+
+
+def test_parse_function_tag_keeps_inner_newlines():
+    text = "<tool_call>\n<function=run>\n<parameter=code>\n\nif x:\n    y()\n\n</parameter>\n</function>\n</tool_call>"
+    assert parse_tool_calls(text)[0].arguments == {"code": "\nif x:\n    y()\n"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "<tool_call>\n<function=book>\n<parameter=city>\nParis\n</function>\n</tool_call>",
+        "<tool_call>\n<function=book>\n<parameter=city>\nParis\n</parameter>\n</tool_call>",
+        "<tool_call>book\n<arg_key>city</arg_key>\n<arg_value>Paris\n</tool_call>",
+    ],
+)
+def test_parse_tagged_malformed_arguments_keep_the_name(text):
+    (call,) = parse_tool_calls(text)
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("book", {}, False)
+
+
 def test_parse_llama_python_tag():
     text = '<|python_tag|>{"name": "search", "parameters": {"q": "cats"}}<|eom_id|>'
     calls = parse_tool_calls(text)
@@ -80,12 +144,124 @@ def test_parse_mistral_tool_calls_array():
     assert calls[0].arguments == {"k": 1}
 
 
+def test_parse_mistral_v11_named_call():
+    # Ministral 3 / Devstral 2 chat templates render ``[TOOL_CALLS]NAME[ARGS]{...}``.
+    text = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "units": {"temp": "C"}}</s>'
+    calls = parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments == {"city": "Paris", "units": {"temp": "C"}}
+    assert calls[0].arguments_valid_json
+    assert calls[0].raw == '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris", "units": {"temp": "C"}}'
+
+
+def test_parse_mistral_v11_parallel_calls_and_call_id():
+    text = '[TOOL_CALLS]a[ARGS]{"k": 1}[TOOL_CALLS]b[CALL_ID]abc123XYZ[ARGS]{}'
+    calls = parse_tool_calls(text)
+    assert [c.name for c in calls] == ["a", "b"]
+    assert calls[0].arguments == {"k": 1}
+    assert calls[1].arguments == {}
+    metrics = compute_sample_metrics(calls, [{"name": "a", "arguments": {"k": 1}}, {"name": "b", "arguments": {}}])
+    assert metrics["name_correct"] == 1.0
+    assert metrics["args_exact_match"] == 1.0
+
+
+def test_parse_mistral_v11_truncated_args_keeps_name():
+    calls = parse_tool_calls('[TOOL_CALLS]search[ARGS]{"q": "ca')
+    assert len(calls) == 1
+    assert calls[0].name == "search"
+    assert calls[0].arguments == {}
+    assert not calls[0].arguments_valid_json
+
+
 def test_parse_harmony_gpt_oss():
     text = '<|channel|>commentary to=functions.lookup <|message|>{"city": "Paris"}'
     calls = parse_tool_calls(text)
     assert len(calls) == 1
     assert calls[0].name == "lookup"
     assert calls[0].arguments == {"city": "Paris"}
+
+
+def test_parse_harmony_constrain_token():
+    # Harmony spec example: a ``<|constrain|>json`` token between the recipient and ``<|message|>``.
+    text = (
+        "<|channel|>analysis<|message|>Need to use function get_weather.<|end|>"
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather <|constrain|>json"
+        '<|message|>{"location":"San Francisco"}<|call|>'
+    )
+    calls = parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments == {"location": "San Francisco"}
+
+
+def test_parse_harmony_recipient_in_role_header():
+    # Harmony also allows the recipient in the role section of the header.
+    text = (
+        "<|start|>assistant to=functions.lookup_weather<|channel|>commentary <|constrain|>json"
+        '<|message|>{"location": "San Francisco"}<|call|>'
+    )
+    calls = parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "lookup_weather"
+    assert calls[0].arguments == {"location": "San Francisco"}
+
+
+def test_parse_harmony_recipient_in_role_header_after_generation_prompt():
+    # The GPT-OSS chat template's generation prompt ends with ``<|start|>assistant``,
+    # so the decoded completion starts at the recipient.
+    text = ' to=functions.get_weather<|channel|>commentary json<|message|>{"location": "San Francisco"}<|call|>'
+    calls = parse_tool_calls(text)
+    assert len(calls) == 1
+    assert calls[0].name == "get_weather"
+    assert calls[0].arguments == {"location": "San Francisco"}
+
+
+def test_parse_harmony_multiple_calls():
+    text = (
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather<|constrain|>json"
+        '<|message|>{"city": "Paris"}<|call|>'
+        "<|start|>assistant to=functions.get_time<|channel|>commentary <|constrain|>json"
+        '<|message|>{"tz": "CET"}<|call|>'
+    )
+    calls = parse_tool_calls(text)
+    assert [c.name for c in calls] == ["get_weather", "get_time"]
+    assert [c.arguments for c in calls] == [{"city": "Paris"}, {"tz": "CET"}]
+
+
+def test_parse_harmony_final_channel_is_not_a_call():
+    # Function calls go to the commentary channel; a final-channel message is an answer.
+    for text in (
+        '<|start|>assistant<|channel|>final to=functions.f<|message|>{"k": 1}<|return|>',
+        '<|start|>assistant to=functions.f<|channel|>final<|message|>{"k": 1}<|return|>',
+    ):
+        assert parse_tool_calls(text) == []
+
+
+def test_parse_harmony_non_functions_recipient_is_not_a_call():
+    # A built-in tool call, and a tool response addressed back to the assistant.
+    for text in (
+        '<|start|>assistant<|channel|>commentary to=browser.search <|constrain|>json<|message|>{"q": "x"}<|call|>',
+        '<|start|>functions.get_weather to=assistant<|channel|>commentary<|message|>{"sunny": true}<|end|>',
+    ):
+        assert parse_tool_calls(text) == []
+
+
+def test_parse_harmony_call_does_not_cross_a_message_boundary():
+    # The recipient's message ends at <|end|>; the next message's body is not its arguments.
+    text = (
+        "<|start|>assistant<|channel|>commentary to=functions.get_weather<|end|>"
+        '<|start|>assistant<|channel|>final<|message|>{"city": "Paris"}<|return|>'
+    )
+    assert [c.name for c in parse_tool_calls(text)] == []
+
+
+def test_parse_harmony_long_unterminated_header_stays_linear():
+    # Without the guard after the name, the regex backtracks quadratically (about 7s at this size).
+    text = "<|channel|>commentary to=functions." + "a" * 20000
+    start = time.perf_counter()
+    parse_tool_calls(text)
+    assert time.perf_counter() - start < 1.0
 
 
 def test_parse_generic_json_fallback():

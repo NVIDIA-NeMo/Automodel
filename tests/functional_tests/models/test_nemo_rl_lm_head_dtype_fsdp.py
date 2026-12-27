@@ -27,20 +27,13 @@ PR #3491:
 from __future__ import annotations
 
 import os
-import socket
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-
-
-def _free_port() -> int:
-    """Reserve a free localhost port for process-group rendezvous."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rendezvous_socket:
-        rendezvous_socket.bind(("127.0.0.1", 0))
-        return int(rendezvous_socket.getsockname()[1])
 
 
 def _backend():
@@ -138,15 +131,13 @@ def _build_nemotron_omni():
     return model
 
 
-def _run_case(rank: int, case: str, world_size: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
+def _run_case(rank: int, case: str, world_size: int, rendezvous: str) -> None:
     os.environ["RANK"] = str(rank)
     os.environ["LOCAL_RANK"] = str(rank)
     os.environ["WORLD_SIZE"] = str(world_size)
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
 
     try:
         from torch.distributed.device_mesh import init_device_mesh
@@ -214,7 +205,7 @@ def _run_case(rank: int, case: str, world_size: int, port: int) -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("case", ["gemma4", "nemotron_omni"])
-def test_nemo_rl_lm_head_dtype_boundary(case: str) -> None:
+def test_nemo_rl_lm_head_dtype_boundary(tmp_path: Path, case: str) -> None:
     """Exercise NeMo RL's FP32-output/BF16-compute policy on both model layouts."""
     world_size = 1
-    mp.spawn(_run_case, args=(case, world_size, _free_port()), nprocs=world_size, join=True)
+    mp.spawn(_run_case, args=(case, world_size, str(tmp_path / "rendezvous")), nprocs=world_size, join=True)

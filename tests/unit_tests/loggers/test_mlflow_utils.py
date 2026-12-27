@@ -14,11 +14,13 @@
 
 import sys
 
-import mlflow
 import pytest
+
+mlflow = pytest.importorskip("mlflow")
 import torch
 import torch.distributed as dist
 
+from nemo_automodel.components.loggers.loggers import MLflowConfig
 from nemo_automodel.components.loggers.mlflow_utils import (
     _install_mlflow_failure_hook,
     configure_mlflow,
@@ -26,6 +28,52 @@ from nemo_automodel.components.loggers.mlflow_utils import (
     flatten_params_for_mlflow,
     to_float_metrics,
 )
+
+
+@pytest.mark.runtime_budget(20, reason="Initialize MLflow's real SQLite schema and run its Alembic migrations")
+def test_default_sqlite_tracking_persists_and_resumes_run(tmp_path, monkeypatch):
+    """The shipped MLflow extra must support the unconfigured local backend."""
+    previous_tracking_uri = mlflow.get_tracking_uri()
+    # Track this variable for teardown: set_tracking_uri() also writes to os.environ.
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", previous_tracking_uri)
+    for name in ("MLFLOW_TRACKING_URI", "MLFLOW_REGISTRY_URI", "MLFLOW_RUN_ID", "MLFLOW_EXPERIMENT_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    mlflow.set_tracking_uri(None)
+    checkpoint_dir = tmp_path / "checkpoints"
+    config = MLflowConfig(experiment_name="sqlite-default", tags={"source": "automodel-test"})
+
+    try:
+        run = config.build(checkpoint_dir=str(checkpoint_dir), run_config={"learning_rate": 0.001})
+        mlflow.log_metric("train_loss", 0.5, step=10)
+        mlflow.end_run()
+
+        assert (tmp_path / "mlflow.db").is_file()
+        stored = mlflow.get_run(run.info.run_id)
+        assert stored.info.status == "FINISHED"
+        assert stored.data.params["learning_rate"] == "0.001"
+        assert stored.data.metrics["train_loss"] == 0.5
+        assert stored.data.tags["source"] == "automodel-test"
+        client = mlflow.MlflowClient()
+        history = client.get_metric_history(run.info.run_id, "train_loss")
+        assert [(metric.step, metric.value) for metric in history] == [(10, 0.5)]
+        assert "config.yaml" in [artifact.path for artifact in client.list_artifacts(run.info.run_id)]
+        assert (checkpoint_dir / "mlflow_run_id").read_text() == run.info.run_id
+
+        resumed = config.build(checkpoint_dir=str(checkpoint_dir))
+        assert resumed.info.run_id == run.info.run_id
+        mlflow.log_metric("train_loss", 0.25, step=11)
+        mlflow.end_run()
+        stored = mlflow.get_run(run.info.run_id)
+        assert stored.info.status == "FINISHED"
+        assert stored.data.metrics["train_loss"] == 0.25
+    finally:
+        if mlflow.active_run() is not None:
+            mlflow.end_run()
+        mlflow.set_tracking_uri(previous_tracking_uri)
 
 
 class _DictWithToDict(dict):
@@ -83,7 +131,8 @@ class TestConfigureMlflow:
         monkeypatch.delenv("MLFLOW_RUN_ID", raising=False)
 
         self.tmp_path = tmp_path
-        self.tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        self.tracking_uri = (tmp_path / "mlruns").as_uri()
         mlflow.set_tracking_uri(self.tracking_uri)
         if mlflow.active_run() is not None:
             mlflow.end_run()
@@ -94,6 +143,19 @@ class TestConfigureMlflow:
         if mlflow.active_run() is not None:
             mlflow.end_run()
         sys.excepthook = original_excepthook
+
+    def _build(self, *, ckpt_dir=None, mlflow_overrides=None, yaml_dict=None):
+        ckpt_dir = ckpt_dir if ckpt_dir is not None else self.tmp_path / "ckpt"
+        config = MLflowConfig(
+            experiment_name="test-exp",
+            tracking_uri=self.tracking_uri,
+            artifact_location=(self.tmp_path / "artifacts").as_uri(),
+            **(mlflow_overrides or {}),
+        )
+        return config.build(
+            checkpoint_dir=str(ckpt_dir),
+            run_config=yaml_dict if yaml_dict is not None else {"foo": "bar"},
+        )
 
     def _make_cfg(self, *, ckpt_dir=None, mlflow_overrides=None, yaml_dict=None):
         ckpt_dir = ckpt_dir if ckpt_dir is not None else self.tmp_path / "ckpt"
@@ -110,97 +172,113 @@ class TestConfigureMlflow:
 
     def test_returns_none_when_not_rank_zero(self, monkeypatch):
         monkeypatch.setattr(dist, "get_rank", lambda: 1, raising=False)
-        assert configure_mlflow(self._make_cfg()) is None
+        assert self._build() is None
         assert mlflow.active_run() is None
 
-    def test_returns_none_when_no_mlflow_config(self):
+    def test_configure_mlflow_is_deprecated_and_delegates_to_build(self):
+        with pytest.warns(FutureWarning, match="MLflowConfig.build"):
+            run = configure_mlflow(self._make_cfg(mlflow_overrides={"tags": {"task": "finetune"}}))
+        assert mlflow.get_run(run.info.run_id).data.tags["task"] == "finetune"
+
+    def test_configure_mlflow_warns_and_returns_none_when_no_mlflow_config(self):
         cfg = _Cfg(mlflow=None, checkpoint_dir=str(self.tmp_path / "ckpt"))
-        assert configure_mlflow(cfg) is None
+        with pytest.warns(FutureWarning, match="MLflowConfig.build"):
+            assert configure_mlflow(cfg) is None
         assert mlflow.active_run() is None
+
+    def test_configure_mlflow_warns_and_returns_none_when_not_rank_zero(self, monkeypatch):
+        monkeypatch.setattr(dist, "get_rank", lambda: 1, raising=False)
+        with pytest.warns(FutureWarning, match="MLflowConfig.build"):
+            assert configure_mlflow(self._make_cfg()) is None
+        assert mlflow.active_run() is None
+
+    def test_configure_mlflow_warning_points_at_caller(self):
+        with pytest.warns(FutureWarning) as record:
+            configure_mlflow(self._make_cfg())
+        assert record[0].filename == __file__
 
     def test_starts_run_with_config_tags(self):
-        run = configure_mlflow(self._make_cfg(mlflow_overrides={"tags": {"task": "finetune"}}))
+        run = self._build(mlflow_overrides={"tags": {"task": "finetune"}})
         assert run is not None
         stored = mlflow.get_run(run.info.run_id)
         assert stored.data.tags["task"] == "finetune"
 
     def test_description_maps_to_note_content_tag(self):
-        run = configure_mlflow(self._make_cfg(mlflow_overrides={"description": "Quick smoke run"}))
+        run = self._build(mlflow_overrides={"description": "Quick smoke run"})
         stored = mlflow.get_run(run.info.run_id)
         assert stored.data.tags["mlflow.note.content"] == "Quick smoke run"
 
     def test_logs_config_as_flattened_params(self):
-        cfg = self._make_cfg(yaml_dict={"lr": 1e-3, "model": {"hidden": 64, "layers": 2}})
-        run = configure_mlflow(cfg)
+        run = self._build(yaml_dict={"lr": 1e-3, "model": {"hidden": 64, "layers": 2}})
         params = mlflow.get_run(run.info.run_id).data.params
         assert params["lr"] == "0.001"
         assert params["model.hidden"] == "64"
         assert params["model.layers"] == "2"
 
     def test_logs_config_yaml_artifact(self):
-        run = configure_mlflow(self._make_cfg())
+        run = self._build()
         artifacts = [a.path for a in mlflow.MlflowClient().list_artifacts(run.info.run_id)]
         assert "config.yaml" in artifacts
 
     def test_writes_run_id_sidecar_for_resumption(self):
         ckpt_dir = self.tmp_path / "ckpt"
-        run = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run = self._build(ckpt_dir=ckpt_dir)
         assert (ckpt_dir / "mlflow_run_id").read_text() == run.info.run_id
 
     def test_resumes_from_sidecar_when_called_again(self):
         ckpt_dir = self.tmp_path / "ckpt"
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run1 = self._build(ckpt_dir=ckpt_dir)
         mlflow.end_run()  # simulate process restart
 
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run2 = self._build(ckpt_dir=ckpt_dir)
         assert run2.info.run_id == run1.info.run_id
         # And mlflow only sees one run, not two
-        runs = mlflow.search_runs(experiment_names=["test-exp"])
+        runs = mlflow.search_runs(experiment_names=["test-exp"], output_format="list")
         assert len(runs) == 1
 
     def test_resumes_from_env_var(self, monkeypatch):
         # First call creates a run we'll resume into
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-A"))
+        run1 = self._build(ckpt_dir=self.tmp_path / "ckpt-A")
         mlflow.end_run()
 
         # Second call uses a *different* checkpoint dir (no sidecar match) but
         # MLFLOW_RUN_ID points at run1 — should resume run1
         monkeypatch.setenv("MLFLOW_RUN_ID", run1.info.run_id)
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-B"))
+        run2 = self._build(ckpt_dir=self.tmp_path / "ckpt-B")
         assert run2.info.run_id == run1.info.run_id
 
     def test_env_var_takes_precedence_over_sidecar(self, monkeypatch):
         # Two separate runs created via two separate ckpt_dirs
-        run_a = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-A"))
+        run_a = self._build(ckpt_dir=self.tmp_path / "ckpt-A")
         mlflow.end_run()
-        run_b = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-B"))
+        run_b = self._build(ckpt_dir=self.tmp_path / "ckpt-B")
         mlflow.end_run()
         assert run_a.info.run_id != run_b.info.run_id
 
         # ckpt-A's sidecar points at run_a; env var points at run_b → env wins
         monkeypatch.setenv("MLFLOW_RUN_ID", run_b.info.run_id)
-        resumed = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-A"))
+        resumed = self._build(ckpt_dir=self.tmp_path / "ckpt-A")
         assert resumed.info.run_id == run_b.info.run_id
 
     def test_resumed_run_skips_param_logging(self):
         ckpt_dir = self.tmp_path / "ckpt"
         # Initial launch logs params
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir, yaml_dict={"lr": 1e-3}))
+        run1 = self._build(ckpt_dir=ckpt_dir, yaml_dict={"lr": 1e-3})
         original_params = dict(mlflow.get_run(run1.info.run_id).data.params)
         mlflow.end_run()
 
         # Resume with different yaml — params shouldn't change (would raise if re-logged
         # with a different value; we don't even attempt the re-log on resume)
-        configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir, yaml_dict={"lr": 5e-4}))
+        self._build(ckpt_dir=ckpt_dir, yaml_dict={"lr": 5e-4})
         resumed_params = dict(mlflow.get_run(run1.info.run_id).data.params)
         assert resumed_params == original_params
 
     def test_resumed_run_writes_timestamped_artifact(self):
         ckpt_dir = self.tmp_path / "ckpt"
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run1 = self._build(ckpt_dir=ckpt_dir)
         mlflow.end_run()
 
-        configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        self._build(ckpt_dir=ckpt_dir)
         artifacts = {a.path for a in mlflow.MlflowClient().list_artifacts(run1.info.run_id)}
         # Initial config.yaml plus a timestamped resume snapshot
         assert "config.yaml" in artifacts
@@ -209,58 +287,59 @@ class TestConfigureMlflow:
     def test_resume_false_ignores_existing_sidecar(self):
         ckpt_dir = self.tmp_path / "ckpt"
         # First run seeds the sidecar
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run1 = self._build(ckpt_dir=ckpt_dir)
         mlflow.end_run()
         assert (ckpt_dir / "mlflow_run_id").read_text() == run1.info.run_id
 
         # Second launch with resume disabled — must start a new run
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False}))
+        run2 = self._build(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False})
         assert run2.info.run_id != run1.info.run_id
 
     def test_resume_false_still_honors_env_var(self, monkeypatch):
         """`resume: false` gates the implicit sidecar lookup only — an
         explicit `MLFLOW_RUN_ID` env var is treated as a deliberate user
         override and still resumes the named run."""
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-A"))
+        run1 = self._build(ckpt_dir=self.tmp_path / "ckpt-A")
         mlflow.end_run()
 
         monkeypatch.setenv("MLFLOW_RUN_ID", run1.info.run_id)
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=self.tmp_path / "ckpt-B", mlflow_overrides={"resume": False}))
+        run2 = self._build(ckpt_dir=self.tmp_path / "ckpt-B", mlflow_overrides={"resume": False})
         assert run2.info.run_id == run1.info.run_id
 
     def test_resume_false_still_writes_sidecar(self):
         """A future `resume: true` launch (or recovery) must still be able to
         find the run, so the sidecar is always written even when resume is off."""
         ckpt_dir = self.tmp_path / "ckpt"
-        run = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False}))
+        run = self._build(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False})
         assert (ckpt_dir / "mlflow_run_id").read_text() == run.info.run_id
 
     def test_resume_false_overwrites_existing_sidecar(self):
         """Sidecar always points to the most recent run for this checkpoint_dir,
         so a `resume: false` launch overwrites any prior sidecar."""
         ckpt_dir = self.tmp_path / "ckpt"
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run1 = self._build(ckpt_dir=ckpt_dir)
         mlflow.end_run()
 
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False}))
+        run2 = self._build(ckpt_dir=ckpt_dir, mlflow_overrides={"resume": False})
         assert run2.info.run_id != run1.info.run_id
         assert (ckpt_dir / "mlflow_run_id").read_text() == run2.info.run_id
 
     def test_resume_default_is_true(self):
         """Omitting `resume` keeps the existing auto-resume behaviour."""
         ckpt_dir = self.tmp_path / "ckpt"
-        run1 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run1 = self._build(ckpt_dir=ckpt_dir)
         mlflow.end_run()
 
         # No `resume` key — should resume run1
-        run2 = configure_mlflow(self._make_cfg(ckpt_dir=ckpt_dir))
+        run2 = self._build(ckpt_dir=ckpt_dir)
         assert run2.info.run_id == run1.info.run_id
 
 
 class TestEndMlflowActiveRunAsKilled:
     @pytest.fixture(autouse=True)
-    def _setup(self, tmp_path):
-        mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    def _setup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        mlflow.set_tracking_uri((tmp_path / "mlruns").as_uri())
         if mlflow.active_run() is not None:
             mlflow.end_run()
         yield
@@ -287,17 +366,23 @@ class TestEndMlflowActiveRunAsKilled:
         # must swallow it so the SIGTERM path doesn't crash.
         mlflow.start_run()
 
+        real_end_run = mlflow.end_run
+
         def _raises(*args, **kwargs):
             raise RuntimeError("simulated reentrancy failure")
 
         monkeypatch.setattr(mlflow, "end_run", _raises)
-        end_mlflow_active_run_as_killed()  # must not raise
+        try:
+            end_mlflow_active_run_as_killed()  # must not raise
+        finally:
+            monkeypatch.setattr(mlflow, "end_run", real_end_run)
 
 
 class TestInstallMlflowFailureHook:
     @pytest.fixture(autouse=True)
-    def _setup(self, tmp_path):
-        mlflow.set_tracking_uri(f"sqlite:///{tmp_path / 'mlflow.db'}")
+    def _setup(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+        mlflow.set_tracking_uri((tmp_path / "mlruns").as_uri())
         if mlflow.active_run() is not None:
             mlflow.end_run()
 

@@ -1,12 +1,14 @@
 ---
 title: "Repository Structure"
-description: ""
+description: "Learn how the NeMo AutoModel repository is organized into components, recipes, and CLI directories, and how they fit together."
 position: 6
 ---
 This introductory guide presents the structure of the NeMo AutoModel repository, provides a brief overview of its parts, introduces concepts such as components and recipes, and explains how everything fits together.
 
-## What is NeMo AutoModel?
+## What Is NeMo AutoModel?
+
 NeMo AutoModel is a PyTorch library for fine-tuning and pretraining large-scale models. In particular, it provides:
+
 - **Optimized implementations** for training efficiency, including fused kernels and memory-saving techniques.
 - [**Day-0 support**](/model-coverage/overview) for LLMs and VLMs available on the Hugging Face Hub.
 - **Seamless integration** with Hugging Face datasets, tokenizers, and related tools.
@@ -14,18 +16,23 @@ NeMo AutoModel is a PyTorch library for fine-tuning and pretraining large-scale 
 - **End-to-end workflows** with recipes for data preparation, training, and evaluation.
 
 ## Repository Structure
+
 The AutoModel source code is available under the [`nemo_automodel`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel) directory. It is organized into three directories:
-- [`components/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components)  - Self-contained modules
+
+- [`components/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/components) - Self-contained modules
 - [`recipes/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/recipes) - End-to-end training workflows
-- [`cli/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/cli) - CLI entry-point and job launcher dispatch.
+- [`cli/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/nemo_automodel/cli) - CLI entry point and job launcher dispatch
 
 ### Components Directory
+
 The `components/` directory contains isolated modules used in training loops.
 Each component is designed to be dependency-light and reusable without cross-module imports.
 
 #### Directory Structure
+
 The following directory listing shows all components along with explanations of their contents.
-```
+
+```text
 $ tree -L 1 nemo_automodel/components/
 
 ├── _peft/          - Implementations of PEFT methods, such as LoRA.
@@ -49,17 +56,23 @@ $ tree -L 1 nemo_automodel/components/
 ```
 
 #### Key Features
+
+Components have the following characteristics:
+
 - Each component can be used independently in other projects.
 - Each component has its own dependencies, without cross-module imports.
 - Unit tests are colocated with the component they cover.
 
 ### Recipes Directory
+
 Recipes define **end-to-end workflows** (data and model loading → training with custom loop → saving the output checkpoint)
 for a variety of tasks, such as training, fine-tuning, and knowledge distillation.
 
 #### Available Recipes
+
 The following directory listing shows the top-level recipe domains and their non-private Python modules. Package initializers and underscore-prefixed support modules are omitted.
-```
+
+```text
 $ tree -L 2 nemo_automodel/recipes/
 ├── diffusion/
 │   └── train.py                 - Diffusion training.
@@ -69,17 +82,7 @@ $ tree -L 2 nemo_automodel/recipes/
 ├── llm/
 │   ├── benchmark.py             - LLM benchmarking.
 │   ├── kd.py                    - LLM knowledge distillation.
-│   ├── peagle_recipe.py         - Shared PEAGLE recipe behavior.
-│   ├── precompute_dspark_dist.py - DSpark distance precomputation.
-│   ├── train_dflash.py          - DFlash speculative training.
-│   ├── train_dflash2.py         - DFlash 2 speculative training.
-│   ├── train_domino.py          - Domino speculative training.
-│   ├── train_dspark.py          - DSpark speculative training.
-│   ├── train_eagle1.py          - EAGLE-1 speculative training.
-│   ├── train_eagle2.py          - EAGLE-2 speculative training.
-│   ├── train_eagle3.py          - EAGLE-3 speculative training.
 │   ├── train_ft.py              - LLM pretraining and fine-tuning.
-│   ├── train_jetspec.py         - JetSpec speculative training.
 │   └── train_seq_cls.py         - Sequence-classification fine-tuning.
 ├── multimodal/
 │   ├── finetune.py              - Multimodal fine-tuning.
@@ -88,6 +91,20 @@ $ tree -L 2 nemo_automodel/recipes/
 │   ├── mine_hard_negatives.py   - Hard-negative mining.
 │   ├── train_bi_encoder.py      - Bi-encoder training.
 │   └── train_cross_encoder.py   - Cross-encoder training.
+├── speculative_decoding/
+│   ├── peagle_recipe.py         - Shared PEAGLE recipe behavior.
+│   ├── precompute_dspark_dist.py - Distributed offline DSpark target precompute.
+│   ├── serve_dspark_target.py   - DSpark remote target server.
+│   ├── train_dflash.py          - DFlash speculative training.
+│   ├── train_dflash2.py         - DFlash 2 speculative training.
+│   ├── train_dfly2.py           - DFly2 speculative training.
+│   ├── train_domino.py          - Domino speculative training.
+│   ├── train_dspark.py          - DSpark speculative training.
+│   ├── train_eagle1.py          - EAGLE-1 speculative training.
+│   ├── train_eagle2.py          - EAGLE-2 speculative training.
+│   ├── train_eagle3.py          - EAGLE-3 speculative training.
+│   ├── train_jetspec.py         - JetSpec speculative training.
+│   └── train_vispec.py          - ViSpec speculative training.
 └── vlm/
     ├── finetune.py              - VLM fine-tuning.
     └── kd.py                    - VLM knowledge distillation.
@@ -95,26 +112,31 @@ $ tree -L 2 nemo_automodel/recipes/
 
 #### Run a Recipe
 
-Recipes are launched via the `automodel` CLI:
+Recipes are launched using the `automodel` CLI:
+
 ```bash
 automodel --nproc-per-node 2 examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml
 ```
 
-The above command will fine-tune the Llama3.2-1B model on the SQuAD dataset with two GPUs using the [`llama3_2_1b_squad.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml) config.
+This command fine-tunes the Llama3.2-1B model on the SQuAD dataset with 2 GPUs using the [`llama3_2_1b_squad.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml) config.
 For a single-GPU run, omit `--nproc-per-node`:
+
 ```bash
 automodel examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml
 ```
 
 Each recipe imports the components it needs from the `nemo_automodel/components/` catalog.
-The recipe/components structure enables you to:
+The recipe and component structure enables you to:
+
 - Decouple individual components and replace them with custom implementations when needed.
 - Avoid rigid, class-based trainer structures by using linear scripts that expose training logic for maximum flexibility and control.
 
 {/* For an in-depth explanation of the LLM recipe please also see the [LLM recipe deep-dive guide](https://github.com/NVIDIA-NeMo/Automodel/blob/main/docs/llm_recipe_deep_dive). */}
 
 #### Configure a Recipe
-An example YAML configuration is shown below. The complete config is available [here](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml):
+
+An example YAML configuration is shown below. The complete config is available in [`llama3_2_1b_squad.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/llama3_2/llama3_2_1b_squad.yaml):
+
 ```yaml
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
@@ -138,14 +160,16 @@ dataset:
 More recipe examples are available under the [`examples/`](https://github.com/NVIDIA-NeMo/Automodel/tree/main/examples) directory.
 
 ### CLI Directory (`nemo_automodel/cli/`)
+
 The `automodel` (or `am`) CLI application simplifies job execution across different environments, from
 single-GPU interactive sessions to batch multi-node runs. It dispatches interactive (local), SkyPilot,
-and NeMo-Run launchers; Slurm jobs are submitted with `sbatch` scripts directly. The installed CLI
+and NeMo Run launchers. Slurm jobs are submitted with `sbatch` scripts directly. The installed CLI
 implementation lives in `nemo_automodel/cli/`, and both console scripts resolve to
 `nemo_automodel.cli.app:main`.
 
 ## Next Steps
 
 Learn how to train models with NeMo AutoModel on:
-- **Your local workstation**: See [`docs/launcher/local-workstation.mdx`](/job-launchers/local-workstation).
-- **A cluster**: See [`docs/launcher/slurm.mdx`](/job-launchers/slurm-cluster).
+
+- **Your local workstation**: Refer to [`docs/launcher/local-workstation.mdx`](/job-launchers/local-workstation).
+- **A cluster**: Refer to [`docs/launcher/slurm.mdx`](/job-launchers/slurm-cluster).

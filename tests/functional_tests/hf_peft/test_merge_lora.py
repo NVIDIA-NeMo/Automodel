@@ -40,6 +40,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.utils.moe_config import make_moe_config
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -364,11 +366,7 @@ def _convert_grouped_to_hf_peft(grouped_sd):
 
     class _Adapter(MoESplitExpertsStateDictMixin):
         def __init__(self):
-            self.moe_config = type("C", (), {
-                "n_routed_experts": N_EXPERTS,
-                "moe_inter_dim": MOE_INTER_DIM,
-                "expert_activation": "swiglu",
-            })()
+            self.moe_config = make_moe_config(n_routed_experts=N_EXPERTS, dim=MOE_DIM, moe_inter_dim=MOE_INTER_DIM)
             self.dtype = torch.float32
             self._uses_model_prefix = True
             self._last_expert_ids = []
@@ -525,11 +523,7 @@ class TestMoELoRAMerge:
 
         class _Adapter(MoESplitExpertsStateDictMixin):
             def __init__(self):
-                self.moe_config = type("C", (), {
-                    "n_routed_experts": N_EXPERTS,
-                    "moe_inter_dim": MOE_INTER_DIM,
-                    "expert_activation": "swiglu",
-                })()
+                self.moe_config = make_moe_config(n_routed_experts=N_EXPERTS, dim=MOE_DIM, moe_inter_dim=MOE_INTER_DIM)
                 self.dtype = torch.float32
                 self._uses_model_prefix = True
                 self._last_expert_ids = []

@@ -12,6 +12,95 @@ import torch.nn.functional as F
 from nemo_automodel.components.loss.dist_utils import all_gather_no_grad, all_gather_with_grad
 
 
+def _pad_hard_negatives_for_gather(
+    negatives: list[torch.Tensor | None],
+    hard_negatives_mask: torch.Tensor | None,
+    queries: list[torch.Tensor],
+) -> tuple[list[torch.Tensor | None], torch.Tensor | None]:
+    """Give hard negatives the same shape on every rank so they can be all-gathered.
+
+    Ranks agree on the min and max negatives counts and whether any query has
+    zero unmasked negatives with one all-reduce. When every rank passes
+    ``None`` (or ``K == 0``), returns ``None`` so pure in-batch scoring proceeds
+    without hard negatives. When any rank provides hard negatives (``K >= 1``),
+    every query on every rank must have at least one unmasked hard negative;
+    otherwise every rank raises ``ValueError`` synchronously rather than hanging
+    in the gather or masking an upstream FSDP2 skipped-forward mismatch. When
+    valid, each rank pads its negatives to the global maximum count with ones
+    and marks padded columns 0 in the returned mask so they score ``-inf``.
+
+    Args:
+        negatives: Tensors of shape [batch, negatives, hidden_i] that share the
+            negatives axis and the mask. The first one decides this rank's local
+            negatives count.
+        hard_negatives_mask: Optional Tensor of shape [batch, negatives], nonzero
+            for a real negative. None means every negative is real.
+        queries: Tensors of shape [batch, hidden_i], one per entry of
+            ``negatives``, used for batch size and device.
+
+    Returns:
+        Tuple of the negatives, each of shape [batch, max_negatives, hidden_i],
+        and an int64 mask of shape [batch, max_negatives] with 1 for a real
+        negative and 0 for padding. A None entry of ``negatives`` stays None while
+        the first one is set. When no rank has negatives, returns Nones and None.
+
+    Raises:
+        ValueError: If some ranks provide hard negatives (``K >= 1``) while
+            another rank passes ``None``/``K == 0`` or any query row has zero
+            unmasked hard negatives.
+    """
+    batch = queries[0].shape[0]
+    local_k = 0 if negatives[0] is None else negatives[0].shape[1]
+    local_invalid_mask_shape = (
+        1
+        if (local_k > 0 and hard_negatives_mask is not None and tuple(hard_negatives_mask.shape) != (batch, local_k))
+        else 0
+    )
+    local_empty_query = (
+        1
+        if (
+            local_k > 0
+            and not local_invalid_mask_shape
+            and hard_negatives_mask is not None
+            and bool((hard_negatives_mask.ne(0).sum(dim=1) == 0).any().item())
+        )
+        else 0
+    )
+    stats = torch.tensor(
+        [-local_k, local_k, local_invalid_mask_shape, local_empty_query],
+        dtype=torch.long,
+        device=queries[0].device,
+    )
+    dist.all_reduce(stats, op=dist.ReduceOp.MAX)
+    min_k = -int(stats[0].item())
+    global_k = int(stats[1].item())
+    any_invalid_mask_shape = int(stats[2].item()) > 0
+    any_empty_query = int(stats[3].item()) > 0
+    if any_invalid_mask_shape:
+        if local_invalid_mask_shape:
+            got_shape = None if hard_negatives_mask is None else tuple(hard_negatives_mask.shape)
+            detail = f"got {got_shape}, expected {(batch, local_k)}"
+        else:
+            detail = "another rank received a malformed hard_negatives_mask shape"
+        raise ValueError(
+            f"cross_device_negatives requires hard_negatives_mask to have shape [B, K] on every rank; {detail}"
+        )
+    if global_k == 0:
+        return [None] * len(negatives), None
+    if min_k == 0 or any_empty_query:
+        raise ValueError(
+            "cross_device_negatives requires at least one unmasked hard negative per query on every rank "
+            f"when hard negatives are used; got local K={local_k}, min K={min_k}, max K={global_k}"
+        )
+
+    if hard_negatives_mask is None:
+        hard_negatives_mask = torch.ones(batch, local_k, dtype=torch.long, device=queries[0].device)
+    pad = global_k - local_k
+    # Pad with ones, not zeros: F.normalize of an all-zero row gives NaN gradients in fp16.
+    negatives = [None if n is None else F.pad(n, (0, 0, 0, pad), value=1.0) for n in negatives]
+    return negatives, F.pad(hard_negatives_mask.ne(0).long(), (0, pad))
+
+
 def infonce_loss(
     queries: torch.Tensor,
     documents: torch.Tensor,
@@ -22,7 +111,34 @@ def infonce_loss(
     use_in_batch_negatives: bool = True,
     normalize: bool = True,
 ) -> torch.Tensor:
-    """InfoNCE contrastive loss with optional hard negatives."""
+    """InfoNCE contrastive loss with optional hard negatives.
+
+    Args:
+        queries: Tensor of shape [batch, hidden] -- pooled query embeddings.
+        documents: Tensor of shape [batch, hidden] -- pooled embeddings of the
+            positive document for each query, row-aligned with ``queries``.
+        hard_negatives: Optional Tensor of shape [batch, negatives, hidden] --
+            mined negative *documents* for each query. Rows are per-query, so
+            these are candidates for the ``"q2d"`` direction only.
+        hard_negatives_mask: Optional Tensor of shape [batch, negatives] --
+            1 for a real negative, 0 for padding in a ragged batch. Padded
+            columns are scored as ``-inf`` and contribute nothing.
+        temperature: Logit scale divisor; a 0-dim Tensor when it is learned.
+        direction: ``"q2d"``, ``"d2q"``, or ``"symmetric"``.
+        use_in_batch_negatives: Score every query against every document in the
+            batch instead of only its own positive.
+        normalize: L2-normalize the embeddings before scoring.
+
+    Returns:
+        Scalar Tensor: the mean cross-entropy over the batch.
+
+    Raises:
+        ValueError: If the embedding shapes disagree with the layouts above, if
+            ``direction`` is unknown, or if the requested directions have no
+            candidates to score against -- ``use_in_batch_negatives=False``
+            needs ``hard_negatives`` *and* ``direction="q2d"``, because the
+            document-to-query direction can only draw candidates from the batch.
+    """
     if queries.dim() != 2 or documents.dim() != 2:
         raise ValueError(
             f"infonce_loss: queries and documents must be 2-D [B, D]; got queries={tuple(queries.shape)}, "
@@ -51,8 +167,17 @@ def infonce_loss(
                 f"infonce_loss: hard_negatives_mask must be [B, K]; got {tuple(hard_negatives_mask.shape)}"
             )
 
-    if not use_in_batch_negatives and not has_hard_negs:
-        raise ValueError("infonce_loss: no negatives provided")
+    if not use_in_batch_negatives:
+        if not has_hard_negs:
+            raise ValueError("infonce_loss: no negatives provided")
+        if direction != "q2d":
+            raise ValueError(
+                f"infonce_loss: direction={direction!r} scores each document against the other "
+                "queries in the batch, and hard negatives are document-side candidates that "
+                "cannot stand in for them. With use_in_batch_negatives=False that direction has "
+                "no candidates at all and its cross-entropy is identically zero. Set "
+                "use_in_batch_negatives=True or direction='q2d'."
+            )
 
     if normalize:
         q = F.normalize(queries, dim=-1)
@@ -62,6 +187,16 @@ def infonce_loss(
         q, d, n = queries, documents, hard_negatives
 
     def _one_direction(query: torch.Tensor, doc: torch.Tensor, neg: torch.Tensor | None) -> torch.Tensor:
+        """Score one direction with the configured temperature.
+
+        Args:
+            query: Tensor of shape [batch, hidden].
+            doc: Tensor of shape [batch, hidden], row-aligned positives.
+            neg: Optional Tensor of shape [batch, negatives, hidden].
+
+        Returns:
+            Scalar Tensor: mean cross-entropy over the batch.
+        """
         if use_in_batch_negatives:
             logits = query @ doc.T
             target = torch.arange(batch, device=device)
@@ -70,14 +205,15 @@ def infonce_loss(
             logits = pos
             target = torch.zeros(batch, device=device, dtype=torch.long)
 
+        # Scale before inserting -inf padding to keep learnable temperature gradients finite.
+        logits = logits / temperature
         if neg is not None:
-            sim_qn = torch.einsum("bd,bkd->bk", query, neg)
+            sim_qn = torch.einsum("bd,bkd->bk", query, neg) / temperature
             if hard_negatives_mask is not None:
                 pad = hard_negatives_mask.to(sim_qn.dtype) == 0
                 sim_qn = sim_qn.masked_fill(pad, float("-inf"))
             logits = torch.cat([logits, sim_qn], dim=-1)
 
-        logits = logits / temperature
         return F.cross_entropy(logits, target)
 
     if direction == "q2d":
@@ -101,7 +237,46 @@ def infonce_distill_loss(
     normalize: bool = True,
     divergence: str = "kl",
 ) -> torch.Tensor:
-    """Soft listwise distillation on InfoNCE candidate sets."""
+    """Soft listwise distillation on InfoNCE candidate sets.
+
+    Builds the same candidate sets as :func:`infonce_loss` for the student and
+    the (detached) teacher, then matches the student's distribution over those
+    candidates to the teacher's.
+
+    Args:
+        student_queries: Tensor of shape [batch, student_hidden].
+        student_documents: Tensor of shape [batch, student_hidden], row-aligned
+            with ``student_queries``.
+        teacher_queries: Tensor of shape [batch, teacher_hidden]. Detached.
+        teacher_documents: Tensor of shape [batch, teacher_hidden], row-aligned
+            with ``teacher_queries``. Detached.
+        student_hard_negatives: Optional Tensor of shape
+            [batch, negatives, student_hidden] -- mined negative *documents*,
+            per query, so they are candidates for ``"q2d"`` only.
+        teacher_hard_negatives: Optional Tensor of shape
+            [batch, negatives, teacher_hidden], aligned with
+            ``student_hard_negatives``. Required when it is given. Detached.
+        hard_negatives_mask: Optional Tensor of shape [batch, negatives] -- 1
+            for a real negative, 0 for padding. Padded columns are scored as
+            ``-inf`` and masked out of the divergence.
+        temperature: Logit scale divisor; a 0-dim Tensor when it is learned.
+        direction: ``"q2d"``, ``"d2q"``, or ``"symmetric"``.
+        use_in_batch_negatives: Score every query against every document in the
+            batch instead of only its own positive.
+        normalize: L2-normalize the embeddings before scoring.
+        divergence: ``"kl"``, ``"ce"``, or ``"mse"``.
+
+    Returns:
+        Scalar Tensor: the mean divergence over the batch.
+
+    Raises:
+        ValueError: If the embedding shapes disagree with the layouts above, if
+            ``direction`` or ``divergence`` is unknown, or if the requested
+            directions have no candidates to score against --
+            ``use_in_batch_negatives=False`` needs hard negatives *and*
+            ``direction="q2d"``, because the document-to-query direction can
+            only draw candidates from the batch.
+    """
     if student_queries.dim() != 2 or student_documents.dim() != 2:
         raise ValueError(
             f"infonce_distill_loss: student embeddings must be 2-D [B, D_s]; got queries={tuple(student_queries.shape)}, "
@@ -141,8 +316,18 @@ def infonce_distill_loss(
         if hard_negatives_mask is not None and hard_negatives_mask.shape != (batch, student_hard_negatives.shape[1]):
             raise ValueError("infonce_distill_loss: hard_negatives_mask must be [B, K]")
 
-    if not use_in_batch_negatives and not has_hard_negs:
-        raise ValueError("infonce_distill_loss: no negatives available")
+    if not use_in_batch_negatives:
+        if not has_hard_negs:
+            raise ValueError("infonce_distill_loss: no negatives available")
+        if direction != "q2d":
+            raise ValueError(
+                f"infonce_distill_loss: direction={direction!r} scores each document against the "
+                "other queries in the batch, and hard negatives are document-side candidates that "
+                "cannot stand in for them. With use_in_batch_negatives=False that direction leaves "
+                "a single candidate, so student and teacher distributions are both degenerate and "
+                "the divergence is identically zero. Set use_in_batch_negatives=True or "
+                "direction='q2d'."
+            )
 
     s_q = student_queries.float()
     s_d = student_documents.float()
@@ -163,14 +348,28 @@ def infonce_distill_loss(
     def _build_logits(
         query: torch.Tensor, doc: torch.Tensor, neg: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build scaled logits and the mask of real candidates.
+
+        Args:
+            query: Tensor of shape [batch, hidden], for student or teacher.
+            doc: Tensor of shape [batch, hidden], row-aligned positives.
+            neg: Optional Tensor of shape [batch, negatives, hidden].
+
+        Returns:
+            Tuple of logits and boolean validity mask, each of shape [batch,
+            candidates], with batch-wide or single-positive columns followed
+            by any hard-negative columns.
+        """
         if use_in_batch_negatives:
             logits = query @ doc.T
         else:
             logits = (query * doc).sum(dim=-1, keepdim=True)
+        # The student temperature can be learned; never divide masked -inf by it.
+        logits = logits / temperature
         # In-batch / positive columns are always real candidates.
         valid = torch.ones_like(logits, dtype=torch.bool)
         if neg is not None:
-            sim_qn = torch.einsum("bd,bkd->bk", query, neg)
+            sim_qn = torch.einsum("bd,bkd->bk", query, neg) / temperature
             neg_valid = torch.ones_like(sim_qn, dtype=torch.bool)
             if hard_negatives_mask is not None:
                 pad = hard_negatives_mask.to(sim_qn.dtype) == 0
@@ -188,11 +387,22 @@ def infonce_distill_loss(
         t_doc: torch.Tensor,
         t_neg: torch.Tensor | None,
     ) -> torch.Tensor:
+        """Match student and detached teacher distributions for one direction.
+
+        Args:
+            s_query: Tensor of shape [batch, student_hidden].
+            s_doc: Tensor of shape [batch, student_hidden].
+            s_neg: Optional Tensor of shape [batch, negatives, student_hidden].
+            t_query: Tensor of shape [batch, teacher_hidden].
+            t_doc: Tensor of shape [batch, teacher_hidden].
+            t_neg: Optional Tensor of shape [batch, negatives, teacher_hidden].
+
+        Returns:
+            Scalar Tensor: mean divergence over the batch.
+        """
         s_logits, valid = _build_logits(s_query, s_doc, s_neg)
-        s_logits = s_logits / temperature
         with torch.no_grad():
             t_logits, _ = _build_logits(t_query, t_doc, t_neg)
-            t_logits = t_logits / temperature
 
         if divergence == "mse":
             p_s = F.softmax(s_logits, dim=-1)
@@ -272,6 +482,9 @@ class InfoNCELoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            [hard_negatives], hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [hard_negatives], hard_negatives_mask, [queries]
+            )
             queries = all_gather_with_grad(queries)
             documents = all_gather_with_grad(documents)
             if hard_negatives is not None:
@@ -330,6 +543,11 @@ class InfoNCEDistillLoss(nn.Module):
             and dist.is_initialized()
             and dist.get_world_size() > 1
         ):
+            (student_hard_negatives, teacher_hard_negatives), hard_negatives_mask = _pad_hard_negatives_for_gather(
+                [student_hard_negatives, teacher_hard_negatives],
+                hard_negatives_mask,
+                [student_queries, teacher_queries],
+            )
             student_queries = all_gather_with_grad(student_queries)
             student_documents = all_gather_with_grad(student_documents)
             teacher_queries = all_gather_no_grad(teacher_queries)

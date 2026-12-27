@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -33,8 +34,46 @@ from nemo_automodel.components.distributed.pipelining.functional import (
 from nemo_automodel.components.distributed.pipelining.hf_utils import (
     validate_hf_model_for_pipeline_support,
 )
+from nemo_automodel.components.distributed.pipelining.runtime import (
+    PipelineRuntimeInitializer,
+    collect_pipeline_runtime_initializers,
+)
+from nemo_automodel.shared.import_utils import safe_import
 
 logger = logging.getLogger(__name__)
+
+
+def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:
+    """Context in which new pipeline stages give each directed rank edge its own communicator.
+
+    ``PipelineStage`` reads PyTorch's ``torch.distributed.config.pipeline_per_edge_p2p`` when it is
+    constructed, and the schedule then creates one two-rank child communicator per directed edge and
+    preconnects it before the first step. Without it, PyTorch 2.15 sends every stage's activations and
+    gradients through the pipeline process group's single communicator, so the traffic to the previous
+    and the next stage is serialized and an interleaved 1F1B step loses the overlap it had under
+    PyTorch 2.14. The option is patched only for the duration of the context. Older PyTorch builds
+    lack the option, and some lack ``torch.distributed.config`` entirely. On those builds the stages
+    keep PyTorch's default communicators.
+
+    Args:
+        enabled: Whether stages constructed inside the context use per-edge communicators.
+
+    Returns:
+        A context manager that patches the option, or a no-op context when ``enabled`` is False or
+        the PyTorch build does not have the option.
+    """
+    if not enabled:
+        return nullcontext()
+    has_config, dist_config = safe_import("torch.distributed.config")
+    # Probe for the option quietly: on a build whose config module lacks it, safe_import_from would
+    # log the failed lookup's traceback on every pipeline run.
+    if not (has_config and hasattr(dist_config, "pipeline_per_edge_p2p")):
+        logger.info(
+            "pp_p2p_per_edge: this PyTorch build has no torch.distributed.config.pipeline_per_edge_p2p; "
+            "pipeline stages use PyTorch's default P2P communicators"
+        )
+        return nullcontext()
+    return dist_config.patch(pipeline_per_edge_p2p=True)
 
 
 @dataclass
@@ -82,6 +121,11 @@ class AutoPipeline:
         scale_grads_in_schedule: bool = False,
         # Shape inference optimization
         pp_seq_len: int | None = None,
+        # P2P recv-buffer pooling (see components.distributed.pipelining.recv_buffer_pool)
+        pp_recv_buffer_pool: bool = False,
+        pp_recv_buffer_pool_slack: int = 2,
+        # One communicator per directed pipeline rank edge (see per_edge_p2p_context)
+        pp_p2p_per_edge: bool = True,
     ):
         # Validation
         if pp_schedule_csv is None and pp_schedule is None:
@@ -115,6 +159,9 @@ class AutoPipeline:
         self.dtype = dtype
         self.scale_grads_in_schedule = scale_grads_in_schedule
         self.pp_seq_len = pp_seq_len
+        self.pp_recv_buffer_pool = pp_recv_buffer_pool
+        self.pp_recv_buffer_pool_slack = pp_recv_buffer_pool_slack
+        self.pp_p2p_per_edge = pp_p2p_per_edge
 
         self.pp_mesh: DeviceMesh = self.world_mesh[pp_axis_name]
 
@@ -128,6 +175,8 @@ class AutoPipeline:
         )
         self._model_config = None
         self._pp_current_seq_len: int | None = None
+        self._pp_runtime_num_tokens: int = 0
+        self._runtime_initializers: list[PipelineRuntimeInitializer] = []
 
     def build(
         self,
@@ -143,34 +192,55 @@ class AutoPipeline:
 
         validate_hf_model_for_pipeline_support(model)
 
-        pp_schedule_obj, model_parts, pp_has_first_stage, pp_has_last_stage, stages = pipeline_model(
-            model,
-            world_mesh=self.world_mesh,
-            moe_mesh=self.moe_mesh,
-            pp_axis_name=self.pp_axis_name,
-            dp_axis_names=self.dp_axis_names,
-            cp_axis_name=self.cp_axis_name,
-            tp_axis_name=self.tp_axis_name,
-            ep_axis_name=self.ep_axis_name,
-            ep_shard_axis_names=self.ep_shard_axis_names,
-            layers_per_stage=self.layers_per_stage,
-            pipeline_parallel_schedule_csv=self.pp_schedule_csv,
-            pipeline_parallel_schedule=self.pp_schedule,
-            microbatch_size=self.pp_microbatch_size,
-            local_batch_size=self.pp_batch_size,
-            device=self.device,
-            loss_fn=loss_fn,
-            parallelize_fn=parallelize_fn,
-            module_fqns_per_model_part=self.module_fqns_per_model_part,
-            patch_inner_model=self.patch_inner_model,
-            patch_causal_lm_model=self.patch_causal_lm_model,
-            scale_grads=self.scale_grads_in_schedule,
-            round_to_pp_multiple=self.round_virtual_stages_to_pp_multiple,
-            patch_stage_backward_maybe_with_nosync=self.patch_stage_backward_maybe_with_nosync,
-            reduce_grad_per_microbatch=not self.defer_fsdp_grad_sync,
-            seq_len=self.pp_seq_len,
-            tensor_dtype=self.dtype,
-        )
+        # PipelineStage reads the per-edge option when pipeline_model constructs it.
+        with per_edge_p2p_context(self.pp_p2p_per_edge):
+            pp_schedule_obj, model_parts, pp_has_first_stage, pp_has_last_stage, stages = pipeline_model(
+                model,
+                world_mesh=self.world_mesh,
+                moe_mesh=self.moe_mesh,
+                pp_axis_name=self.pp_axis_name,
+                dp_axis_names=self.dp_axis_names,
+                cp_axis_name=self.cp_axis_name,
+                tp_axis_name=self.tp_axis_name,
+                ep_axis_name=self.ep_axis_name,
+                ep_shard_axis_names=self.ep_shard_axis_names,
+                layers_per_stage=self.layers_per_stage,
+                pipeline_parallel_schedule_csv=self.pp_schedule_csv,
+                pipeline_parallel_schedule=self.pp_schedule,
+                microbatch_size=self.pp_microbatch_size,
+                local_batch_size=self.pp_batch_size,
+                device=self.device,
+                loss_fn=loss_fn,
+                parallelize_fn=parallelize_fn,
+                module_fqns_per_model_part=self.module_fqns_per_model_part,
+                patch_inner_model=self.patch_inner_model,
+                patch_causal_lm_model=self.patch_causal_lm_model,
+                scale_grads=self.scale_grads_in_schedule,
+                round_to_pp_multiple=self.round_virtual_stages_to_pp_multiple,
+                patch_stage_backward_maybe_with_nosync=self.patch_stage_backward_maybe_with_nosync,
+                reduce_grad_per_microbatch=not self.defer_fsdp_grad_sync,
+                seq_len=self.pp_seq_len,
+                tensor_dtype=self.dtype,
+            )
+
+        if self.pp_recv_buffer_pool:
+            from torch.distributed.pipelining.schedules import ScheduleInterleaved1F1B
+
+            from nemo_automodel.components.distributed.pipelining.recv_buffer_pool import (
+                install_interleaved_recv_pool,
+                install_recv_buffer_pool,
+                schedule_supports_recv_pool,
+            )
+
+            if self.pp_schedule_csv is None and type(pp_schedule_obj) is ScheduleInterleaved1F1B:
+                install_interleaved_recv_pool(pp_schedule_obj, slack=self.pp_recv_buffer_pool_slack)
+            elif self.pp_schedule_csv is None and schedule_supports_recv_pool(self.pp_schedule):
+                install_recv_buffer_pool(slack=self.pp_recv_buffer_pool_slack)
+            else:
+                logger.warning(
+                    "pp_recv_buffer_pool ignored: schedule %s has no validated receive-lifetime plan",
+                    self.pp_schedule_csv or self.pp_schedule,
+                )
 
         # Update PipelineInfo state
         self._info.enabled = True
@@ -179,6 +249,8 @@ class AutoPipeline:
         self._info.has_last_stage = pp_has_last_stage
         self._info.model_parts = model_parts
         self._info.stages = stages
+
+        self._runtime_initializers = collect_pipeline_runtime_initializers(model_parts)
 
         # Store model config for runtime shape updates
         self._model_config = model.config
@@ -198,25 +270,33 @@ class AutoPipeline:
         with different seq_lens.
 
         Call this before every ``schedule.step()`` to update the stage shapes without
-        running an expensive forward pass.  A no-op when seq_len has not changed.
+        running an expensive forward pass.  Stage reset is a no-op when ``seq_len``
+        has not changed; model-owned runtime initializers are still prepared.
 
         Args:
             seq_len: Sequence length of the upcoming batch (``input_ids.shape[1]``).
         """
-        if seq_len == self._pp_current_seq_len:
-            return
-        if self._model_config is None:
-            raise RuntimeError("AutoPipeline.build() must be called before update_seq_len()")
-        reset_pp_stage_shapes(
-            self._info.schedule,
-            self._info.stages,
-            self._model_config,
-            self.pp_microbatch_size,
-            seq_len,
-            tensor_dtype=self.dtype,
-        )
-        self._pp_current_seq_len = seq_len
-        logger.debug(f"PP stage shapes updated for seq_len={seq_len}")
+        if seq_len != self._pp_current_seq_len:
+            if self._model_config is None:
+                raise RuntimeError("AutoPipeline.build() must be called before update_seq_len()")
+            self._pp_runtime_num_tokens = reset_pp_stage_shapes(
+                self._info.schedule,
+                self._info.stages,
+                self._model_config,
+                self.pp_microbatch_size,
+                seq_len,
+                tensor_dtype=self.dtype,
+            )
+            self._pp_current_seq_len = seq_len
+            logger.debug(f"PP stage shapes updated for seq_len={seq_len}")
+
+        for initializer in self._runtime_initializers:
+            initializer.prepare(
+                # Model-owned CP can keep input IDs global while stage activations
+                # and MoE dispatch are local. Reuse the stage metadata's token count.
+                num_tokens=self._pp_runtime_num_tokens,
+                device=self.device,
+            )
 
     def _get_schedule_kwargs_chunk_spec(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
         """Build pipeline microbatch chunking metadata for keyword inputs.
@@ -268,6 +348,7 @@ class AutoPipeline:
         *,
         target: torch.Tensor | None = None,
         losses: list[torch.Tensor] | None = None,
+        return_outputs: bool = False,
         **kwargs: Any,
     ) -> Any:
         """Run one pipeline schedule step with model-owned input chunking.
@@ -279,12 +360,19 @@ class AutoPipeline:
                 ranks without the last pipeline stage.
             losses: Mutable list populated with scalar loss tensors, or ``None``
                 on ranks without the last pipeline stage.
+            return_outputs: Whether the last stage keeps every microbatch's output
+                and returns them merged. This costs two copies of the last stage's
+                output for the whole local batch, so pass ``True`` only when the
+                caller reads it.
             **kwargs: Keyword schedule inputs. Tensor values may have arbitrary
                 model-defined layouts; model-owned metadata identifies any
                 nonstandard batch axis.
 
         Returns:
-            The value returned by the underlying PyTorch pipeline schedule.
+            The last stage's output for the whole local batch, merged along the
+            batch axis in the model's output layout, when this rank owns the last
+            stage and ``return_outputs`` is ``True``; otherwise ``None``. PyTorch
+            releases before 2.10 always return it on the last stage.
         """
         schedule = self._info.schedule
         if schedule is None:
@@ -293,12 +381,12 @@ class AutoPipeline:
         schedule_args = (model_input,) if self._info.has_first_stage else ()
         kwargs_chunk_spec = self._get_schedule_kwargs_chunk_spec(kwargs)
         if kwargs_chunk_spec is None:
-            return schedule.step(*schedule_args, target=target, losses=losses, **kwargs)
+            return schedule.step(*schedule_args, target=target, losses=losses, return_outputs=return_outputs, **kwargs)
 
         previous_kwargs_chunk_spec = schedule._kwargs_chunk_spec
         schedule._kwargs_chunk_spec = kwargs_chunk_spec
         try:
-            return schedule.step(*schedule_args, target=target, losses=losses, **kwargs)
+            return schedule.step(*schedule_args, target=target, losses=losses, return_outputs=return_outputs, **kwargs)
         finally:
             schedule._kwargs_chunk_spec = previous_kwargs_chunk_spec
 

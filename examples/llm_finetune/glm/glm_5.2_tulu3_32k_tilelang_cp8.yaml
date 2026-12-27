@@ -83,6 +83,7 @@ dataset:
   truncation: true
   seq_length: 32768
   padding: false
+  chat_template: examples/llm_finetune/glm/glm5_2_training_chat_template.jinja
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: zai-org/GLM-5.2
@@ -110,6 +111,8 @@ optimizer:
 #   name: <your_wandb_exp_name>
 
 ci:
+  nemo_ci_schedule: release
+  cluster_tag: h100
   # 32k CP8 reaches the divisibility floor at 32 nodes, but needs 64 nodes to avoid OOM.
   recipe_owner: huiyingl
   nodes: 64

@@ -37,11 +37,21 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
 from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.qwen3_vl.parallelization import register_qwen3_vl_parallel_strategy
+from nemo_automodel.components.models.qwen3_vl.parallelization import PARALLELIZER
+
+_PACKED_FLASH_ATTENTION_KWARGS = frozenset(
+    {
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+    }
+)
 
 
 class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditionalGeneration):
@@ -61,16 +71,18 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         supports_thd: bool = False
         supports_cp_vision_frame_sharding: bool = True
 
-    def __init__(self, config: Qwen3VLConfig) -> None:
+    def __init__(self, config: Qwen3VLConfig, *, logits_dtype: torch.dtype | None = None) -> None:
         """Construct the Hugging Face-compatible dense Qwen3-VL model.
 
         Args:
             config: Qwen3-VL configuration containing the text and vision sub-configs.
+            logits_dtype: Dtype of the LM head's logits; None keeps the head's weight dtype.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
+        self.lm_head = LMHead.from_linear(self.lm_head, logits_dtype=logits_dtype)
 
-    def tie_weights(self, *_args: object, **_kwargs: object) -> None:
+    def tie_weights(self, *_args: set[str] | bool | None, **_kwargs: set[str] | bool | None) -> None:
         """Tie the language head to the active text embedding when configured."""
         if getattr(self.config, "tie_word_embeddings", False):
             self.lm_head.weight = self.model.language_model.embed_tokens.weight
@@ -338,17 +350,53 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         logits_to_keep: int | torch.Tensor = 0,
         **kwargs: Any,
     ) -> tuple | Qwen3VLCausalLMOutputWithPast:
-        """Run Qwen3-VL, including its in-forward CP multimodal path.
+        """Run Qwen3-VL, including its model-owned multimodal and CP paths.
 
-        Named tensor arguments preserve the Hugging Face
-        ``Qwen3VLForConditionalGeneration.forward`` layouts. The internal CP path
-        consumes ``inputs_embeds`` of shape ``[batch, local_sequence, hidden]``,
-        ``visual_pos_masks`` of shape ``[batch, local_sequence]``, and DeepStack
-        tensors of shape ``[local_visual_tokens, hidden]``.
+        Args:
+            input_ids: Optional token ids of shape ``[batch, sequence]``.
+            attention_mask: Optional padding mask of shape ``[batch, sequence]``
+                or attention mask of shape ``[batch, 1, query_sequence,
+                key_sequence]``.
+            position_ids: Optional text positions of shape ``[batch, sequence]``
+                or multimodal RoPE positions of shape ``[3, batch, sequence]``.
+            past_key_values: Optional Hugging Face decoder cache.
+            inputs_embeds: Optional token embeddings of shape ``[batch, sequence,
+                hidden]``.
+            labels: Optional target ids of shape ``[batch, sequence]``.
+            pixel_values: Optional image patch rows of shape
+                ``[image_patch_rows, patch_dim]``.
+            pixel_values_videos: Optional video patch rows of shape
+                ``[video_patch_rows, patch_dim]``.
+            image_grid_thw: Optional image grids of shape ``[num_images, 3]``,
+                storing temporal, height, and width extents.
+            video_grid_thw: Optional video grids of shape ``[num_videos, 3]``,
+                storing temporal, height, and width extents.
+            mm_token_type_ids: Optional modality ids of shape ``[batch,
+                sequence]``.
+            use_cache: Whether to return and update the decoder cache.
+            cache_position: Optional absolute cache positions of shape
+                ``[sequence]``.
+            logits_to_keep: Number of trailing logits to return, or token indices
+                of shape ``[kept_sequence]``.
+            **kwargs: Additional Hugging Face language-model options. Packed
+                FlashAttention metadata contains cumulative sequence lengths of
+                shape ``[num_documents + 1]`` and scalar maximum lengths, or an
+                unresolved ``_packed_seq_ids`` map ``[batch, sequence]``
+                converted at decoder entry. Neither belongs to the vision tower.
+
+        Returns:
+            Qwen3-VL output whose logits have shape ``[batch, kept_sequence,
+            vocab]``, or the corresponding Hugging Face tuple when requested by
+            the delegated upstream path.
         """
         cp_mesh = getattr(self, "cp_mesh", None)
         cp_size = cp_mesh.size() if cp_mesh is not None else 1
-        if cp_size <= 1:
+        has_media = pixel_values is not None or pixel_values_videos is not None
+        has_packed_flash_metadata = any(key in kwargs for key in _PACKED_FLASH_ATTENTION_KWARGS) or (
+            kwargs.get("_packed_seq_ids") is not None and attention_mask is None and kwargs.get("qkv_format") != "thd"
+        )
+        use_packed_media_path = cp_size <= 1 and has_media and has_packed_flash_metadata
+        if cp_size <= 1 and not use_packed_media_path:
             return super().forward(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -369,9 +417,9 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
 
         if input_ids is None:
             if inputs_embeds is None:
-                raise ValueError("Qwen3-VL context parallelism requires input_ids or inputs_embeds")
+                raise ValueError("Qwen3-VL's model-owned forward requires input_ids or inputs_embeds")
             if pixel_values is not None or pixel_values_videos is not None:
-                raise ValueError("Qwen3-VL media inputs under context parallelism require input_ids")
+                raise ValueError("Qwen3-VL media inputs on the model-owned forward require input_ids")
             visual_pos_masks = None
             deepstack_visual_embeds = None
         else:
@@ -386,6 +434,17 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
                     image_grid_thw=image_grid_thw,
                     video_grid_thw=video_grid_thw,
                 )
+
+        if use_packed_media_path and position_ids is None:
+            position_ids = self.model.compute_3d_position_ids(
+                input_ids=input_ids,
+                inputs_embeds=inputs_embeds,
+                image_grid_thw=image_grid_thw,
+                video_grid_thw=video_grid_thw,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                mm_token_type_ids=mm_token_type_ids,
+            )
 
         inputs_embeds, visual_pos_masks, deepstack_visual_embeds = self._shard_multimodal_inputs_for_cp(
             inputs_embeds,
@@ -405,8 +464,7 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
             **kwargs,
         )
         hidden_states = text_outputs[0]
-        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        logits = self.lm_head(hidden_states[:, slice_indices, :])
+        logits = self.lm_head(slice_logits_to_keep(hidden_states, logits_to_keep))
         loss = None
         if labels is not None:
             loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size)
@@ -421,5 +479,5 @@ class Qwen3VLForConditionalGeneration(HFCheckpointingMixin, HFQwen3VLForConditio
         )
 
 
-register_qwen3_vl_parallel_strategy()
+Qwen3VLForConditionalGeneration.parallelizer = PARALLELIZER
 ModelClass = Qwen3VLForConditionalGeneration

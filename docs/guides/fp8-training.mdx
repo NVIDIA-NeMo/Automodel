@@ -86,6 +86,21 @@ fp8:
   filter_fqns: ["lm_head"]  # Skip these modules
 ```
 
+The Transformer Engine path (`model.backend.te_fp8`, used with the `te` `linear` / `experts` backends) has the
+same substring matching under the name `exclude_fqns`, and it defaults to `["lm_head"]`: the output head runs in
+the model dtype unless the list is overridden. The train recipe applies it to every model part after construction;
+a module that already has its own instance-level forward (for example from a tensor-parallel style) keeps it and
+runs it outside FP8.
+
+```yaml
+model:
+  backend:
+    linear: te
+    te_fp8:
+      recipe: block
+      exclude_fqns: ["lm_head"]  # default; add names to keep more modules out of FP8
+```
+
 ### Speed and Convergence
 
 FP8 quantization provides measurable performance improvements while maintaining model convergence:
@@ -124,6 +139,7 @@ automodel --nproc-per-node=8 examples/llm_finetune/llama3_1/llama3_1_8b_hellaswa
 
 FP8 requires specific conditions to be effective:
 - Linear layers are converted only when their input and output feature dimensions are divisible by 16; incompatible linear layers are skipped by the module filter
+- `nn.Linear` subclasses that override `forward` (for example a grouped projection or an LM head with its own logits dtype) are skipped too, because `Float8Linear` only runs a plain linear; quack's `Linear` from `backend.linear: quack` still converts
 - Use compatible hardware (H100+)
 - Train with `torch.compile`
 

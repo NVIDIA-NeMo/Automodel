@@ -20,7 +20,7 @@
 # --node-rank; node 0 is the rendezvous master:
 #   torchrun --nnodes=8 --node-rank=0 --nproc_per_node=8 \
 #     --master-addr=<NODE0_IP> --master-port=29500 \
-#     -m nemo_automodel.recipes.llm.precompute_dspark_dist \
+#     -m nemo_automodel.recipes.speculative_decoding.precompute_dspark_dist \
 #     -c examples/speculative/dspark/glm_5.2_dspark_precompute.yaml
 #
 # To sanity-check on ONE node, set recipe_args.target_num_hidden_layers small (e.g. 4)
@@ -51,6 +51,8 @@ recipe_args:
   num_workers: 2
   shuffle_seed: 42
   trust_remote_code: false
+  # mask_reasoning_content: true   # exclude <think>...</think> traces from loss (non-thinking data)
+  # mask_generation_prompt: true   # exclude the template-supplied turn prefix (role header, empty think block) from loss
 
   # --- offline cache output (PHASE 2 reads this as cached_target_path) ---
   cache_output_dir: ./outputs/dspark_glm_5.2_cache
@@ -58,15 +60,15 @@ recipe_args:
   cache_shard_size: 256      # samples per shard; must be a multiple of micro_batch_size
 
   # --- captured target features (must match PHASE-2 training) ---
-  # GLM-5.2 ships a chat template in its tokenizer, so recipe_args.chat_template is not
-  # required here; set it only to override the tokenizer's own template.
+  # Must match the training recipe's chat_template so cached loss_mask and final stop token align.
+  chat_template: examples/llm_finetune/glm/glm5_2_training_chat_template.jinja
   target_layer_ids: [75, 76, 77]   # 3 late feature layers of the full 78-layer GLM-5.2 target
   draft_num_hidden_layers: 3       # only used to derive default target_layer_ids when unset
 
   # --- frozen GLM-5.2 target backend (mirrors the online GLM DSpark backend) ---
   target_attn_backend: sdpa        # switch to `tilelang` for the fused sparse kernels when available
   target_dispatcher: hybridep      # MoE token dispatcher for the sharded experts
-  target_experts: torch_mm         # grouped-expert GEMM backend
+  target_experts: torch_mm         # native grouped-expert GEMM backend
   target_enable_fsdp_optimizations: true
 
   # target_num_hidden_layers: 4    # single-node validation only (see header); set target_layer_ids to match

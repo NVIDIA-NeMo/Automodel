@@ -37,10 +37,13 @@ Usage::
         model(batch)
     captured = RouterReplay.collect()  # one tensor per MoE layer, in layer order
 
-    # Replay it on the training forward over the same tokens.
+    # Replay it on the training forward over the same tokens. Keep the context open
+    # through ``backward()``: ``replay`` clears the mode and targets on exit, and with
+    # activation checkpointing the gate runs again during the backward recompute, which
+    # must see the same replayed selection as the checkpointed forward.
     with RouterReplay.replay(captured):
         loss = model(batch)
-    loss.backward()
+        loss.backward()
 
 Each :class:`Gate` constructed with routing replay enabled owns one
 :class:`RouterReplay` instance and registers it in a process-global list at
@@ -49,6 +52,10 @@ layer order, so ``collect()`` and ``replay()`` line the per-layer tensors up by
 position. This assumes single-threaded model construction (the norm for recipe
 training); call :meth:`RouterReplay.clear_registry` before building a second
 model in the same process.
+
+A looped model runs some layers several times per forward. Such a layer sets
+:attr:`RouterReplay.visit` before each run, and its tensor gains a leading visit
+dimension, ``[visits, num_tokens, topk]``: one selection per run.
 """
 
 from contextlib import contextmanager
@@ -81,9 +88,20 @@ class RouterReplay:
     def __init__(self) -> None:
         """Create a handle and register it in construction (i.e. layer) order."""
         self.mode: RouterReplayMode | None = None
-        self.recorded_indices: torch.Tensor | None = None
+        self._recorded_visits: dict[int, torch.Tensor] = {}
         self.target_indices: torch.Tensor | None = None
+        # Which run of the layer comes next; a model that runs a layer several times per forward sets it.
+        self.visit = 0
         RouterReplay._registry.append(self)
+
+    @property
+    def recorded_indices(self) -> torch.Tensor | None:
+        """Recorded top-k expert selections, shape ``[num_tokens, topk]`` or ``[visits, num_tokens, topk]``."""
+        if not self._recorded_visits:
+            return None
+        if len(self._recorded_visits) == 1 and 0 in self._recorded_visits:
+            return self._recorded_visits[0]
+        return torch.stack([self._recorded_visits[visit] for visit in sorted(self._recorded_visits)])
 
     def apply(self, indices: torch.Tensor) -> torch.Tensor:
         """Record or replay ``indices`` according to the current mode.
@@ -98,8 +116,13 @@ class RouterReplay:
         """
         if self.mode == RouterReplayMode.RECORD:
             # Indices are integer selection ids carrying no gradient; detach so the
-            # capture never pins the forward graph.
-            self.recorded_indices = indices.detach()
+            # capture never pins the forward graph. Store per-visit selections in a
+            # plain dict instead of concatenating during forward so selective
+            # activation checkpointing sees identical aten ops on forward and recompute.
+            recorded = indices.detach()
+            if self._recorded_visits and next(iter(self._recorded_visits.values())).shape != recorded.shape:
+                self._recorded_visits.clear()  # a record of another batch
+            self._recorded_visits[self.visit] = recorded
             return indices
         if self.mode == RouterReplayMode.REPLAY:
             if self.target_indices is None:
@@ -108,6 +131,8 @@ class RouterReplay:
                     "Call RouterReplay.replay(indices) / set_replay_indices(...) with one tensor per MoE layer."
                 )
             target = self.target_indices.to(indices.device)
+            if target.dim() == indices.dim() + 1:
+                target = target[self.visit]
             if target.shape != indices.shape:
                 raise ValueError(
                     f"Replay indices shape {tuple(target.shape)} does not match the current "
@@ -124,7 +149,7 @@ class RouterReplay:
 
     def clear(self) -> None:
         """Drop both the recorded and the target selection for this layer."""
-        self.recorded_indices = None
+        self._recorded_visits.clear()
         self.target_indices = None
 
     # -- global control over every registered instance ---------------------
@@ -146,7 +171,8 @@ class RouterReplay:
 
         Args:
             all_layers_indices: One ``[num_tokens, topk]`` tensor per MoE layer, in
-                the same order the layers were constructed.
+                the same order the layers were constructed; ``[visits, num_tokens, topk]``
+                for a layer the model runs several times per forward.
 
         Raises:
             ValueError: If the number of tensors does not match the number of
@@ -196,6 +222,8 @@ class RouterReplay:
     @contextmanager
     def record(cls) -> Iterator[None]:
         """Record the top-k selection of every gate for the duration of the block."""
+        for inst in cls._registry:
+            inst._recorded_visits.clear()
         cls.set_mode(RouterReplayMode.RECORD)
         try:
             yield
@@ -208,7 +236,15 @@ class RouterReplay:
         """Replay ``all_layers_indices`` (one tensor per layer) for the duration of the block.
 
         Target selections are cleared on exit so a stale replay never leaks into a
-        later forward pass.
+        later forward pass. The block must therefore span the whole training step for
+        these tokens, including ``loss.backward()``: under activation checkpointing the
+        gate is re-run during the backward recompute and must still see the replayed
+        selection, otherwise the recomputed dispatch no longer matches the checkpointed
+        forward.
+
+        Args:
+            all_layers_indices: One ``[num_tokens, topk]`` tensor per MoE layer, in
+                the same order the layers were constructed.
         """
         cls.set_replay_indices(all_layers_indices)
         cls.set_mode(RouterReplayMode.REPLAY)
