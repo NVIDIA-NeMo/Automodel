@@ -396,6 +396,21 @@ class TestGlmMoeDsaForCausalLM:
         call_args = mock_trunc.call_args
         assert call_args[1]["std"] == config.hidden_size**-0.5
 
+    def test_initialize_weights_cast_leaves_indexer_k_norm_dtype(self, config, backend_config):
+        # An fp32 indexer ``k_norm`` (GLM-5.4 keeps it fp32) must survive the model-wide bf16 cast untouched.
+        model = GlmMoeDsaForCausalLM(config, backend=backend_config)
+        k_norms = [m.k_norm for m in model.modules() if hasattr(m, "k_norm")]
+        assert k_norms
+        for k_norm in k_norms:
+            k_norm.float()
+
+        with patch.object(model.model, "init_weights"):
+            model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+
+        for k_norm in k_norms:
+            assert k_norm.weight.dtype == torch.float32
+            assert k_norm.bias.dtype == torch.float32
+
     def test_initialize_weights_sets_e_score_correction_bias_for_moe_layers(self, config, backend_config):
         model = GlmMoeDsaForCausalLM(config, backend=backend_config)
         device = torch.device("cpu")

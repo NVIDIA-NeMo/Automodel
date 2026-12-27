@@ -891,7 +891,10 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     b=cutoff_factor * final_out_std,
                 )
 
-        cast_model_to_dtype(self, dtype)
+        # Leave indexer ``k_norm`` out of the model-wide cast: GLM-5.4 (glm_loop) builds it in fp32 and lists it in
+        # ``_keep_in_fp32_modules_strict``, and on an FSDP2-sharded model the cast followed by the fp32 ``.data``
+        # restore leaves an fp32-labelled DTensor over a bf16 shard. Its dtype is already set at construction.
+        cast_model_to_dtype(self, dtype, skip_modules=("k_norm",))
         for layer in self.model.layers.values():
             if layer.is_moe:
                 layer.mlp.gate.e_score_correction_bias = torch.zeros(
