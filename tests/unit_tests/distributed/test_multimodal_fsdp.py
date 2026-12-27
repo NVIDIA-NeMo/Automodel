@@ -222,6 +222,20 @@ class TestVisionTower:
         torch.testing.assert_close(embeddings.grad, torch.ones_like(embeddings))
 
 
+def test_last_media_backward_releases_weights_before_text_tail():
+    """The next optimizer step must gather updated shards, even with a text tail."""
+    tower = _Leaf()
+    register_vision_tower(tower)
+    tower._vision_state.trainable = True
+    calls = []
+    tower.set_requires_gradient_sync = lambda enabled, *, recurse: calls.append(("sync", enabled, recurse))
+    tower.set_reshard_after_backward = lambda enabled, *, recurse: calls.append(("reshard", enabled, recurse))
+    tower.set_reduce_scatter_unused_params = lambda enabled, *, recurse: None
+    for plan in vision_batches([1, 0, 0, 1, 0, 0]):
+        _prepare_vision_batch(tower, plan)
+    assert calls == [("sync", True, False), ("reshard", True, False)]
+
+
 class TestPipelineVision:
     def test_lagging_backward_with_text_tail(self, monkeypatch):
         from nemo_automodel.components.distributed import multimodal_fsdp

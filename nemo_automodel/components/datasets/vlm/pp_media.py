@@ -14,9 +14,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final, TypedDict
 
 import torch
 
@@ -25,7 +25,7 @@ from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_
 if TYPE_CHECKING:
     from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
 
-VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
+VLM_PP_MEDIA_KEY: Final = "_vlm_pp_media_chunks"
 
 _VLM_MEDIA_KEYS = (
     "pixel_values",
@@ -391,9 +391,14 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def pp_vision_slot_counts(
-    chunks: Mapping[str, Sequence[torch.Tensor | list[torch.Tensor] | None]], n_microbatches: int
-) -> list[int]:
+class PPMediaChunks(TypedDict, total=False):
+    """PP fields used to schedule optional media, in microbatch order."""
+
+    pixel_values: list[torch.Tensor | list[torch.Tensor] | None]
+    pixel_values_videos: list[torch.Tensor | list[torch.Tensor] | None]
+
+
+def pp_vision_slot_counts(chunks: PPMediaChunks, n_microbatches: int) -> list[int]:
     """Return image/video presence in schedule order, including locally empty slices."""
     absent = (None,) * n_microbatches
     images = chunks.get("pixel_values", absent)
@@ -416,8 +421,10 @@ def stage_vlm_media_for_pp(
     A shape probe receives the first microbatch's kwargs, so replaying a
     forward selects the same inputs without advancing any schedule state.
     """
-    media = batch.pop(VLM_PP_MEDIA_KEY, {})
-    media_plans = media.pop("vision_batch", ())
+    # The caller may reuse the same nested metadata on a replay.
+    chunks = batch.pop(VLM_PP_MEDIA_KEY, None) or {}
+    media_plans = chunks.get("vision_batch", ())
+    media = {key: values for key, values in chunks.items() if key != "vision_batch" and values is not None}
     if not (media or media_plans) or not pp.info.has_first_stage:
         yield
         return
@@ -466,6 +473,7 @@ def stage_vlm_media_for_pp(
 
 
 __all__ = [
+    "PPMediaChunks",
     "VLM_PP_MEDIA_KEY",
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",

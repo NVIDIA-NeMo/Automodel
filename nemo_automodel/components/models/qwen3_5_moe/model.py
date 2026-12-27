@@ -73,7 +73,6 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 from nemo_automodel.components.distributed.multimodal_fsdp import (
     VisionBatch,
     apply_vision,
-    is_empty_forward_bound_to_fsdp,
     register_vision_tower,
 )
 from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
@@ -875,7 +874,14 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
         )
 
     def embed_for_vision(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Enter the text FSDP root before its embedding when the outer wrapper is unsharded."""
+        """Enter the text FSDP root before its embedding when the outer wrapper is unsharded.
+
+        Args:
+            input_ids: Integer text IDs [batch, sequence] or marker IDs [2].
+
+        Returns:
+            Embeddings [batch, sequence, hidden] or [2, hidden].
+        """
         return self.embed_tokens(input_ids)
 
     def get_input_embeddings(self) -> nn.Module:
@@ -1558,10 +1564,9 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                 [self.config.image_token_id, self.config.video_token_id],
                 device=inputs_embeds.device,
             )
-        if not isinstance(self, FSDPModule) and isinstance(visual, FSDPModule):
-            embedded = self.model.language_model.embed_for_vision(lookup)
-        else:
-            embedded = self.get_input_embeddings()(lookup)
+        # When only the text root is sharded, FSDP wraps this method at
+        # setup. Otherwise it is just the ordinary token lookup.
+        embedded = self.model.language_model.embed_for_vision(lookup)
         if inputs_embeds is None:
             inputs_embeds = embedded
             image_mask = input_ids == self.config.image_token_id if pixel_values is not None else None
@@ -1569,6 +1574,13 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         else:
             image_mask = (inputs_embeds == embedded[0]).all(-1) if pixel_values is not None else None
             video_mask = (inputs_embeds == embedded[1]).all(-1) if pixel_values_videos is not None else None
+
+        # A replicated or layer-sharded tower can leave its non-persistent
+        # rotary buffer on CPU after native checkpoint materialization.
+        if pixel_values is not None or pixel_values_videos is not None:
+            rotary = visual.rotary_pos_emb
+            if rotary.inv_freq.device != inputs_embeds.device:
+                rotary.to(inputs_embeds.device)
 
         inputs_embeds = apply_vision(
             visual,
@@ -1734,17 +1746,16 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         if pixel_values_videos is not None and pixel_values_videos.numel() == 0:
             pixel_values_videos = video_grid_thw = None
         has_media = pixel_values is not None or pixel_values_videos is not None
-        # When the visual tower is a separate FSDP unit, all ranks must enter
-        # the token embedding before the decoder, including text-only ranks.
-        # MTP reuses the same fused stream as the backbone.
+        # Order the lookup by the owner of the text table, independently of
+        # whether the visual tower is sharded, replicated, or absent locally.
+        text_mtp_inputs = None
         if (
             cp_size <= 1
             and (inputs_embeds is not None or (input_ids is not None and not torch.is_floating_point(input_ids)))
             and self.model.language_model.embed_tokens is not None
             and (
                 isinstance(self, FSDPModule)
-                or isinstance(self.model.visual, FSDPModule)
-                or is_empty_forward_bound_to_fsdp(self.model.visual)
+                or isinstance(self.model.language_model, FSDPModule)
                 or (self.mtp is not None and self.training and has_media and inputs_embeds is None)
             )
         ):
@@ -1761,6 +1772,13 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                     attention_mask=attention_mask,
                 )
                 self.model.rope_deltas = rope_deltas
+            # Text MTP shifts IDs and fills with token 0. Its embedding need
+            # not be zero, and the router still sees the masked tail. Look up
+            # the extra rows together so every rank enters the table once.
+            text_depth = 0
+            if self.mtp is not None and self.training and not has_media and inputs_embeds is None:
+                text_depth = self.mtp.num_depths
+                input_ids = torch.nn.functional.pad(input_ids, (0, text_depth))
             inputs_embeds = self._embed_and_splice_for_cp(
                 input_ids,
                 vision_batch=vision_batch,
@@ -1770,6 +1788,10 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
             )
+            if text_depth:
+                length = inputs_embeds.size(-2) - text_depth
+                text_mtp_inputs = tuple(inputs_embeds.narrow(-2, i, length) for i in range(1, text_depth + 1))
+                inputs_embeds = inputs_embeds.narrow(-2, 0, length)
             input_ids = None
             for media_key in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
                 kwargs.pop(media_key, None)
@@ -1874,7 +1896,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             elif input_ids is None:
                 mtp_per_depth_h = self.mtp(
                     mtp_hidden,
-                    embed_inputs=_rolled_embed_inputs(source_embeds, self.mtp.num_depths),
+                    embed_inputs=text_mtp_inputs or _rolled_embed_inputs(source_embeds, self.mtp.num_depths),
                     position_ids=mtp_position_ids,
                     attention_mask=attention_mask,
                     padding_mask=padding_mask,

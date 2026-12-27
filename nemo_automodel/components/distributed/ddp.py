@@ -20,7 +20,7 @@ from typing import TypeVar
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils._pytree import tree_flatten, tree_unflatten
+from torch.utils._pytree import tree_any_only, tree_map_only
 
 from nemo_automodel.components.distributed.activation_checkpointing import (
     apply_submodule_checkpointing,
@@ -39,6 +39,7 @@ from nemo_automodel.components.distributed.parallelizer import (
 logger = logging.getLogger(__name__)
 
 
+_Input = TypeVar("_Input")
 _Output = TypeVar("_Output")
 
 
@@ -57,21 +58,22 @@ class _AttachDDPParameter(torch.autograd.Function):
         return None, None
 
 
-def _keep_media_backward(model: torch.nn.Module, _args: tuple[object, ...], output: _Output) -> _Output:
+def _keep_media_backward(model: torch.nn.Module, _args: tuple[_Input, ...], output: _Output) -> _Output:
     """Let the reducer run when text-only input bypasses every trainable parameter."""
     if not torch.is_grad_enabled():
         return output
-    leaves, spec = tree_flatten(output)
-    if any(isinstance(t, torch.Tensor) and t.requires_grad for t in leaves):
+    if tree_any_only(torch.Tensor, lambda t: t.requires_grad, output):
         return output
 
     # One parameter hook starts DDP's unused-parameter reduction. The loss
     # can consume logits or hidden states, so keep both paths connected.
     parameter = next(p for p in model.parameters() if p.requires_grad)
-    for i, value in enumerate(leaves):
-        if isinstance(value, torch.Tensor) and value.is_floating_point():
-            leaves[i] = _AttachDDPParameter.apply(value, parameter)
-    return tree_unflatten(leaves, spec)
+
+    def attach(value: torch.Tensor) -> torch.Tensor:
+        """Preserve the shape and dtype of each output tensor."""
+        return _AttachDDPParameter.apply(value, parameter) if value.is_floating_point() else value
+
+    return tree_map_only(torch.Tensor, attach, output)
 
 
 def _resolve_ddp_device() -> torch.device:

@@ -303,10 +303,15 @@ def configure_vision_fsdp(visual: nn.Module) -> None:
     state.trainable = not module_is_fully_frozen(visual)
     register_fsdp_forward_method(visual, "empty_vision_forward")
     if state.trainable:
-        if hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+        if _supports_unused_param_reduction():
             visual.set_reduce_scatter_unused_params(True, recurse=False)
         else:
             _restore_unused_grads(visual)
+
+
+def _supports_unused_param_reduction() -> bool:
+    # PyTorch versions without this FSDP2 API need the native usage check.
+    return hasattr(FSDPModule, "set_reduce_scatter_unused_params")
 
 
 def _restore_unused_grads(visual: nn.Module) -> None:
@@ -352,30 +357,37 @@ def _prepare_vision_batch(visual: nn.Module, plan: VisionBatch | None) -> tuple[
         if visual._vision_state.trainable and torch.is_grad_enabled():
             _restore_unused_grads(visual)
         # A prior planned text step may have disabled zero filling.
-        if visual._vision_state.trainable and hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+        if visual._vision_state.trainable and _supports_unused_param_reduction():
             visual.set_reduce_scatter_unused_params(True, recurse=False)
         return True, True
     if visual._vision_state.trainable:
         # A previously materialized FSDP unit can zero-fill even without a forward.
         # Never generate a gradient for a globally absent slot. Flush accumulated
         # vision gradients on the last real slot, before any trailing text.
-        if hasattr(FSDPModule, "set_reduce_scatter_unused_params"):
+        if _supports_unused_param_reduction():
             reduce_unused = plan.pipeline_reduce_unused
             visual.set_reduce_scatter_unused_params(
                 plan.image or plan.video if reduce_unused is None else reduce_unused, recurse=False
             )
         if plan.final:
             visual.set_requires_gradient_sync(True, recurse=False)
+            # A text tail never re-enters the tower. Release the full weights
+            # now so the next forward gathers the shards updated by AdamW.
+            visual.set_reshard_after_backward(True, recurse=False)
     return plan.image, plan.video
 
 
 class _AttachVision(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, embeddings, empty):
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx, embeddings: torch.Tensor, empty: torch.Tensor
+    ) -> torch.Tensor:
+        """Keep [..., hidden] unchanged while connecting the tower's [0] hook output."""
         return embeddings
 
     @staticmethod
-    def backward(ctx, grad):
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the incoming [..., hidden] gradient and an empty [0] gradient."""
         return grad, grad.new_empty(0)
 
 

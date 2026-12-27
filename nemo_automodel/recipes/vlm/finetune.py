@@ -30,7 +30,7 @@ import pathlib
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict
 
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.shared.import_utils import safe_import
@@ -57,6 +57,7 @@ from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_C
 from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
+    PPMediaChunks,
     pp_vision_slot_counts,
     stage_vlm_media_for_pp,
 )
@@ -70,6 +71,7 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
 )
 from nemo_automodel.components.distributed.init_utils import initialize_distributed
 from nemo_automodel.components.distributed.multimodal_fsdp import (
+    VisionBatch,
     configure_vision_schedule,
     supports_empty_forward,
     vision_batches,
@@ -470,10 +472,25 @@ def build_dataloader(
 # ---------------------------------------------------------------------------
 
 
+class _MediaChunks(PPMediaChunks, total=False):
+    vision_batch: list[VisionBatch]
+
+
+class _TrainBatch(TypedDict):
+    """Only the fields read or added during VLM batch preparation."""
+
+    labels: torch.Tensor
+    pixel_values: NotRequired[torch.Tensor | None]
+    pixel_values_videos: NotRequired[torch.Tensor | None]
+    _vlm_pp_media_chunks: NotRequired[_MediaChunks]
+    vision_batch: NotRequired[VisionBatch]
+
+
 def _without_fake_images(config: VlmDataloaderConfig) -> VlmDataloaderConfig:
-    """Skip pretokenization placeholders when FSDP can handle absent media."""
-    if config.pretokenization is None:
+    """Skip pretokenization placeholders for models that handle absent media."""
+    if config.pretokenization is None or not config.pretokenization.inject_fake_images:
         return config
+    logger.info("Disabling inject_fake_images because the model handles missing media directly.")
     return replace(config, pretokenization=replace(config.pretokenization, inject_fake_images=False))
 
 
@@ -1266,13 +1283,21 @@ class FinetuneRecipeForVLM(BaseRecipe):
             grad_reduce_group=self._get_dp_group(include_cp=True),
         )
 
-    def _prepare_train_batches(self, batches: list[dict[str, object]]) -> tuple[list[dict[str, object]], int, int, int]:
+    def _prepare_train_batches(self, batches: list[_TrainBatch]) -> tuple[list[_TrainBatch], int, int, int]:
         """Reduce token counts and attach media metadata before the shared training loop.
 
         Keep dataloader batches intact. Only the outer mappings are copied, so
         pixel tensors and token storage are shared with the original batches.
+
+        Args:
+            batches: CPU microbatches with labels [batch, sequence], optional
+                pixels [patches, features] and PP slices in schedule order.
+
+        Returns:
+            Batches with unchanged tensor layouts and optional vision plans,
+            followed by global label, input token and pack counts.
         """
-        ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
+        ignore_index = _get_loss_ignore_index(self.loss_fn)
         # The counts are needed as Python integers. Reduce and read them in one
         # transfer so each additional count does not introduce another device sync.
         # CP ranks share the original, unpartitioned media. Piggyback both slot
@@ -1280,12 +1305,13 @@ class FinetuneRecipeForVLM(BaseRecipe):
         media = []
         pp_chunks = 1
         if self._plan_vision and self.pp_enabled:
+            assert self.pp is not None
             pp_chunks = self.pp.pp_batch_size // self.pp.pp_microbatch_size
             for batch in batches:
                 media.extend(pp_vision_slot_counts(batch.get(VLM_PP_MEDIA_KEY, {}), pp_chunks))
         elif self._plan_vision:
             media = [
-                int(isinstance(pixels, torch.Tensor) and pixels.numel() > 0)
+                int(pixels is not None and pixels.numel() > 0)
                 for batch in batches
                 for pixels in (batch.get("pixel_values"), batch.get("pixel_values_videos"))
             ]
@@ -1302,15 +1328,16 @@ class FinetuneRecipeForVLM(BaseRecipe):
         plans = vision_batches(slots, pipeline=self.pp_enabled)
 
         if plans:
+            batches = [batch.copy() for batch in batches]
             if self.pp_enabled:
-                prepared = []
                 for i, batch in enumerate(batches):
                     start = i * pp_chunks
-                    chunks = {**batch.get(VLM_PP_MEDIA_KEY, {}), "vision_batch": plans[start : start + pp_chunks]}
-                    prepared.append({**batch, VLM_PP_MEDIA_KEY: chunks})
-                batches = prepared
+                    chunks: _MediaChunks = batch.get(VLM_PP_MEDIA_KEY, {}).copy()
+                    chunks["vision_batch"] = plans[start : start + pp_chunks]
+                    batch[VLM_PP_MEDIA_KEY] = chunks
             else:
-                batches = [{**batch, "vision_batch": plan} for batch, plan in zip(batches, plans, strict=True)]
+                for batch, plan in zip(batches, plans, strict=True):
+                    batch["vision_batch"] = plan
         return batches, num_label_tokens, num_tokens_in_batch, num_packs
 
     def _run_train_optim_step(self, batches, max_grad_norm: float | None = None):

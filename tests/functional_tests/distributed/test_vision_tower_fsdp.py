@@ -118,6 +118,10 @@ def _check(device, mode):
         plans = vision_batches([sum(slot) for pair in batches for slot in zip(*pair)])
         for mb, counts in enumerate(batches):
             x = torch.arange(40, device=device).view(2, 5, 4).float() / 50 + (step + mb) * 0.1
+            # Match MoE accumulation, which keeps full weights until the
+            # last backward. The tower may finish before the text decoder.
+            if mode == "trainable":
+                model.set_reshard_after_backward(mb == len(batches) - 1)
             model.set_requires_gradient_sync(mb == len(batches) - 1)
             model.set_is_last_backward(mb == len(batches) - 1)
             previous = model.visual.calls

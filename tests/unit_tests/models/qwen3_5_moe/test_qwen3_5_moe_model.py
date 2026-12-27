@@ -529,8 +529,9 @@ class TestQwen3_5MoeModel:
 # Top-level conditional generation model tests
 # ---------------------------------------------------------------------------
 class TestQwen3_5MoeForConditionalGeneration:
+    @pytest.mark.parametrize("outer_root", [True, False])
     def test_fsdp_embedding_precedes_decoder_with_and_without_images(
-        self, vl_config, backend_config, moe_config, device
+        self, vl_config, backend_config, moe_config, device, outer_root
     ):
         """Reproduce the two collective orders from NVIDIA-NeMo/Automodel#4859 on the outer forward."""
         vl_config.image_token_id, vl_config.video_token_id = 5, 6
@@ -540,9 +541,13 @@ class TestQwen3_5MoeForConditionalGeneration:
         model.get_input_embeddings().register_forward_pre_hook(lambda *_: calls.append("embed"))
         model.model.language_model.register_forward_pre_hook(lambda *_: calls.append("decoder"))
         features = torch.randn(2, vl_config.text_config.hidden_size, device=device)
-        # Select the outer-FSDP branch without requiring a process group for this ordering test.
+        # With a replicated tower only the decoder root is sharded.
+        root = model if outer_root else model.model.language_model
+        # Non-persistent buffers can initially be on CPU after native loading.
+        rotary = model.model.visual.rotary_pos_emb.cpu()
+        frequencies = rotary.inv_freq.clone()
         with (
-            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(model), create=True),
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.FSDPModule", type(root)),
             patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
         ):
             encode.return_value.pooler_output = features
@@ -556,6 +561,8 @@ class TestQwen3_5MoeForConditionalGeneration:
                 mm_token_type_ids=torch.tensor([[0, 0, 1, 1, 0, 0]], device=device),
             )
             assert calls == ["embed", "decoder"]
+            assert rotary.inv_freq.device == device
+            torch.testing.assert_close(rotary.inv_freq.cpu(), frequencies, rtol=0, atol=0)
 
     def test_precomputed_embeddings_use_one_marker_lookup_on_both_peers(
         self, vl_config, backend_config, moe_config, device

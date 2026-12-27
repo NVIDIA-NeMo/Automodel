@@ -3740,6 +3740,7 @@ class TestChunkVlmMedia:
         from nemo_automodel.components.training.batch import move_batch_to_device
 
         batch = move_batch_to_device(batch, torch.device("cpu"))
+        original_media = batch[VLM_PP_MEDIA_KEY]
         with stage_vlm_media_for_pp(pp, [first, later], batch):
             inputs, kwargs = split_args_kwargs_into_chunks((tokens,), batch, 3)
             for i in order:
@@ -3754,6 +3755,7 @@ class TestChunkVlmMedia:
             assert first._vlm_chunk_idx is None
         else:
             assert first(tokens, vision_batch=None) == (None, None)
+        assert original_media["vision_batch"] == plans
 
     @pytest.mark.parametrize(
         "kwargs, message",
@@ -4051,6 +4053,7 @@ def test_media_plan_is_batch_metadata(pipeline):
 
     recipe = object.__new__(FinetuneRecipeForVLM)
     recipe._plan_vision = True
+    recipe.loss_fn = torch.nn.CrossEntropyLoss()
     recipe.pp_enabled = pipeline
     recipe.pp = SimpleNamespace(pp_batch_size=2, pp_microbatch_size=1) if pipeline else None
     recipe._dp_allreduce = MagicMock(side_effect=lambda counts: counts)

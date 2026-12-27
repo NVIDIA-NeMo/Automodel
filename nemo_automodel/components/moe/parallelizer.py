@@ -1308,13 +1308,13 @@ def apply_fsdp(
         inner_ignored_params = ignored_multimodal_params | fsdp_excluded_params
         fully_shard_default(_model, ignored_params=ignored_params_for_root(_model, inner_ignored_params))
 
+    # The first lookup must enter the text root even for a replicated or
+    # layer-sharded frozen tower. Later pipeline stages have no table.
     if (
         not wrap_outer_model
+        and embed_tokens is not None
+        and any(supports_empty_forward(module) for _, module, _, _ in multimodal_modules)
         and callable(getattr(_model, "embed_for_vision", None))
-        and any(
-            supports_empty_forward(module) and (not frozen or frozen_multimodal_sharding == "tower")
-            for _, module, _, frozen in multimodal_modules
-        )
     ):
         from torch.distributed.fsdp import register_fsdp_forward_method
 

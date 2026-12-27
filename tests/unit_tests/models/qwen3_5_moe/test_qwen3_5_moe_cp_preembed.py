@@ -39,11 +39,8 @@ def _build_model(*, rope_index=None, image_token_id=None, video_token_id=None, a
         # Deterministic embeddings: [B, S, H] where each value mirrors the token id.
         return input_ids.unsqueeze(-1).expand(*input_ids.shape, hidden).float()
 
-    # Instance attribute shadows the class method.
-    model.get_input_embeddings = lambda: _embed
-
-    inner = types.SimpleNamespace()
-    inner.visual = None  # no rotary_pos_emb attribute -> hasattr() is False
+    inner = types.SimpleNamespace(language_model=types.SimpleNamespace(embed_for_vision=_embed))
+    inner.visual = None
 
     def _default_rope_index(input_ids, **kwargs):
         # [3, B, S] mRoPE positions + a rope_delta per row.
@@ -217,6 +214,7 @@ class TestEmbedAndSpliceForCP:
 
         class Tower(nn.Module):
             dtype = torch.float32
+            rotary_pos_emb = types.SimpleNamespace(inv_freq=torch.ones(1))
 
             def forward(self, pixel_values, grid_thw, return_dict):
                 return types.SimpleNamespace(pooler_output=torch.full((1, 4), 8.0))
@@ -236,7 +234,9 @@ class TestEmbedAndSpliceForCP:
         from nemo_automodel.components.distributed import cp_vision_frame_shard
 
         model = _build_model(image_token_id=99)
-        model.model.visual = types.SimpleNamespace(dtype=torch.bfloat16)
+        model.model.visual = types.SimpleNamespace(
+            dtype=torch.bfloat16, rotary_pos_emb=types.SimpleNamespace(inv_freq=torch.ones(1))
+        )
         calls = []
         feat = torch.randn(1, 4)
 
