@@ -388,7 +388,7 @@ def make_retrieval_dataset(
         seed: Random seed for reproducibility (for shuffling if needed)
         do_shuffle: Whether to shuffle the dataset
         max_train_samples: Maximum number of training samples to use
-        train_data_select_offset: Offset for selecting training samples
+        train_data_select_offset: Number of leading rows to skip, with or without ``max_train_samples``
 
     Returns:
         A HuggingFace Dataset where each example is a dict with keys:
@@ -420,10 +420,11 @@ def make_retrieval_dataset(
     if data_type == "train":
         if do_shuffle:
             dataset = dataset.shuffle(seed=seed)
-        if max_train_samples is not None:
-            dataset = dataset.select(
-                range(train_data_select_offset, min(train_data_select_offset + max_train_samples, len(dataset)))
-            )
+        if max_train_samples is not None or train_data_select_offset:
+            stop = len(dataset)
+            if max_train_samples is not None:
+                stop = min(train_data_select_offset + max_train_samples, stop)
+            dataset = dataset.select(range(train_data_select_offset, stop))
 
         negative_size = n_passages - 1
         dataset.set_transform(transform_factory(negative_size, corpus_dict, use_dataset_instruction))
@@ -672,13 +673,11 @@ class ContextAwareRetrievalDatasetConfig:
         if self.data_type == "train":
             if self.do_shuffle:
                 dataset = dataset.shuffle(seed=self.seed)
-            if self.max_train_samples is not None:
-                dataset = dataset.select(
-                    range(
-                        self.train_data_select_offset,
-                        min(self.train_data_select_offset + self.max_train_samples, len(dataset)),
-                    )
-                )
+            if self.max_train_samples is not None or self.train_data_select_offset:
+                stop = len(dataset)
+                if self.max_train_samples is not None:
+                    stop = min(self.train_data_select_offset + self.max_train_samples, stop)
+                dataset = dataset.select(range(self.train_data_select_offset, stop))
 
         context_columns = tuple(
             c for c in ((self.reasoning_column, "reasoning"), (self.global_query_column, "global_query")) if c[0]

@@ -338,9 +338,9 @@ def make_normalized_retrieval_dataset(
         n_passages: Number of passages per training query, including the positive passage.
         eval_negative_size: Number of negative passages per evaluation query.
         seed: Random seed used for source sampling and optional shuffling.
-        do_shuffle: Whether to shuffle before applying ``max_train_samples``.
+        do_shuffle: Whether to shuffle before applying ``max_train_samples`` or ``train_data_select_offset``.
         max_train_samples: Optional cap on the combined training rows.
-        train_data_select_offset: Starting row for the training sample cap.
+        train_data_select_offset: Number of leading training rows to skip, with or without ``max_train_samples``.
         use_dataset_instruction: Whether to attach corpus query and passage instructions.
         cycle_positive_docs: Whether to cycle through positive documents by epoch.
         use_text_in_document: Whether image documents should also include their text.
@@ -378,11 +378,11 @@ def make_normalized_retrieval_dataset(
     datasets = _import_datasets()
     dataset = source_datasets[0] if len(source_datasets) == 1 else datasets.concatenate_datasets(source_datasets)
 
-    if data_type == "train" and max_train_samples is not None:
+    if data_type == "train" and (max_train_samples is not None or train_data_select_offset):
         if do_shuffle:
             dataset = dataset.shuffle(seed=seed)
         start = train_data_select_offset
-        stop = min(start + max_train_samples, len(dataset))
+        stop = len(dataset) if max_train_samples is None else min(start + max_train_samples, len(dataset))
         dataset = dataset.select(range(start, stop))
 
     corpus_dict = _merge_corpus_dicts(source_corpus_dicts)

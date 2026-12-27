@@ -790,6 +790,13 @@ def test_prepare_normalized_vl_retrieval_data_preserves_source_bundles(tmp_path,
     assert len(dataset) == 4
     assert sorted(dataset[idx]["question"] for idx in range(len(dataset))) == ["a Q0", "a Q1", "b Q0", "b Q1"]
 
+    offset_dataset = nd.make_normalized_retrieval_dataset(
+        data_dir_list=str(output_dir), n_passages=2, train_data_select_offset=1
+    )
+    assert [offset_dataset[idx]["question"] for idx in range(len(offset_dataset))] == [
+        dataset[idx]["question"] for idx in range(1, len(dataset))
+    ]
+
     sampled_dataset = nd.make_normalized_retrieval_dataset(
         data_dir_list=[
             {"path": str(output_dir / "sources" / "source-00000"), "num_samples": 1},

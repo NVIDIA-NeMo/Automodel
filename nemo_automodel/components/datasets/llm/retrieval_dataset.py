@@ -834,10 +834,10 @@ def make_retrieval_dataset(
         eval_negative_size: Number of negative documents for evaluation
         seed: Random seed for reproducibility (for shuffling if needed)
         do_shuffle: Shuffle dataset rows before subset selection. Only applied when
-            ``max_train_samples`` is set; otherwise iteration order is controlled by
-            the dataloader's sampler (e.g. ``StatefulDistributedSampler``).
+            ``max_train_samples`` or ``train_data_select_offset`` is set; otherwise iteration
+            order is controlled by the dataloader's sampler (e.g. ``StatefulDistributedSampler``).
         max_train_samples: Maximum number of training samples to use
-        train_data_select_offset: Offset for selecting training samples
+        train_data_select_offset: Number of leading rows to skip, with or without ``max_train_samples``
         use_dataset_instruction: Whether to use instruction from dataset's metadata
         cycle_positive_docs: Whether training should cycle through positive documents across epochs.
             Defaults to ``False`` (always use the first positive document). Set to ``True`` only
@@ -920,12 +920,13 @@ def make_retrieval_dataset(
     logging.info(f"Loaded dataset with {len(dataset)} examples")
 
     if data_type == "train":
-        if max_train_samples is not None:
+        if max_train_samples is not None or train_data_select_offset:
             if do_shuffle:
                 dataset = dataset.shuffle(seed=seed)
-            dataset = dataset.select(
-                range(train_data_select_offset, min(train_data_select_offset + max_train_samples, len(dataset)))
-            )
+            stop = len(dataset)
+            if max_train_samples is not None:
+                stop = min(train_data_select_offset + max_train_samples, stop)
+            dataset = dataset.select(range(train_data_select_offset, stop))
 
         negative_size = n_passages - 1
         transform = RetrievalTransform(
@@ -982,11 +983,12 @@ class RetrievalDatasetConfig:
     seed: int = 42
     """Random seed for shuffling / sampling."""
     do_shuffle: bool = False
-    """Shuffle dataset rows before subset selection (only when ``max_train_samples`` is set)."""
+    """Shuffle dataset rows before subset selection (only when ``max_train_samples`` or
+    ``train_data_select_offset`` is set)."""
     max_train_samples: int | None = None
     """Maximum number of training samples to use."""
     train_data_select_offset: int = 0
-    """Offset for selecting training samples."""
+    """Number of leading training rows to skip, with or without ``max_train_samples``."""
     use_dataset_instruction: bool = False
     """Whether to use the instruction from the dataset's metadata."""
     cycle_positive_docs: bool = False

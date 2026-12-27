@@ -1560,6 +1560,22 @@ def test_retrieval_dataset_inline_smoke(tmp_path):
     assert ex["doc_image"] == ["", ""]
 
 
+@pytest.mark.parametrize("module", [rd, rdi])
+@pytest.mark.parametrize("max_train_samples, expected", [(None, ["Q1", "Q2", "Q3"]), (2, ["Q1", "Q2"])])
+def test_train_data_select_offset_skips_leading_rows(tmp_path, module, max_train_samples, expected):
+    f = tmp_path / "inline.jsonl"
+    f.write_text("\n".join(json.dumps({"query": f"Q{i}", "pos_doc": "P", "neg_doc": ["N"]}) for i in range(4)))
+
+    ds = module.make_retrieval_dataset(
+        data_dir_list=str(f),
+        data_type="train",
+        n_passages=2,
+        max_train_samples=max_train_samples,
+        train_data_select_offset=1,
+    )
+    assert [ds[i]["question"] for i in range(len(ds))] == expected
+
+
 def test_make_retrieval_dataset_model_type_bi_encoder(tmp_path):
     """Explicit model_type='bi_encoder' produces bi-encoder format."""
     f = tmp_path / "data.jsonl"
