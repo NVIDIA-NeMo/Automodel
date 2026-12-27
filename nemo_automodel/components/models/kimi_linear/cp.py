@@ -42,10 +42,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
+from nemo_automodel.components.distributed.cp_vision_frame_shard import all_gather_sequence as all_gather_sequence
 
 _PAD_DOC_ID = 0
 
@@ -216,45 +216,6 @@ def build_fla_cp_context(
         conv1d_kernel_size=conv_kernel_size,
         cu_seqlens_cpu=cu_seqlens_cpu,
     )
-
-
-class _AllGatherSequence(torch.autograd.Function):
-    """Autograd-aware all-gather of equal-sized shards along the sequence axis."""
-
-    @staticmethod
-    def forward(ctx, local_tensor: torch.Tensor, group: Any, dim: int) -> torch.Tensor:
-        dim = dim if dim >= 0 else local_tensor.ndim + dim
-        world_size = dist.get_world_size(group)
-        local_tensor = local_tensor.contiguous()
-        gathered = [torch.empty_like(local_tensor) for _ in range(world_size)]
-        dist.all_gather(gathered, local_tensor, group=group)
-        ctx.group = group
-        ctx.dim = dim
-        ctx.rank = dist.get_rank(group)
-        ctx.local_size = local_tensor.size(dim)
-        return torch.cat(gathered, dim=dim)
-
-    @staticmethod
-    def backward(ctx, grad_output: torch.Tensor):
-        grad_full = grad_output.contiguous()
-        dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.group)
-        start = ctx.rank * ctx.local_size
-        return grad_full.narrow(ctx.dim, start, ctx.local_size).contiguous(), None, None
-
-
-def all_gather_sequence(tensor: torch.Tensor, cp_group: Any, *, dim: int = 1) -> torch.Tensor:
-    """All-gather a sequence-sharded tensor while keeping autograd connected.
-
-    Args:
-        tensor: Tensor of shape [..., local_sequence, ...] whose sequence axis is
-            selected by ``dim``. Every rank must contribute the same shape.
-        cp_group: Context-parallel process group.
-        dim: Sequence axis.
-
-    Returns:
-        Tensor with the sequence axis expanded to the full global sequence.
-    """
-    return _AllGatherSequence.apply(tensor, cp_group, dim)
 
 
 def build_document_causal_mask(

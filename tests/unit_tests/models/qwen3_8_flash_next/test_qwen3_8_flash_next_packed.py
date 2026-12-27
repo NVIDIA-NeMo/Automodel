@@ -593,9 +593,9 @@ def test_packed_boundaries_from_document_ids_follow_the_physical_row() -> None:
         packed_boundaries_from_document_ids(torch.tensor([[1, -1]]))
 
 
-@pytest.mark.parametrize("attn_backend", ["flex", "fa4"])
+@pytest.mark.parametrize("attn_backend", ["flex", "fa4", "triton"])
 def test_model_advertises_packed_cp_for_sparse_backends(attn_backend: str) -> None:
-    """The recipe capability gates admit both route-indexed CUDA backends."""
+    """The recipe capability gates admit the route-indexed CUDA backends."""
     from types import SimpleNamespace
 
     from nemo_automodel._transformers.capabilities import ModelSupports
@@ -603,7 +603,7 @@ def test_model_advertises_packed_cp_for_sparse_backends(attn_backend: str) -> No
         Qwen3_8_FlashNextForConditionalGeneration,
     )
 
-    assert Qwen3_8_FlashNextForConditionalGeneration._packed_cp_attn_backends == ("flex", "fa4")
+    assert Qwen3_8_FlashNextForConditionalGeneration._packed_cp_attn_backends == ("flex", "fa4", "triton")
 
     class _FakeModel:
         __class__ = Qwen3_8_FlashNextForConditionalGeneration

@@ -866,6 +866,52 @@ def _package_tokenized_example(
     }
 
 
+def _append_eos_token(
+    input_ids: list[int],
+    attention_mask: list[int] | None,
+    eos_token_id: int | None,
+    truncation: str | bool | None,
+    max_length: int | None,
+) -> tuple[list[int], list[int] | None]:
+    """End a right-padded prompt-completion example with EOS so the model learns to stop.
+
+    Most tokenizers (Llama 3, Qwen, GPT-NeoX, GPT-2, ...) do not append EOS when encoding plain
+    text, so without this the completion's last supervised token is the last answer token.
+    Nothing is added when the content already ends with EOS (the tokenizer added it), or when
+    truncation is enabled and the content fills ``max_length``: a cut-off answer must not be
+    taught to stop there.
+
+    Args:
+        input_ids: Token ids of prompt + answer, optionally right-padded.
+        attention_mask: Tokenizer attention mask matching ``input_ids`` (1 = content), or None.
+        eos_token_id: End-of-sequence token id; nothing is added when None.
+        truncation: The truncation strategy passed to the tokenizer.
+        max_length: Length the tokenizer truncates to, when truncation is enabled.
+
+    Returns:
+        ``(input_ids, attention_mask)`` with EOS written into the first padding slot, or appended
+        when there is no padding. The input lists are not mutated.
+    """
+    if eos_token_id is None:
+        return input_ids, attention_mask
+    content_length = sum(1 for m in attention_mask if m) if attention_mask is not None else len(input_ids)
+    if content_length > 0 and input_ids[content_length - 1] == eos_token_id:
+        return input_ids, attention_mask
+    truncating = truncation not in (None, False, "do_not_truncate")
+    if truncating and max_length is not None and content_length >= max_length:
+        return input_ids, attention_mask
+    input_ids = list(input_ids)
+    attention_mask = list(attention_mask) if attention_mask is not None else None
+    if content_length < len(input_ids):
+        input_ids[content_length] = eos_token_id
+        attention_mask[content_length] = 1
+    else:
+        input_ids.append(eos_token_id)
+        if attention_mask is not None:
+            attention_mask.append(1)
+    return input_ids, attention_mask
+
+
 def format_prompt_completion(
     tokenizer: "PreTrainedTokenizer",
     prompt: str,
@@ -926,14 +972,19 @@ def format_prompt_completion(
     finally:
         if _saved_padding_side is not None:
             tokenizer.padding_side = _saved_padding_side
-    input_ids = tokenized["input_ids"]
+    input_ids, tokenizer_attn_mask = _append_eos_token(
+        list(tokenized["input_ids"]),
+        tokenized.get("attention_mask"),
+        eos_token_id,
+        truncation=truncation,
+        max_length=seq_length or getattr(tokenizer, "model_max_length", None),
+    )
 
     # Create assistant_masks: 0 for prompt tokens, 1 for answer tokens
     assistant_masks = [0] * len_prompt_ids + [1] * (len(input_ids) - len_prompt_ids)
 
     # Zero out the loss mask at padding positions using the tokenizer's
     # own attention_mask so pad tokens are never treated as supervised.
-    tokenizer_attn_mask = tokenized.get("attention_mask")
     if tokenizer_attn_mask is not None:
         for i in range(min(len(assistant_masks), len(tokenizer_attn_mask))):
             if not tokenizer_attn_mask[i]:

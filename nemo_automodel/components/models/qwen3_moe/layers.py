@@ -115,7 +115,7 @@ class Qwen3MoeAttention(nn.Module):
                 logger.warning(
                     "backend.compile_attn=True: torch.compile(fullgraph=True) the Qwen3-MoE attention (attn=sdpa)."
                 )
-                self._compiled_forward = torch.compile(type(self)._forward_impl, fullgraph=True, dynamic=False)
+                self._compiled_forward = torch.compile(type(self)._forward_impl, fullgraph=True, dynamic=None)
 
     def forward(
         self,

@@ -633,7 +633,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
     The main query/key/value, output gate, and output projection retain the
     Qwen3-Next equations.  A separate frozen indexer returns logical token IDs,
     then the model-owned QSA dispatcher evaluates only those IDs. CUDA BF16
-    training selects FlexAttention, SM90 CuTe, or Blackwell cuDNN through backend.attn; CPU and
+    training selects FlexAttention, Triton, FA4, or Blackwell cuDNN through backend.attn; CPU and
     explicit reference backends use the PyTorch oracle. Main Q/K/V remain
     differentiable.
     """
@@ -641,7 +641,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
     def __init__(self, config: Qwen3_8_FlashNextTextConfig, layer_idx: int, backend: BackendConfig) -> None:
         # QSA owns its sparse-attention dispatch. The inherited constructor is
         # reused only for projections/norms, but its generic attention factory
-        # does not implement ``flex``, ``fa4`` or ``cudnn``. Give it an isolated SDPA
+        # does not implement QSA backends. Give it an isolated SDPA
         # copy, then discard the unused callable and retain the real backend.
         parent_backend = replace(backend, attn="sdpa")
         super().__init__(config, layer_idx, parent_backend)
