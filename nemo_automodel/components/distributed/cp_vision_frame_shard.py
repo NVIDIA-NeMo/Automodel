@@ -212,6 +212,20 @@ class _AllGatherSeqDiff(torch.autograd.Function):
         return local.movedim(0, ctx.seq_dim), None, None
 
 
+def all_gather_sequence(tensor: torch.Tensor, group: dist.ProcessGroup, *, dim: int = 1) -> torch.Tensor:
+    """Gather equal per-rank shards along ``dim`` in rank order; gradients are reduce-scattered with SUM.
+
+    Args:
+        tensor: Local tensor of shape [..., local_sequence, ...] with the same shape and dtype on every rank.
+        group: Process group whose rank order defines the global sequence.
+        dim: Sequence axis, which may be negative.
+
+    Returns:
+        Contiguous tensor of shape [..., global_sequence, ...] in the input dtype. It owns new storage.
+    """
+    return _AllGatherSeqDiff.apply(tensor, group, dim).contiguous()
+
+
 def _grid_for_visual(grid_thw: torch.Tensor, pixel_values: torch.Tensor) -> torch.Tensor:
     """Move ``grid_thw`` ([N, 3] long, rows of (t, h, w)) to the device ``visual`` expects.
 
@@ -543,7 +557,7 @@ def _all_gather_var_tokens(
         local_padded = torch.cat([local, pad], dim=0)
     else:
         local_padded = local
-    gathered = _AllGatherSeqDiff.apply(local_padded, group, 0)  # [world*max_tokens, H]
+    gathered = all_gather_sequence(local_padded, group, dim=0)  # [world*max_tokens, H]
     blocks = [gathered[r * max_tokens : r * max_tokens + token_counts[r]] for r in range(world)]
     return torch.cat(blocks, dim=0)
 

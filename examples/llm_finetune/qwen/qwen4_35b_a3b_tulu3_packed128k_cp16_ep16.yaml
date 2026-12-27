@@ -20,9 +20,6 @@
 # (about 65 GiB on 8, which leaves no room for packed long-context activations on one node).  Measured
 # on this layout: 43 GiB peak PyTorch memory and 58 GiB peak GPU memory per GPU.
 #
-# QSA uses FA4, whose route byte mask [local queries, global keys] is limited to 2^31 entries per call:
-# 8192 x 131072 fits, 16384 x 131072 (CP8) does not.
-#
 # Tulu-3 conversations are shuffled with a fixed seed (shuffle_seed) BEFORE packing and then packed
 # in order; the packs keep that order (dataloader shuffle: false), so other parallel layouts can
 # reuse the same packs.  Packed documents never attend to each other.

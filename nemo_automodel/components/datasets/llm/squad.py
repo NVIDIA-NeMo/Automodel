@@ -52,7 +52,15 @@ def _formatting_prompts_func(
 
 
 def _formatting_prompts_func_with_chat_template(
-    example, tokenizer, eos_token_id, pad_token_id, seq_length=None, padding=None, truncation=None
+    example,
+    tokenizer,
+    eos_token_id,
+    pad_token_id,
+    seq_length=None,
+    padding=None,
+    truncation=None,
+    *,
+    mask_generation_prompt: bool,
 ):
     context = example.get("context", None) or ""
     question = example.get("question", None) or ""
@@ -70,6 +78,7 @@ def _formatting_prompts_func_with_chat_template(
         seq_length=seq_length,
         padding=padding,
         truncation=truncation,
+        mask_generation_prompt=mask_generation_prompt,
     )
 
 
@@ -83,6 +92,7 @@ def make_squad_dataset(
     padding=False,
     truncation=False,
     chat_template: str | None = None,
+    mask_generation_prompt: bool = True,
 ):
     """
     Load and preprocess a SQuAD-style QA dataset for model fine-tuning.
@@ -110,6 +120,8 @@ def make_squad_dataset(
         padding (Optional[str|bool]): Optional padding strategy.
         truncation (Optional[str|bool]): Optional truncation strategy.
         chat_template: Optional Jinja template string or path overriding ``tokenizer.chat_template``.
+        mask_generation_prompt: Exclude the template-supplied assistant header and
+            any empty reasoning block from loss. Ignored for plain prompts.
 
     Returns:
         A Hugginggth Face Dataset where each example is a dict with keys:
@@ -141,7 +153,14 @@ def make_squad_dataset(
         )
     else:
         fmt_fn = lambda x: _formatting_prompts_func_with_chat_template(
-            x, tokenizer, eos_token_id, pad_token_id, seq_length, padding, truncation
+            x,
+            tokenizer,
+            eos_token_id,
+            pad_token_id,
+            seq_length,
+            padding,
+            truncation,
+            mask_generation_prompt=mask_generation_prompt,
         )  # noqa: E731
 
     # map the dataset
@@ -170,6 +189,8 @@ class SquadConfig:
     """Optional truncation strategy."""
     chat_template: str | None = None
     """Optional Jinja template string or path overriding ``tokenizer.chat_template``."""
+    mask_generation_prompt: bool = True
+    """Exclude the chat template's generation prompt from loss."""
 
     def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> LazyMappedDataset:
         """Build the SQuAD :class:`LazyMappedDataset` from this :class:`SquadConfig` and a runtime tokenizer."""
@@ -183,4 +204,5 @@ class SquadConfig:
             padding=self.padding,
             truncation=self.truncation,
             chat_template=self.chat_template,
+            mask_generation_prompt=self.mask_generation_prompt,
         )

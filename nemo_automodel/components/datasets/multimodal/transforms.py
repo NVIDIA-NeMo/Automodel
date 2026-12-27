@@ -23,13 +23,34 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from functools import lru_cache
+from types import ModuleType
+from typing import TYPE_CHECKING, Protocol, overload
 
 import torch
+from PIL import Image
+
+if TYPE_CHECKING:
+    from torchvision.transforms import InterpolationMode
+
+
+class _TorchvisionTransforms(Protocol):
+    """The part of ``torchvision.transforms`` used by ``ImageTransform``."""
+
+    def ToTensor(self) -> Callable[[Image.Image], torch.Tensor]:
+        """Build a transform from a PIL image to a float tensor of shape ``[channels, height, width]``."""
+        ...
+
+    def Normalize(
+        self, *, mean: list[float], std: list[float], inplace: bool
+    ) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Build a transform that normalizes a ``[channels, height, width]`` tensor, keeping its shape."""
+        ...
 
 
 @lru_cache(maxsize=1)
-def _require_torchvision():
+def _require_torchvision() -> tuple[_TorchvisionTransforms, type[InterpolationMode], ModuleType]:
     try:
         from torchvision import transforms
         from torchvision.transforms import InterpolationMode
@@ -62,9 +83,9 @@ class MaxLongEdgeMinShortEdgeResize(torch.nn.Module):
         min_size: int,
         stride: int,
         max_pixels: int,
-        interpolation=None,
-        antialias=True,
-    ):
+        interpolation: InterpolationMode | None = None,
+        antialias: bool = True,
+    ) -> None:
         super().__init__()
         if interpolation is None:
             _, interpolation_mode, _ = _require_torchvision()
@@ -76,17 +97,34 @@ class MaxLongEdgeMinShortEdgeResize(torch.nn.Module):
         self.interpolation = interpolation
         self.antialias = antialias
 
-    def _make_divisible(self, value, stride):
+    def _make_divisible(self, value: int, stride: int) -> int:
         return max(stride, int(round(value / stride) * stride))
 
-    def _apply_scale(self, width, height, scale):
+    def _apply_scale(self, width: int, height: int, scale: float) -> tuple[int, int]:
         new_width = round(width * scale)
         new_height = round(height * scale)
         new_width = self._make_divisible(new_width, self.stride)
         new_height = self._make_divisible(new_height, self.stride)
         return new_width, new_height
 
-    def forward(self, img, img_num=1):
+    @overload
+    def forward(self, img: torch.Tensor, img_num: int = 1) -> torch.Tensor: ...
+
+    @overload
+    def forward(self, img: Image.Image, img_num: int = 1) -> Image.Image: ...
+
+    def forward(  # ty: ignore[invalid-mutable-override]
+        self, img: torch.Tensor | Image.Image, img_num: int = 1
+    ) -> torch.Tensor | Image.Image:
+        """Resize one image, keeping its type.
+
+        Args:
+            img: PIL image, or tensor of shape ``[..., height, width]``.
+            img_num: Number of images in the sample; they share the ``max_pixels`` budget.
+
+        Returns:
+            The resized image, with both edges divisible by ``stride``.
+        """
         if isinstance(img, torch.Tensor):
             height, width = img.shape[-2:]
         else:
@@ -118,13 +156,13 @@ class ImageTransform:
 
     def __init__(
         self,
-        max_image_size,
-        min_image_size,
-        image_stride,
-        max_pixels=14 * 14 * 9 * 1024,
-        image_mean=(0.5, 0.5, 0.5),
-        image_std=(0.5, 0.5, 0.5),
-    ):
+        max_image_size: int,
+        min_image_size: int,
+        image_stride: int,
+        max_pixels: int = 14 * 14 * 9 * 1024,
+        image_mean: Sequence[float] = (0.5, 0.5, 0.5),
+        image_std: Sequence[float] = (0.5, 0.5, 0.5),
+    ) -> None:
         tv_transforms, _, _ = _require_torchvision()
         self.stride = image_stride
 
@@ -137,8 +175,16 @@ class ImageTransform:
         self.to_tensor_transform = tv_transforms.ToTensor()
         self.normalize_transform = tv_transforms.Normalize(mean=list(image_mean), std=list(image_std), inplace=True)
 
-    def __call__(self, img, img_num=1):
-        img = self.resize_transform(img, img_num=img_num)
-        img = self.to_tensor_transform(img)
-        img = self.normalize_transform(img)
-        return img
+    def __call__(self, img: Image.Image, img_num: int = 1) -> torch.Tensor:
+        """Convert one PIL image to a normalized tensor.
+
+        Args:
+            img: Input image; the BAGEL datasets pass RGB.
+            img_num: Number of images in the sample; they share the ``max_pixels`` budget.
+
+        Returns:
+            Float tensor of shape ``[channels, height, width]``.
+        """
+        resized = self.resize_transform(img, img_num=img_num)
+        tensor = self.to_tensor_transform(resized)
+        return self.normalize_transform(tensor)

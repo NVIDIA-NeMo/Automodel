@@ -16,12 +16,43 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
 from datasets import Dataset, Features, Sequence, Value
 
+from nemo_automodel.components.datasets.utils import pack_features_for_thd, packed_sequence_thd_collater
+
 if TYPE_CHECKING:
+    import torch
     from transformers import PreTrainedTokenizerBase
+
+
+def mock_packed_thd_collater(batch: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor | str]:
+    """Split each synthetic GPT mock row into two to eight unpadded THD documents.
+
+    Args:
+        batch: CPU rows of equal length with input_ids and shifted labels. The
+            first token of each indexed mock row seeds its document boundaries,
+            independent of rank, batch size and iteration order.
+
+    Returns:
+        THD batch with document-relative positions and masked final targets.
+    """
+    packs = []
+    for row in batch:
+        tokens = row["input_ids"].tolist()
+        labels = row["labels"].tolist()
+        size = len(tokens)
+        if size < 3:
+            raise ValueError("Packed GPT mock rows need at least three tokens")
+        rng = random.Random(tokens[0])
+        # Leave at least one supervised target in each row, even with one-token documents.
+        count = rng.randint(2, min(8, size - 1))
+        boundaries = [0, *sorted(rng.sample(range(1, size), count - 1)), size]
+        docs = [{"input_ids": tokens[a:b], "labels": labels[a : b - 1] + [-100]} for a, b in pairwise(boundaries)]
+        packs.append(pack_features_for_thd(docs))
+    return packed_sequence_thd_collater(packs)
 
 
 def make_vocab(vocab_size: int = 100):

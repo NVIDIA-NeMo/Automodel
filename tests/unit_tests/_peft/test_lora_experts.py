@@ -1441,13 +1441,16 @@ def test_moe_rank_scaling_output_equivalence(moe_config, device):
 
 
 @pytest.mark.parametrize("use_torch_mm", [False, True])
-def test_lora_after_down_zero_tokens_keeps_routing_weights_attached(moe_config, device, use_torch_mm):
+@pytest.mark.parametrize("after_down", [False, True])
+@pytest.mark.parametrize("num_tokens", [0, 10])
+@pytest.mark.parametrize("with_transform", [False, True])
+def test_lora_empty_routes(moe_config, device, use_torch_mm, after_down, num_tokens, with_transform):
     """A rank with no routed tokens still backpropagates into its routing weights.
 
     Under expert parallelism the routing weights come from an all-gather whose backward is
     a collective, so every rank must reach it, including ranks whose experts got no tokens.
     """
-    config = replace(moe_config, apply_router_weight_after_down=True)
+    config = replace(moe_config, apply_router_weight_after_down=after_down)
     orig_experts = GroupedExperts(config).to(device)
     with torch.no_grad():
         orig_experts.gate_and_up_projs.normal_(0, 0.02)
@@ -1455,18 +1458,36 @@ def test_lora_after_down_zero_tokens_keeps_routing_weights_attached(moe_config, 
     orig_experts.use_torch_mm = use_torch_mm
     lora_experts = GroupedExpertsLoRA(orig_experts, lora_dim=4, alpha=8).to(device)
 
-    num_tokens = 10
-    x = torch.randn(num_tokens, config.dim, device=device)
+    x = torch.randn(num_tokens, config.dim, device=device, requires_grad=True)
     token_mask = torch.zeros(num_tokens, dtype=torch.bool, device=device)
     weights = torch.rand(num_tokens, config.n_activated_experts, device=device, requires_grad=True)
     indices = torch.randint(0, config.n_routed_experts, (num_tokens, config.n_activated_experts), device=device)
 
-    out = lora_experts(x, token_mask, weights, indices)
+    transform = nn.Linear(config.dim, config.dim, device=device) if with_transform else None
+    if transform is not None:
+        nn.init.ones_(transform.bias)
+    out = lora_experts(x, token_mask, weights, indices, post_expert_output=transform)
     out.sum().backward()
 
-    torch.testing.assert_close(out, torch.zeros_like(out))
-    assert weights.grad is not None
-    torch.testing.assert_close(weights.grad, torch.zeros_like(weights))
+    torch.testing.assert_close(out, torch.zeros_like(x))
+    transform_params = transform.parameters() if transform is not None else ()
+    for tensor in (x, weights, *lora_experts.parameters(), *transform_params):
+        if tensor.requires_grad:
+            assert tensor.grad is not None
+            torch.testing.assert_close(tensor.grad, torch.zeros_like(tensor))
+
+
+def test_lora_loop_fp32_bias_with_bf16_inputs(moe_config):
+    """FP32 expert biases must not promote the BF16 down-projection input."""
+    experts = GroupedExperts(replace(moe_config, expert_bias=True))
+    with torch.no_grad():
+        experts.init_weights(buffer_device=torch.device("cpu"))
+    layer = GroupedExpertsLoRA(experts, lora_dim=4)
+    x = torch.randn(2, moe_config.dim, dtype=torch.bfloat16, requires_grad=True)
+    out = layer(x, torch.ones(2, dtype=torch.bool), torch.full((2, 2), 0.5), torch.tensor([[0, 1], [1, 0]]))
+    assert out.dtype == x.dtype
+    out.sum().backward()
+    assert torch.isfinite(x.grad).all()
 
 
 def test_init_stacked_lora_a_invalid_method_raises():

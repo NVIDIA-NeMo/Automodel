@@ -1159,6 +1159,35 @@ class TestDeepseekV4GroupedLinear:
         torch.testing.assert_close(gx, ref_gx, rtol=2e-2, atol=2e-2)
         torch.testing.assert_close(gw, ref_gw, rtol=2e-2, atol=2e-2)
 
+    def test_fp8_conversion_keeps_the_grouped_projection(self):
+        """`fp8:` leaves wo_a grouped (same output and gradients) and converts the plain wo_b after it."""
+        pytest.importorskip("torchao.float8", reason="torchao not available")
+        from torchao.float8.float8_linear import Float8Linear
+
+        from nemo_automodel.components.quantization.fp8 import FP8Config, apply_fp8_to_model
+
+        torch.manual_seed(0)
+        n_groups, in_per, out_total = 2, 64, 128
+        model = nn.ModuleDict(
+            {
+                "wo_a": DeepseekV4GroupedLinear(in_per, out_total, n_groups=n_groups),
+                "wo_b": nn.Linear(out_total, 64, bias=False),
+            }
+        )
+        x = torch.randn(3, n_groups, in_per)
+        ref = model["wo_a"](x)
+        (ref_gw,) = torch.autograd.grad(ref.square().sum(), (model["wo_a"].weight,))
+
+        apply_fp8_to_model(model, config=FP8Config(enabled=True, recipe_name="tensorwise", emulate=True))
+
+        assert type(model["wo_a"]) is DeepseekV4GroupedLinear
+        assert isinstance(model["wo_b"], Float8Linear)
+        out = model["wo_a"](x)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        (gw,) = torch.autograd.grad(out.square().sum(), (model["wo_a"].weight,))
+        torch.testing.assert_close(gw, ref_gw, rtol=0, atol=0)
+        assert model["wo_b"](out.flatten(1)).shape == (3, 64)
+
     @pytest.mark.runtime_budget(20, hard_timeout=90, reason="torch.compile tracing of the module")
     def test_compiled_forward_backward_matches_eager_without_graph_breaks(self):
         """Under the compiler the module traces the plain bmm (Dynamo cannot capture a strided out= buffer):

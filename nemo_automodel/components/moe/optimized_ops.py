@@ -158,10 +158,16 @@ class _RouterWeightMulFunction(torch.autograd.Function):
         grad_x = None
         grad_p = None
         if _RW_CORES_COMPILED and grad_out.shape[0] > 0:
-            if ctx.needs_input_grad[0]:
-                grad_x = _rw_bwd_x_dispatch(grad_out, probs, ctx.x_dtype)
             if ctx.needs_input_grad[1] and x is not None:
                 grad_p = _rw_bwd_probs_dispatch(grad_out, x, probs.dtype)
+                # The gate gradient is the last reader of the expert output. Release
+                # its storage before allocating the equally large input gradient.
+                # Autograd preserves the saved tensors when the graph is retained.
+                del x
+                if not torch.compiler.is_compiling():
+                    ctx.maybe_clear_saved_tensors()
+            if ctx.needs_input_grad[0]:
+                grad_x = _rw_bwd_x_dispatch(grad_out, probs, ctx.x_dtype)
             return grad_x, grad_p, None, None
         if ctx.needs_input_grad[0]:
             grad_x = torch.empty(grad_out.shape, dtype=ctx.x_dtype, device=grad_out.device)

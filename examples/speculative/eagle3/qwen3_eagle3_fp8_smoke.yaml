@@ -19,7 +19,7 @@ dist_env:
 
 recipe_args:
   target_model_name_or_path: Qwen/Qwen3-8B
-  draft_attn_implementation: flash_attention_2
+  draft_attn_implementation: eager
   # The harness overwrites train_data_path / output_dir at run time.
   train_data_path: /path/to/train.jsonl
   val_data_path: null

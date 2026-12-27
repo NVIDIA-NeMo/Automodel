@@ -92,7 +92,9 @@ def _fa_backward(dout, q, k, v, out, lse, dq, dk, dv, softmax_scale, causal, det
     )
 
 
-@torch.jit.script
+# Compiled lazily at the first call (always on CUDA: the ring needs flash-attn), which fuses
+# the elementwise merge into one kernel.
+@torch.compile
 def _update_out_and_lse(
     out: torch.Tensor, lse: torch.Tensor, block_out: torch.Tensor, block_lse: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:

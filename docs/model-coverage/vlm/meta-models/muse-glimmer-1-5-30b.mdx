@@ -1,0 +1,33 @@
+---
+title: "Muse-Glimmer-1.5-30B"
+description: "Fine-tune Muse-Glimmer-1.5-30B on MedPix-VQA with NeMo AutoModel, using full language-model and projector training or LoRA adapters on four GB200 GPUs."
+slug: model-coverage/vision-language-models/meta-models/Muse-Glimmer-1.5-30B
+---
+
+[Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) uses the Muse Glimmer architecture with 52 language layers and 50 vision layers. The 1.5 checkpoint uses row-major image positions and pools video features before pixel shuffle.
+
+## Fine-tune on MedPix-VQA
+
+Use the 1.5 tokenizer, chat template, and processor with the checkpoint. Both recipes train for 200 optimizer steps on one node with four GB200 GPUs. They freeze the vision tower.
+
+### Language model and projector
+
+```bash
+uv run automodel examples/vlm_finetune/muse_glimmer/muse_glimmer_1_5_30b_medpix.yaml --nproc-per-node 4
+```
+
+### LoRA adapters
+
+```bash
+uv run automodel examples/vlm_finetune/muse_glimmer/muse_glimmer_1_5_30b_medpix_lora.yaml --nproc-per-node 4
+```
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Image-text-to-text |
+| Architecture | `MuseGlimmerForConditionalGeneration` |
+| Maximum context | 1,048,576 tokens |
