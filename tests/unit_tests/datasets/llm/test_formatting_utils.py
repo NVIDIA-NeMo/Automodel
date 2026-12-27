@@ -19,6 +19,22 @@ import pytest
 from nemo_automodel.components.datasets.llm import formatting_utils
 
 
+@pytest.mark.parametrize("original_id", [None, 0, 7])
+def test_add_pad_token_returns_original_id(original_id, monkeypatch):
+    monkeypatch.setattr(formatting_utils, "_warned_add_pad_token", set())
+
+    class Tokenizer:
+        eos_token_id = 7
+        eos_token = "</s>"
+        pad_token_id = original_id
+        pad_token = None if original_id is None else "<pad>"
+
+    tokenizer = Tokenizer()
+    assert formatting_utils._add_pad_token(tokenizer) == original_id
+    assert tokenizer.pad_token_id == (7 if original_id is None else original_id)
+    assert tokenizer.pad_token == ("</s>" if original_id is None else "<pad>")
+
+
 class _CountingTokenizer:
     """Minimal tokenizer stub: each message renders to a fixed token count.
 
