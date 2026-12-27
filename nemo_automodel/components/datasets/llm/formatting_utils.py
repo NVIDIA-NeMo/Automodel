@@ -83,7 +83,7 @@ def _resolve_chat_template(chat_template: str | None) -> str | None:
 
 
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizer
+    from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase
 
 GENERATION_REGEX = re.compile(r"\{%-?\s+generation\s+-?%\}")
 
@@ -684,7 +684,7 @@ def _pad_to_seq_length(sample: list[int], pad_token_id: int, seq_length: int) ->
 _warned_add_pad_token: set[str] = set()
 
 
-def _add_pad_token(tokenizer: "PreTrainedTokenizer") -> int | None:
+def _add_pad_token(tokenizer: "PreTrainedTokenizerBase") -> int | None:
     """Set missing padding attributes from EOS and return the original pad ID, including zero."""
     pad_token_id = None
     if getattr(tokenizer, "pad_token_id", None) is None:
