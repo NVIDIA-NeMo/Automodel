@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import ClassVar, TypeAlias
+from typing import TYPE_CHECKING, ClassVar, TypeAlias
 
 import torch
 import torch.utils.data
@@ -49,6 +49,9 @@ from nemo_automodel.components.datasets.vlm.utils import (
     _preload_media,
     json2token,
 )
+
+if TYPE_CHECKING:
+    from nemo_automodel.components.datasets.vlm.neat_packing_vlm import SavedTokenCounts
 
 logger = logging.getLogger(__name__)
 
@@ -1431,8 +1434,11 @@ class MetaSource:
             train_on_last_turn_only=config.get("train_on_last_turn_only", False),
             record_format=config.get("format"),
         )
-        for key in ("data_augment", "train_on_last_turn_only"):
-            if not isinstance(getattr(source, key), bool):
+        for key, value in (
+            ("data_augment", source.data_augment),
+            ("train_on_last_turn_only", source.train_on_last_turn_only),
+        ):
+            if not isinstance(value, bool):
                 raise ValueError(f"Dataset '{name}': '{key}' must be a boolean")
         if source.record_format not in (None, "openai"):
             raise ValueError(f"Dataset '{name}': unknown 'format' {source.record_format!r}; expected \"openai\"")
@@ -1510,7 +1516,7 @@ class MetaDatasetConfig:
     samples each rank's own slice instead of splitting it again."""
     index_dir: str | None = None
     """Sample index of the meta file, built beforehand with ``python -m
-    nemo_automodel.components.datasets.vlm.sample_index``. Each rank then reads records from disk as they
+    nemo_automodel.recipes.vlm.sample_index``. Each rank then reads records from disk as they
     are used, instead of holding its whole share in memory, and packing takes the token counts from the
     index instead of counting at startup. Needs ``shard_data``."""
 
@@ -1534,6 +1540,16 @@ class MetaDatasetConfig:
             The rank's examples from the selected source datasets: a list, or with ``index_dir`` a
             sequence that reads each one when it is indexed.
         """
+        return self.build_with_counts(rank=rank, world_size=world_size)[0]
+
+    def build_with_counts(
+        self, *, rank: int | None = None, world_size: int | None = None
+    ) -> tuple[Sequence[ConversationSample], SavedTokenCounts | None]:
+        """Build the dataset as :meth:`build` does, with its samples' saved token counts.
+
+        Returns:
+            The rank's examples, and their token counts if ``index_dir`` has them.
+        """
         if self.index_dir is not None:
             from nemo_automodel.components.datasets.vlm.sample_index import load_indexed_samples
 
@@ -1541,13 +1557,14 @@ class MetaDatasetConfig:
                 initialized = torch.distributed.is_available() and torch.distributed.is_initialized()
                 rank = torch.distributed.get_rank() if initialized else 0
                 world_size = torch.distributed.get_world_size() if initialized else 1
-            return load_indexed_samples(
+            samples = load_indexed_samples(
                 self.index_dir,
                 read_meta_sources(self.path_or_dataset, self.dataset_names),
                 rank=rank,
                 world_size=world_size,
             )
-        return make_meta_dataset(
+            return samples, samples.counts
+        samples = make_meta_dataset(
             path_or_dataset=self.path_or_dataset,
             dataset_names=self.dataset_names,
             split=self.split,
@@ -1555,6 +1572,7 @@ class MetaDatasetConfig:
             rank=rank,
             world_size=world_size,
         )
+        return samples, None
 
 
 def make_meta_dataset(
@@ -1674,7 +1692,7 @@ def make_meta_dataset(
     # (important for StatefulDataLoader resume).
     sources = read_meta_sources(path_or_dataset, dataset_names)
 
-    def _load_one_dataset(source):
+    def _load_one_dataset(source: MetaSource) -> tuple[str, list[ConversationSample], dict[str, float | int]]:
         """Load and convert a single dataset. Returns (name, examples, timing_dict)."""
         t_start = time.monotonic()
         ds_name, file_name, sample_ratio = source.name, source.file_name, source.sample_ratio

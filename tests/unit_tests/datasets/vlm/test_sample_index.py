@@ -18,6 +18,7 @@ import json
 import os
 import pickle
 import random
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,7 +26,7 @@ import pytest
 
 from nemo_automodel.components.datasets.vlm import sample_index
 from nemo_automodel.components.datasets.vlm.datasets import MetaDatasetConfig, read_meta_sources
-from nemo_automodel.components.datasets.vlm.neat_packing_vlm import LengthEstimator, NeatPackConfig
+from nemo_automodel.components.datasets.vlm.neat_packing_vlm import LengthEstimator, NeatPackConfig, SavedTokenCounts
 from nemo_automodel.components.datasets.vlm.sample_index import IndexedSamples, SampleIndexBuilder
 
 pytestmark = [pytest.mark.cpu_only, pytest.mark.timeout(120)]
@@ -94,10 +95,19 @@ def _config(meta: Path, index: Path | None, **options) -> MetaDatasetConfig:
     return MetaDatasetConfig(str(meta), shard_data=True, index_dir=str(index) if index else None, **options)
 
 
-def _bins(samples: object, processor: _Processor | None = None) -> list[list[int]]:
+def _bins(
+    samples: object, processor: _Processor | None = None, saved_counts: SavedTokenCounts | None = None
+) -> list[list[int]]:
     config = NeatPackConfig(pack_size=200, drop_long_samples=True)
     inner = SimpleNamespace(inject_fake_images=False)
-    return config.build(dataset=inner, padding_idx=0, ds_raw=samples, processor=processor or _Processor()).bins
+    packs = config.build(
+        dataset=inner,
+        padding_idx=0,
+        ds_raw=samples,
+        processor=processor or _Processor(),
+        saved_counts=saved_counts,
+    )
+    return packs.bins
 
 
 @pytest.mark.parametrize("world_size", [2, 3, 7])
@@ -112,11 +122,11 @@ def test_each_rank_gets_the_samples_and_packs_of_a_sharded_load(meta: Path, tmp_
         assert samples == loaded
         assert [key is not None for key in keys] == [sample.get("data_augment", False) for sample in loaded]
         # Counting the indexed samples one by one plans the same packs as their saved counts.
-        assert _bins(indexed) == _bins([indexed[i] for i in range(len(indexed))])
+        assert _bins(indexed, saved_counts=indexed.counts) == _bins([indexed[i] for i in range(len(indexed))])
     names = [name for name in RATIOS] + ["tiny"]
     loaded = _config(meta, None, dataset_names=names).build(rank=1, world_size=world_size)
     indexed = _config(meta, tmp_path / "index", dataset_names=names).build(rank=1, world_size=world_size)
-    assert _bins(indexed) == _bins(loaded)
+    assert _bins(indexed, saved_counts=indexed.counts) == _bins(loaded)
 
 
 def test_augmentation_is_the_same_at_any_number_of_ranks_and_differs_between_copies(meta: Path, tmp_path: Path) -> None:
@@ -167,11 +177,14 @@ def test_an_index_that_does_not_fit_is_rejected(meta: Path, tmp_path: Path) -> N
     with pytest.raises(FileExistsError, match="already exists"):
         _build(meta, index)
     samples = _config(meta, index).build(rank=0, world_size=2)
-    for processor in (_Processor("b"), None):
-        with pytest.raises(ValueError, match="built with another processor"):
-            samples.token_counts(LengthEstimator.for_processor(processor, inject_fake_images=False).fingerprint())
     with pytest.raises(ValueError, match="built with another processor"):
-        samples.token_counts(LengthEstimator.for_processor(_Processor(), inject_fake_images=True).fingerprint())
+        _bins(samples, _Processor("b"), samples.counts)
+    for processor, inject_fake_images in ((None, False), (_Processor(), True)):
+        estimator = LengthEstimator.for_processor(processor, inject_fake_images=inject_fake_images)
+        with pytest.raises(ValueError, match="built with another processor"):
+            samples.counts.check(estimator.fingerprint())
+    with pytest.raises(ValueError, match="one count for each of its samples"):
+        _bins([samples[0]], saved_counts=samples.counts)
 
     entries = json.loads(meta.read_text())
     entries["half"]["sample_ratio"] = 0.6
@@ -184,6 +197,79 @@ def test_an_index_that_does_not_fit_is_rejected(meta: Path, tmp_path: Path) -> N
         f.write(json.dumps(_record("new", False)) + "\n")
     with pytest.raises(ValueError, match="full.jsonl' changed after"):
         _config(meta, index).build(rank=0, world_size=2)
+
+
+@pytest.mark.parametrize("rows", [3, 5000])
+def test_an_edit_that_keeps_the_file_size_is_noticed(tmp_path: Path, rows: int) -> None:
+    """In a small file, and in one of which only some blocks are read."""
+    data, meta, index = tmp_path / "data.jsonl", tmp_path / "meta.json", tmp_path / "index"
+
+    def line(text: str) -> str:
+        return json.dumps(_record(text, False)) + "\n"
+
+    lines = [line(f"{i:06d} " + "x" * 60) for i in range(rows)]
+    data.write_text("".join(lines) + line("y" * 500))
+    size = data.stat().st_size
+    assert (size > sample_index._CHECKSUM_BLOCKS * sample_index._CHECKSUM_BLOCK_BYTES) == (rows == 5000)
+    meta.write_text(json.dumps({"data": {"file_name": "data.jsonl"}}))
+    before = SampleIndexBuilder(str(index), read_meta_sources(str(meta)), _estimator())
+    before.build_part(0, 1, workers=1)
+    before.merge(1)
+    assert len(_config(meta, index).build(rank=0, world_size=1)) == rows + 1
+
+    # A new second record, and a last one that is shorter by as much.
+    data.write_text(lines[0] + line("new") + "".join(lines[1:]) + line("y" * (500 - len(line("new")))))
+    assert data.stat().st_size == size
+    with pytest.raises(ValueError, match="data.jsonl' changed after"):
+        _config(meta, index).build(rank=0, world_size=1)
+    # Nor is a part from before the edit used in a new build.
+    assert SampleIndexBuilder(str(index), read_meta_sources(str(meta)), _estimator()).plan_id != before.plan_id
+
+
+def test_overwriting_replaces_an_index_and_nothing_else(meta: Path, tmp_path: Path) -> None:
+    index = tmp_path / "index"
+    _build(meta, index)
+    builder = SampleIndexBuilder(str(index), read_meta_sources(str(meta)), _estimator(_Processor("b")))
+    builder.build_part(0, 1, workers=1)
+    with pytest.raises(ValueError, match="parts must be at least 1"):
+        builder.merge(0, overwrite=True)
+    assert json.loads((index / "index.json").read_text())["fingerprint"] == _estimator().fingerprint()
+    # A stray file keeps the directory, and the index in it, as they were.
+    (index / "notes.txt").write_text("mine")
+    before = {path.name: path.read_bytes() for path in index.iterdir()}
+    with pytest.raises(ValueError, match="holds more than a sample index, such as 'notes.txt'"):
+        builder.merge(1, overwrite=True)
+    assert {path.name: path.read_bytes() for path in index.iterdir()} == before
+    (index / "notes.txt").unlink()
+    names = {path.name for path in tmp_path.iterdir()}
+    builder.merge(1, overwrite=True)
+    assert json.loads((index / "index.json").read_text())["fingerprint"] == _estimator(_Processor("b")).fingerprint()
+    assert {path.name for path in tmp_path.iterdir()} == names - {"index.parts"}  # Nothing is left behind.
+
+    # The data directory, a link, a file, and a directory with an index.json of something else.
+    (tmp_path / "link").symlink_to(index)
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "index.json").write_text("[]")
+    contents = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    for target, message in (
+        (tmp_path, "holds more than"),
+        (tmp_path / "link", "is not a directory"),
+        (meta, "is not a directory"),
+        (tmp_path / "other", "no valid index.json"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            sample_index.check_replaceable(target)
+        with pytest.raises(ValueError, match=re.escape(str(target))):
+            _overwrite(meta, target)
+    assert {path: path.read_bytes() for path in contents} == contents
+    sample_index.check_replaceable(tmp_path / "missing")
+
+
+def _overwrite(meta: Path, target: Path) -> None:
+    builder = SampleIndexBuilder(str(target), read_meta_sources(str(meta)), _estimator())
+    builder.parts_dir = meta.parent.parent / f"{meta.parent.name}-{target.name}.parts"
+    builder.build_part(0, 1, workers=1)
+    builder.merge(1, overwrite=True)
 
 
 def test_building_names_the_line_it_cannot_index(meta: Path, tmp_path: Path) -> None:

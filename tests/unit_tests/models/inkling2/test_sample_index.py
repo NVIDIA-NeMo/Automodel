@@ -22,9 +22,9 @@ import torch
 import yaml
 from PIL import Image
 
-from nemo_automodel.components.datasets.vlm import sample_index
 from nemo_automodel.components.models.inkling2.processing import Inkling2Processor, image_grid
 from nemo_automodel.recipes._typed_config import RecipeConfig
+from nemo_automodel.recipes.vlm import sample_index
 
 from .test_multimodal import released_tokenizer
 
@@ -153,13 +153,18 @@ def test_a_recipe_trains_from_the_index_its_command_builds(tmp_path: Path) -> No
     sample_index.main([str(recipe), "--merge", "--parts", "2"])
     with pytest.raises(SystemExit):  # Already built.
         sample_index.main([str(recipe)])
+    for wrong in (["--parts", "0"], ["--part", "2", "--parts", "2"], ["--workers", "-1"], ["--part", "0", "--merge"]):
+        with pytest.raises(SystemExit):
+            sample_index.main([str(recipe), "--overwrite", *wrong])
+    with pytest.raises(ValueError, match="holds more than a sample index"):  # The data directory.
+        sample_index.main([str(recipe), "--overwrite", "--dataset.index_dir", str(tmp_path)])
 
     config = RecipeConfig(sample_index.load_recipe(str(recipe)))
     build = config.vlm_dataloader.build(
         pretrained_model_name_or_path=str(tmp_path / "model"), dp_rank=0, dp_world_size=1, batch_size=1, cp_size=4
     )
     packs = build.dataloader.dataset
-    totals, _ = packs.inner.dataset.token_counts(packs.inner.dataset._fingerprint)
+    totals = packs.inner.dataset.counts.total_tokens.tolist()
     assert len(totals) == len(packs.inner) > 36
     for i, total in enumerate(totals):
         assert packs.inner[i]["input_ids"].shape[0] == total

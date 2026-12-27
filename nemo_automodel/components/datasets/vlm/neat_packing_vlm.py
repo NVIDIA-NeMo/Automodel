@@ -42,8 +42,9 @@ import time
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal, NamedTuple, Protocol, TypeAlias, runtime_checkable
+from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Protocol, TypeAlias, cast
 
+import numpy as np
 import torch
 import torch.utils.data
 from datasets import Dataset as HfDataset
@@ -370,17 +371,51 @@ def _estimate_sample_length(
     return _SampleLengthEstimate(text_tokens + media_tokens, media_tokens, unsized_media)
 
 
-@runtime_checkable
-class CountedSamples(Protocol):
-    """A raw dataset whose token counts were made beforehand, such as ``IndexedSamples``."""
+@dataclass(frozen=True)
+class SavedTokenCounts:
+    """Token counts of a raw dataset's samples that were made beforehand, such as a sample index's."""
 
-    def token_counts(self, fingerprint: str | None) -> tuple[list[int], list[int]]:
-        """Return every sample's total and media tokens, or raise if they were counted differently.
+    total_tokens: np.ndarray
+    """Each sample's token count before the label shift, of shape ``[samples]``."""
+    media_tokens: np.ndarray
+    """The media tokens within it, of shape ``[samples]``."""
+    fingerprint: str
+    """What the counts depend on; see :meth:`LengthEstimator.fingerprint`."""
 
-        Args:
-            fingerprint: The caller's :meth:`LengthEstimator.fingerprint`.
+    def check(self, fingerprint: str | None) -> None:
+        """Raise unless the counts were made with the settings that ``fingerprint`` identifies."""
+        if fingerprint != self.fingerprint:
+            raise ValueError(
+                "The sample index was built with another processor, chat template, effort level or image "
+                "setting than this recipe uses, so its token counts may be wrong. Rebuild it with "
+                "python -m nemo_automodel.recipes.vlm.sample_index RECIPE --overwrite"
+            )
+
+
+class ExactTokenCounter(Protocol):
+    """A processor that counts a conversation's packed tokens exactly, without decoding pixels."""
+
+    def estimate_packed_tokens(self, conversation: Sequence[dict[str, Any]], **template_kwargs: Any) -> tuple[int, int]:
+        """Return the conversation's total tokens before the label shift, and the media tokens within them."""
+        ...
+
+    def packing_fingerprint(self) -> str | None:
+        """Identify everything besides a conversation that the counts depend on.
+
+        None if the processor cannot, in which case its counts cannot be saved for later runs.
         """
         ...
+
+
+def _exact_token_counter(processor: "ProcessorMixin | None") -> ExactTokenCounter | None:
+    """Return the processor if it counts its own token expansion exactly, using image headers.
+
+    TODO: Clean up the processor/packing token-counting contract to replace this runtime method
+    lookup, the only one, with an explicit interface.
+    """
+    if getattr(processor, "estimate_packed_tokens", None) is None:
+        return None
+    return cast(ExactTokenCounter, processor)
 
 
 @dataclass(frozen=True)
@@ -388,7 +423,7 @@ class LengthEstimator:
     """Estimates the length of one raw sample at a time, in this process or a worker."""
 
     processor: "ProcessorMixin | None"
-    token_counter: Callable[..., tuple[int, int]] | None
+    token_counter: ExactTokenCounter | None
     inject_fake_images: bool
     image_cfg: dict | None
     video_cfg: dict | None
@@ -409,11 +444,8 @@ class LengthEstimator:
         """
         return cls(
             processor=processor,
-            # A processor may count its own token expansion exactly using image headers.
-            # Keep the generic resize/character heuristic for processors without it.
-            # TODO: Clean up the processor/packing token-counting contract to replace
-            # this runtime method lookup with an explicit interface.
-            token_counter=getattr(processor, "estimate_packed_tokens", None),
+            # Keep the generic resize/character heuristic for processors without exact counts.
+            token_counter=_exact_token_counter(processor),
             inject_fake_images=inject_fake_images,
             image_cfg=LengthGroupedSampler._extract_image_config(processor) if processor is not None else None,
             video_cfg=LengthGroupedSampler._extract_video_config(processor) if processor is not None else None,
@@ -424,13 +456,12 @@ class LengthEstimator:
     def fingerprint(self) -> str | None:
         """Identify everything besides the sample that exact counts depend on.
 
-        None unless the processor counts exactly and says, with ``packing_fingerprint``, what
-        its counts depend on.
+        None unless the processor counts exactly and can identify what its counts depend on.
         """
-        describe = getattr(self.processor, "packing_fingerprint", None)
-        if self.token_counter is None or describe is None:
+        settings = None if self.token_counter is None else self.token_counter.packing_fingerprint()
+        if settings is None:
             return None
-        return hashlib.sha256(f"{describe()}|fake images: {self.inject_fake_images}".encode()).hexdigest()
+        return hashlib.sha256(f"{settings}|fake images: {self.inject_fake_images}".encode()).hexdigest()
 
     def estimate(self, example: ConversationSample, index: int = 0) -> _SampleLengthEstimate:
         """Estimate one raw sample.
@@ -454,7 +485,9 @@ class LengthEstimator:
         if self.inject_fake_images and not _conversation_has_media(conversation):
             conversation, _ = inject_fake_image(conversation, self.processor)
         # Per-sample chat template options (tools, reasoning effort) change the rendering.
-        total, media = self.token_counter(conversation, **(example.get("chat_template_kwargs") or {}))
+        total, media = self.token_counter.estimate_packed_tokens(
+            conversation, **(example.get("chat_template_kwargs") or {})
+        )
         return _SampleLengthEstimate(total, media, 0)
 
 
@@ -477,17 +510,21 @@ def _estimate_in_worker(index: int) -> _SampleLengthEstimate:
     return estimator.estimate(ds_raw[index], index)
 
 
-def _estimate_lengths(estimator: LengthEstimator, ds_raw: _RawSamples, workers: int) -> Iterator[_SampleLengthEstimate]:
+def _estimate_lengths(
+    estimator: LengthEstimator, ds_raw: _RawSamples, workers: int, saved_counts: SavedTokenCounts | None = None
+) -> Iterator[_SampleLengthEstimate]:
     """Yield the estimates of every sample in order.
 
     Args:
         estimator: Estimates one sample.
-        ds_raw: The samples. If they were counted beforehand, those counts are used.
+        ds_raw: The samples.
         workers: Processes to spread the work over; 0 or 1 estimates in this process. Workers
             are forked, so they share the dataset's memory instead of receiving a copy.
+        saved_counts: The samples' counts if they were made beforehand, used instead of counting.
     """
-    if isinstance(ds_raw, CountedSamples):
-        for total_tokens, media_tokens in zip(*ds_raw.token_counts(estimator.fingerprint())):
+    if saved_counts is not None:
+        saved_counts.check(estimator.fingerprint())
+        for total_tokens, media_tokens in zip(saved_counts.total_tokens.tolist(), saved_counts.media_tokens.tolist()):
             yield _SampleLengthEstimate(total_tokens, media_tokens, 0)
         return
     count = len(ds_raw)
@@ -951,6 +988,7 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
+        saved_counts: SavedTokenCounts | None = None,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -963,6 +1001,7 @@ class NeatPackConfig:
             processor: Optional HuggingFace processor for accurate media token estimation.
             cp_size: Runtime context-parallel size. THD packing aligns every
                 document to ``2 * cp_size`` when greater than one.
+            saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
@@ -992,6 +1031,7 @@ class NeatPackConfig:
             sequence_alignment=sequence_alignment,
             length_workers=self.length_workers,
             pack_groups=self.pack_groups,
+            saved_counts=saved_counts,
         )
 
 
@@ -1010,6 +1050,7 @@ def neat_pack_dataset_vlm(
     raw_image_token_budget: int | None = None,
     length_workers: int = 0,
     pack_groups: int = 1,
+    saved_counts: SavedTokenCounts | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -1051,6 +1092,7 @@ def neat_pack_dataset_vlm(
             process. The result does not depend on it. Unused for samples counted beforehand.
         pack_groups: Pack sample ``i`` only with samples of the same ``i % pack_groups``, which keeps
             up to that many neighboring samples, such as copies of one record, in different packs.
+        saved_counts: Token counts of ``ds_raw``'s samples made beforehand, used instead of counting.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
@@ -1061,6 +1103,8 @@ def neat_pack_dataset_vlm(
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if pack_groups < 1:
         raise ValueError(f"pack_groups must be at least 1, got {pack_groups}")
+    if saved_counts is not None and (ds_raw is None or len(saved_counts.total_tokens) != len(ds_raw)):
+        raise ValueError("saved_counts needs ds_raw, and one count for each of its samples")
     if get_rope_index is not None and sequence_alignment > 1:
         raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
@@ -1070,7 +1114,7 @@ def neat_pack_dataset_vlm(
         inject_fake_images=ds_raw is not None and dataset.inject_fake_images,
         raw_image_token_budget=raw_image_token_budget,
     )
-    if isinstance(ds_raw, CountedSamples):
+    if saved_counts is not None:
         logger.info("Neat packing VLM: using token counts made beforehand.")
     elif estimator.token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
@@ -1110,7 +1154,7 @@ def neat_pack_dataset_vlm(
         log_interval = max(1, N // 10)  # log every 10%
         t0 = time.perf_counter()
 
-        for i, estimate in enumerate(_estimate_lengths(estimator, ds_raw, length_workers)):
+        for i, estimate in enumerate(_estimate_lengths(estimator, ds_raw, length_workers, saved_counts)):
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift
             if est_len > pack_size:

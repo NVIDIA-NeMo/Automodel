@@ -681,7 +681,7 @@ class Inkling2Processor(ProcessorMixin):
     def packing_fingerprint(self) -> str:
         """Identify everything besides a conversation that estimate_packed_tokens depends on.
 
-        Token counts made beforehand are only used by a processor with the same value.
+        Token counts saved in a sample index are only used by a processor with the same value.
         """
         vocabulary = json.loads(self.tokenizer.backend_tokenizer.to_str())
         for key in ("padding", "truncation"):  # Set by each call, and not by counting.

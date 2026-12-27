@@ -131,14 +131,19 @@ dataset:
 ```
 
 ```bash
-python -m nemo_automodel.components.datasets.vlm.sample_index recipe.yaml
+python -m nemo_automodel.recipes.vlm.sample_index recipe.yaml
 ```
 
 The index holds each record's position and token count. Training then packs from the saved
 counts and reads records from disk as it uses them. One index serves any number of GPUs and any
 pack length. To build it on several nodes, run `--part I --parts N` for every part and then
-`--merge --parts N`. Rebuild it after changing the data or the recipe's processor section;
-training stops with an error if it does not fit them.
+`--merge --parts N`. `--overwrite` replaces an index, and refuses a directory that holds anything else.
+
+Rebuild the index after changing the data or the recipe's processor section. Training stops with an
+error at startup if the processor or a source's settings changed, or if a data file has another size
+or checksum. The checksum covers all of a file up to 64 KB and 16 evenly spread blocks of a larger one,
+so a small edit that keeps a larger file's size can go unnoticed. Images are not checked: rebuild
+after replacing one whose size its record does not state.
 
 A source with a `sample_ratio` above 1 repeats its records, and packing tends to put a record's
 copies in the same pack. Set `packed_sequence.pack_groups` to at least the largest `sample_ratio`,

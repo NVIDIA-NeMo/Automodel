@@ -877,13 +877,14 @@ def test_build_source_forwards_processor_tokenizer_to_text_dataset():
         processor_config=VlmProcessorConfig(factory=lambda: processor),
     )
 
-    dataset, returned_processor = config._build_source(
+    dataset, returned_processor, saved_counts = config._build_source(
         pretrained_model_name_or_path="unused", dp_rank=0, dp_world_size=1, dataset_build_context=None
     )
 
     assert ds_cfg.received_tokenizer is inner_tokenizer  # tokenizer, not the processor
     assert returned_processor is processor  # processor still returned for pretokenization/collation
     assert dataset == ["sample"]
+    assert saved_counts is None  # only an indexed dataset has them
 
 
 def test_vlm_dataloader_drops_dataset_tokenizer_block():

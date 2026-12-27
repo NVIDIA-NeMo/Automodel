@@ -27,17 +27,17 @@ Build it with the recipe that will use it, whose dataset section names it::
       shard_data: true
       index_dir: /data/index
 
-    python -m nemo_automodel.components.datasets.vlm.sample_index recipe.yaml
+    python -m nemo_automodel.recipes.vlm.sample_index recipe.yaml
 
 To spread a large dataset over nodes, run ``--part I --parts N`` once for each part and then
 ``--merge``. A finished part is kept, so a part that failed can be run again on its own.
 
-An index directory holds ``index.json`` (the sources and what the counts depend on) and three
-arrays with one entry per sample, in the order a sharded load keeps them: sources by name, lines
-in file order, and the copies that ``sample_ratio`` makes of a line next to each other.
+An index directory holds ``index.json`` (the sources, a checksum of each data file, and what the
+counts depend on) and three arrays with one entry per sample, in the order a sharded load keeps
+them: sources by name, lines in file order, and the copies that ``sample_ratio`` makes of a line
+next to each other.
 """
 
-import argparse
 import dataclasses
 import gc
 import hashlib
@@ -45,32 +45,27 @@ import json
 import logging
 import multiprocessing
 import os
-import shutil
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any
+from typing import IO
 
 import numpy as np
 
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.datasets import (
-    MetaDatasetConfig,
     MetaSource,
     _iter_jsonl_byte_range,
     _line_copies,
-    read_meta_sources,
 )
-from nemo_automodel.components.datasets.vlm.neat_packing_vlm import LengthEstimator
-
-if TYPE_CHECKING:
-    from nemo_automodel.components.config.loader import ConfigNode
+from nemo_automodel.components.datasets.vlm.neat_packing_vlm import LengthEstimator, SavedTokenCounts
 
 logger = logging.getLogger(__name__)
 
-_VERSION = 1
+_VERSION = 2
 # The arrays of an index, one entry per sample.
 _ARRAYS = {"offsets": np.int64, "total_tokens": np.int32, "media_tokens": np.int32}
 # Files are indexed in pieces of about this size, small enough to keep all processes busy to the end.
@@ -78,6 +73,61 @@ _PIECE_BYTES = 64 << 20
 # Open data files kept per process, and the bytes first read for a record.
 _MAX_OPEN_FILES = 256
 _FIRST_READ_BYTES = 256 << 10
+# A data file's checksum covers this many blocks of this size, spread evenly from its first byte to its last.
+_CHECKSUM_BLOCKS, _CHECKSUM_BLOCK_BYTES = 16, 4096
+_CHECKSUM_THREADS = 16
+
+
+def _content_checksum(path: str) -> tuple[int, str]:
+    """Return a data file's size and a checksum of evenly spread blocks of it, or of all of a small file."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if size <= _CHECKSUM_BLOCKS * _CHECKSUM_BLOCK_BYTES:
+            digest.update(f.read())
+        else:
+            for block in range(_CHECKSUM_BLOCKS):
+                offset = (size - _CHECKSUM_BLOCK_BYTES) * block // (_CHECKSUM_BLOCKS - 1)
+                digest.update(os.pread(f.fileno(), _CHECKSUM_BLOCK_BYTES, offset))
+    return size, digest.hexdigest()
+
+
+def _content_checksums(sources: Sequence[MetaSource]) -> list[tuple[int, str]]:
+    """Return :func:`_content_checksum` of every source's file."""
+    with ThreadPoolExecutor(_CHECKSUM_THREADS) as executor:
+        return list(executor.map(_content_checksum, [source.file_name for source in sources]))
+
+
+def check_replaceable(index_dir: str | Path) -> None:
+    """Raise unless ``index_dir`` is missing, empty, or holds a sample index and nothing else.
+
+    Overwriting an index removes its directory, which must not remove anything besides an index.
+    """
+    folder = Path(index_dir)
+    if not folder.exists() and not folder.is_symlink():
+        return
+    if folder.is_symlink() or not folder.is_dir():
+        raise ValueError(f"'{folder}' is not a directory, so it cannot be replaced by a sample index")
+    names = {path.name for path in folder.iterdir()}
+    if not names:
+        return
+    others = sorted(names - {"index.json", *(f"{name}.npy" for name in _ARRAYS)})
+    if others:
+        raise ValueError(f"'{folder}' holds more than a sample index, such as '{others[0]}'; it is not overwritten")
+    try:
+        manifest = json.loads((folder / "index.json").read_text())
+        valid = manifest.keys() >= {"version", "fingerprint", "sources"}
+    except (OSError, ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise ValueError(f"'{folder}' has no valid index.json, so it may not be a sample index; it is not overwritten")
+
+
+def _remove_index(folder: Path) -> None:
+    """Delete an index's own files and then its directory, which fails if anything else is in it."""
+    for name in ("index.json", *(f"{name}.npy" for name in _ARRAYS)):
+        (folder / name).unlink(missing_ok=True)
+    folder.rmdir()
 
 
 # ---------------------------------------------------------------------------
@@ -94,9 +144,7 @@ class IndexedSamples(Sequence[ConversationSample]):
         source_ids: np.ndarray,
         offsets: np.ndarray,
         copies: np.ndarray,
-        total_tokens: np.ndarray,
-        media_tokens: np.ndarray,
-        fingerprint: str,
+        counts: SavedTokenCounts,
     ) -> None:
         """Describe the samples; all arrays have shape ``[samples]``.
 
@@ -105,17 +153,13 @@ class IndexedSamples(Sequence[ConversationSample]):
             source_ids: Index into ``sources`` of each sample.
             offsets: Byte offset of each sample's line in its source's file.
             copies: Which copy of its line each sample is, from 0.
-            total_tokens: Each sample's token count before the label shift.
-            media_tokens: The media tokens within it.
-            fingerprint: What the counts depend on; see ``LengthEstimator.fingerprint``.
+            counts: Every sample's saved token counts.
         """
         self.sources = sources
         self._source_ids = source_ids
         self._offsets = offsets
         self._copies = copies
-        self._total_tokens = total_tokens
-        self._media_tokens = media_tokens
-        self._fingerprint = fingerprint
+        self.counts = counts
         self._files: OrderedDict[str, IO[bytes]] = OrderedDict()
 
     def __len__(self) -> int:
@@ -130,26 +174,13 @@ class IndexedSamples(Sequence[ConversationSample]):
             sample["augment_key"] = _augment_key(source.name, offset, int(self._copies[index]))
         return sample
 
-    def __getstate__(self) -> dict[str, Any]:
-        """Leave open files behind when a dataloader worker is spawned."""
-        return self.__dict__ | {"_files": OrderedDict()}
-
-    def token_counts(self, fingerprint: str | None) -> tuple[list[int], list[int]]:
-        """Return every sample's total and media token counts.
-
-        Args:
-            fingerprint: What the caller's own counts would depend on.
-
-        Raises:
-            ValueError: The index was built with other settings, so its counts may be wrong.
-        """
-        if fingerprint != self._fingerprint:
-            raise ValueError(
-                "The sample index was built with another processor, chat template, effort level or image "
-                "setting than this recipe uses, so its token counts may be wrong. Rebuild it with "
-                "python -m nemo_automodel.components.datasets.vlm.sample_index RECIPE --overwrite"
-            )
-        return self._total_tokens.tolist(), self._media_tokens.tolist()
+    def __reduce__(
+        self,
+    ) -> tuple[
+        type["IndexedSamples"], tuple[Sequence[MetaSource], np.ndarray, np.ndarray, np.ndarray, SavedTokenCounts]
+    ]:
+        """Rebuild from the arrays when a dataloader worker is spawned, leaving open files behind."""
+        return IndexedSamples, (self.sources, self._source_ids, self._offsets, self._copies, self.counts)
 
     def _read_line(self, path: str, offset: int) -> bytes:
         file = self._files.pop(path, None)
@@ -193,13 +224,17 @@ def load_indexed_samples(
     manifest_path = folder / "index.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(
-            f"No sample index in '{index_dir}'; build it with "
-            "python -m nemo_automodel.components.datasets.vlm.sample_index RECIPE"
+            f"No sample index in '{index_dir}'; build it with python -m nemo_automodel.recipes.vlm.sample_index RECIPE"
         )
     manifest = json.loads(manifest_path.read_text())
     if manifest["version"] != _VERSION:
         raise ValueError(f"Sample index '{index_dir}' has version {manifest['version']}, not {_VERSION}; rebuild it")
     indexed = {entry["source"]["name"]: entry for entry in manifest["sources"]}
+    if rank == 0:  # One rank checks the data files, so that a large job does not read them all from every rank.
+        known = [source for source in sources if source.name in indexed]
+        for source, (size, checksum) in zip(known, _content_checksums(known)):
+            if (size, checksum) != (indexed[source.name]["bytes"], indexed[source.name]["checksum"]):
+                raise ValueError(f"'{source.file_name}' changed after sample index '{index_dir}' was built; rebuild it")
     # Maps pages in as they are touched, so a rank reads only its own part.
     arrays = {name: np.load(folder / f"{name}.npy", mmap_mode="r", allow_pickle=False) for name in _ARRAYS}
     parts: dict[str, list[np.ndarray]] = {name: [] for name in ("source_ids", "copies", *_ARRAYS)}
@@ -207,9 +242,6 @@ def load_indexed_samples(
         entry = indexed.get(source.name)
         if entry is None or entry["source"] != dataclasses.asdict(source):
             raise ValueError(f"Dataset '{source.name}' changed after sample index '{index_dir}' was built; rebuild it")
-        # One rank checks, so that a large job does not stat every file from every rank.
-        if rank == 0 and os.path.getsize(source.file_name) != entry["bytes"]:
-            raise ValueError(f"'{source.file_name}' changed after sample index '{index_dir}' was built; rebuild it")
         begin, end = entry["first_sample"], entry["first_sample"] + entry["samples"]
         offsets = arrays["offsets"][begin:end]
         first, last = np.searchsorted(offsets, [entry["bytes"] * r // world_size for r in (rank, rank + 1)])
@@ -230,7 +262,8 @@ def load_indexed_samples(
         index_dir,
         len(sources),
     )
-    return IndexedSamples(sources, **joined, fingerprint=manifest["fingerprint"])
+    counts = SavedTokenCounts(joined["total_tokens"], joined["media_tokens"], manifest["fingerprint"])
+    return IndexedSamples(sources, joined["source_ids"], joined["offsets"], joined["copies"], counts)
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +351,8 @@ class SampleIndexBuilder:
         self.parts_dir = self.index_dir.with_name(self.index_dir.name + ".parts")
         self.sources = sources
         self.estimator = estimator
-        self.sizes = [os.path.getsize(source.file_name) for source in sources]
+        checksums = _content_checksums(sources)
+        self.sizes = [size for size, _ in checksums]
         self.pieces = [
             _Piece(source, piece, pieces)
             for source, size in zip(sources, self.sizes)
@@ -329,10 +363,12 @@ class SampleIndexBuilder:
             "version": _VERSION,
             "fingerprint": fingerprint,
             "sources": [
-                {"source": dataclasses.asdict(source), "bytes": size} for source, size in zip(sources, self.sizes)
+                {"source": dataclasses.asdict(source), "bytes": size, "checksum": checksum}
+                for source, (size, checksum) in zip(sources, checksums)
             ],
         }
-        # Parts of another plan, such as an earlier recipe's, must not be merged into this one.
+        # Parts of another plan, such as an earlier recipe's or of data that changed since, must not be
+        # merged into this one.
         plan = json.dumps([self.manifest, piece_bytes], sort_keys=True)
         self.plan_id = hashlib.sha256(plan.encode()).hexdigest()[:16]
 
@@ -385,10 +421,14 @@ class SampleIndexBuilder:
 
         Args:
             parts: Number of parts the index was built in.
-            overwrite: Replace an index that is already there.
+            overwrite: Replace an index that is already there. A directory that holds anything
+                besides an index is never replaced.
         """
+        if parts < 1:
+            raise ValueError(f"parts must be at least 1, got {parts}")
         if self.index_dir.exists() and not overwrite:
             raise FileExistsError(f"'{self.index_dir}' already exists; pass --overwrite to replace it")
+        check_replaceable(self.index_dir)
         missing = [part for part in range(parts) if not self._part_path(part, parts).exists()]
         if missing:
             raise FileNotFoundError(f"{len(missing)} of {parts} parts are missing, for example {missing[:10]}")
@@ -414,15 +454,29 @@ class SampleIndexBuilder:
                 piece += 1
             entry["first_sample"], entry["samples"] = first, int(counts[begin:piece].sum())
             first += entry["samples"]
-        staging = self.index_dir.with_name(self.index_dir.name + ".partial")
-        shutil.rmtree(staging, ignore_errors=True)
-        staging.mkdir(parents=True)
-        for name in _ARRAYS:
-            np.save(staging / f"{name}.npy", arrays[name], allow_pickle=False)
-        (staging / "index.json").write_text(json.dumps(self.manifest))
-        if self.index_dir.exists():
-            shutil.rmtree(self.index_dir)
-        staging.rename(self.index_dir)
+        # Written next to the index and renamed, so that the old index stays until the new one is complete.
+        self.index_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(prefix=f"{self.index_dir.name}.new-", dir=self.index_dir.parent))
+        try:
+            for name in _ARRAYS:
+                np.save(staging / f"{name}.npy", arrays[name], allow_pickle=False)
+            (staging / "index.json").write_text(json.dumps(self.manifest))
+            staging.chmod(self.parts_dir.stat().st_mode)  # mkdtemp's directories are private.
+            if self.index_dir.exists():
+                check_replaceable(self.index_dir)
+                old = Path(tempfile.mkdtemp(prefix=f"{self.index_dir.name}.old-", dir=self.index_dir.parent))
+                self.index_dir.rename(old)
+                try:
+                    staging.rename(self.index_dir)
+                except OSError:
+                    old.rename(self.index_dir)
+                    raise
+                _remove_index(old)
+            else:
+                staging.rename(self.index_dir)
+        finally:
+            if staging.exists():
+                _remove_index(staging)
         for part in range(parts):
             self._part_path(part, parts).unlink()
         if not any(self.parts_dir.iterdir()):
@@ -435,72 +489,3 @@ class SampleIndexBuilder:
             arrays["total_tokens"].sum(dtype=np.int64),
             arrays["media_tokens"].sum(dtype=np.int64),
         )
-
-
-def load_recipe(recipe: str, overrides: Sequence[str] = ()) -> "ConfigNode":
-    """Load a recipe YAML with command-line overrides, as the training command does."""
-    from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
-
-    return parse_args_and_load_config(argv=["--config", recipe, *overrides])
-
-
-def builder_from_recipe(recipe: str, overrides: Sequence[str] = ()) -> SampleIndexBuilder:
-    """Plan the index that a VLM recipe's ``dataset.index_dir`` names.
-
-    Args:
-        recipe: Path to the recipe YAML.
-        overrides: Command-line overrides, as the training command takes them.
-    """
-    from nemo_automodel.recipes._typed_config import RecipeConfig
-    from nemo_automodel.recipes.vlm.finetune import _get_model_name
-
-    cfg = RecipeConfig(load_recipe(recipe, overrides))
-    loader = cfg.vlm_dataloader
-    dataset = loader.dataset_config if loader is not None else None
-    if not isinstance(dataset, MetaDatasetConfig) or dataset.index_dir is None:
-        raise ValueError(f"'{recipe}' needs a make_meta_dataset dataset section with index_dir")
-    if loader.packing is None or loader.pretokenization is None:
-        raise ValueError(f"'{recipe}' does not pack its samples, so it has no use for a sample index")
-    processor = loader.build_processor(pretrained_model_name_or_path=_get_model_name(cfg.model))
-    estimator = LengthEstimator.for_processor(
-        processor,
-        inject_fake_images=loader.pretokenization.inject_fake_images,
-        raw_image_token_budget=loader.packing.raw_image_token_budget,
-    )
-    return SampleIndexBuilder(
-        dataset.index_dir, read_meta_sources(dataset.path_or_dataset, dataset.dataset_names), estimator
-    )
-
-
-def main(argv: Sequence[str] | None = None) -> None:
-    """Build a sample index from the command line."""
-    parser = argparse.ArgumentParser(
-        prog="python -m nemo_automodel.components.datasets.vlm.sample_index",
-        description="Index a VLM recipe's meta dataset, so that training starts without counting tokens.",
-        allow_abbrev=False,
-        epilog="Other arguments override recipe settings, as in the training command.",
-    )
-    parser.add_argument("recipe", help="the training recipe; its dataset section names the index_dir")
-    parser.add_argument("--part", type=int, help="build only this part, from 0, and do not merge")
-    parser.add_argument("--parts", type=int, default=1, help="number of parts (default 1)")
-    parser.add_argument("--merge", action="store_true", help="join parts built before")
-    parser.add_argument("--workers", type=int, default=0, help="processes; 0 uses every available CPU")
-    parser.add_argument("--overwrite", action="store_true", help="replace an existing index")
-    args, overrides = parser.parse_known_args(argv)
-    if args.merge and args.part is not None:
-        parser.error("--part and --merge are separate steps")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    builder = builder_from_recipe(args.recipe, overrides)
-    if builder.index_dir.exists() and not args.overwrite:
-        parser.error(f"'{builder.index_dir}' already exists; pass --overwrite to replace it")
-    if not args.merge:
-        available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-        workers = args.workers or available
-        for part in range(args.parts) if args.part is None else [args.part]:
-            builder.build_part(part, args.parts, workers)
-    if args.part is None:
-        builder.merge(args.parts, overwrite=args.overwrite)
-
-
-if __name__ == "__main__":
-    main()
