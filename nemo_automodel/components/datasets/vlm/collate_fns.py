@@ -2255,6 +2255,7 @@ def nemotron_omni_collate_fn(
     # Label the rendered ChatML replies before truncation so partial answers keep their prefix.
     assistant_marker = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
     stop_id, newline_id = tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+    image_token_id = cast(int, tokenizer.convert_tokens_to_ids(image_token))
     labels = all_input_ids[0].new_full((len(all_input_ids), target_len), -100)
     padded_input_ids = []
     padded_attention_masks = []
@@ -2263,6 +2264,8 @@ def nemotron_omni_collate_fn(
         row = _build_labels_from_markers(input_ids.unsqueeze(0), assistant_marker, stop_id)[0]
         # Bridge also supervises the newline immediately after each assistant stop token.
         row[1:].masked_fill_((row[:-1] == stop_id) & (input_ids[1:] == newline_id), newline_id)
+        if i in sample_pixel_values or i in sample_pixel_values_videos:
+            row.masked_fill_(input_ids == image_token_id, -100)
         labels[i, :seq_len] = row[:target_len]
         if seq_len > target_len and i in sample_pixel_values_videos:
             # Bridge rejects truncation that would leave a video with no training signal.
@@ -2274,7 +2277,6 @@ def nemotron_omni_collate_fn(
         # The final position is dropped by the label shift below, so any image
         # token at or after ``target_len - 1`` loses its placeholder.
         if seq_len >= target_len and (i in sample_pixel_values or i in sample_pixel_values_videos):
-            image_token_id = cast(int, tokenizer.convert_tokens_to_ids(image_token))
             if bool((input_ids[target_len - 1 :] == image_token_id).any()):
                 # The model scatters the batch's concatenated image features into
                 # the image tokens in order, so a partially kept image would shift

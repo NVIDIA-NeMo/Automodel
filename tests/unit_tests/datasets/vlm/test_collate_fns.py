@@ -849,6 +849,26 @@ def test_omni_chatml_labels(collate_mod: types.ModuleType, cut: bool) -> None:
     assert batch["labels"][0].tolist() == expected[1:]
 
 
+@pytest.mark.parametrize("max_length", [4096, 70])
+def test_omni_masks_image_in_assistant_reply(collate_mod: types.ModuleType, max_length: int) -> None:
+    """Keep the reply and image delimiters supervised even when truncation cuts through the image."""
+    prompt = [10, 25708, 1010, 11, 1010, 10, 3263, 1010, 15773, 1261, 31488, 1046, 11, 1010]
+    header = [10, 1503, 19464, 1010]
+    reply = [12, 13, 1065, 31488, 1626, 19]
+    end = [20, 11, 1010]
+    processor = DummyNemotronOmniTruncationProcessor([prompt + header + reply + [9] * 300 + end])
+    content = [{"type": "text", "text": "A crop."}, {"type": "image", "image": PILImage.new("RGB", (640, 480))}]
+    turns = [{"role": "user", "content": "Return a crop."}, {"role": "assistant", "content": content}]
+    batch = collate_mod.nemotron_omni_collate_fn([{"conversation": turns}], processor, max_length=max_length)
+
+    # Bridge supervises the six tokens through <img> and, if retained, </img> and the ChatML ending.
+    expected = torch.full((max_length - 1,), -100)
+    expected[17:23] = torch.tensor(reply)
+    if max_length == 4096:
+        expected[323:326] = torch.tensor(end)
+    assert torch.equal(batch["labels"][0], expected)
+
+
 def _nemotron_omni_image_examples(n):
     from PIL import Image as PILImage
 
