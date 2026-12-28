@@ -75,16 +75,17 @@ def test_normalize_messages_supports_reasoning_and_tool_call_fields():
     assert none_reasoning[0]["reasoning_content"] == ""
 
 
-def test_normalize_messages_drops_null_tool_calls():
+@pytest.mark.parametrize("no_calls", [None, []])
+def test_normalize_messages_drops_tool_calls_without_calls(no_calls):
     msgs = [
-        {"role": "user", "content": "hi", "tool_calls": None},
-        {"role": "assistant", "content": "hello", "tool_calls": None},
+        {"role": "user", "content": "hi", "tool_calls": no_calls},
+        {"role": "assistant", "content": "hello", "tool_calls": no_calls},
     ]
     assert tcd._normalize_messages(msgs) == [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"},
     ]
-    assert msgs[1]["tool_calls"] is None  # input rows are left untouched
+    assert msgs[1]["tool_calls"] == no_calls  # input rows are left untouched
 
 
 def test_normalize_tool_calls_autofills_missing_id_and_type():
