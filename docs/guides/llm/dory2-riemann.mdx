@@ -1,0 +1,158 @@
+---
+title: "Fine-Tune Dory 2.0 on Riemann-8K"
+description: "Fine-tune Dory 2.0 4B with AutoModel and compare Lean-verified proofs before and after training on Riemann-8K."
+---
+
+After **one epoch** of supervised fine-tuning on [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT), Dory 2.0 4B improved on all four Lean benchmarks. **Macro pass@1 rose from 5.25% to 13.09%.** Within four attempts, the model solved 203 of 905 theorems, up from 115.
+
+## Before and after fine-tuning
+
+**Both checkpoints used four inference loops per token.** We used the same theorems, prompts and generation budgets before and after fine-tuning. For each theorem, each checkpoint generated four independent proofs for Lean to verify.
+
+**Pass@1** estimates the probability that a single attempt succeeds. **Pass@4** measures the fraction of theorems with at least one accepted proof. The macro average gives each benchmark equal weight.
+
+| Benchmark | Theorems | Pass@1 before | Pass@1 after | Pass@4 before | Pass@4 after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| miniF2F | 244 | 13.83% | 22.03% | 26.64% | 31.97% |
+| ProofNet | 186 | 1.08% | 3.63% | 2.69% | 6.99% |
+| DeepSeek-ProverBench | 325 | 6.08% | 17.69% | 13.85% | 25.54% |
+| FATE-M | 150 | 0.00% | 9.00% | 0.00% | 19.33% |
+| **Macro average** | 905 total | **5.25%** | **13.09%** | **10.79%** | **20.96%** |
+
+The fine-tuned model solved 103 theorems that the released model missed and missed 15 that it had solved. That gives **88 additional theorems** within four attempts.
+
+## Training loss over one epoch
+
+![Dory 2.0 4B training loss on Riemann-8K over 360 optimizer updates. The mean fell from 1.0838 over the first 10 updates to 0.7865 over the last 10.](./dory2-riemann-loss.png)
+
+The reference run used 1,440 packs and four GPUs, one pack per GPU per update. That gave **360 optimizer updates** for the full dataset. The gray line shows every update. The blue line shows the trailing 10-update mean, which fell from **1.0838** to **0.7865**.
+
+## Set up training
+
+Start in the checkout containing this tutorial with the [Dory 2.0 training dependencies](/model-coverage/large-language-models/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16) installed. Use a fresh directory on storage accessible to all four ranks.
+
+```bash
+export AUTOMODEL_SRC="$PWD"
+export PYTHONPATH="$AUTOMODEL_SRC${PYTHONPATH:+:$PYTHONPATH}"
+mkdir riemann-work
+cd riemann-work
+```
+
+Long documents require the indexing fixes in FLA 0.6.2 and the matching Dory integration in [AutoModel PR #5530](https://github.com/NVIDIA-NeMo/Automodel/pull/5530). If your AutoModel checkout already supports FLA 0.6.2, skip the next block. For an older checkout that imports `fla.modules.convolution`, use the compatible source revision in a separate directory. Keep the YAML in the original checkout.
+
+```bash
+REV=14f3ec6b627d2a5e4b7b0ef36c9a89d8540bc663
+git -C "$AUTOMODEL_SRC" fetch https://github.com/NVIDIA-NeMo/Automodel.git "$REV"
+git -C "$AUTOMODEL_SRC" worktree add --detach "$PWD/automodel-fla" "$REV"
+export PYTHONPATH="$PWD/automodel-fla:$PYTHONPATH"
+```
+
+If the environment already provides both FLA packages at 0.6.2, skip this installation. Otherwise install them into the working directory.
+
+```bash
+uv pip install --no-deps --target "$PWD/fla-0.6.2" \
+  'flash-linear-attention==0.6.2' 'fla-core==0.6.2'
+export PYTHONPATH="$PWD/fla-0.6.2:$PYTHONPATH"
+```
+
+## Fine-tune for one epoch
+
+The `automodel` CLI runs AutoModel's `TrainFinetuneRecipeForNextTokenPrediction`. `ChatDataset` reads the training split directly from Hugging Face and shuffles it with seed 47. AutoModel packs the conversations with NEAT and caches the result in `.cache/riemann-8k`.
+
+Each Riemann answer already starts with `<think>`. The template in the YAML uses `{% generation %}` to mark the tokens that contribute to the loss, from `<think>` through `<|im_end|>`, inclusive. The system message, user prompt, assistant role header and final newline are excluded. We verified that the packed labels match the reference run for all 8,058 conversations, covering **164,543,516 supervised tokens**.
+
+```bash
+RECIPE="$AUTOMODEL_SRC/examples/llm_finetune/dory2/dory2_0_4b_riemann.yaml"
+export CUDA_DEVICE_MAX_CONNECTIONS=1
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+automodel "$RECIPE" --nproc-per-node 4
+```
+
+| Setting | Value |
+| --- | --- |
+| Parallelism | FSDP2 across ranks 0–3, TP1, CP1 |
+| Update | One pack per GPU, four packs per update |
+| Precision | FP32 trainable parameters and Adam moments, BF16 computation |
+| Optimizer | Adam, betas (0.9, 0.95), epsilon 1e-8, zero weight decay, gradient norm clipped to 1 |
+| Learning rate | Peak 2e-5, 11 warmup steps, cosine decay to zero |
+| Memory | Recurrent layers 14–37 in the root FSDP unit, checkpoint groups of four layers, cross-entropy chunks of 1,024 |
+
+Check the pack count and optimizer steps in the training log. Verify that the loss and gradient norm stay finite. The exported model is in `checkpoints/round1/LATEST/model/consolidated`.
+
+### How the long sequences fit
+
+Four of the 8,058 conversations exceed 131,072 tokens. The longest has 134,863 tokens before the next-token shift. The recipe disables truncation and makes an oversized sample an error. With a capacity of 135,424 tokens, NEAT packed all 8,058 conversations into 1,344 packs, or 336 updates on four GPUs. Check the actual counts if the tokenizer or data revision changes.
+
+Each GPU processes its own complete pack. Dory uses document IDs to reset attention and recurrent state between conversations. FSDP2 shards model and optimizer state across four GPUs. Dory's `checkpoint_group_size: 4` recomputes groups of four layers in the backward pass, so the generic per-layer `activation_checkpointing` option stays off. Chunked cross-entropy projects up to 1,024 positions at a time to avoid materializing logits for an entire pack.
+
+## Evaluate the released and fine-tuned models
+
+Evaluate the released checkpoint and the consolidated export separately. The experiment used the [Dory vLLM fork at ff70447](https://github.com/fladhak/vllm/tree/ff70447f1857821d232112f52091037130156fb5) with the V2 runner and vLLM wheel `0.33.0rc1.dev674+g0b5a44fe0`. The export includes the Riemann training template. Set `--tokenizer nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16` for both models to use Dory's released inference template. Generate four independent answers per theorem with the same inference settings at every checkpoint.
+
+1. Present the theorem in a Lean code fence with its original imports, premises and source context. Replace the proof with `?PROOF`. Apply the released thinking template with a generation prompt. Use the following system message.
+
+   ```text
+   You are a Lean 4 theorem prover. Complete the proof at ?PROOF using only the available source context. In your final answer, return only the Lean proof term, normally starting with `by`. Do not change the statement, add imports, or use sorry, admit, axioms, or native_decide.
+   ```
+
+2. For both checkpoints, set `extra_args={"num_loops": 4}` in vLLM's `SamplingParams` for every attempt. Use BF16, TP1, temperature 0.8, top-p 0.95, stop IDs 2 and 11, a 36,864-token context and at most 32,768 output tokens. Share each per-draw seed across checkpoints. For draw numbers 1 through 4, serialize `[0, benchmark, theorem_id, draw]` with Python `json.dumps(..., ensure_ascii=False, separators=(",", ":"))`. Interpret the first four bytes of its UTF-8 SHA-256 digest as an unsigned big-endian integer.
+3. Extract the final proof after the closing thinking tag. Have an isolated Lean process verify it against the original declaration and check its axioms. Allow the benchmark's original explicit premises and Lean's standard foundational axioms. Count unclosed thinking, rejected proofs, forbidden constructs, and the 120-second grading timeout as failed attempts. Use Lean 4.24.0 for miniF2F, 4.27.0 for ProofNet, 4.9.0-rc1 with Mathlib `2f65ba7f` for DeepSeek-ProverBench, and 4.28.0 with Mathlib `8f9d9cff` for FATE-M.
+
+The reference evaluation ran vLLM and the isolated Lean verifier separately from AutoModel.
+
+### Reference run
+
+The reference run used four GB200 GPUs, [Dory revision d6a003a](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16/tree/d6a003a0790b0bf3b9b03a3b3f9e452b4b50d5be) and all 8,058 conversations from [Riemann revision 847019c](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT/tree/847019cf6c9fa077fb42225fb71547b48bc4b92c). It used 1,440 fixed packs of 135,168 positions, 360 updates and FLA 0.5.2 with long-index fixes. Evaluation used H100 GPUs.
+
+## Two proofs generated by Dory
+
+### A short proof from miniF2F
+
+In miniF2F's [`mathd_numbertheory_1124`](https://github.com/yangky11/miniF2F-lean4/blob/5746b7d6c47855ce1294bed87329618ff7f1bc31/MiniF2F/Test/mathd_numbertheory_1124.lean), the goal is to find the digit that makes `3740 + n` divisible by 18. The released model scored 0/4. After one epoch, three of the four proofs passed. The first accepted proof rewrites divisibility as an equation and uses `omega` to solve the integer constraints.
+
+```lean
+by
+  rcases h₁ with ⟨k, hk⟩
+  norm_num at hk
+  omega
+```
+
+Save the linked theorem as `Example.lean` inside a Lean 4.24.0 project with the matching Mathlib. Replace `by sorry` with the proof above and run `lake env lean Example.lean`. The full benchmark also checked the source declaration and allowed axioms in isolation for every candidate.
+
+### A longer proof from FATE-M
+
+[FATE-M problem 35](https://github.com/frenzymath/FATE-M/blob/4eb33c8ccd0ff058b461cd763cc406509129743f/FATEM/35.lean) asks you to prove that a complex number is real if and only if it equals its conjugate. Lean accepted **0 of 4 attempts** from the released model and **2 of 4** after one epoch. The fine-tuned model succeeded on its first and fourth attempts. Here is its fourth proof.
+
+```lean
+by
+  ext z
+  constructor
+  · intro hz
+    have hz_im : z.im = -z.im := by
+      have h := congrArg Complex.im hz
+      simpa using h.symm
+    have hz_zero : z.im = 0 := by linarith
+    refine ⟨z.re, ?_⟩
+    apply Complex.ext
+    · simp
+    · simp [hz_zero]
+  · intro hz
+    rcases hz with ⟨x, hx⟩
+    rw [hx]
+    apply Complex.ext
+    · simp
+    · simp
+```
+
+The proof uses `ext z` to compare the two sets one element at a time. Then `constructor` splits the argument into two directions.
+
+1. If conjugation leaves `z` unchanged, its imaginary part equals its own negative. The model uses `linarith` to show that this part is zero, then chooses `z.re` as the real number equal to `z`.
+2. If `z` comes from a real number `x`, the model substitutes `x` for `z` and checks that conjugation preserves both components.
+
+To verify the answer, copy `FATEM/35.lean` to `Example.lean` at the root of the linked FATE-M checkout. Replace the proof after `:=` with the block above and run `lake env lean Example.lean` using Lean 4.28.0.
+
+## Statistical uncertainty and overlap audit
+
+After one epoch, macro pass@1 increased by 7.84 percentage points (95% paired interval 6.46–9.30) and pass@4 by 10.16 points (7.86–12.54). These intervals use 10,000 paired bootstrap samples of theorems within each benchmark. They reflect a single training seed.
+
+An overlap audit flagged 13 potentially related theorems, including two equivalent training statements. Removing all 13 gave gains of 7.75 and 10.09 points. The [Riemann-8K study](https://arxiv.org/abs/2612.32252) used 312 DeepSeek-ProverBench and 148 FATE-M problems without publishing the selected IDs. This comparison uses the full public rosters of 325 and 150.
