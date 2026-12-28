@@ -15,9 +15,8 @@
 """Two-rank CUDA DSA forward/backward parity with genuinely sparse selection."""
 
 import copy
-import os
-import socket
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import torch
@@ -30,11 +29,12 @@ from nemo_automodel.components.models.kimi_k3.model import KimiMLAAttention
 from tests.unit_tests.models.kimi_k3.test_dsa import _backend, _tiny_dsa_config, _tiny_text_config
 
 
-def _run_sparse_cp(rank: int, port: int, qk_nope_dim: int, qk_shared_dim: int, v_dim: int) -> None:
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+def _run_sparse_cp(rank: int, rendezvous: str, qk_nope_dim: int, qk_shared_dim: int, v_dim: int) -> None:
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=5))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=5)
+    )
     try:
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("cp",))
         config = _tiny_text_config(_tiny_dsa_config(index_topk=4))
@@ -78,20 +78,22 @@ def _run_sparse_cp(rank: int, port: int, qk_nope_dim: int, qk_shared_dim: int, v
 @pytest.mark.parametrize(
     "qk_nope_dim,qk_shared_dim,v_dim", [(8, 8, 16), (128, 64, 128)], ids=["tiny", "checkpoint_head_shape"]
 )
-def test_sparse_dsa_cp2_matches_eager_forward_and_gradients(qk_nope_dim: int, qk_shared_dim: int, v_dim: int) -> None:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_run_sparse_cp, args=(port, qk_nope_dim, qk_shared_dim, v_dim), nprocs=2, join=True)
+def test_sparse_dsa_cp2_matches_eager_forward_and_gradients(
+    tmp_path: Path, qk_nope_dim: int, qk_shared_dim: int, v_dim: int
+) -> None:
+    mp.spawn(
+        _run_sparse_cp, args=(str(tmp_path / "rendezvous"), qk_nope_dim, qk_shared_dim, v_dim), nprocs=2, join=True
+    )
 
 
-def _run_cudnn_cp(rank: int, port: int, valid_tokens: int) -> None:
+def _run_cudnn_cp(rank: int, rendezvous: str, valid_tokens: int) -> None:
     from tests.functional_tests.kernel_parity.test_kimi_k31_cudnn import _config, _relative_error
 
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=5))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=5)
+    )
     try:
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("cp",))
         config = _config()
@@ -134,12 +136,9 @@ def _run_cudnn_cp(rank: int, port: int, valid_tokens: int) -> None:
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
 @pytest.mark.parametrize("valid_tokens", [256, 96, -1], ids=["sparse", "empty_second_cp_shard", "packed_documents"])
-def test_cudnn_sparse_dsa_cp2(valid_tokens: int) -> None:
+def test_cudnn_sparse_dsa_cp2(tmp_path: Path, valid_tokens: int) -> None:
     from nemo_automodel.components.models.common.cudnn_sparse_attention import is_cudnn_sparse_attention_available
 
     if torch.cuda.get_device_capability()[0] != 10 or not is_cudnn_sparse_attention_available():
         pytest.skip("requires SM100 and cuDNN/FlashMLA")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    mp.spawn(_run_cudnn_cp, args=(port, valid_tokens), nprocs=2, join=True)
+    mp.spawn(_run_cudnn_cp, args=(str(tmp_path / "rendezvous"), valid_tokens), nprocs=2, join=True)

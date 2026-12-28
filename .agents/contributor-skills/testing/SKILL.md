@@ -55,6 +55,23 @@ or:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires GPU")
 ```
 
+## Triton autotuning
+
+Each pytest session starts with empty Triton, TorchInductor, and CUDA compiler caches.
+Tests and their Python workers share these scratch directories until the session exits.
+By default, a Triton autotuned kernel launches the first configuration that survives its
+input-dependent pruning. The kernel parity suite opts into native candidate benchmarking for every
+test under `tests/functional_tests/kernel_parity/`. Elsewhere, apply the marker to opt in a test.
+
+```python
+@pytest.mark.triton_autotune
+def test_kernel_candidate_selection():
+    ...
+```
+
+For an entire invocation, use
+`pytest --triton-autotune tests/functional_tests/context_parallel`.
+
 ## Adding a Unit Test
 
 1. Place the file under `tests/unit_tests/<domain>/test_<name>.py`.
@@ -87,5 +104,15 @@ passes but the recipe fails for a real user.
 
 - Keep unit test configs tiny: small hidden dims, 1-2 layers, short sequences.
 - Set `CUDA_VISIBLE_DEVICES` explicitly when running multi-GPU tests locally.
-- Watch for port conflicts when running multiple `torchrun` processes.
-  Use `--master_port` to avoid collisions.
+- Never hand ranks a TCP port picked in advance (`MASTER_PORT` or `tcp://`):
+  another process can take it first, and `init_process_group` fails with
+  `EADDRINUSE`. Give `mp.spawn` workers
+  `init_method=f"file://{tmp_path}/rendezvous"`, with one file per process
+  group. Give a single in-process rank `store=dist.HashStore()`. Launch scripts
+  with `torchrun --standalone`, not a fixed `--master_port`.
+  `tools/lint_test_rendezvous.py` enforces this in CI.
+- Never `pytest.importorskip` a `transformers` module that the pinned release
+  lacks: the tests are skipped in every CI run and the model ships untested.
+  Compare with checked-in reference outputs instead (see
+  `tests/unit_tests/models/lfm3/fixtures/`). `tools/lint_transformers_pin.py`
+  enforces this in CI.

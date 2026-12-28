@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed import ProcessGroup
+from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.attention.utils import (
     initialize_attn_module_and_func,
@@ -35,12 +37,14 @@ from nemo_automodel.components.models.common import (
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
+from nemo_automodel.components.models.step5.cp import gather_halo, gather_sequence
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
+from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 if TYPE_CHECKING:
-    from transformers.models.beam import BeamConfig
+    from nemo_automodel.components.models.beam.config import BeamConfig
 
 # Scalable-Softmax constants hard-coded by the HF model (``compute_attention_scaling``).
 SSMAX_REFERENCE_LENGTH = 2048
@@ -140,12 +144,12 @@ def depth_scaled_residual_coefs(layer_idx: int, is_attention: bool) -> tuple[flo
 
 
 def window_size_for_backend(sliding_window: int | None, attn_impl: str) -> tuple[int, int] | None:
-    """Translate the visible-token window W: SDPA uses W, TE/FA use inclusive offsets (W-1, 0).
+    """Pass W to the SDPA and FA4 preprocessors. TE expects an inclusive left distance W-1.
 
     Flex takes sliding_window=W directly."""
     if sliding_window is None:
         return None
-    if attn_impl == "sdpa":
+    if attn_impl in ("sdpa", "fa4"):
         return (int(sliding_window), 0)
     return (int(sliding_window) - 1, 0)
 
@@ -221,6 +225,7 @@ class BeamAttention(nn.Module):
     def __init__(self, config: BeamConfig, layer_idx: int, backend: BackendConfig) -> None:
         super().__init__()
         self.backend = backend
+        self.cp_group: ProcessGroup | None = None
         self.layer_idx = layer_idx
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -254,6 +259,11 @@ class BeamAttention(nn.Module):
         self.window_size = window_size_for_backend(self.sliding_window, backend.attn)
         self.use_rope = layer_rope_parameters(config, self.layer_type) is not None
         self.use_ssmax = not self.use_rope
+        self._quack_rotary = None
+        if self.use_rope and backend.rope == "quack":
+            available, self._quack_rotary = safe_import_from("quack.rotary", "apply_rotary_emb")
+            if not available:
+                raise ImportError("Beam rope='quack' requires quack-kernels.")
 
         # HF applies attention dropout in training only (``dropout=0.0 if not self.training else attention_dropout``).
         # TE takes it at construction and gates it on ``self.training``; SDPA takes ``dropout_p`` per call, set in
@@ -274,6 +284,12 @@ class BeamAttention(nn.Module):
             num_gqa_groups=self.num_kv_heads,
             **backend_kwargs,
         )
+
+    def setup_cp_attention(self, cp_mesh: DeviceMesh) -> None:
+        """Bind the contiguous FA4 input shards to their KV exchange group."""
+        if self.backend.attn != "fa4":
+            raise ValueError("Beam CP requires TE or FA4 attention")
+        self.cp_group = cp_mesh.get_group()
 
     def forward(
         self,
@@ -320,7 +336,16 @@ class BeamAttention(nn.Module):
         if self.use_rope:
             if freqs_cis is None:
                 raise ValueError(f"RoPE layer type {self.layer_type!r} received no rotary frequencies")
-            if self.backend.rope_fusion:
+            if self._quack_rotary is not None and q.is_cuda:
+                # The FP32 tables already encode global positions on this shard. Flatten token axes
+                # alongside them so each example can have different positions. QuACK rotates in FP32
+                # and rounds the gradient once, unlike HF's per-product BF16 backward rounding.
+                if freqs_cis.size(-1) != self.head_dim:
+                    raise ValueError("Beam QuACK RoPE requires full-width frequency tables.")
+                cos, sin = freqs_cis.expand(*lead, -1).flatten(0, -2).chunk(2, dim=-1)
+                q = self._quack_rotary(q.reshape(1, -1, self.num_heads, self.head_dim), cos, sin).view_as(q)
+                k = self._quack_rotary(k.reshape(1, -1, self.num_kv_heads, self.head_dim), cos, sin).view_as(k)
+            elif self.backend.rope_fusion:
                 q, k = apply_rotary_emb_qk(
                     q,
                     k,
@@ -374,9 +399,10 @@ class BeamAttention(nn.Module):
             v: Tensor with the same shape/dtype/device as k.
             attention_mask: Optional [batch, sequence] valid-token mask or backend-supported
                 [batch, 1, sequence, sequence] bool/additive mask.
-            qkv_format: bshd for batched input or thd for packed input.
-            attn_kwargs: Backend metadata. Integer cu_seqlens/cu_seqlens_padded tensors
-                have shape [documents + 1]; max_seqlen and CP size/rank are scalars.
+            qkv_format: bshd for batched or FA4 packed input, thd for other packed input.
+            attn_kwargs: FA4 packed Q, full KV and halo KV offsets [batch * documents + 1].
+                Other packed backends use integer cu_seqlens and cu_seqlens_padded tensors
+                of shape [documents + 1], scalar max_seqlen and the CP size and rank.
 
         Returns:
             Attention output with q's leading axes and either [heads, head_dim]
@@ -411,12 +437,30 @@ class BeamAttention(nn.Module):
             out = self.attn_func(q, k, v, **_attn_kwargs)
             return postprocess_output_for_attn(out, attn_impl).squeeze(0)
 
+        if self.cp_group is not None:
+            # FA4 aligns causal queries to the right edge of KV. End each contiguous prefix at
+            # this rank's final query, sending only the preceding W-1 keys for sliding layers.
+            kv = torch.stack((k, v), dim=2)
+            if self.sliding_window is None:
+                end = (torch.distributed.get_rank(self.cp_group) + 1) * q.shape[1]
+                kv = gather_sequence(kv, self.cp_group)[:, :end]
+            else:
+                kv = gather_halo(kv, self.cp_group, self.sliding_window - 1)
+            k, v = kv.unbind(dim=2)
         if attn_impl == "te":
             self._set_sliding_cp_transport(qkv_format)
         call_kwargs = {key: val for key, val in attn_kwargs.items() if key != "window_size"}
         if self.window_size is not None:
             call_kwargs["window_size"] = self.window_size
+        packed_fa4 = attn_impl == "fa4" and "cu_seqlens_halo" in call_kwargs
+        if packed_fa4:
+            if self.sliding_window is not None:
+                call_kwargs["cu_seqlens_kv"] = call_kwargs["cu_seqlens_halo"]
+            call_kwargs.update(max_seqlen_q=q.shape[1], max_seqlen_kv=k.shape[1])
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(q, k, v, attention_mask, attn_impl, **call_kwargs)
+        if packed_fa4:
+            out = self.attn_func(q.flatten(0, 1), k.flatten(0, 1), v.flatten(0, 1), **_attn_kwargs)
+            return out.view_as(q)
         if attn_impl == "sdpa":
             self._sdpa_dropout(_attn_kwargs)
         out = self.attn_func(q, k, v, **_attn_kwargs)

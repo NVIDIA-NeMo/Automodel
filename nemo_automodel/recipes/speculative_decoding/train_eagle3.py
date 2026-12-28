@@ -23,6 +23,7 @@ import os
 import pathlib
 from collections import deque
 from contextlib import nullcontext
+from dataclasses import asdict
 from types import SimpleNamespace
 
 import torch
@@ -58,11 +59,18 @@ from nemo_automodel.components.speculative.eagle import (
     HFEagle3TargetModel,
     simulated_accept_length,
 )
-from nemo_automodel.components.speculative.eagle.draft_llama import LlamaEagle3DraftModel
+from nemo_automodel.components.speculative.eagle.draft_llama import (
+    LlamaEagle3DraftModel,
+    validate_draft_attn_implementation,
+)
 from nemo_automodel.components.speculative.eagle.eagle4 import (
     CANDIDATE_HEAD_KEYS,
     Eagle4CandidateHeadConfig,
     Eagle4Config,
+)
+from nemo_automodel.components.speculative.eagle.parallel_reconsideration import (
+    LlamaParallelReconsiderationDraftModel,
+    ParallelReconsiderationConfig,
 )
 from nemo_automodel.components.speculative.eagle.registry import DraftSpec, resolve_eagle3_draft_spec
 from nemo_automodel.components.speculative.eagle.remote import RemoteEagle3TargetModel
@@ -336,7 +344,13 @@ def _validate_cached_eagle3_manifest(
     )
 
 
-def _validate_peagle_gates(backend: str, cached_target_path, packed_sequence_size: int, lk_loss_type=None) -> None:
+def _validate_peagle_gates(
+    backend: str,
+    cached_target_path: str | None,
+    packed_sequence_size: int,
+    lk_loss_type: str | None = None,
+    draft_attn_implementation: str | None = None,
+) -> None:
     """Reject P-EAGLE (parallel_drafting) combinations its trainer cannot honor.
 
     ``PEagleTrainerModule.forward`` consumes the live colocated target's full-vocab
@@ -371,6 +385,12 @@ def _validate_peagle_gates(backend: str, cached_target_path, packed_sequence_siz
             "parallel_drafting (P-EAGLE) does not support lk_loss_type; the LK acceptance objective "
             "lives in the EAGLE-3 TTT trainer, and the P-EAGLE partitioned KL path has no per-step "
             "acceptance term."
+        )
+    if draft_attn_implementation not in (None, "eager"):
+        raise NotImplementedError(
+            f"parallel_drafting (P-EAGLE) always runs flex_attention and does not support "
+            f"draft_attn_implementation={draft_attn_implementation!r}; omit draft_attn_implementation "
+            "or set it to 'eager'."
         )
 
 
@@ -723,17 +743,47 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         parallel_drafting = bool(recipe_cfg.get("parallel_drafting", False))
         # One value for the EAGLE-4 gate and the draft freeze below.
         freeze_embeddings = _resolve_freeze_embeddings(recipe_cfg, parallel_drafting)
+        raw_draft_attn = recipe_cfg.get("draft_attn_implementation", None)
+        draft_attn_implementation = "eager" if raw_draft_attn is None else raw_draft_attn
         if parallel_drafting:
             _validate_peagle_gates(
                 backend=recipe_cfg.get("target_model_backend", "colocated"),
                 cached_target_path=self.cached_target_path,
                 packed_sequence_size=int(recipe_cfg.get("packed_sequence_size", 0) or 0),
                 lk_loss_type=recipe_cfg.get("lk_loss_type", None),
+                draft_attn_implementation=raw_draft_attn,
             )
         # EAGLE-4: sliding-window draft layer and low-rank candidate head, trained in
         # two stages (see components/speculative/eagle/eagle4.py). Gated before the
         # target loads, like P-EAGLE.
         self.eagle4 = _parse_eagle4_config(recipe_cfg.get("eagle4", None))
+        reconsideration = recipe_cfg.get("parallel_reconsideration", None)
+        self.parallel_reconsideration = (
+            None
+            if reconsideration is None
+            else ParallelReconsiderationConfig(
+                **(reconsideration.to_dict() if hasattr(reconsideration, "to_dict") else reconsideration)
+            )
+        )
+        if self.parallel_reconsideration is not None:
+            compile_config = self.cfg.get("compile", None)
+            fp8_config = self.cfg.get("fp8", None)
+            incompatible = {
+                "parallel_drafting": parallel_drafting,
+                "eagle4": self.eagle4 is not None,
+                "context parallelism": int(self.cfg.get("distributed.cp_size", 1) or 1) > 1,
+                "sequence packing": int(recipe_cfg.get("packed_sequence_size", 0) or 0) > 0,
+                "lk_loss_type": recipe_cfg.get("lk_loss_type", None) is not None,
+                "decode_eval": recipe_cfg.get("decode_eval", None) is not None,
+                "peft": self.cfg.get("peft", None) is not None,
+                "compile": compile_config is not None and compile_config.get("enabled", False),
+                "fp8": fp8_config is not None and fp8_config.get("enabled", False),
+            }
+            conflicts = [name for name, enabled in incompatible.items() if enabled]
+            if conflicts:
+                raise ValueError(f"Parallel Reconsideration does not support {', '.join(conflicts)}")
+            if draft_spec.draft_cls is not LlamaEagle3DraftModel:
+                raise ValueError("Parallel Reconsideration requires the dense Llama-style EAGLE-3.1 draft")
         if self.eagle4 is not None:
             _validate_eagle4_gates(
                 self.eagle4,
@@ -748,6 +798,12 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
                 ttt_steps=recipe_cfg.ttt_steps,
                 freeze_embeddings=freeze_embeddings,
             )
+        draft_attn_implementation = validate_draft_attn_implementation(
+            raw_draft_attn,
+            draft_cls=LlamaEagle3DraftModel if self.eagle4 is not None else draft_spec.draft_cls,
+            head_dim=draft_base_config.to_dict().get("head_dim"),
+            has_parallel_reconsideration=self.parallel_reconsideration is not None,
+        )
         self.dist_setup = None
         self.distributed_config = None
         self.device_mesh = None
@@ -795,11 +851,10 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         # tensor on load.
         draft_config["tie_word_embeddings"] = False
         # Draft attention backend. Defaults to ``eager`` to preserve the
-        # pre-FA2 numerics. Set ``recipe_args.draft_attn_implementation:
-        # flash_attention_2`` in YAML to opt into FlashAttention for the
-        # T x T causal block (Eagle3LlamaAttention merges FA's softmax_lse
-        # with the diagonal-extension columns in log space).
-        draft_config["attn_implementation"] = recipe_cfg.get("draft_attn_implementation", "eager")
+        # pre-FA2 numerics. ``from_dict`` moves ``attn_implementation`` into
+        # the HF-owned ``_attn_implementation``, so the draft reads its own
+        # ``draft_attn_implementation`` key.
+        draft_config["draft_attn_implementation"] = draft_attn_implementation
         # EAGLE-3.1 drafter-side toggles. ``fc_norm`` adds one RMSNorm per aux
         # hidden-state chunk before ``model.fc``; ``norm_output`` routes the
         # post-``norm`` hidden state into ``compute_logits``. The draft reads
@@ -809,6 +864,16 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         # and serve time alike.
         draft_config["fc_norm"] = bool(recipe_cfg.get("fc_norm", False))
         draft_config["norm_output"] = bool(recipe_cfg.get("norm_output", False))
+        if self.parallel_reconsideration is not None:
+            draft_cls = LlamaParallelReconsiderationDraftModel
+            draft_config.update(
+                architectures=[draft_cls.__name__],
+                num_hidden_layers=1,
+                layer_types=["full_attention"],
+                fc_norm=bool(recipe_cfg.get("fc_norm", True)),
+                norm_output=bool(recipe_cfg.get("norm_output", True)),
+                parallel_reconsideration=asdict(self.parallel_reconsideration),
+            )
         # P-EAGLE (parallel drafting). When enabled, the draft registers a
         # learnable ``mask_hidden`` placeholder and the trainer predicts all
         # ``num_depths`` draft tokens in a single COD-subsampled parallel forward
@@ -843,7 +908,10 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         # Gemma4TextConfig / ...) so architecture-specific defaults like
         # attention_bias and head_dim flow into the draft (LlamaConfig for EAGLE-4).
         draft_config_obj = draft_config_cls.from_dict(draft_config)
-        self.draft_model = draft_cls(draft_config_obj).to(device=self.device, dtype=self.compute_dtype)
+        # The reconsideration trainer uses BF16 autocast with FP32 optimizer
+        # weights. The existing recipes keep their configured compute dtype.
+        draft_dtype = torch.float32 if self.parallel_reconsideration is not None else self.compute_dtype
+        self.draft_model = draft_cls(draft_config_obj).to(device=self.device, dtype=draft_dtype)
         # Seed draft embeddings from the target: directly from the live target,
         # or from the embeddings stored alongside the offline cache.
         embed_source = (
@@ -856,10 +924,8 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         self.draft_model.set_vocab_mapping(selected_token_ids)
         if freeze_embeddings:
             self.draft_model.freeze_embeddings()
-        # P-EAGLE memory knob: recompute the draft layers' activations in the
-        # backward instead of storing them, lowering the activation peak of the
-        # long flattened COD sequence (complements ``sequence_partitions``).
-        # Off by default; only affects the parallel-drafting forward.
+        # Recompute draft layers for P-EAGLE and Parallel Reconsideration when
+        # requested. The default EAGLE-3 TTT path is unchanged.
         if recipe_cfg.get("draft_gradient_checkpointing", False):
             self.draft_model.gradient_checkpointing_enable()
         # Optionally warm-start from a trained draft's consolidated export. This is
@@ -902,13 +968,22 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
         self.cp_group = None
         if self.cp_mesh is not None and self.cp_mesh.size() > 1:
             self.cp_group = self.cp_mesh.get_group()
+        if not parallel_drafting and self.cp_group is None:
+            logger.info("Draft attention backend: %s", draft_attn_implementation)
         # Load-balanced zig-zag sharding for the draft cp ring (vs the default
         # contiguous shard, which leaves the last rank doing ~2x the causal work).
         self.cp_zigzag = bool(recipe_cfg.get("cp_zigzag", False))
 
         lk_loss_type = recipe_cfg.get("lk_loss_type", None)
 
-        if parallel_drafting:
+        if self.parallel_reconsideration is not None:
+            trainer_module = self.parallel_reconsideration.build(
+                self.draft_model,
+                selected_token_ids=selected_token_ids,
+                selected_token_mask=selected_token_mask,
+                ttt_steps=recipe_cfg.ttt_steps,
+            ).to(self.device)
+        elif parallel_drafting:
             if self.cp_group is not None:
                 raise NotImplementedError("Context parallelism is not supported with parallel drafting (P-EAGLE).")
             trainer_module = self.build_peagle_trainer(
@@ -1730,18 +1805,25 @@ class TrainEagle3Recipe(PeagleRecipeMixin, SpecDecodeRecipeBase):
 
     def _save_extra_state(self, path: str, epoch: int) -> None:
         """Persist EAGLE-3 meta: global_step, epoch, and vocab mapping tensors."""
+        reconsideration = getattr(self, "parallel_reconsideration", None)
+        options = {} if reconsideration is None else {"parallel_reconsideration": asdict(reconsideration)}
         self._save_meta(
             path,
             "eagle_meta.pt",
             epoch,
             selected_token_ids=self._module().selected_token_ids.cpu(),
             selected_token_mask=self._module().selected_token_mask.cpu(),
+            **options,
         )
 
     def _load_extra_state(self, ckpt_dir: str) -> None:
         """Restore EAGLE-3 meta: global_step, epoch, and vocab mapping tensors."""
         meta = self._load_meta(ckpt_dir, "eagle_meta.pt", legacy_filename="eagle3_meta.pt")
         if meta is not None:
+            reconsideration = getattr(self, "parallel_reconsideration", None)
+            expected = None if reconsideration is None else asdict(reconsideration)
+            if meta.get("parallel_reconsideration") != expected:
+                raise ValueError("Checkpoint and requested Parallel Reconsideration settings differ")
             # Align the cadence-driven runners to the restored step so resume does
             # not immediately fire a redundant launch for an already-covered region.
             for runner_attr in ("regen_runner", "decode_eval_runner"):

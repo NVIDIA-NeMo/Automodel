@@ -120,4 +120,5 @@ ci:
   time: "01:00:00"  #PR4637: "00:30:00"
   perf_testing:
     schedule: nightly
+    warmup_steps: 5
   nodes: 1

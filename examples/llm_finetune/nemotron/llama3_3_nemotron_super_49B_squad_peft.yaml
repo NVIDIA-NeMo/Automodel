@@ -122,6 +122,7 @@ ci:
   vllm_deploy_known_issue_id: AM-176
   recipe_owner: HuiyingLi
   checkpoint_robustness:
+    distributed.activation_checkpointing: true
     # AMINT-401: CI runs intermittently pass/fail the standard resume loss tolerance
     # at steps 6 and 7, despite exact restored model/optimizer state. Step 7 reached
     # a 0.017941 loss gap vs 0.012678 allowed; use relaxed for this numerical drift.

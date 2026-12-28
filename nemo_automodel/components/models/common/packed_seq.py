@@ -88,22 +88,15 @@ def packed_seq_params_from_doc_ids(doc_ids: torch.Tensor) -> PackedSeqParams:
         raise ValueError(f"doc_ids must be 2D [batch, sequence], got shape {tuple(doc_ids.shape)}")
 
     batch, seq = doc_ids.shape
-    total = batch * seq
-    flat = doc_ids.reshape(-1)
-    device = doc_ids.device
-
-    # A segment starts at position 0, at every row boundary (so a row-filling
-    # document cannot merge with the next row's first document once flattened),
-    # and wherever the document index changes within a row.
-    is_start = torch.zeros(total, dtype=torch.bool, device=device)
-    is_start[0] = True
-    is_start[1:] = flat[1:] != flat[:-1]
-    is_start |= (torch.arange(total, device=device) % seq) == 0
-
-    starts = torch.nonzero(is_start, as_tuple=False).flatten()
+    # Comparing within each row leaves its first token as a boundary, even when
+    # adjacent batch documents use the same ID. Scan these flags without an
+    # integer index/modulo tensor over the flattened batch.
+    is_start = torch.ones_like(doc_ids, dtype=torch.bool)
+    torch.ne(doc_ids[:, 1:], doc_ids[:, :-1], out=is_start[:, 1:])
+    starts = torch.nonzero(is_start.reshape(-1), as_tuple=False).flatten()
     # cu_seqlens is the segment start offsets with the flattened total appended;
     # starts[0] is already 0, so this begins at 0 and ends at batch * sequence.
-    cu_seqlens = torch.cat([starts, starts.new_tensor([total])]).to(torch.int32)
+    cu_seqlens = torch.cat([starts, starts.new_tensor([batch * seq])]).to(torch.int32)
     seglens = cu_seqlens[1:] - cu_seqlens[:-1]
     max_seqlen = int(seglens.max().item()) if seglens.numel() > 0 else 0
 
@@ -134,34 +127,83 @@ def to_flash_attention_kwargs(params: PackedSeqParams) -> dict[str, torch.Tensor
     }
 
 
+def _extract_disjoint_positive_runs(attention_mask: torch.Tensor) -> list[tuple[int, int, int]] | None:
+    """Find contiguous positive document spans when each row's IDs are disjoint.
+
+    Args:
+        attention_mask: Integer or boolean tensor of shape [batch, sequence]
+            where positive values mark document membership and non-positive
+            values mark padding. Input is not mutated.
+
+    Returns:
+        List of ``(row, start, end)`` spans for every contiguous positive run
+        when no positive document ID repeats across separate runs in any row,
+        or ``None`` when a document ID is split across non-adjacent runs.
+    """
+    batch_size, sequence_length = attention_mask.shape
+    is_change = torch.empty((batch_size, sequence_length), dtype=torch.bool, device=attention_mask.device)
+    is_change[:, 0] = True
+    if sequence_length > 1:
+        torch.ne(attention_mask[:, 1:], attention_mask[:, :-1], out=is_change[:, 1:])
+
+    rows, starts = is_change.nonzero(as_tuple=True)
+    values = attention_mask[rows, starts]
+    rows_list = rows.tolist()
+    starts_list = starts.tolist()
+    values_list = values.tolist()
+
+    spans: list[tuple[int, int, int]] = []
+    seen_in_row: set[int | bool] = set()
+    prev_row = -1
+    num_runs = len(rows_list)
+    for idx in range(num_runs):
+        row = rows_list[idx]
+        value = values_list[idx]
+        if row != prev_row:
+            seen_in_row.clear()
+            prev_row = row
+        if value <= 0:
+            continue
+        if value in seen_in_row:
+            return None
+        seen_in_row.add(value)
+        start = starts_list[idx]
+        end = starts_list[idx + 1] if (idx + 1 < num_runs and rows_list[idx + 1] == row) else sequence_length
+        spans.append((row, start, end))
+    return spans
+
+
 def indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:
     """Convert an indexed attention mask to a 4D block-causal mask.
 
     Args:
-        attention_mask: Integer tensor of shape ``[B, S]`` where each
-            position contains the 1-based index of the sub-sequence it
-            belongs to (0 = padding).
+        attention_mask: Integer or boolean tensor of shape [batch, sequence]
+            where each position contains the 1-based index of the sub-sequence
+            it belongs to (0 = padding). Input is not mutated.
 
     Returns:
-        Bool tensor of shape ``[B, 1, S, S]`` for SDPA. ``True`` means
-        the position is **allowed** to attend. Eager consumers require an
-        additive floating-point conversion.
+        Bool tensor of shape [batch, 1, sequence, sequence] on the input device
+        for SDPA. ``True`` means the position is **allowed** to attend. Eager
+        consumers require an additive floating-point conversion.
     """
-    # attention_mask: [B, S]
-    B, S = attention_mask.shape
+    batch_size, sequence_length = attention_mask.shape
+    device = attention_mask.device
+    if batch_size == 0 or sequence_length == 0:
+        return torch.zeros((batch_size, 1, sequence_length, sequence_length), dtype=torch.bool, device=device)
 
-    # same_doc[b, i, j] = True iff positions i and j belong to the same sub-sequence
-    mask_q = attention_mask.unsqueeze(2)  # [B, S, 1]
-    mask_k = attention_mask.unsqueeze(1)  # [B, 1, S]
-    same_doc = mask_q == mask_k  # [B, S, S]
+    if device.type == "cpu" and not torch.compiler.is_compiling():
+        spans = _extract_disjoint_positive_runs(attention_mask)
+        if spans is not None:
+            mask_4d = torch.zeros(
+                (batch_size, 1, sequence_length, sequence_length),
+                dtype=torch.bool,
+                device=device,
+            )
+            for row, start, end in spans:
+                mask_4d[row, 0, start:end, start:end].fill_(True).tril_()
+            return mask_4d
 
-    # causal: position i can attend to position j only if j <= i
-    causal = torch.ones(S, S, dtype=torch.bool, device=attention_mask.device).tril()  # [S, S]
-
-    # not_padding: both positions must be non-padding (index > 0)
-    not_padding_q = (attention_mask > 0).unsqueeze(2)  # [B, S, 1]
-    not_padding_k = (attention_mask > 0).unsqueeze(1)  # [B, 1, S]
-
-    mask_4d = same_doc & causal.unsqueeze(0) & not_padding_q & not_padding_k  # [B, S, S]
-
-    return mask_4d.unsqueeze(1)  # [B, 1, S, S]
+    mask_3d = attention_mask.unsqueeze(2) == attention_mask.unsqueeze(1)
+    mask_3d.tril_()
+    mask_3d.logical_and_((attention_mask > 0).unsqueeze(2))
+    return mask_3d.unsqueeze(1)

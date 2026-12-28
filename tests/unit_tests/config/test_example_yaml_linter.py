@@ -219,6 +219,30 @@ def test_linter_rejects_duplicate_top_level_keys():
     assert any("Duplicate top-level key `model`" in error.message for error in errors)
 
 
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_linter_rejects_the_benchmark_switch_in_examples(value: str):
+    text = (
+        "recipe: TrainFinetuneRecipeForNextTokenPrediction\n"
+        f"benchmark: {value}\n"
+        "ci:\n  cluster_tag: h100\n  nemo_ci_schedule: skipped\n"
+    )
+    errors = lint_yaml_text(text, Path("examples/llm_finetune/switch.yaml"), Path.cwd())
+
+    assert len(errors) == 1
+    assert "must not set the top-level `benchmark` switch" in errors[0].message
+    assert errors[0].line == 2
+
+
+def test_linter_accepts_the_legacy_benchmark_section():
+    text = (
+        "recipe: BenchmarkingRecipeForNextTokenPrediction\n"
+        "benchmark:\n  warmup_steps: 3\n"
+        "ci:\n  cluster_tag: h100\n  nemo_ci_schedule: skipped\n"
+    )
+
+    assert lint_yaml_text(text, Path("examples/llm_benchmark/legacy.yaml"), Path.cwd()) == []
+
+
 def _perf_text(perf_block: str) -> str:
     # `nemo_ci_schedule` follows the block so the asserted perf_testing line numbers stay put.
     return (
@@ -269,6 +293,22 @@ def test_linter_requires_perf_testing_schedule():
         ("    fake_balanced_gate: null\n", "`fake_balanced_gate` must be a boolean"),
         ("    fake_balanced_gate: []\n", "`fake_balanced_gate` must be a boolean"),
         ("    fake_balanced_gate: {}\n", "`fake_balanced_gate` must be a boolean"),
+        ("    benchmark_static_routing: 1\n", "`benchmark_static_routing` must be a boolean"),
+        ("    benchmark_static_routing: null\n", "`benchmark_static_routing` must be a boolean"),
+        ("    dispatcher_equal_token_counts: 1\n", "`dispatcher_equal_token_counts` must be a boolean"),
+        ("    dispatcher_equal_token_counts: 'true'\n", "`dispatcher_equal_token_counts` must be a boolean"),
+        ("    dispatcher_equal_token_counts: null\n", "`dispatcher_equal_token_counts` must be a boolean"),
+        ("    warmup_steps: -1\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    warmup_steps: 50\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    warmup_steps: 2.5\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    warmup_steps: true\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    warmup_steps: '10'\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    fake_gate_noise: 1.5\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    fake_gate_noise: -0.1\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    fake_gate_noise: true\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    fake_gate_noise: '0.3'\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    fake_gate_noise: null\n", "`fake_gate_noise` must be a number from 0 to 1"),
+        ("    json_output_path: out/summary.json\n", "`json_output_path` is where one benchmark run writes"),
         ("    parallelism: {}\n", "unknown key `parallelism`"),
         ("    nightly: true\n", "unknown key `nightly`"),
         ("    2: true\n", "key `2` must be a string"),
@@ -279,6 +319,59 @@ def test_linter_rejects_invalid_perf_testing(block: str, expected: str):
 
     assert len(errors) == 1
     assert expected in errors[0].message
+
+
+def test_linter_accepts_static_routing_with_the_balanced_gate():
+    assert _perf_errors("    fake_balanced_gate: true\n    benchmark_static_routing: true\n") == []
+
+
+def test_linter_accepts_disabled_static_routing_without_the_balanced_gate():
+    assert _perf_errors("    benchmark_static_routing: false\n") == []
+
+
+@pytest.mark.parametrize("gate", ["", "    fake_balanced_gate: false\n"])
+def test_linter_rejects_static_routing_without_the_balanced_gate(gate: str):
+    errors = _perf_errors(gate + "    benchmark_static_routing: true\n")
+
+    assert len(errors) == 1
+    assert "requires `fake_balanced_gate: true`" in errors[0].message
+    assert errors[0].line == (6 if gate else 5)
+
+
+@pytest.mark.parametrize("value", ["true", "false"])
+def test_linter_accepts_equal_token_counts(value: str):
+    """The setting does not depend on the gate: fixed-shape batches give every EP rank the same count."""
+    assert _perf_errors(f"    dispatcher_equal_token_counts: {value}\n") == []
+
+
+def test_linter_accepts_warmup_steps_and_gate_noise():
+    block = "    warmup_steps: 10\n    fake_balanced_gate: true\n    fake_gate_noise: 0.3\n"
+
+    assert _perf_errors(block) == []
+
+
+def test_linter_accepts_static_routing_with_a_noiseless_gate():
+    block = "    fake_balanced_gate: true\n    benchmark_static_routing: true\n    fake_gate_noise: 0\n"
+
+    assert _perf_errors(block) == []
+
+
+@pytest.mark.parametrize("gate", ["", "    fake_balanced_gate: false\n"])
+def test_linter_rejects_gate_noise_without_the_balanced_gate(gate: str):
+    errors = _perf_errors(gate + "    fake_gate_noise: 0.0\n")
+
+    assert len(errors) == 1
+    assert "`fake_gate_noise` requires `fake_balanced_gate: true`" in errors[0].message
+    assert errors[0].line == (6 if gate else 5)
+
+
+def test_linter_rejects_a_noisy_gate_with_static_routing():
+    block = "    fake_balanced_gate: true\n    benchmark_static_routing: true\n    fake_gate_noise: 0.1\n"
+    errors = _perf_errors(block)
+
+    assert len(errors) == 1
+    assert "requires `fake_gate_noise: 0`" in errors[0].message
+    assert errors[0].line == 7
 
 
 def test_linter_rejects_non_mapping_perf_testing():

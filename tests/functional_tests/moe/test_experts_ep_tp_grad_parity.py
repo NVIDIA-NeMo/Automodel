@@ -27,7 +27,6 @@ reference gradients.
 from __future__ import annotations
 
 import os
-import socket
 
 import pytest
 import torch
@@ -51,14 +50,6 @@ _TOP_K = 2
 _DIM = 16
 _MOE_INTER_DIM = 32
 _NUM_TOKENS = 6
-
-
-def _free_port() -> int:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    return port
 
 
 def _tiny_moe_config() -> MoEConfig:
@@ -113,13 +104,11 @@ def _reference_forward_backward() -> tuple[torch.Tensor, torch.Tensor, torch.Ten
     return y.detach(), experts.gate_and_up_projs.grad.detach(), experts.down_projs.grad.detach()
 
 
-def _ep_tp_grad_parity_worker(rank: int, world_size: int, port: int) -> None:
+def _ep_tp_grad_parity_worker(rank: int, world_size: int, rendezvous: str) -> None:
     try:
-        os.environ["MASTER_ADDR"] = "127.0.0.1"
-        os.environ["MASTER_PORT"] = str(port)
         os.environ["RANK"] = str(rank)
         os.environ["WORLD_SIZE"] = str(world_size)
-        dist.init_process_group("gloo", rank=rank, world_size=world_size)
+        dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
 
         y_ref, gate_up_grad_ref, down_grad_ref = _reference_forward_backward()
 
@@ -186,5 +175,5 @@ def _ep_tp_grad_parity_worker(rank: int, world_size: int, port: int) -> None:
 
 
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed is not available")
-def test_tp_replicated_tokens_through_ep_match_reference_after_replication_scaling():
-    mp.spawn(_ep_tp_grad_parity_worker, args=(_WORLD_SIZE, _free_port()), nprocs=_WORLD_SIZE, join=True)
+def test_tp_replicated_tokens_through_ep_match_reference_after_replication_scaling(tmp_path):
+    mp.spawn(_ep_tp_grad_parity_worker, args=(_WORLD_SIZE, str(tmp_path / "rendezvous")), nprocs=_WORLD_SIZE, join=True)

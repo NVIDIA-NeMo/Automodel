@@ -28,7 +28,7 @@ def _adapter():
 
 
 def _peft_lora_state_dict(rank=4, dim=32):
-    base = "base_model.model.model.layers.0"
+    base = "base_model.model.model.language_model.layers.0"
     return {
         f"{base}.self_attn.q_proj.lora_A.weight": torch.randn(rank, dim),
         f"{base}.self_attn.q_proj.lora_B.weight": torch.randn(dim, rank),
@@ -48,22 +48,24 @@ def test_peft_lora_keys_get_thinker_inside_the_peft_prefix():
 
     assert out, "no keys came back from to_hf"
     for key in out:
-        assert key.startswith("base_model.model.thinker.model.layers."), key
+        # PEFT tensors keep the module names HF PEFT matches on the Transformers 5.22 model.
+        assert key.startswith("base_model.model.thinker.model.language_model.layers."), key
 
 
 def test_convert_single_tensor_moves_thinker_inside_the_peft_prefix():
     adapter = _adapter()
     tensor = torch.randn(4, 32)
     result = adapter.convert_single_tensor_to_hf(
-        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", tensor
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight", tensor
     )
 
-    assert result == [("base_model.model.thinker.model.layers.0.self_attn.q_proj.lora_A.weight", tensor)]
+    assert result == [("base_model.model.thinker.model.language_model.layers.0.self_attn.q_proj.lora_A.weight", tensor)]
 
 
 def test_full_weights_still_get_the_thinker_prefix():
+    """Base weights take the published checkpoint names."""
     adapter = _adapter()
-    out = adapter.to_hf({"model.layers.0.self_attn.q_proj.weight": torch.randn(32, 32)})
+    out = adapter.to_hf({"model.language_model.layers.0.self_attn.q_proj.weight": torch.randn(32, 32)})
 
     assert list(out) == ["thinker.model.layers.0.self_attn.q_proj.weight"]
 
@@ -87,9 +89,11 @@ def test_correctly_named_external_adapter_imports():
     """
     adapter = _adapter()
     tensor = torch.randn(4, 32)
-    back = adapter.from_hf({"base_model.model.thinker.model.layers.0.self_attn.q_proj.lora_A.weight": tensor})
+    back = adapter.from_hf(
+        {"base_model.model.thinker.model.language_model.layers.0.self_attn.q_proj.lora_A.weight": tensor}
+    )
 
-    assert list(back) == ["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    assert list(back) == ["base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"]
 
 
 def test_legacy_malformed_saves_still_resume():
@@ -98,7 +102,25 @@ def test_legacy_malformed_saves_still_resume():
     tensor = torch.randn(4, 32)
     back = adapter.from_hf({"thinker.base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": tensor})
 
-    assert list(back) == ["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    assert list(back) == ["base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"]
+
+
+def test_adapters_saved_before_transformers_5_22_still_resume():
+    """Adapters written with the flat pre-5.22 module names load into the nested modules."""
+    adapter = _adapter()
+    back = adapter.from_hf(
+        {
+            "base_model.model.thinker.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(4, 32),
+            "base_model.model.thinker.audio_tower.layers.0.fc1.lora_A.weight": torch.randn(4, 32),
+            "base_model.model.thinker.visual.blocks.0.mlp.up_proj.lora_A.weight": torch.randn(4, 32),
+        }
+    )
+
+    assert set(back) == {
+        "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+        "base_model.model.model.audio_tower.layers.0.fc1.lora_A.weight",
+        "base_model.model.model.visual.blocks.0.mlp.up_proj.lora_A.weight",
+    }
 
 
 def test_talker_keys_dropped_in_both_positions():
@@ -113,7 +135,7 @@ def test_talker_keys_dropped_in_both_positions():
         }
     )
 
-    assert list(back) == ["model.layers.0.self_attn.q_proj.weight"]
+    assert list(back) == ["model.language_model.layers.0.self_attn.q_proj.weight"]
 
 
 def test_target_modules_get_the_thinker_namespace():
@@ -123,8 +145,8 @@ def test_target_modules_get_the_thinker_namespace():
     adapter = _adapter()
 
     assert (
-        adapter.map_peft_target_module_to_hf("model.layers.0.self_attn.q_proj")
-        == "thinker.model.layers.0.self_attn.q_proj"
+        adapter.map_peft_target_module_to_hf("model.language_model.layers.0.self_attn.q_proj")
+        == "thinker.model.language_model.layers.0.self_attn.q_proj"
     )
 
 

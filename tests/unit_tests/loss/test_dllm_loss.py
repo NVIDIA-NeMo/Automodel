@@ -980,19 +980,19 @@ class TestIDLMLoss:
         assert torch.isclose(out.total_loss, summed / global_denom, atol=1e-5)
 
 
-def _init_single_process_group():
+def _init_single_process_group(rendezvous):
     """Trivial single-process gloo group for DTensor tests (mirrors test_kd_loss)."""
     if not torch.distributed.is_available():
         return None
     if not torch.distributed.is_initialized():
-        torch.distributed.init_process_group(backend="gloo", init_method="tcp://127.0.0.1:29507", rank=0, world_size=1)
+        torch.distributed.init_process_group(backend="gloo", init_method=f"file://{rendezvous}", rank=0, world_size=1)
     return torch.distributed.group.WORLD
 
 
 @pytest.fixture(scope="module")
-def trivial_pg():
+def trivial_pg(tmp_path_factory):
     process_group_already_initialized = torch.distributed.is_initialized()
-    pg = _init_single_process_group()
+    pg = _init_single_process_group(str(tmp_path_factory.mktemp("trivial_pg") / "rendezvous"))
     if pg is None:
         pytest.skip("torch.distributed not available")
     try:
@@ -1754,3 +1754,71 @@ class TestSCDDLossChunking:
     def test_defaults_to_chunking(self):
         assert SCDDLoss(mask_token_id=SCDD_MASK_ID).chunk_size == 1024
         assert SCDDLoss(mask_token_id=SCDD_MASK_ID, chunk_size=None).chunk_size is None
+
+
+class TestUnoPlusDistillLoss:
+    """``UnoPlusDistillLoss`` against a direct per-row reference of the Uno-Plus objective."""
+
+    @staticmethod
+    def _inputs(rows: int = 11, vocab: int = 17):
+        torch.manual_seed(0)
+        return {
+            "student_logits": torch.randn(rows, vocab, requires_grad=True),
+            "teacher_logits": torch.randn(rows, vocab),
+            "correction": torch.randn(rows, vocab, requires_grad=True),
+            "rectify": torch.rand(rows) > 0.4,
+            "confidence_logits": torch.randn(rows, requires_grad=True),
+            "confidence_mask": torch.rand(rows) > 0.3,
+            "block_positions": torch.arange(rows) % 4,
+        }
+
+    @staticmethod
+    def _reference(student_logits, teacher_logits, correction, rectify, confidence_logits, confidence_mask, **_):
+        draft = student_logits + correction * rectify[:, None].float()
+        tv = (draft.softmax(-1) - teacher_logits.softmax(-1)).abs().sum(-1)
+        target = (1 - 0.5 * tv.detach()).clamp(0, 1)
+        bce = F.binary_cross_entropy_with_logits(confidence_logits, target, reduction="none")
+        return tv, tv.mean() + 2.0 * bce[confidence_mask].mean()
+
+    @pytest.mark.parametrize("chunk_size", [3, 1024])
+    def test_matches_reference_loss_gradients_and_acceptance(self, chunk_size):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = self._inputs()
+        out = UnoPlusDistillLoss(confidence_weight=2.0, chunk_size=chunk_size)(**inputs, block_size=4, loss_scale=0.5)
+        grads = torch.autograd.grad(
+            out.total_loss, [inputs["student_logits"], inputs["correction"], inputs["confidence_logits"]]
+        )
+        tv, reference = self._reference(**inputs)
+        ref_grads = torch.autograd.grad(
+            0.5 * reference, [inputs["student_logits"], inputs["correction"], inputs["confidence_logits"]]
+        )
+
+        torch.testing.assert_close(out.total_loss, 0.5 * reference)
+        torch.testing.assert_close(out.dllm_loss, 0.5 * tv.mean().detach())
+        for grad, ref_grad in zip(grads, ref_grads):
+            torch.testing.assert_close(grad, ref_grad)
+        acceptance = 1 - 0.5 * tv.detach()
+        positions = inputs["block_positions"]
+        expected = torch.stack([acceptance[positions == k].sum() for k in range(4)])
+        torch.testing.assert_close(out.draft_correct_per_pos, expected)
+        torch.testing.assert_close(out.draft_count_per_pos, torch.bincount(positions, minlength=4).float())
+
+    def test_correction_reaches_only_rectified_rows(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = self._inputs()
+        out = UnoPlusDistillLoss(confidence_weight=0.0)(**inputs, block_size=4, loss_scale=1.0)
+        (grad,) = torch.autograd.grad(out.total_loss, inputs["correction"])
+        assert grad[~inputs["rectify"]].abs().sum() == 0
+        assert grad[inputs["rectify"]].abs().sum() > 0
+
+    def test_empty_microbatch_gives_zero_loss_that_backpropagates(self):
+        from nemo_automodel.components.loss.dllm_loss import UnoPlusDistillLoss
+
+        inputs = {k: v[:0].detach().requires_grad_(v.requires_grad) for k, v in self._inputs().items()}
+        out = UnoPlusDistillLoss()(**inputs, block_size=4, loss_scale=1.0)
+        out.total_loss.backward()
+        assert out.total_loss.item() == 0.0
+        assert inputs["student_logits"].grad is not None
+        assert inputs["correction"].grad is not None  # the heads still join the FSDP reduce-scatter

@@ -125,4 +125,5 @@ ci:
 #   save_dir: <your_wandb_save_dir>
   perf_testing:
     schedule: nightly
+    warmup_steps: 5
   nodes: 1

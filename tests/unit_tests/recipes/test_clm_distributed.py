@@ -14,7 +14,6 @@
 
 """Exercise the CLM distributed encoding to single-rank training transition."""
 
-import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -52,7 +51,7 @@ class TinyEncoder(nn.Module):
         return torch.cat((values, values + 1), dim=1)
 
 
-def _worker(rank, rendezvous, output, scenario):
+def _worker(rank, rendezvous, output, scenario, peer_finished):
     dist.init_process_group(
         "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
     )
@@ -82,14 +81,16 @@ def _worker(rank, rendezvous, output, scenario):
             recipe.splits = {"test": []}
 
             def report(heads, split):
-                # Exceed the group's collective timeout during successful rank-zero work.
-                time.sleep(31)
+                assert not dist.is_initialized()
+                assert peer_finished.wait(20), "rank 1 did not finish while rank 0 was reporting"
                 (output / "reported").touch()
 
             recipe._report = report
             with patch("nemo_automodel.recipes.decision.train_clm_heads.load_clm_heads", return_value=nn.Identity()):
                 recipe.run_train_validation_loop()
             assert not dist.is_initialized()
+            if rank == 1:
+                peer_finished.set()
         elif scenario == "mixed_visibility":
             cache = output / f"rank{rank}.pt"
             if rank == 0:
@@ -128,6 +129,7 @@ def _worker(rank, rendezvous, output, scenario):
 
 @pytest.mark.parametrize("scenario", ["training", "mixed_visibility", "cache", "cache_failures"])
 def test_clm_distributed_phase_boundaries(tmp_path, scenario):
-    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path), scenario), nprocs=2, join=True)
+    peer_finished = mp.get_context("spawn").Event()
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"), str(tmp_path), scenario, peer_finished), nprocs=2, join=True)
     if scenario == "training":
         assert (tmp_path / "reported").exists()

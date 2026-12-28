@@ -42,7 +42,7 @@ class TestCompileConfig:
         assert config.enabled is False
         assert config.mode == "default"
         assert config.fullgraph is False
-        assert config.dynamic is False
+        assert config.dynamic is None
         assert config.backend is None
         assert config.options == {}
         assert config.dynamo_cache_size_limit == 256
@@ -79,7 +79,7 @@ class TestCompileConfig:
             "enabled": True,
             "mode": "max-autotune",
             "fullgraph": False,
-            "dynamic": False,
+            "dynamic": None,
             "backend": None,
             "options": {},
             "dynamo_cache_size_limit": 128,
@@ -142,7 +142,7 @@ class TestCreateCompileConfigFromDict:
         assert config.enabled is False
         assert config.mode == "default"
         assert config.fullgraph is False
-        assert config.dynamic is False
+        assert config.dynamic is None
         assert config.backend is None
         assert config.options == {}
         assert config.dynamo_cache_size_limit == 256
@@ -319,7 +319,7 @@ class TestCompileModel:
 
         mock_configure.assert_called_once_with(cache_size_limit=512)
         mock_fa_fix.assert_called_once()
-        mock_torch_compile.assert_called_once_with(self.model, mode="default", fullgraph=False, dynamic=False)
+        mock_torch_compile.assert_called_once_with(self.model, mode="default", fullgraph=False, dynamic=None)
         assert result is mock_compiled_model
 
     @patch("nemo_automodel.components.utils.compile_utils.configure_torch_dynamo")
@@ -336,7 +336,7 @@ class TestCompileModel:
         mock_configure.assert_called_once_with(cache_size_limit=256)
         mock_fa_fix.assert_called_once()
         mock_torch_compile.assert_called_once_with(
-            self.model, mode="max-autotune", fullgraph=False, dynamic=False, backend="inductor"
+            self.model, mode="max-autotune", fullgraph=False, dynamic=None, backend="inductor"
         )
         assert result is mock_compiled_model
 
@@ -435,7 +435,7 @@ class TestYamlBackedCompileOptions:
         compile_model(model, config)
 
         mock_torch_compile.assert_called_once_with(
-            model, fullgraph=False, dynamic=False, options={"max_autotune": True, "mode_tag": "x"}
+            model, fullgraph=False, dynamic=None, options={"max_autotune": True, "mode_tag": "x"}
         )
 
     def test_config_node_option_with_unsupported_value_raises(self):

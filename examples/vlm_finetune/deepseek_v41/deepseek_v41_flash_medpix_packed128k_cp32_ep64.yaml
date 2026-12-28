@@ -181,3 +181,7 @@ ci:
   nodes: 16
   cluster_tag: gb200
   time: "01:00:00"
+  # Without it, a GB200 rank failed to allocate 1.91 GiB in step 1 while 15.17 GiB sat
+  # reserved but unallocated.
+  env_vars:
+    PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

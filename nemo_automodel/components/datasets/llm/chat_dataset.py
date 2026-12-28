@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, Union
 
-from datasets import VerificationMode, load_dataset
+from datasets import DatasetDict, ReadInstruction, VerificationMode, load_dataset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -54,20 +54,33 @@ def _as_iter(val: Union[str, Sequence[str]]) -> Iterator[str]:
             yield x
 
 
-_SPLIT_SLICE_RE = re.compile(r"^(\w+)\[(\d*):(\d*)\]$")
+# Hugging Face slice syntax: absolute or percent bounds, either may be negative,
+# e.g. ``train[1024:]``, ``train[-500:]``, ``train[:95%]`` or ``train[-5%:]``.
+_SPLIT_SLICE_RE = re.compile(r"^(\w+)\[(-?\d+%?)?:(-?\d+%?)?\]$")
 
 
-def _parse_split_slice(split: str | None):
-    """Parse a split string like ``"train[1024:]"`` into ``(base_split, slice | None)``."""
+def _parse_split_slice(split: str | None) -> tuple[None, None] | tuple[str, tuple[str | None, str | None] | None]:
+    """Parse a split string like ``"train[1024:]"`` into ``(base_split, bounds | None)``.
+
+    ``bounds`` is a ``(start, stop)`` pair of the raw bound strings (``None`` when a
+    bound is omitted). Resolve the split against a row count with ``_split_slice_indices``.
+    """
     if split is None:
         return split, None
     match = _SPLIT_SLICE_RE.match(split)
     if not match:
         return split, None
-    base = match.group(1)
-    start = int(match.group(2)) if match.group(2) else None
-    end = int(match.group(3)) if match.group(3) else None
-    return base, slice(start, end)
+    return match.group(1), (match.group(2), match.group(3))
+
+
+def _split_slice_indices(split: str, base_split: str, num_rows: int) -> range:
+    """Row indices selected by the slice in ``split`` out of ``num_rows`` rows.
+
+    Bounds are resolved by ``datasets.ReadInstruction`` so units, rounding and
+    range checks match ``load_dataset(..., split=split)``.
+    """
+    (instruction,) = ReadInstruction.from_spec(split).to_absolute({base_split: num_rows})
+    return range(instruction.from_, instruction.to)
 
 
 def _load_openai_messages(
@@ -112,8 +125,10 @@ def _load_openai_messages(
             dataset = dataset.shuffle(seed=shuffle_seed)
 
         if sl is not None:
-            indices = range(*sl.indices(len(dataset)))
-            dataset = dataset.select(indices)
+            assert split is not None and base_split is not None
+            # A named split returns a single dataset, never a mapping of splits.
+            assert not isinstance(dataset, DatasetDict)
+            dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
 
         return dataset
 
@@ -131,7 +146,7 @@ def _load_openai_messages(
             load_path = str(p.parent) if is_parquet_file else str(p)
             # Cached Parquet datasets (from prefilter_dataset.py) are saved as a single
             # split. Default to "train" when split is unspecified or was stripped to
-            # extract a slice (e.g. "train[:128]" → base_split="train", sl=slice(None,128)).
+            # extract a slice (e.g. "train[:128]" → base_split="train", sl=(None, "128")).
             dataset = load_dataset(
                 load_path,
                 name=name,
@@ -143,8 +158,8 @@ def _load_openai_messages(
             if shuffle_seed is not None:
                 dataset = dataset.shuffle(seed=shuffle_seed)
             if sl is not None:
-                indices = range(*sl.indices(len(dataset)))
-                dataset = dataset.select(indices)
+                assert split is not None and base_split is not None
+                dataset = dataset.select(_split_slice_indices(split, base_split, len(dataset)))
             return dataset
 
     # Fall back to manual JSON/JSONL parsing for local files.
@@ -189,9 +204,17 @@ def _load_openai_messages(
 
     # Honor a split slice such as ``train[:1024]`` like the HF and Parquet
     # branches do. Local rows are not shuffled, so the slice is in file order.
-    _, sl = _parse_split_slice(split)
+    base_split, sl = _parse_split_slice(split)
     if sl is not None:
-        rows = rows[sl]
+        assert split is not None and base_split is not None
+        rows = [rows[i] for i in _split_slice_indices(split, base_split, len(rows))]
+    elif split is not None and "[" in split:
+        # Returning every row here would silently turn a validation slice into
+        # the whole file, so reject slice syntax that cannot be applied.
+        raise ValueError(
+            f"Unsupported split slice {split!r} for local JSON/JSONL files; use e.g. "
+            "'train[:1024]', 'train[-500:]' or 'train[:95%]'"
+        )
 
     return rows
 
@@ -201,6 +224,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     - Keeps tool_calling fields if present (e.g., tool calls in assistant messages, tool role messages).
     - If content is a list of parts, only keep text parts.
+    - Drops null ``tool_calls``: Arrow-backed rows (HF, Parquet) carry the key on every message.
     """
 
     def _normalize_content(value: Any) -> str:
@@ -263,6 +287,9 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             raise ValueError(f"Unsupported role in messages: {role}")
 
         out["content"] = _normalize_content(m.get("content"))
+        if out.get("tool_calls") is None:
+            # Chat templates may test `'tool_calls' in message`, so remove the key for every role.
+            out.pop("tool_calls", None)
 
         if role == "assistant":
             if "reasoning_content" in m:
@@ -273,7 +300,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     if not isinstance(reasoning_content, str):
                         raise ValueError("assistant message `reasoning_content` must be a string when provided")
                     out["reasoning_content"] = reasoning_content
-            if "tool_calls" in m:
+            if "tool_calls" in out:
                 out["tool_calls"] = _normalize_tool_calls(m.get("tool_calls"))
 
         if role == "tool":

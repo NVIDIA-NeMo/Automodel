@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import pickle
+from types import SimpleNamespace
 
 import numpy
 import pytest
 import torch
 from torch.utils.data import DataLoader
 
+from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset, GPTDatasetConfig, Split
 from nemo_automodel.components.datasets.llm.megatron.indexed_dataset import (
     IndexedDataset,
     IndexedDatasetBuilder,
@@ -41,6 +43,36 @@ def indexed_dataset_prefix(tmp_path):
     builder.end_document()
     builder.finalize(get_idx_path(prefix))
     return prefix
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["full-first", "padded-first"])
+def test_gpt_loss_mask_is_independent_of_sample_order(
+    indexed_dataset_prefix: str, monkeypatch: pytest.MonkeyPatch, order: tuple[int, int]
+) -> None:
+    """Padding a partial validation sample must leave the full sample's loss mask intact."""
+    config = GPTDatasetConfig(
+        random_seed=1,
+        sequence_length=3,
+        tokenizer=SimpleNamespace(name_or_path="test", pad_token_id=0, eos_token_id=2),
+        reset_position_ids=False,
+        reset_attention_mask=False,
+        eod_mask_loss=False,
+        drop_last_partial_validation_sequence=False,
+    )
+    # Supply the indices for [11, 12, 13, 21] and [21, 22] without compiling the C++ index builder.
+    documents = numpy.array([0, 1], dtype=numpy.int32)
+    offsets = numpy.array([[0, 0], [1, 0], [1, 1]], dtype=numpy.int32)
+    shuffle = numpy.arange(2, dtype=numpy.uint32)
+    monkeypatch.setattr(
+        GPTDataset, "_build_document_sample_shuffle_indices", lambda self: (documents, offsets, shuffle)
+    )
+    indexed_dataset = IndexedDataset(indexed_dataset_prefix)
+    dataset = GPTDataset(indexed_dataset, indexed_dataset_prefix, documents, None, Split.valid, config)
+
+    masks = {idx: dataset[idx]["loss_mask"] for idx in order}
+
+    torch.testing.assert_close(masks[0], torch.ones(3))
+    torch.testing.assert_close(masks[1], torch.tensor([1.0, 0.0, 0.0]))
 
 
 @pytest.mark.parametrize("mmap", [True, False])

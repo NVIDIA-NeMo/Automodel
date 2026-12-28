@@ -19,12 +19,19 @@ preserves HF names; BeamStateDictAdapter converts the grouped expert weights."""
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
+from torch.distributed.device_mesh import DeviceMesh
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from nemo_automodel.components.distributed.context_parallel.sharder import (
+    ContextParallelSharder,
+    contiguous_local_indices,
+    shard_batch_contiguous,
+)
+from nemo_automodel.components.models.beam.config import BeamConfig
 from nemo_automodel.components.models.beam.layers import (
     Block,
     hf_rope_tables,
@@ -35,23 +42,66 @@ from nemo_automodel.components.models.beam.parallelization import PARALLELIZER
 from nemo_automodel.components.models.beam.state_dict_adapter import BeamStateDictAdapter
 from nemo_automodel.components.models.common import (
     BackendConfig,
-    initialize_linear_module,
     initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, compute_lm_head_logits
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding, position_ids_to_freqs_cis
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
-if TYPE_CHECKING:
-    from transformers.models.beam import BeamConfig
+
+def _packed_fa4_offsets(
+    lengths: torch.Tensor,
+    padded: torch.Tensor,
+    local: int,
+    rank: int,
+    size: int,
+    window: int | None,
+) -> dict[str, torch.Tensor]:
+    """Intersect each document with this rank's queries, causal prefix and sliding halo.
+
+    All three intervals end at the final local query. Keep repeated offsets for
+    documents with no local queries, so their keys cannot enter another document.
+    Build the offsets once per forward, flattening rows in the same order as Q/K/V.
+
+    Args:
+        lengths: Document lengths [batch, documents] with -1000 for unused slots.
+        padded: Physical lengths with the same shape. Internal padding requires TE.
+        local: Tokens per row on this rank.
+        rank: Zero-based context-parallel rank.
+        size: Number of contiguous context-parallel shards per row.
+        window: Number of tokens visible to a sliding query including itself.
+
+    Returns:
+        Int32 cumulative offsets [batch * documents + 1] for Q, full KV and sliding KV.
+    """
+    if lengths.ndim != 2 or not lengths.numel() or padded.shape != lengths.shape:
+        raise ValueError("Beam FA4 requires matching nonempty [batch, documents] length tensors")
+    ends = lengths.clamp_min(0).cumsum(-1, dtype=torch.int32)
+    valid = ((lengths > 0) | (lengths == -1000)) & (lengths == padded)
+    if not (valid.all() & (ends[:, -1] == size * local).all()):
+        raise ValueError("Beam FA4 packing requires fully occupied, unpadded rows. Use TE for padding.")
+    stop = (rank + 1) * local
+    rows = torch.arange(ends.shape[0], dtype=torch.int32, device=ends.device)[:, None]
+
+    def offsets(width: int) -> torch.Tensor:
+        clipped = (ends - (stop - width)).clamp(0, width)
+        return torch.cat((ends.new_zeros(1), (rows * width + clipped).flatten()))
+
+    query = offsets(local)
+    return {
+        "cu_seqlens_q": query,
+        "cu_seqlens_kv": offsets(stop) if rank else query,
+        "cu_seqlens_halo": offsets(min(stop, local + window - 1)) if rank and window else query,
+    }
 
 
 def beam_moe_config(config: BeamConfig, model_dtype: torch.dtype, overrides: dict[str, Any] | None = None) -> MoEConfig:
@@ -169,17 +219,25 @@ class BeamModel(nn.Module):
         """Run this pipeline stage with one shared FP32 RoPE-table pair per layer type.
 
         Args:
-            input_ids: Integer tensor [batch, sequence] or packed [tokens]; later PP stages
+            input_ids: Integer tensor [batch, sequence] or packed [1, tokens], squeezed to [tokens] for the
+                layers; later PP stages
                 receive floating hidden states with an extra final hidden axis. Positions are local under CP.
-            position_ids: Optional integer tensor [batch, sequence] or [tokens], absolute within each document.
+            position_ids: Optional integer tensor [batch, sequence] or packed [1, tokens], absolute within each
+                document.
             attention_mask: Optional [batch, sequence] bool/0-1 mask; True/1 means valid. None on flex.
             padding_mask: Optional bool tensor matching the position axes; True skips routing.
             **attn_kwargs: Backend metadata: qkv_format (bshd/thd), integer cu_seqlens and
                 cu_seqlens_padded [documents + 1], scalar max_seqlen, cp_size and cp_rank.
 
         Returns:
-            Hidden states [batch, sequence, hidden] or [tokens, hidden], local under CP,
+            Hidden states [batch, sequence, hidden], or [1, tokens, hidden] for packed input, local under CP,
             in the final layer/norm dtype."""
+        if attn_kwargs.get("qkv_format") == "thd":  # TE's packed kernels take [tokens, ...]
+            input_ids, position_ids, padding_mask, attn_kwargs = squeeze_input_for_thd(
+                input_ids, position_ids, padding_mask, attn_kwargs
+            )
+            attention_mask = None
+
         if position_ids is None:
             # ``input_ids`` is [B, S] (or [T] packed); on later pipeline stages it carries the hidden states
             # [B, S, H] instead, so the sequence length is the second dimension, never the last.
@@ -202,7 +260,9 @@ class BeamModel(nn.Module):
         # Unfused RoPE: the expanded fp32 (cos, sin) pair once per RoPE layer type per forward, shared by every layer
         # of that type (built inside each layer, autograd would retain one pair per layer). Fused RoPE keeps
         # ``freqs_cis``. Nothing is cached across forwards.
-        tables_by_type = {} if self.backend.rope_fusion else {lt: hf_rope_tables(f) for lt, f in freqs_by_type.items()}
+        # QuACK consumes the original half-width cos/sin tables directly.
+        use_hf_tables = not self.backend.rope_fusion and not (self.backend.rope == "quack" and position_ids.is_cuda)
+        tables_by_type = {lt: hf_rope_tables(f) for lt, f in freqs_by_type.items()} if use_hf_tables else {}
         h = self.embed_tokens(input_ids) if self.embed_tokens is not None else input_ids
         for layer in self.layers.values():
             # ``h`` is passed positionally on purpose: torch's activation checkpoint saves and restores the CUDA RNG
@@ -218,7 +278,8 @@ class BeamModel(nn.Module):
                 padding_mask=padding_mask,
                 **attn_kwargs,
             )
-        return self.norm(h) if self.norm else h
+        h = self.norm(h) if self.norm else h
+        return h.unsqueeze(0) if h.dim() == 2 else h  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -242,6 +303,8 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     tie_word_embeddings_support: TieSupport = TieSupport.UNTIED_ONLY
     # Our own forward handles PP stage routing, THD and CP like the other native MoE models.
     _pp_keep_self_forward: bool = True
+    _cp_enabled: bool = False
+    cp_mesh: DeviceMesh | None = None
     # fp32 router contract (HF ``_keep_in_fp32_modules_strict``): the router weight and the correction bias keep
     # their original fp32 values through the model cast and the checkpoint load, compute in fp32 (``gate_precision``),
     # and get their own fp32 FSDP unit (see ``beam.parallelization``), so they stay F32 in checkpoints and exports.
@@ -252,7 +315,7 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         """Declared parallelism capabilities for this model class."""
 
         supports_tp: bool = False
-        # CP requires TE: full layers use p2p; sliding layers use all_gather, or a2a for packed input (CP <= KV heads).
+        # FA4 uses contiguous unpadded shards. TE also supports packed THD inputs.
         supports_cp: bool = True
         supports_pp: bool = True
         supports_ep: bool = True
@@ -281,23 +344,64 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         config: BeamConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
-        **kwargs: Any,
+        *,
+        logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = resolve_backend_gate_precision(backend or BackendConfig())
-        moe_overrides = kwargs.pop("moe_overrides", None)
+        self._owns_cp_attention = self.backend.attn == "fa4"
+        if self._owns_cp_attention:
+            self._packed_cp_attn_backends = ("fa4",)
         self.model = BeamModel(config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides)
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
-        self.lm_head = initialize_linear_module(
-            self.backend.linear, config.hidden_size, config.vocab_size, bias=False, dtype=model_dtype
+        self.final_logit_softcapping = getattr(config, "final_logit_softcapping", None) or None
+        # The head applies the final-logit softcap to its FP32 logits, as HF does, so a softcapped head defaults to
+        # FP32 logits.
+        self.lm_head = LMHead(
+            config.hidden_size,
+            config.vocab_size,
+            dtype=model_dtype,
+            logits_dtype=logits_dtype or (torch.float32 if self.final_logit_softcapping else None),
+            logit_softcapping=self.final_logit_softcapping,
         )
-        self.final_logit_softcapping = getattr(config, "final_logit_softcapping", None)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = BeamStateDictAdapter(
                 self.config, self.model.moe_config, self.backend, dtype=model_dtype
             )
+
+    def prepare_model_inputs_for_cp(
+        self, batch: dict[str, torch.Tensor | str | int], *, num_chunks: int = 1
+    ) -> dict[str, ContextParallelSharder]:
+        """Select contiguous shards for FA4 and leave TE's default sharder unchanged.
+
+        Args:
+            batch: Global token IDs, labels and optional positions of shape [batch, sequence].
+                FA4 requires unpadded rows with document-relative positions and THD lengths when packed.
+            num_chunks: Pipeline microbatches, all using the same token layout.
+
+        Returns:
+            A contiguous sharder for FA4, otherwise no overrides.
+        """
+        if not self._owns_cp_attention:
+            return {}
+        if not self._cp_enabled:
+            raise ValueError("Beam FA4 context parallelism requires expert parallelism")
+        if batch.get("qkv_format") == "thd" and any(
+            batch.get(key) is None for key in ("seq_lens", "seq_lens_padded", "position_ids")
+        ):
+            raise ValueError("Beam FA4 CP requires packed lengths and document-relative position_ids for THD")
+        if any(
+            batch.get(key) is not None for key in ("attention_mask", "padding_mask", "_packed_seq_ids", "cu_seqlens")
+        ):
+            raise ValueError("Beam FA4 CP requires unmasked BSHD or unpadded THD with positions and lengths.")
+        return {
+            "cp_sharder": ContextParallelSharder(
+                shard_batch=shard_batch_contiguous, local_token_global_indices=contiguous_local_indices
+            )
+        }
 
     def get_input_embeddings(self) -> nn.Module | None:
         """Return this stage's embedding module, or None when another stage owns it."""
@@ -339,10 +443,13 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             output_hidden_states: Whether to return the final hidden states.
             **attn_kwargs: Backend metadata: qkv_format (bshd/thd), integer cu_seqlens and
                 cu_seqlens_padded [documents + 1], scalar max_seqlen, cp_size and cp_rank.
+                For FA4 packing pass qkv_format="thd", document-relative position_ids, and
+                matching seq_lens and seq_lens_padded [batch, documents] for the complete rows.
 
         Returns:
             CausalLMOutputWithPast: logits [batch, selected_sequence, vocab] or packed
-            [1, selected_tokens, vocab], FP32 with softcapping, otherwise in the head's dtype.
+            [1, selected_tokens, vocab] in the head's logits_dtype, softcapped by the head (FP32 by default when
+            the config softcaps).
             Stages without a head pass hidden states [batch, sequence, hidden] or [1, tokens, hidden]
             in logits. Optional hidden_states has that full hidden layout. Positions are local
             under CP; loss, cache and attention fields are unset."""
@@ -351,13 +458,30 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             if output_hidden_states is not None
             else getattr(self.config, "output_hidden_states", False)
         )
-        is_thd = attn_kwargs.get("qkv_format") == "thd"
-        if is_thd:
-            input_ids, position_ids, padding_mask, attn_kwargs = squeeze_input_for_thd(
-                input_ids, position_ids, padding_mask, attn_kwargs
-            )
-            attention_mask = None
-        if getattr(self, "_cp_enabled", False):
+        packed_fa4 = self._owns_cp_attention and attn_kwargs.get("qkv_format") == "thd"
+        if self._owns_cp_attention and (self._cp_enabled or packed_fa4):
+            if attention_mask is not None or padding_mask is not None:
+                raise ValueError("Beam FA4 CP requires unmasked BSHD or unpadded THD with positions and lengths.")
+            if position_ids is None:
+                raise ValueError("Beam FA4 CP requires global position_ids for each local shard")
+            if packed_fa4:
+                lengths = attn_kwargs.pop("seq_lens", None)
+                padded = attn_kwargs.pop("seq_lens_padded", None)
+                if lengths is None or padded is None or lengths.ndim != 2 or lengths.shape[0] != input_ids.shape[0]:
+                    raise ValueError("Beam FA4 packing requires seq_lens and seq_lens_padded per row")
+                # Projections and CP transport use BSHD. Flatten only at the varlen call.
+                attn_kwargs.pop("qkv_format")
+                attn_kwargs.update(
+                    _packed_fa4_offsets(
+                        lengths,
+                        padded,
+                        input_ids.shape[1],
+                        self.cp_mesh.get_local_rank() if self.cp_mesh is not None else 0,
+                        self.cp_mesh.size() if self.cp_mesh is not None else 1,
+                        self.config.sliding_window,
+                    )
+                )
+        elif self._cp_enabled:
             # Set by the CP parallelizer (moe.parallelizer.apply_cp). The sequence is sharded per rank while a
             # padded batch mask would span the full sequence, and TE rejects padding masks under CP; causal
             # masking is implicit. ``padding_mask`` (normally supplied by the CP sharder) still drives routing.
@@ -369,16 +493,9 @@ class BeamForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
             padding_mask=padding_mask,
             **attn_kwargs,
         )
-        out = compute_lm_head_logits(
-            self.lm_head, hidden, logits_to_keep, is_thd=is_thd, output_hidden_states=output_hidden_states
-        )
-        # Final-logit soft cap, as in HF: cap * tanh(logits / cap), computed in fp32. Only the stage
-        # that owns the head has logits (on other PP stages ``lm_head`` is None and the hidden
-        # states pass through in the logits slot).
-        if self.final_logit_softcapping and self.lm_head is not None and out.logits is not None:
-            cap = float(self.final_logit_softcapping)
-            out.logits = (out.logits.float() / cap).tanh() * cap
-        return out
+        # Only the stage that owns the head has logits; on other PP stages the hidden states pass through.
+        logits = hidden if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
+        return CausalLMOutputWithPast(logits=logits, hidden_states=hidden if output_hidden_states else None)
 
     @torch.no_grad()
     def initialize_weights(

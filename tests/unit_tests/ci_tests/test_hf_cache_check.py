@@ -124,6 +124,7 @@ def _seed_cache(hf_home: Path, repo_id: str, with_file: bool = True) -> None:
     rev_dir.mkdir(parents=True, exist_ok=True)
     if with_file:
         (rev_dir / "config.json").write_text("{}", encoding="utf-8")
+        (rev_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
 
 
 def test_check_cache_partitions_hits_and_misses(tmp_path):
@@ -151,6 +152,37 @@ def test_check_cache_empty_snapshot_dir_counts_as_missing(tmp_path):
         "meta-llama/Llama-3.2-1B",
         "meta-llama/Llama-3.2-3B-Instruct",
     }
+
+
+def test_check_cache_snapshot_without_tokenizer_counts_as_missing(tmp_path):
+    hf_home = tmp_path / "hf_home"
+    _seed_cache(hf_home, "meta-llama/Llama-3.2-1B")
+    _seed_cache(hf_home, "meta-llama/Llama-3.2-3B-Instruct", with_file=False)
+    rev_dir = hf_home / "hub" / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / "abc123"
+    (rev_dir / "config.json").write_text("{}", encoding="utf-8")
+    (rev_dir / "model.safetensors").write_bytes(b"")
+
+    recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
+    cached, missing = hf_cache_check.check_cache(recipe, hf_home)
+
+    assert cached == ["meta-llama/Llama-3.2-1B"]
+    assert missing == ["meta-llama/Llama-3.2-3B-Instruct"]
+
+
+@pytest.mark.parametrize("asset", ["tekken.json", "vocab.json", "spiece.model"])
+def test_check_cache_non_prefixed_tokenizer_asset_counts_as_cached(tmp_path, asset):
+    hf_home = tmp_path / "hf_home"
+    _seed_cache(hf_home, "meta-llama/Llama-3.2-1B")
+    _seed_cache(hf_home, "meta-llama/Llama-3.2-3B-Instruct", with_file=False)
+    rev_dir = hf_home / "hub" / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / "abc123"
+    (rev_dir / "config.json").write_text("{}", encoding="utf-8")
+    (rev_dir / asset).write_text("{}", encoding="utf-8")
+
+    recipe = _write_recipe(tmp_path, "llm.yaml", LLM_RECIPE)
+    cached, missing = hf_cache_check.check_cache(recipe, hf_home)
+
+    assert sorted(cached) == ["meta-llama/Llama-3.2-1B", "meta-llama/Llama-3.2-3B-Instruct"]
+    assert missing == []
 
 
 # ---------------------------------------------------------------------------

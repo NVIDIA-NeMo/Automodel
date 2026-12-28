@@ -21,19 +21,21 @@ import torch
 
 
 def move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
-    """Transfer training/validation inputs without moving deferred attention IDs.
+    """Move model inputs to the compute device and keep deferred attention IDs on CPU.
 
     Args:
         batch: Model inputs containing tensors of arbitrary shape, including
             nested mappings/lists/tuples. ``_packed_seq_ids`` is an integer
-            tensor [batch, sequence] retained on CPU only when masks/Flash metadata still need preparation.
-            THD and prepared-mask inputs transfer normally.
+            tensor [batch, sequence] kept on CPU when masks or Flash metadata
+            still need preparation. This includes IDs that arrived via device
+            transport between meshes. THD and prepared-mask inputs transfer normally.
         device: Destination for all other tensor inputs.
 
     Returns:
         New containers preserving tensor shapes and dtypes. Deferred attention
-        IDs alias the original CPU tensor; no input tensor is mutated. Other
-        tensors may alias the inputs when they already occupy the destination.
+        IDs alias the original tensor when it is already on CPU. Other tensors
+        may alias the inputs when they already occupy the destination. No input
+        tensor is mutated.
     """
 
     def move(value: Any) -> Any:
@@ -52,4 +54,7 @@ def move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict
         and batch.get("qkv_format") != "thd"
         and not any(batch.get(key) is not None for key in ("cu_seq_lens_q", "cu_seq_lens_k"))
     )
-    return {key: value if deferred and key == "_packed_seq_ids" else move(value) for key, value in batch.items()}
+    return {
+        key: value.cpu() if deferred and key == "_packed_seq_ids" and isinstance(value, torch.Tensor) else move(value)
+        for key, value in batch.items()
+    }

@@ -30,7 +30,6 @@ tokenization + media loading is distributed across ``num_workers``.
 
 from __future__ import annotations
 
-import inspect
 import io
 import logging
 import os
@@ -46,6 +45,7 @@ from PIL import Image
 
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
+from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
 if TYPE_CHECKING:
     from transformers import ProcessorMixin
@@ -235,8 +235,11 @@ def _estimate_video_tokens(vid_meta, video_cfg: dict) -> int:
     else:
         nframes = max(1, int(duration * video_cfg["fps"]))
 
-    nframes = min(total_frames, video_cfg["max_frames"], nframes)
-    nframes = max(video_cfg["min_frames"], nframes)
+    # Raise to min_frames first, then cap by max_frames and the frames the clip has,
+    # as Qwen3-VL's sample_frames does; a clip shorter than min_frames keeps all of its frames.
+    nframes = min(max(nframes, video_cfg["min_frames"]), video_cfg["max_frames"])
+    if total_frames > 0:
+        nframes = min(nframes, total_frames)
 
     tp = video_cfg["temporal_patch_size"]
     if nframes % tp != 0:
@@ -286,6 +289,7 @@ def _estimate_sample_length(
     image_cfg: dict | None = None,
     video_cfg: dict | None = None,
     count_image_tokens: Callable[[int, int], int | None] | None = None,
+    raw_image_token_budget: int | None = None,
 ) -> _SampleLengthEstimate:
     """Estimate token count from raw conversation without tokenization.
 
@@ -294,6 +298,7 @@ def _estimate_sample_length(
     estimated via ``smart_resize`` from ``mm_inputs_meta`` sizes when processor
     configs are provided. Without metadata, images are sized from their pixels
     and ``count_image_tokens(height, width)`` converts each size to tokens.
+    A fixed raw image token budget takes precedence over counting individual image sizes.
     Media whose size is unknown or that the counter returns ``None`` for, and all
     media without a counter, count as ``_FALLBACK_MEDIA_TOKENS``.
     """
@@ -340,6 +345,9 @@ def _estimate_sample_length(
     else:
         media_tokens = 0
         for item in media_items:
+            if item["type"] == "image" and raw_image_token_budget is not None:
+                media_tokens += raw_image_token_budget
+                continue
             image_tokens = None
             if item["type"] == "image" and count_image_tokens is not None:
                 size = _image_height_width(item.get("image"))
@@ -376,56 +384,15 @@ def _compute_mrope_position_ids(
     Returns:
         Position ids of shape ``[3, seq_len]``, or ``None`` if not applicable.
     """
-    try:
-        sig = inspect.signature(get_rope_index)
-    except (ValueError, TypeError):
-        return None
-
-    if "input_ids" not in sig.parameters:
-        return None
-
-    input_ids = sample["input_ids"]
-    if isinstance(input_ids, torch.Tensor) and input_ids.ndim == 1:
-        input_ids = input_ids.unsqueeze(0)
-
-    all_kwargs = {
-        "input_ids": input_ids,
-        "image_grid_thw": sample.get("image_grid_thw"),
-        "video_grid_thw": sample.get("video_grid_thw"),
-        "second_per_grid_ts": sample.get("second_per_grid_ts"),
-        "attention_mask": sample.get("attention_mask"),
-    }
-    if all_kwargs["attention_mask"] is not None:
-        am = all_kwargs["attention_mask"]
-        if isinstance(am, torch.Tensor) and am.ndim == 1:
-            all_kwargs["attention_mask"] = am.unsqueeze(0)
-
-    if "mm_token_type_ids" in sig.parameters:
-        # Newer signatures (e.g. Qwen3-VL) take mm_token_type_ids as a required
-        # positional. Pass the processor-produced sample tensor when present;
-        # otherwise build it from the bound model's config token ids (0 = text,
-        # 1 = image, 2 = video), mirroring the pre-embed path in qwen3_5_moe.
-        mm_token_type_ids = sample.get("mm_token_type_ids")
-        if isinstance(mm_token_type_ids, torch.Tensor) and mm_token_type_ids.ndim == 1:
-            mm_token_type_ids = mm_token_type_ids.unsqueeze(0)
-        if mm_token_type_ids is None:
-            config = getattr(getattr(get_rope_index, "__self__", None), "config", None)
-            mm_token_type_ids = torch.zeros_like(input_ids)
-            image_token_id = getattr(config, "image_token_id", None)
-            video_token_id = getattr(config, "video_token_id", None)
-            if image_token_id is not None:
-                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == image_token_id, 1)
-            if video_token_id is not None:
-                mm_token_type_ids = mm_token_type_ids.masked_fill(input_ids == video_token_id, 2)
-        all_kwargs["mm_token_type_ids"] = mm_token_type_ids
-
-    kwargs = {k: v for k, v in all_kwargs.items() if k in sig.parameters}
-
-    with torch.no_grad():
-        position_ids, _ = get_rope_index(**kwargs)
-        if position_ids.ndim == 3:
-            position_ids = position_ids[:, 0, :]
-        return position_ids
+    rows = dict(sample)
+    for key in ("input_ids", "attention_mask", "mm_token_type_ids"):
+        value = sample.get(key)
+        if isinstance(value, torch.Tensor) and value.ndim == 1:
+            rows[key] = value.unsqueeze(0)
+    position_ids = compute_mrope_position_ids(rows, get_rope_index)
+    if position_ids is not None and position_ids.ndim == 3:
+        position_ids = position_ids[:, 0, :]
+    return position_ids
 
 
 def _shift_sample(sample: dict, has_mrope: bool = False) -> dict:
@@ -807,6 +774,9 @@ class NeatPackConfig:
     packing_format: Literal["neat", "thd"] = "neat"
     """Packed collator format. ``thd`` emits Transformer Engine sequence metadata."""
 
+    raw_image_token_budget: int | None = None
+    """Optional fixed planning cost for a raw image without precomputed media metadata."""
+
     def __post_init__(self) -> None:
         if self.packing_format not in ("neat", "thd"):
             raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
@@ -856,6 +826,7 @@ class NeatPackConfig:
             ds_raw=ds_raw,
             packing_ratio=self.packing_ratio,
             processor=processor,
+            raw_image_token_budget=self.raw_image_token_budget,
             balance_media_tokens=self.balance_media_tokens,
             sequence_alignment=sequence_alignment,
         )
@@ -873,6 +844,7 @@ def neat_pack_dataset_vlm(
     processor=None,
     balance_media_tokens: bool = True,
     sequence_alignment: int = 1,
+    raw_image_token_budget: int | None = None,
 ) -> PackedDatasetWrapper:
     """Create a lazily-packed VLM dataset.
 
@@ -905,12 +877,17 @@ def neat_pack_dataset_vlm(
         balance_media_tokens: If True (default), use VT-balanced knapsack
             that distributes visual tokens evenly across packs.  Falls back
             to standard knapsack if no media tokens are detected.
+        raw_image_token_budget: Optional fixed cost per image when estimating sample
+            lengths without media metadata. Defaults to counting from the image size.
+            Processor-provided full conversation token counts take precedence.
         sequence_alignment: Per-document token alignment included in both
             knapsack capacity and lazy materialization.
 
     Returns:
         A ``PackedDatasetWrapper`` (torch Dataset).
     """
+    if raw_image_token_budget is not None and raw_image_token_budget <= 0:
+        raise ValueError("raw_image_token_budget must be positive")
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if get_rope_index is not None and sequence_alignment > 1:
@@ -927,8 +904,12 @@ def neat_pack_dataset_vlm(
     count_image_tokens = _image_token_counter(processor)
     if token_counter is not None:
         logger.info("Neat packing VLM: using processor token counts without pixel decoding.")
+    elif raw_image_token_budget is not None:
+        logger.info("Neat packing VLM: budgeting %d tokens per image without media metadata.", raw_image_token_budget)
     elif image_cfg is not None or video_cfg is not None:
         logger.info("Neat packing VLM: using processor configs for media token estimation.")
+    elif count_image_tokens is not None:
+        logger.info("Neat packing VLM: using the processor's per-image token count.")
     else:
         logger.warning(
             "Neat packing VLM: no processor provided — media tokens will use "
@@ -966,7 +947,11 @@ def neat_pack_dataset_vlm(
                 estimate = _SampleLengthEstimate(total_tokens, media_tokens, 0)
             else:
                 estimate = _estimate_sample_length(
-                    example, image_cfg=image_cfg, video_cfg=video_cfg, count_image_tokens=count_image_tokens
+                    example,
+                    image_cfg=image_cfg,
+                    video_cfg=video_cfg,
+                    count_image_tokens=count_image_tokens,
+                    raw_image_token_budget=raw_image_token_budget,
                 )
             unsized_media += estimate.unsized_media
             est_len = _aligned_length(max(estimate.total_tokens - 1, 0), sequence_alignment)  # -1 for shift

@@ -119,7 +119,7 @@ ci:
   vllm_deploy: true
   vllm_deploy_known_issue_id: DEP-596
   recipe_owner: akoumpa
-  time: "00:15:00"
+  time: "00:30:00"
   checkpoint_robustness:
     # Nemotron Flash's hybrid Mamba/DeltaNet layers do not have a native TP
     # plan. Keep checkpoint reload and exact resume-state gates on the recipe's

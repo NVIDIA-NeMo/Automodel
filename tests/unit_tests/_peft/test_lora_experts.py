@@ -31,8 +31,10 @@ from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linea
 from nemo_automodel.components._peft.lora_experts import (
     GroupedExpertsDeepEPLoRA,
     GroupedExpertsLoRA,
+    _init_stacked_lora_A,
     _pad_lora_rank_for_grouped_mm,
 )
+from nemo_automodel.components.checkpoint.checkpointing import _init_peft_adapters
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
@@ -1439,13 +1441,16 @@ def test_moe_rank_scaling_output_equivalence(moe_config, device):
 
 
 @pytest.mark.parametrize("use_torch_mm", [False, True])
-def test_lora_after_down_zero_tokens_keeps_routing_weights_attached(moe_config, device, use_torch_mm):
+@pytest.mark.parametrize("after_down", [False, True])
+@pytest.mark.parametrize("num_tokens", [0, 10])
+@pytest.mark.parametrize("with_transform", [False, True])
+def test_lora_empty_routes(moe_config, device, use_torch_mm, after_down, num_tokens, with_transform):
     """A rank with no routed tokens still backpropagates into its routing weights.
 
     Under expert parallelism the routing weights come from an all-gather whose backward is
     a collective, so every rank must reach it, including ranks whose experts got no tokens.
     """
-    config = replace(moe_config, apply_router_weight_after_down=True)
+    config = replace(moe_config, apply_router_weight_after_down=after_down)
     orig_experts = GroupedExperts(config).to(device)
     with torch.no_grad():
         orig_experts.gate_and_up_projs.normal_(0, 0.02)
@@ -1453,15 +1458,120 @@ def test_lora_after_down_zero_tokens_keeps_routing_weights_attached(moe_config, 
     orig_experts.use_torch_mm = use_torch_mm
     lora_experts = GroupedExpertsLoRA(orig_experts, lora_dim=4, alpha=8).to(device)
 
-    num_tokens = 10
-    x = torch.randn(num_tokens, config.dim, device=device)
+    x = torch.randn(num_tokens, config.dim, device=device, requires_grad=True)
     token_mask = torch.zeros(num_tokens, dtype=torch.bool, device=device)
     weights = torch.rand(num_tokens, config.n_activated_experts, device=device, requires_grad=True)
     indices = torch.randint(0, config.n_routed_experts, (num_tokens, config.n_activated_experts), device=device)
 
-    out = lora_experts(x, token_mask, weights, indices)
+    transform = nn.Linear(config.dim, config.dim, device=device) if with_transform else None
+    if transform is not None:
+        nn.init.ones_(transform.bias)
+    out = lora_experts(x, token_mask, weights, indices, post_expert_output=transform)
     out.sum().backward()
 
-    torch.testing.assert_close(out, torch.zeros_like(out))
-    assert weights.grad is not None
-    torch.testing.assert_close(weights.grad, torch.zeros_like(weights))
+    torch.testing.assert_close(out, torch.zeros_like(x))
+    transform_params = transform.parameters() if transform is not None else ()
+    for tensor in (x, weights, *lora_experts.parameters(), *transform_params):
+        if tensor.requires_grad:
+            assert tensor.grad is not None
+            torch.testing.assert_close(tensor.grad, torch.zeros_like(tensor))
+
+
+def test_lora_loop_fp32_bias_with_bf16_inputs(moe_config):
+    """FP32 expert biases must not promote the BF16 down-projection input."""
+    experts = GroupedExperts(replace(moe_config, expert_bias=True))
+    with torch.no_grad():
+        experts.init_weights(buffer_device=torch.device("cpu"))
+    layer = GroupedExpertsLoRA(experts, lora_dim=4)
+    x = torch.randn(2, moe_config.dim, dtype=torch.bfloat16, requires_grad=True)
+    out = layer(x, torch.ones(2, dtype=torch.bool), torch.full((2, 2), 0.5), torch.tensor([[0, 1], [1, 0]]))
+    assert out.dtype == x.dtype
+    out.sum().backward()
+    assert torch.isfinite(x.grad).all()
+
+
+def test_init_stacked_lora_a_invalid_method_raises():
+    """Invalid init method strings raise ValueError instead of silently falling through."""
+    weight = torch.empty(4, 16, 4)
+    with pytest.raises(ValueError, match="expected init_method to be 'xavier' or 'kaiming'"):
+        _init_stacked_lora_A(weight, "unsupported")
+
+
+def test_lora_experts_attribute_types(moe_config, device):
+    """Declared adapter attributes and types match on GroupedExpertsLoRA."""
+    orig_experts = GroupedExperts(moe_config).to(device)
+    lora_experts = GroupedExpertsLoRA(orig_experts, lora_dim=4, alpha=8, lora_A_init_method="xavier")
+
+    assert isinstance(lora_experts.lora_gate_and_up_A, nn.Parameter)
+    assert isinstance(lora_experts.lora_gate_and_up_B, nn.Parameter)
+    assert isinstance(lora_experts.lora_down_A, nn.Parameter)
+    assert isinstance(lora_experts.lora_down_B, nn.Parameter)
+    assert isinstance(lora_experts.use_torch_mm, bool)
+    assert callable(lora_experts.expert_activation_grouped)
+
+
+@pytest.mark.parametrize(
+    "adapter_cls,orig_cls",
+    [
+        (GroupedExpertsLoRA, GroupedExperts),
+        (GroupedExpertsDeepEPLoRA, GroupedExpertsDeepEP),
+    ],
+)
+def test_init_peft_adapters_raises_value_error_for_invalid_method(moe_config, device, adapter_cls, orig_cls):
+    """_init_peft_adapters propagates ValueError for unsupported init methods."""
+    orig = orig_cls(moe_config).to(device)
+    lora_experts = adapter_cls(orig, lora_dim=4, alpha=8).to(device)
+    with pytest.raises(ValueError, match="expected init_method to be 'xavier' or 'kaiming'"):
+        _init_peft_adapters(lora_experts, "unsupported")
+
+
+@pytest.mark.parametrize(
+    "adapter_cls,orig_cls",
+    [
+        (GroupedExpertsLoRA, GroupedExperts),
+        (GroupedExpertsDeepEPLoRA, GroupedExpertsDeepEP),
+    ],
+)
+@pytest.mark.parametrize("method", ["xavier", "kaiming"])
+def test_init_peft_adapters_reinitializes_weights(moe_config, device, adapter_cls, orig_cls, method):
+    """_init_peft_adapters reinitializes A and zeroes B for valid methods."""
+    orig = orig_cls(moe_config).to(device)
+    lora_experts = adapter_cls(orig, lora_dim=4, alpha=8).to(device)
+    with torch.no_grad():
+        lora_experts.lora_gate_and_up_B.fill_(1.0)
+        lora_experts.lora_down_B.fill_(1.0)
+    _init_peft_adapters(lora_experts, method)
+    assert torch.all(lora_experts.lora_gate_and_up_B == 0.0)
+    assert torch.all(lora_experts.lora_down_B == 0.0)
+    assert torch.all(torch.isfinite(lora_experts.lora_gate_and_up_A))
+    assert torch.all(torch.isfinite(lora_experts.lora_down_A))
+
+
+def test_grouped_experts_deepep_lora_token_dispatcher_contract(moe_config, device):
+    """GroupedExpertsDeepEPLoRA inherits token_dispatcher contract and preserves wrapping states."""
+    orig = GroupedExpertsDeepEP(moe_config).to(device)
+    assert orig.token_dispatcher is None
+    wrapped = GroupedExpertsDeepEPLoRA(orig, lora_dim=4, alpha=8).to(device)
+    assert wrapped.token_dispatcher is None
+
+    mock_dispatcher = MagicMock()
+    orig.token_dispatcher = mock_dispatcher
+    wrapped_with_disp = GroupedExpertsDeepEPLoRA(orig, lora_dim=4, alpha=8).to(device)
+    assert wrapped_with_disp.token_dispatcher is mock_dispatcher
+
+
+def test_grouped_experts_deepep_raises_when_token_dispatcher_uninitialized(moe_config, device):
+    """GroupedExpertsDeepEP raises RuntimeError if token_dispatcher is None during dispatch or forward."""
+    orig = GroupedExpertsDeepEP(moe_config).to(device)
+    assert orig.token_dispatcher is None
+    num_tokens = 4
+    x = torch.randn(num_tokens, moe_config.dim, device=device)
+    token_mask = torch.ones(num_tokens, dtype=torch.bool, device=device)
+    weights = torch.rand(num_tokens, moe_config.n_activated_experts, device=device)
+    indices = torch.randint(0, moe_config.n_routed_experts, (num_tokens, moe_config.n_activated_experts), device=device)
+
+    with pytest.raises(RuntimeError, match="token_dispatcher is not initialized"):
+        orig._dispatch_tokens(x, token_mask, weights, indices)
+
+    with pytest.raises(RuntimeError, match="token_dispatcher is not initialized"):
+        orig(x, token_mask, weights, indices)

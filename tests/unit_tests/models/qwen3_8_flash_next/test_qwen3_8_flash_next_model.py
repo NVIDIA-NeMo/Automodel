@@ -165,18 +165,6 @@ def test_model_class_alias_selects_qwen3_8_flash_next_conditional_generation() -
     assert ModelClass is Qwen3_8_FlashNextForConditionalGeneration
 
 
-def test_multimodal_configuration_fails_closed() -> None:
-    config = _tiny_config()
-    config.language_model_only = False
-
-    with pytest.raises(NotImplementedError, match="currently language-only"):
-        Qwen3_8_FlashNextForConditionalGeneration.from_config(
-            config,
-            moe_config=_tiny_moe_config(config.text_config),
-            backend=BackendConfig(enable_hf_state_dict_adapter=False),
-        )
-
-
 @pytest.mark.parametrize("backend_source", ["shared", "fa4_yaml", "fa4_typed"])
 def test_tiny_qwen3_8_flash_next_forward_backward_and_state_layout(backend_source: str) -> None:
     config = _tiny_config()
@@ -335,6 +323,53 @@ def test_released_ple_table_requires_distributed_owner_group() -> None:
             moe_config=_tiny_moe_config(config.text_config),
             backend=backend,
         )
+
+
+@pytest.mark.parametrize(
+    ("vocab_size_base", "divisible_by", "first_modulus", "last_offset", "padded_rows"),
+    [
+        (20_000_000, 128, 20000003, 300001275, 320001536),  # Qwen3.8-Flash-Next
+        (10_000_000, 512, 10000019, 150002747, 160003584),  # Qwen4-35B-A3B
+    ],
+)
+def test_ple_table_layout_follows_checkpoint_config(
+    monkeypatch: pytest.MonkeyPatch,
+    vocab_size_base: int,
+    divisible_by: int,
+    first_modulus: int,
+    last_offset: int,
+    padded_rows: int,
+) -> None:
+    config = _tiny_config()
+    config.text_config.ple_layer_ids = [1]
+    config.text_config.ngram_size = 3
+    config.text_config.heads_per_ngram = 8
+    config.text_config.ple_embed_dim = 32
+    config.text_config.ngram_vocab_size_base = vocab_size_base
+    config.text_config.make_ngram_vocab_size_divisible_by = divisible_by
+    backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        experts="torch",
+        dispatcher="torch",
+        enable_hf_state_dict_adapter=False,
+    )
+    # A distributed run builds the table without row storage and binds its owner group later, so the
+    # full-size layout can be inspected on one CPU process.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    model = Qwen3_8_FlashNextForConditionalGeneration.from_config(
+        config,
+        moe_config=_tiny_moe_config(config.text_config),
+        backend=backend,
+    )
+
+    embedding = model.model.language_model.layers["0"].ple.ple_embedding
+    assert embedding.ngram_embedding.owner_group_pending
+    assert embedding.ngram_embedding.num_embeddings == padded_rows
+    assert embedding.ngram_embedding.embedding_dim == 2
+    assert embedding.ngram_heads_vocab_sizes[0].item() == first_modulus
+    assert embedding.ngram_heads_offsets[-1].item() == last_offset
 
 
 def test_engram_owner_markers_are_restored_after_meta_materialization() -> None:

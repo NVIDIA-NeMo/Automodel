@@ -84,12 +84,20 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.diffusion_gemma.model", "DiffusionGemmaForBlockDiffusion"),
         ),
         (
+            "ErgoForCausalLM",
+            ("nemo_automodel.components.models.ergo.model", "ErgoForCausalLM"),
+        ),
+        (
             "Ernie4_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie4_5.model", "Ernie4_5_MoeForCausalLM"),
         ),
         (
             "Ernie5_5_MoeForCausalLM",
             ("nemo_automodel.components.models.ernie5_5.model", "Ernie5_5_MoeForCausalLM"),
+        ),
+        (
+            "Ernie5_5MTPForCausalLM",
+            ("nemo_automodel.components.models.ernie5_5.mtp_training", "Ernie5_5MTPForCausalLM"),
         ),
         (
             "FlintForCausalLM",
@@ -106,6 +114,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
         (
             "GlmMoeDsaForCausalLM",
             ("nemo_automodel.components.models.glm_moe_dsa.model", "GlmMoeDsaForCausalLM"),
+        ),
+        (
+            "GlmLoopForConditionalGeneration",
+            ("nemo_automodel.components.models.glm_loop.model", "GlmLoopForConditionalGeneration"),
         ),
         (
             "Glm5NextForConditionalGeneration",
@@ -229,6 +241,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ),
         ),
         (
+            "NemotronForDecision",
+            ("nemo_automodel.components.models.nemotron_decision.model", "NemotronForDecision"),
+        ),
+        (
             "Mistral3BidirectionalModel",
             (
                 "nemo_automodel.components.models.ministral_bidirectional.model",
@@ -317,6 +333,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.hy_v3.model", "HYV3ForCausalLM"),
         ),
         (
+            "HYV4FlashForConditionalGeneration",
+            ("nemo_automodel.components.models.hy_v4_flash.model", "HYV4FlashForConditionalGeneration"),
+        ),
+        (
             "HyMT2ForCausalLM",
             ("nemo_automodel.components.models.hy_mt2.model", "HyMT2ForCausalLM"),
         ),
@@ -331,6 +351,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
         (
             "Qwen3ForCausalLM",
             ("nemo_automodel.components.models.qwen3.model", "Qwen3ForCausalLM"),
+        ),
+        (
+            "Y2kSwaForCausalLM",
+            ("nemo_automodel.components.models.relic_y2k.model", "Y2kSwaForCausalLM"),
         ),
         (
             "Qwen2_5OmniModel",
@@ -406,6 +430,12 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.qwen3_8_flash_next.model", "Qwen3_8_FlashNextForConditionalGeneration"),
         ),
         (
+            # Qwen4 MoE checkpoints (Qwen4-35B-A3B) share the Qwen3.8-Flash-Next architecture family and
+            # implementation; sizes and the Engram table layout come from the checkpoint configuration.
+            "Qwen4MoeForConditionalGeneration",
+            ("nemo_automodel.components.models.qwen3_8_flash_next.model", "Qwen3_8_FlashNextForConditionalGeneration"),
+        ),
+        (
             "Step3p6ForConditionalGeneration",
             ("nemo_automodel.components.models.step3p7.model", "Step3p7ForConditionalGeneration"),
         ),
@@ -426,6 +456,11 @@ MODEL_ARCH_MAPPING = OrderedDict(
             "Inkling2ForConditionalGeneration",
             ("nemo_automodel.components.models.inkling2.multimodal", "Inkling2ForConditionalGeneration"),
         ),
+        # Architecture name declared by the released looped Inkling2 checkpoints.
+        (
+            "Inkling2LoopForConditionalGeneration",
+            ("nemo_automodel.components.models.inkling2.multimodal", "Inkling2ForConditionalGeneration"),
+        ),
         (
             "Inkling2ForCausalLM",
             ("nemo_automodel.components.models.inkling2.model", "Inkling2ForCausalLM"),
@@ -435,6 +470,13 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.step3p7.model", "Step3p7ForConditionalGeneration"),
         ),
         ("PraxisPolicy", ("nemo_automodel.components.models.praxis.model", "PraxisPolicy")),
+        ("DoryForCausalLM", ("nemo_automodel.components.models.dory.model", "DoryForCausalLM")),
+        ("Dory2ForCausalLM", ("nemo_automodel.components.models.dory2.model", "Dory2ForCausalLM")),
+        (
+            "Nemotron4ForConditionalGeneration",
+            ("nemo_automodel.components.models.nemotron_shortcut.model", "Nemotron4ForConditionalGeneration"),
+        ),
+        ("NemoChonkForCausalLM", ("nemo_automodel.components.models.nemochonk.model", "NemoChonkForCausalLM")),
     ]
 )
 
@@ -443,12 +485,22 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # checkpoint config.json.  Registered eagerly with AutoConfig so that
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
+    "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
+    "nemotron4": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4Config"),
+    "nemotron4_text": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4TextConfig"),
+    "nemochonk": ("nemo_automodel.components.models.nemochonk.config", "NemoChonkConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),
     "bagel": ("nemo_automodel.components.models.bagel.configuration", "BagelConfig"),
     "baichuan": ("nemo_automodel.components.models.baichuan.configuration", "BaichuanConfig"),
     "bailing_moe": ("nemo_automodel.components.models.ling_v2.config", "BailingMoeV2Config"),
+    # Transformers ships a "beam" config only from 5.22.0.
+    "beam": ("nemo_automodel.components.models.beam.config", "BeamConfig"),
+    # Transformers 5.24+ also ships a "dory" config, which pairs the blocks into decoder layers; ours keeps the
+    # released block layout that DoryForCausalLM is built from.
+    "dory": ("nemo_automodel.components.models.dory.config", "DoryConfig"),
+    "dory2": ("nemo_automodel.components.models.dory2.config", "Dory2Config"),
     "deepseek_v4": ("nemo_automodel.components.models.deepseek_v4.config", "DeepseekV4Config"),
     "deepseek_v41": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41Config"),
     "deepseek_v41_text": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41TextConfig"),
@@ -456,11 +508,17 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ernie5_5_moe": ("nemo_automodel.components.models.ernie5_5.config", "Ernie5_5Config"),
     "flint": ("nemo_automodel.components.models.flint.config", "FlintConfig"),
     "glm_moe_dsa": ("nemo_automodel.components.models.glm_moe_dsa.config", "GlmMoeDsaConfig"),
+    "glm_loop": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopConfig"),
+    "glm_loop_text": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopTextConfig"),
     "glm5_next": ("nemo_automodel.components.models.glm5_next.config", "Glm5NextConfig"),
     "hy_v3": ("nemo_automodel.components.models.hy_v3.config", "HYV3Config"),
+    "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashConfig"),
+    "hy_v4_flash_text": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashTextConfig"),
+    "hy_v4_flash_vision": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashVisionConfig"),
     "hunyuan_image_3_moe": ("nemo_automodel.components.models.hunyuan_image3.config", "HunyuanImage3Config"),
     "inkling_mm_model": ("nemo_automodel.components.models.inkling.configuration", "InklingConfig"),
     "inkling2": ("nemo_automodel.components.models.inkling2.config", "Inkling2Config"),
+    "inkling2_loop": ("nemo_automodel.components.models.inkling2.config", "Inkling2LoopConfiguration"),
     "inkling2_mm_model": ("nemo_automodel.components.models.inkling2.config", "Inkling2LegacyConfig"),
     "inkling2_model": ("nemo_automodel.components.models.inkling2.config", "Inkling2TextConfig"),
     "kimi_k2": ("nemo_automodel.components.models.kimi_k2.config", "KimiK2Config"),
@@ -512,10 +570,17 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
         "nemo_automodel.components.models.qwen3_8_flash_next.config",
         "Qwen3_8_FlashNextLegacyTextConfig",
     ),
+    "qwen4_moe": ("nemo_automodel.components.models.qwen3_8_flash_next.config", "Qwen4MoeConfig"),
     # Step-3.5 and Step-3.7 share this text backbone config, including MTP metadata.
     "step3p5": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7TextConfig"),
     "step3p5v": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p5VConfig"),
     "step3p7": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7Config"),
+}
+
+# File of a release that ships no config.json → function ``(path of that file) -> config.json text``. The
+# function belongs to the model that owns the layout and rejects a file of that name from another model.
+_RELEASE_CONFIG_BUILDERS: dict[str, tuple[str, str]] = {
+    "params.json": ("nemo_automodel.components.models.nemochonk.config", "config_json_from_release"),
 }
 
 # Checkpoint model_type to local image/text processor implementation.
@@ -524,6 +589,7 @@ _CUSTOM_PROCESSOR_REGISTRATIONS: dict[str, tuple[str, str]] = {
     "kimi_k31": ("nemo_automodel.components.models.kimi_k3.processing", "KimiK3Processor"),
     "deepseek_v41": ("nemo_automodel.components.models.deepseek_v41.processing", "DeepseekV41Processor"),
     "lfm3_vl": ("nemo_automodel.components.models.lfm3.processing", "Lfm3VlProcessor"),
+    "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.processing", "HYV4FlashProcessor"),
 }
 
 # model_types whose custom model implementation should win over a transformers

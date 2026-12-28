@@ -45,17 +45,20 @@ import logging
 import math
 import re
 import sys
-from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Required, TypedDict, cast
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Required, TypedDict, cast
 
 import torch
 from torch.distributed.tensor import DTensor, Shard
+from torch.nn.parallel import DistributedDataParallel
 
 from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_mesh, is_dion_optimizer
+from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.te_patches import apply_fused_adam_empty_shard_patch
 from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
@@ -72,11 +75,6 @@ _DTYPE_FIELDS = ("master_weight_dtype", "exp_avg_dtype", "exp_avg_sq_dtype")
 # ---------------------------------------------------------------------------
 # Typed optimizer configs
 # ---------------------------------------------------------------------------
-
-
-# Config fields that are not optimizer-constructor kwargs and must be stripped
-# from ``asdict(self)`` before splatting into the underlying optimizer.
-_NON_CONSTRUCTOR_FIELDS = frozenset({"param_group_overrides"})
 
 
 @dataclass
@@ -107,7 +105,22 @@ class ParamGroupOverride:
             raise ValueError("param_group_overrides LR/WD multipliers must be finite and nonnegative.")
 
 
-def _coerce_param_group_overrides(overrides: list[Any]) -> list[ParamGroupOverride]:
+class _ParamGroupOverrideValues(TypedDict, total=False):
+    """YAML fields accepted when constructing a parameter-group override."""
+
+    pattern: Required[str]
+    lr_mult: float
+    wd_mult: float
+
+
+# Torch optimizers consume mutable dictionaries and add their own defaults.
+# Before construction these groups contain only parameters and LR/WD multipliers.
+_InitialParamGroup = dict[str, list[torch.nn.Parameter] | float]
+
+
+def _coerce_param_group_overrides(
+    overrides: Sequence[ParamGroupOverride | _ParamGroupOverrideValues],
+) -> list[ParamGroupOverride]:
     """Coerce a list of dicts (as delivered by YAML) or objects into ``ParamGroupOverride``."""
     coerced: list[ParamGroupOverride] = []
     for override in overrides:
@@ -123,7 +136,7 @@ def _coerce_param_group_overrides(overrides: list[Any]) -> list[ParamGroupOverri
 def _build_param_groups(
     named_params: list[tuple[str, torch.nn.Parameter]],
     overrides: list[ParamGroupOverride],
-) -> list[dict[str, Any]]:
+) -> list[_InitialParamGroup]:
     """Partition ``named_params`` into optimizer groups by name-pattern ``overrides``.
 
     Each parameter joins the group of the first override whose ``pattern`` matches
@@ -157,7 +170,7 @@ def _build_param_groups(
         else:
             default_params.append(param)
 
-    groups: list[dict[str, Any]] = []
+    groups: list[_InitialParamGroup] = []
     if default_params:
         groups.append({"params": default_params})
     for idx, override in enumerate(overrides):
@@ -168,7 +181,9 @@ def _build_param_groups(
     return groups
 
 
-def _trainable_params_or_groups(part: torch.nn.Module, overrides: list[ParamGroupOverride]) -> list:
+def _trainable_params_or_groups(
+    part: torch.nn.Module, overrides: list[ParamGroupOverride]
+) -> list[torch.Tensor] | list[_InitialParamGroup]:
     """Return one model part's trainable params, grouped by ``overrides`` when set.
 
     Without overrides this is the flat trainable-parameter list (unchanged
@@ -180,7 +195,26 @@ def _trainable_params_or_groups(part: torch.nn.Module, overrides: list[ParamGrou
         raise ValueError("optimizer received no trainable parameters")
     if overrides:
         return _build_param_groups(named_params, overrides)
-    return [p for _, p in named_params]
+    params: list[torch.Tensor] = [p for _, p in named_params]
+    return params
+
+
+def _with_hypersphere_projection(part: torch.nn.Module, optimizer: torch.optim.Optimizer) -> torch.optim.Optimizer:
+    """Register the unit-hypersphere projection of a model part on its optimizer, if the part needs it.
+
+    Args:
+        part: The model part ``optimizer`` updates (possibly DDP-wrapped).
+        optimizer: The part's optimizer.
+
+    Returns:
+        ``optimizer``. When the part (the module DDP wraps) is a :class:`UnitHypersphereWeights` model, every
+        ``step()`` now ends by projecting its weights back onto the hypersphere (see
+        :func:`~nemo_automodel.components.optim.hypersphere.register_hypersphere_projection`).
+    """
+    module = part.module if isinstance(part, DistributedDataParallel) else part
+    if isinstance(module, UnitHypersphereWeights):
+        register_hypersphere_projection(optimizer, module)
+    return optimizer
 
 
 @dataclass
@@ -220,7 +254,9 @@ class OptimizerConfig:
         """Build one optimizer per ``model.parts`` (or ``[model]``).
 
         Applies the shared per-part concerns (TP ``foreach`` disabling, per-group
-        LR/WD overrides) and delegates the actual optimizer instantiation to
+        LR/WD overrides, the unit-hypersphere projection of
+        :class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights`
+        parts) and delegates the actual optimizer instantiation to
         :meth:`_build_optimizer`. Megatron-FSDP optimizer sharding is applied by
         the recipe layer, not here.
 
@@ -237,7 +273,7 @@ class OptimizerConfig:
         optimizers: list[torch.optim.Optimizer] = []
         for part in getattr(model, "parts", [model]):
             params = _trainable_params_or_groups(part, self.param_group_overrides)
-            optimizers.append(self._build_optimizer(params, foreach=foreach))
+            optimizers.append(_with_hypersphere_projection(part, self._build_optimizer(params, foreach=foreach)))
         warn_if_torch_adam_with_bf16_params(optimizer=optimizers, is_peft=is_peft, context="optim", logger=logger)
         return optimizers
 
@@ -246,10 +282,6 @@ class OptimizerConfig:
     ) -> torch.optim.Optimizer:
         """Construct a single optimizer for ``params`` (one model part)."""
         raise NotImplementedError(f"{type(self).__name__} must implement _build_optimizer()")
-
-    def _constructor_kwargs(self) -> dict[str, Any]:
-        """``asdict(self)`` with non-constructor (grouping) fields removed."""
-        return {k: v for k, v in asdict(self).items() if k not in _NON_CONSTRUCTOR_FIELDS}
 
     def build_from_param_groups(
         self,
@@ -277,7 +309,11 @@ class AdamConfig(OptimizerConfig):
     ) -> torch.optim.Optimizer:
         return torch.optim.Adam(
             params,
-            **self._constructor_kwargs(),
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            amsgrad=self.amsgrad,
             foreach=foreach,
         )
 
@@ -298,7 +334,12 @@ class AdamWConfig(OptimizerConfig):
     ) -> torch.optim.Optimizer:
         return torch.optim.AdamW(
             params,
-            **self._constructor_kwargs(),
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            amsgrad=self.amsgrad,
+            fused=self.fused,
             # foreach and fused are mutually exclusive; only pass foreach when not fused.
             foreach=foreach and not self.fused,
         )
@@ -315,18 +356,43 @@ class FusedAdamConfig(OptimizerConfig):
     adam_w_mode: bool = True
     bias_correction: bool = True
     master_weights: bool = True
-    master_weight_dtype: str | None = None
+    master_weight_dtype: str = "torch.float32"
 
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
     ) -> torch.optim.Optimizer:
+        """Build TE FusedAdam over every given parameter.
+
+        Args:
+            params: Flat list of parameters, or list of param-group dicts with a
+                ``"params"`` list. Each parameter is a tensor of arbitrary shape or
+                a ``DTensor`` with an arbitrary global shape; its local shard may
+                have zero elements on this rank and is handed to TE unchanged.
+            foreach: Unused; TE FusedAdam takes no ``foreach`` argument.
+
+        Returns:
+            TE FusedAdam holding ``params`` in the given order and groups.
+        """
         from transformer_engine.pytorch.optimizers import FusedAdam
 
-        kwargs = self._constructor_kwargs()
-        master_weight_dtype = kwargs.pop("master_weight_dtype", None)
-        if master_weight_dtype is not None:
-            master_weight_dtype = dtype_from_str(master_weight_dtype)
-        return FusedAdam(_drop_empty_local_shards(params), **kwargs, master_weight_dtype=master_weight_dtype)
+        master_weight_dtype = dtype_from_str(self.master_weight_dtype)
+        # Parameters whose local FSDP2 shard is empty stay in the optimizer, so every rank holds the
+        # same parameter list. ``state_dict()`` keys optimizer state by parameter position, and a
+        # checkpoint saved from those keys (PEFT with expert parallelism or quantized parameters)
+        # merges position ``i`` across ranks. The patch keeps empty shards out of TE's native
+        # multi-tensor kernel, which must not receive them.
+        apply_fused_adam_empty_shard_patch()
+        return FusedAdam(
+            params,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            adam_w_mode=self.adam_w_mode,
+            bias_correction=self.bias_correction,
+            master_weights=self.master_weights,
+            master_weight_dtype=master_weight_dtype,
+        )
 
 
 @dataclass
@@ -337,7 +403,7 @@ class FlashAdamWConfig(OptimizerConfig):
     weight_decay: float = 0.01
     betas: tuple[float, float] = (0.9, 0.999)
     eps: float = 1e-8
-    master_weight_bits: int = 24
+    master_weight_bits: Literal[24, 32] | None = 24
 
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
@@ -346,7 +412,14 @@ class FlashAdamWConfig(OptimizerConfig):
 
         # FlashAdamW forwards params unchanged to torch's Optimizer, including
         # parameter-group dicts, but its upstream annotation only names tensors.
-        return FlashAdamW(cast(list[torch.Tensor], params), **self._constructor_kwargs())
+        return FlashAdamW(
+            cast(list[torch.Tensor], params),
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            betas=self.betas,
+            eps=self.eps,
+            master_weight_bits=self.master_weight_bits,
+        )
 
 
 @dataclass
@@ -451,13 +524,6 @@ class GradientSketchConfig(OptimizerConfig):
         raise NotImplementedError("GradientSketchConfig builds from the model, not from a parameter list")
 
 
-# Fields used only for Dion-family parameter grouping; these are NOT dion
-# constructor kwargs, so they are stripped from asdict(self) before instantiating the optimizer.
-_DION_GROUPING_FIELDS = frozenset(
-    {"scalar_opt", "scalar_betas", "scalar_eps", "scalar_lr", "embed_lr", "lm_head_lr", "adamw_param_patterns"}
-)
-
-
 @dataclass
 class _DionConfigBase(OptimizerConfig):
     """Shared base for the dion-family typed configs (Muon / Muown / NorMuon / Dion2 / Dion).
@@ -465,7 +531,8 @@ class _DionConfigBase(OptimizerConfig):
     Dion optimizers need Dion's parameter grouping (built from the model) and the
     device mesh rather than a flat parameter list, so :meth:`build` runs grouping
     per model part. Grouping-only fields (``scalar_*`` / ``*_lr`` and
-    ``adamw_param_patterns``) are stripped from the constructor kwargs.
+    ``adamw_param_patterns``) shape the parameter groups; each subclass's
+    :meth:`_make_optimizer` passes its constructor fields by name.
     ``adamw_param_patterns`` selects trainable parameters for auxiliary AdamW
     by regex on canonical parameter names; an empty list keeps default routing.
     LR/WD overrides apply after this selection.
@@ -494,11 +561,12 @@ class _DionConfigBase(OptimizerConfig):
     lm_head_lr: float | None = None
     adamw_param_patterns: list[str] = field(default_factory=list)
 
-    # Name of the dion constructor argument that receives the resolved device mesh.
-    _mesh_kwarg: ClassVar[str] = "distributed_mesh"
+    def _make_optimizer(self, param_groups: Any, mesh: DeviceMesh | None) -> torch.optim.Optimizer:
+        """Instantiate the concrete dion optimizer over ``param_groups``, communicating over ``mesh``.
 
-    def _make_optimizer(self, param_groups: Any, ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
-        """Instantiate the concrete dion optimizer from grouped params + filtered kwargs."""
+        ``mesh`` is the resolved 1-D data-parallel mesh from :func:`get_dion_mesh`, or ``None`` for a
+        single-process run.
+        """
         raise NotImplementedError
 
     def build(
@@ -510,20 +578,13 @@ class _DionConfigBase(OptimizerConfig):
     ) -> list[torch.optim.Optimizer]:
         optimizers: list[torch.optim.Optimizer] = []
         for part in getattr(model, "parts", [model]):
-            param_groups, mesh_kwargs = build_dion_optimizer(
-                self, part, device_mesh=device_mesh, mesh_kwarg=self._mesh_kwarg
-            )
+            param_groups, mesh = build_dion_optimizer(self, part, device_mesh=device_mesh)
             if self.adamw_param_patterns:
                 param_groups = self._apply_adamw_param_patterns(part, param_groups)
             if self.param_group_overrides or self.adamw_param_patterns:
                 param_groups = self._apply_param_group_overrides(part, param_groups)
-            ctor_kwargs = {
-                k: v
-                for k, v in asdict(self).items()
-                if k not in _DION_GROUPING_FIELDS and k not in _NON_CONSTRUCTOR_FIELDS
-            }
-            opt = self._make_optimizer(param_groups, {**ctor_kwargs, **mesh_kwargs})
-            optimizers.append(opt)
+            opt = self._make_optimizer(param_groups, mesh)
+            optimizers.append(_with_hypersphere_projection(part, opt))
         return optimizers
 
     def _apply_adamw_param_patterns(self, model: torch.nn.Module, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -724,16 +785,26 @@ class MuonConfig(_DionConfigBase):
                 )
         return optimizers
 
-    def _make_optimizer(
-        self, param_groups: list[_DionParamGroup], ctor_kwargs: dict[str, Any]
-    ) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[_DionParamGroup], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import Muon
 
+        groups = param_groups
         if self.adjust_lr == "spectral_norm":
             # torch's ParamsT takes plain dicts, so the typed groups are copied at this boundary.
             groups = [dict(split) for group in param_groups for split in self._spectral_norm_groups(group)]
-            return Muon(groups, **ctor_kwargs)
-        return Muon(param_groups, **ctor_kwargs)
+        return Muon(
+            groups,
+            distributed_mesh=mesh,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            mu=self.mu,
+            betas=self.betas,
+            epsilon=self.epsilon,
+            adjust_lr=self.adjust_lr,
+            nesterov=self.nesterov,
+            flatten=self.flatten,
+            use_triton=self.use_triton,
+        )
 
     def _spectral_norm_groups(self, group: _DionParamGroup) -> list[_DionParamGroup]:
         """Split a transposed ``[..., in, out]`` matrix group by shape and fold the spectral-norm scale into its LR.
@@ -792,11 +863,24 @@ class MuownConfig(_DionConfigBase):
     muon_update_scale: float = 1.0
     use_triton: bool = False
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         """Construct Muown using the tensor-layout contract documented on Muown."""
         from nemo_automodel.components.optim.muown import Muown
 
-        return Muown(param_groups, **ctor_kwargs)
+        return Muown(
+            param_groups,
+            distributed_mesh=mesh,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            mu=self.mu,
+            betas=self.betas,
+            epsilon=self.epsilon,
+            nesterov=self.nesterov,
+            ns_steps=self.ns_steps,
+            ns_epsilon=self.ns_epsilon,
+            muon_update_scale=self.muon_update_scale,
+            use_triton=self.use_triton,
+        )
 
 
 @dataclass
@@ -809,10 +893,20 @@ class NorMuonConfig(_DionConfigBase):
     epsilon: float = 1e-8
     adjust_lr: str = "spectral_norm"
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import NorMuon
 
-        return NorMuon(param_groups, **ctor_kwargs)
+        return NorMuon(
+            param_groups,
+            distributed_mesh=mesh,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            mu=self.mu,
+            muon_beta2=self.muon_beta2,
+            betas=self.betas,
+            epsilon=self.epsilon,
+            adjust_lr=self.adjust_lr,
+        )
 
 
 @dataclass
@@ -825,10 +919,20 @@ class Dion2Config(_DionConfigBase):
     epsilon: float = 1e-8
     adjust_lr: str = "spectral_norm"
 
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import Dion2
 
-        return Dion2(param_groups, **ctor_kwargs)
+        return Dion2(
+            param_groups,
+            distributed_mesh=mesh,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            fraction=self.fraction,
+            ef_decay=self.ef_decay,
+            betas=self.betas,
+            epsilon=self.epsilon,
+            adjust_lr=self.adjust_lr,
+        )
 
 
 @dataclass
@@ -847,12 +951,22 @@ class DionConfig(_DionConfigBase):
     power_iters: int = 1
     qr_method: str = "rcqr"
 
-    _mesh_kwarg: ClassVar[str] = "outer_shard_mesh"
-
-    def _make_optimizer(self, param_groups: list[dict[str, Any]], ctor_kwargs: dict[str, Any]) -> torch.optim.Optimizer:
+    def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import Dion
 
-        return Dion(param_groups, **ctor_kwargs)
+        return Dion(
+            param_groups,
+            outer_shard_mesh=mesh,
+            lr=self.lr,
+            weight_decay=self.weight_decay,
+            mu=self.mu,
+            betas=self.betas,
+            epsilon=self.epsilon,
+            rank_fraction=self.rank_fraction,
+            rank_multiple_of=self.rank_multiple_of,
+            power_iters=self.power_iters,
+            qr_method=self.qr_method,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -914,12 +1028,12 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
             # trainable parameters, and returns either a flat param list or the
             # per-group dicts.
             params = _trainable_params_or_groups(part, overrides)
-            # TE FusedAdam's multi_tensor_apply faults on zero-numel local shards; see
-            # _drop_empty_local_shards.  Same guard as FusedAdamConfig, for the YAML
-            # ``_target_: transformer_engine...FusedAdam`` escape hatch.
+            # Same as FusedAdamConfig, for the YAML ``_target_: transformer_engine...FusedAdam``
+            # escape hatch: empty local shards stay in the parameter list and the patch keeps
+            # them out of TE's native multi-tensor kernel.
             if _is_te_fused_adam(self.factory):
-                params = _drop_empty_local_shards(params)
-            optimizers.append(self.factory(params=params, **kwargs))
+                apply_fused_adam_empty_shard_patch()
+            optimizers.append(_with_hypersphere_projection(part, self.factory(params=params, **kwargs)))
         warn_if_torch_adam_with_bf16_params(optimizer=optimizers, is_peft=is_peft, context="optim", logger=logger)
         return optimizers
 
@@ -929,6 +1043,20 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
         *,
         device_mesh: DeviceMesh | None = None,
     ) -> torch.optim.Optimizer:
+        """Build the factory's optimizer over prebuilt parameter groups.
+
+        Args:
+            param_groups: Param-group dicts with a ``"params"`` list and optional
+                per-group options. Each parameter is a tensor of arbitrary shape or
+                a ``DTensor`` with an arbitrary global shape; its local shard may
+                have zero elements on this rank. The groups are handed to the
+                factory unchanged, also when the factory is TE FusedAdam.
+            device_mesh: Mesh of the model; only selects ``foreach`` for factories
+                that accept it.
+
+        Returns:
+            The optimizer the factory builds over ``param_groups``.
+        """
         assert callable(self.factory), "OptimizerFromFactoryConfig.factory must be a callable"
         foreach = _foreach_for_mesh(device_mesh)
 
@@ -941,7 +1069,7 @@ class OptimizerFromFactoryConfig(OptimizerConfig):
             kwargs["foreach"] = foreach
 
         if _is_te_fused_adam(self.factory):
-            param_groups = _drop_empty_local_shards(param_groups)
+            apply_fused_adam_empty_shard_patch()
         return self.factory(params=param_groups, **kwargs)
 
 
@@ -1069,103 +1197,14 @@ def _foreach_for_mesh(device_mesh: DeviceMesh | None) -> bool | None:
     return None
 
 
-def _local_numel(param: torch.Tensor) -> int:
-    """Number of elements of ``param`` owned by this rank.
-
-    Args:
-        param: Parameter tensor of arbitrary shape. For a ``DTensor`` (e.g. an
-            FSDP2 parameter with a dim-0 ``Shard`` placement), the global shape
-            may be non-empty while this rank's local shard holds zero elements;
-            the local (``to_local()``) element count is returned. For a plain
-            tensor, local and global element counts coincide (``numel()``).
-
-    Returns:
-        Element count of the rank-local shard; 0 when this rank owns no slice.
-    """
-    if isinstance(param, DTensor):
-        return param.to_local().numel()
-    return param.numel()
-
-
-def _drop_empty_local_shards(params: list[Any]) -> list[Any]:
-    """Drop parameters whose rank-local shard holds zero elements.
-
-    FSDP2 shards every parameter along dim-0 across the shard group, so any
-    parameter with dim-0 smaller than the group — e.g. the biases, norm
-    weights, or class/position embeddings of a small dense vision tower
-    sharded over a wide mesh — leaves zero-numel local shards on the tail
-    ranks.  TransformerEngine FusedAdam's ``multi_tensor_apply`` kernel has no
-    empty-tensor guard and faults (CUDA misaligned address / illegal memory
-    access) at the first optimizer step.  Dropping locally-empty shards is
-    exact, not an approximation: every element of those parameters lives on
-    other ranks, whose optimizers update them; this rank has nothing to do.
-
-    Args:
-        params: Flat list of parameters, or list of param-group dicts with a
-            ``"params"`` list.  Parameters are plain tensors or ``DTensor``s;
-            a ``DTensor`` parameter carries a non-empty global shape whose
-            dim-0-sharded local shard may be empty on this rank.
-
-    Returns:
-        ``params`` with zero-numel local shards removed.  Param groups keep
-        their other options unchanged.
-
-    Raises:
-        ValueError: If every parameter of the flat list — or of any single
-            param group — is locally empty on this rank.  Neither outcome has
-            a safe representation: dropping a whole group makes
-            ``optimizer.param_groups`` rank-asymmetric (LR/WD schedulers
-            address groups positionally, e.g. ``param_groups[0]``, so ranks
-            would silently schedule different lr/wd for shards other ranks
-            own), while keeping an empty group breaks torch DCP's flattened
-            optimizer-state load, which indexes the first param of each group.
-    """
-    remedy = (
-        "This happens when FSDP2 shards parameters whose dim-0 is smaller than the shard group "
-        "(e.g. tiny biases/norm weights of a small module on a wide mesh). Merge such parameters "
-        "into a group that keeps at least one non-empty local shard on every rank, or shrink the "
-        "sharding mesh so every rank owns at least one element."
-    )
-    params = list(params)
-    dropped = 0
-    if params and isinstance(params[0], dict):
-        filtered: list[Any] = []
-        for idx, group in enumerate(params):
-            kept = [p for p in group["params"] if _local_numel(p) > 0]
-            dropped += len(group["params"]) - len(kept)
-            if not kept:
-                raise ValueError(
-                    f"Every parameter in optimizer param group {idx} has a zero-numel local shard on "
-                    f"this rank; TE FusedAdam cannot hold them (multi_tensor_apply faults on empty "
-                    f"tensors) and the group can be neither dropped nor kept empty. {remedy}"
-                )
-            filtered.append({**group, "params": kept})
-    else:
-        filtered = [p for p in params if _local_numel(p) > 0]
-        dropped = len(params) - len(filtered)
-        if params and not filtered:
-            raise ValueError(
-                f"Every trainable parameter of this model part has a zero-numel local shard on this "
-                f"rank, leaving TE FusedAdam with an empty parameter list. {remedy}"
-            )
-    if dropped:
-        logger.warning(
-            "Dropped %d parameter(s) with zero-numel local shards from TE FusedAdam on this rank: "
-            "TransformerEngine's multi_tensor_apply faults on empty tensors, and every element of "
-            "the dropped parameters is owned (and updated) by other ranks.",
-            dropped,
-        )
-    return filtered
-
-
 def _is_te_fused_adam(factory: Callable[..., Any]) -> bool:
     """Return ``True`` if ``factory`` is TransformerEngine's ``FusedAdam`` (or a subclass).
 
     ``functools.partial`` wrappers are unwrapped (iteratively, for nested
     partials) before the identity check, so ``partial(FusedAdam, ...)``
     factories are recognized.  Other wrapper callables (closures, custom
-    factory functions) are opaque and are NOT recognized; such factories must
-    guard against zero-numel local shards themselves.
+    factory functions) are opaque and are NOT recognized; the empty-shard
+    patch is not applied on their behalf.
 
     Identity-based and import-free: TE is an optional dependency, so this never
     imports it.  If TE has not been imported yet, ``factory`` cannot be TE's
@@ -1240,6 +1279,28 @@ def _import_from_path(path: str) -> Any:
         raise ImportError(f"Module {module_name!r} has no attribute {attr!r} (from optimizer path {path!r}).") from e
 
 
+def dion_config_class(target: Callable[..., torch.optim.Optimizer]) -> type[OptimizerConfig] | None:
+    """Return the typed config that performs Dion's parameter grouping for ``target``.
+
+    Args:
+        target: A resolved optimizer class or callable (e.g. YAML ``_target_: dion.Muon``).
+
+    Returns:
+        The config class for a Dion-family ``target``, or ``None`` when ``target`` is not one.
+
+    Raises:
+        TypeError: If ``target`` is a Dion-family optimizer without a typed config.
+    """
+    if not is_dion_optimizer(target):
+        return None
+    dion_config = _DION_CONFIG_FOR.get(getattr(target, "__name__", ""))
+    if dion_config is None:
+        raise TypeError(
+            f"Unsupported dion optimizer {getattr(target, '__name__', target)!r}; supported: {sorted(_DION_CONFIG_FOR)}."
+        )
+    return dion_config
+
+
 def build_optimizer_config(
     target: OptimizerConfig | str | type[OptimizerConfig] | Callable[..., torch.optim.Optimizer],
     kwargs: dict[str, Any] | None = None,
@@ -1286,15 +1347,17 @@ def build_optimizer_config(
     # Dion-family optimizers need parameter grouping; route a resolved dion class
     # (e.g. YAML ``_target_: dion.Muon``) to its typed config rather than the flat-params
     # factory escape hatch, which would lose grouping and leak grouping-only kwargs.
-    if is_dion_optimizer(target):
-        dion_config = _DION_CONFIG_FOR.get(getattr(target, "__name__", ""))
-        if dion_config is None:
-            raise TypeError(
-                f"Unsupported dion optimizer {getattr(target, '__name__', target)!r}; "
-                f"supported: {sorted(_DION_CONFIG_FOR)}."
-            )
+    dion_config = dion_config_class(target)
+    if dion_config is not None:
         return dion_config(**kwargs)
     if callable(target):
+        # Only the stock TE class uses AutoModel's checkpoint serializer. Custom
+        # subclasses and factories retain their own serialization behavior.
+        te_optimizers = sys.modules.get("transformer_engine.pytorch.optimizers")
+        if target is getattr(te_optimizers, "FusedAdam", None):
+            from nemo_automodel.components.optim.fused_adam import FusedAdam
+
+            target = FusedAdam
         return OptimizerFromFactoryConfig(factory=target, kwargs=kwargs)
     raise TypeError(
         f"Optimizer target resolved to {target!r}, which is not an OptimizerConfig instance/subclass or a callable."

@@ -21,11 +21,7 @@ snapshots instead. Only model dimensions shrink; the actual released layers,
 attention, recurrent kernels, memory prefixes and checkpoint names are used.
 """
 
-import importlib
-import importlib.util
-import math
 import os
-import sys
 from collections.abc import Iterator
 from datetime import timedelta
 from typing import Protocol, cast
@@ -35,8 +31,6 @@ import torch
 import torch.distributed as dist
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
-from triton import Config
-from triton.runtime.autotuner import Autotuner
 
 from nemo_automodel import NeMoAutoConfig, NeMoAutoModelForCausalLM
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
@@ -44,43 +38,18 @@ from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linea
 from nemo_automodel.components.datasets.utils import neat_packed_collater
 from nemo_automodel.components.distributed.pipelining.hf_utils import patch_hf_model_for_pp
 from nemo_automodel.components.models.common.packing import configure_packing
+from nemo_automodel.components.training.batch import move_batch_to_device
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 # Publisher revisions whose remote-code interfaces the packing adapters target.
 _RELEASES = {
     "flash": ("nvidia/Nemotron-Flash-1B", "da87f707f678b5936e67fdcfe598f76ebcc5fdbc"),  # pragma: allowlist secret
-    "nas": ("nvidia/Llama-3_3-Nemotron-Super-49B-v1_5", "420ba7d28211abf116b8b103ab700d92619daf98"),  # pragma: allowlist secret
+    "nas": (
+        "nvidia/Llama-3_3-Nemotron-Super-49B-v1_5",
+        "420ba7d28211abf116b8b103ab700d92619daf98",  # pragma: allowlist secret
+    ),
 }
-
-
-def _footprint(config: Config) -> tuple[int, int, int]:
-    blocks = math.prod(value for value in config.kwargs.values() if isinstance(value, int))
-    return config.num_stages, blocks, config.num_warps
-
-
-@pytest.fixture(scope="module", autouse=True)
-def single_triton_configs() -> Iterator[None]:
-    # Cold autotuning compiles every candidate configuration of every FLA and
-    # Mamba kernel, which dominated this module's CI time. Parity does not depend
-    # on the launch configuration, so compile only the smallest-footprint
-    # candidate; Triton skips benchmarking when one configuration remains.
-    for package in ("fla.modules", "fla.ops.delta_rule", "mamba_ssm.ops.triton.ssd_combined"):
-        if importlib.util.find_spec(package.partition(".")[0]) is not None:
-            importlib.import_module(package)
-    original: dict[Autotuner, list[Config]] = {}
-    for name, module in list(sys.modules.items()):
-        if module is None or not name.startswith(("fla.", "mamba_ssm.")):
-            continue
-        for value in vars(module).values():
-            for _ in range(3):  # Heuristics and Autotuner wrappers nest via .fn.
-                if isinstance(value, Autotuner) and len(value.configs) > 1 and value not in original:
-                    original[value] = value.configs
-                    value.configs = [min(value.configs, key=_footprint)]
-                value = getattr(value, "fn", None)
-    yield
-    for tuner, configs in original.items():
-        tuner.configs = configs
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -185,7 +154,7 @@ def _batch(model: torch.nn.Module) -> dict[str, torch.Tensor | int]:
         )
     batch = neat_packed_collater(rows, packing=contract)
     batch.pop("labels")
-    return {k: v.cuda() if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+    return move_batch_to_device(batch, torch.device("cuda"))
 
 
 class _HasLogits(Protocol):

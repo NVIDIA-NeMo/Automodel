@@ -26,6 +26,7 @@ from transformers import AutoConfig, PixtralVisionConfig, PixtralVisionModel
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
+from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.models.common.packing import get_packing_capabilities
 from nemo_automodel.components.models.mistral_large4.multimodal import MistralLarge4ForConditionalGeneration
 from nemo_automodel.components.models.mistral_large4.vision import MistralLarge4VisionConfig
@@ -70,7 +71,7 @@ def test_multimodal_outputs_all_gradients_and_update(seed):
     ids, images = image_batch()
     images = [x.requires_grad_() for x in images]
     oracle_pixels = [x.detach().clone().requires_grad_() for x in images]
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     oracle = {k: v.detach().clone().requires_grad_(v.requires_grad) for k, v in source.items()}
     image_features = reference_images(oracle, oracle_pixels, model.vision_settings)
     actual_features = model.get_image_features(images)
@@ -113,7 +114,7 @@ def test_multimodal_outputs_all_gradients_and_update(seed):
         assert a.grad.abs().sum() > 0
     torch.optim.SGD(model.parameters(), lr=0.001).step()
     torch.optim.SGD(oracle.values(), lr=0.001).step()
-    source = model.state_dict_adapter.to_hf(dict(model.named_parameters()))
+    source = model.state_dict_adapter.to_hf(model.state_dict(keep_vars=True))
     for key, parameter in source.items():
         torch.testing.assert_close(parameter, oracle[key], atol=2e-6, rtol=2e-5, msg=key)
 
@@ -225,6 +226,24 @@ def test_packed_images_text_padding_and_gradient_isolation():
     # Whole-image validation is model-owned after generic token truncation.
     with pytest.raises(ValueError, match="complete|grid|image"):
         model(ids[:, :2], pixel_values=pixels[:1])
+
+
+def test_padded_images_crop_to_image_sizes_directly_and_from_staged_chunks():
+    """Packing pads a pack's images to one size; image_sizes restores each complete grid."""
+    model = make_multimodal()
+    ids, pixels = image_batch()
+    padded = pad_image_tensors([pixel[None] for pixel in pixels])
+    sizes = torch.tensor([list(pixel.shape[-2:]) for pixel in pixels])
+    expected = model(ids, pixel_values=pixels).logits
+    torch.testing.assert_close(model(ids, pixel_values=padded, image_sizes=sizes).logits, expected, atol=0, rtol=0)
+    model._vlm_pixel_values_chunks, model._vlm_image_grid_hws_chunks, model._vlm_chunk_idx = [padded], [sizes], 0
+    torch.testing.assert_close(model(ids).logits, expected, atol=0, rtol=0)
+    model._vlm_pixel_values_chunks = model._vlm_image_grid_hws_chunks = model._vlm_chunk_idx = None
+    with pytest.raises(ValueError, match="complete grid"):
+        model(ids, pixel_values=padded)
+    for bad in (sizes[:1], sizes + 1):
+        with pytest.raises(ValueError, match="image_sizes"):
+            model(ids, pixel_values=padded, image_sizes=bad)
 
 
 @pytest.mark.parametrize("case", ["missing", "extra", "row", "boundary", "masked", "partial_patch", "size", "channels"])

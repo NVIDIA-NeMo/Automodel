@@ -37,7 +37,7 @@ from torch.nn.attention import SDPBackend
 from nemo_automodel.shared.torch_patches import apply_torch_patches
 
 apply_torch_patches()
-from huggingface_hub import ResolvedRevision, snapshot_download
+from huggingface_hub import ResolvedRevision
 from huggingface_hub import constants as hf_constants  # noqa: E402
 from transformers import (  # noqa: E402
     AutoModelForCausalLM,
@@ -98,6 +98,7 @@ from nemo_automodel._transformers.kernel_patches import (
 from nemo_automodel._transformers.model_init import (
     _consume_config_overrides,
     _init_model,
+    _resolve_model_dir,
     get_hf_config,
     get_is_hf_model,
     no_hf_meta_device,
@@ -422,6 +423,7 @@ class _BaseNeMoAutoModelClass(_BaseAutoModelClass):
         kwargs = dict(kwargs)  # Defensive copy so retries get clean state
         has_packed_sequence = kwargs.pop("has_packed_sequence", False)
         freeze_config = kwargs.pop("freeze_config", None)
+        osft_config = kwargs.pop("osft_config", None)
         load_metadata_with_gloo = kwargs.pop("load_metadata_with_gloo", False)
         cache_dir = kwargs.pop("cache_dir", hf_constants.HF_HUB_CACHE)
         if isinstance(pretrained_model_name_or_path_or_config, str):
@@ -436,6 +438,7 @@ class _BaseNeMoAutoModelClass(_BaseAutoModelClass):
                 **kwargs,
                 "has_packed_sequence": has_packed_sequence,
                 "freeze_config": freeze_config,
+                "osft_config": osft_config,
                 "load_metadata_with_gloo": load_metadata_with_gloo,
                 "cache_dir": cache_dir,
             }
@@ -631,13 +634,12 @@ class _BaseNeMoAutoModelClass(_BaseAutoModelClass):
         ):
             # Give the checkpointer the selected snapshot, not a repo id whose
             # cache may also contain an unrelated (or newer) weight index.
-            pretrained_path = snapshot_download(
+            pretrained_path = _resolve_model_dir(
                 pretrained_path,
                 revision=revision,
                 cache_dir=cache_dir,
-                local_files_only=True,
+                subfolder=kwargs.get("subfolder", ""),
             )
-            pretrained_path = os.path.join(pretrained_path, kwargs.get("subfolder", ""))
 
         from nemo_automodel._transformers.capabilities import attach_capabilities_and_validate
 
@@ -661,6 +663,7 @@ class _BaseNeMoAutoModelClass(_BaseAutoModelClass):
             load_base_model=load_base_model,
             cache_dir=cache_dir,
             freeze_config=freeze_config,
+            osft_config=osft_config,
             weights_already_loaded=weights_already_loaded,
             inject_te_attention=inject_te_attention,
             load_metadata_with_gloo=load_metadata_with_gloo,
@@ -749,6 +752,8 @@ class _BaseNeMoAutoModelClass(_BaseAutoModelClass):
                 - cache_dir (str): Cache directory for model weights.
                 - load_metadata_with_gloo (bool): Use a CPU process group for checkpoint
                   load planning while retaining the training group. Default: False.
+                - logits_dtype (str | torch.dtype): Dtype of the LM head's logits, e.g. ``float32``;
+                  a constructor argument of repo models, ignored with a warning for Hugging Face ones.
 
         Returns:
             transformers.PreTrainedModel: The loaded (and possibly patched)

@@ -16,7 +16,7 @@
 
 import pytest
 import torch
-from transformers import Gemma4TextConfig
+from transformers import Gemma4AudioConfig, Gemma4Config, Gemma4TextConfig, Gemma4VisionConfig
 
 from nemo_automodel.components.models.gemma4_moe.attention import prepare_gemma4_document_mask
 
@@ -28,6 +28,25 @@ def _text_config():
         sliding_window=8,
         use_bidirectional_attention="vision",
     )
+
+
+@pytest.mark.parametrize("backend", ["sdpa", "eager"])
+@pytest.mark.cpu_only
+def test_audio_tower_preserves_text_and_vision_attention(backend: str) -> None:
+    from nemo_automodel.components.models.gemma4_moe.model import Gemma4ForConditionalGeneration
+
+    config = Gemma4Config(
+        text_config=_text_config(),
+        vision_config=Gemma4VisionConfig(num_hidden_layers=1),
+        audio_config=Gemma4AudioConfig(num_hidden_layers=1),
+        attn_implementation=backend,
+    )
+    with torch.device("meta"):
+        model = Gemma4ForConditionalGeneration.from_config(config)
+
+    assert model.model.language_model.config._attn_implementation == backend
+    assert model.model.vision_tower.config._attn_implementation == backend
+    assert model.model.audio_tower.config._attn_implementation == "eager"
 
 
 def _causal(documents):

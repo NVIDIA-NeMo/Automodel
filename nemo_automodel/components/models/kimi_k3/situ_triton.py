@@ -111,7 +111,7 @@ def _situ_sigmoid(x, FAST: tl.constexpr):
         return tl.sigmoid(x)
 
 
-@triton.autotune(configs=_tile_configs(), key=["half"])
+@triton.autotune(configs=_tile_configs(), key=["half"], cache_results=True)
 @triton.jit
 def _situ_fwd_kernel(
     gu_ptr,
@@ -155,7 +155,7 @@ def _situ_fwd_kernel(
     tl.store(out_ptr + out_off, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.autotune(configs=_tile_configs(), key=["half"])
+@triton.autotune(configs=_tile_configs(), key=["half"], cache_results=True)
 @triton.jit
 def _situ_bwd_kernel(
     gu_ptr,

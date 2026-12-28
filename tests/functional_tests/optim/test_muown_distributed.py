@@ -14,8 +14,6 @@
 
 """Real FSDP2 updates and mixed dense/expert DTensor checkpoint round trips."""
 
-import os
-import socket
 from collections import OrderedDict
 from pathlib import Path
 
@@ -42,10 +40,9 @@ def _assert_parameters(actual, expected, atol=2e-5):
         torch.testing.assert_close(value, right, atol=atol, rtol=2e-5)
 
 
-def _worker(rank, world_size, port, checkpoint_dir, use_triton=False):
-    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+def _worker(rank, world_size, rendezvous, checkpoint_dir, use_triton=False):
     torch.cuda.set_device(rank)
-    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    dist.init_process_group("nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world_size)
     try:
         with torch._dynamo.config.patch(disable=True):
             _check_mixed_meshes(world_size, checkpoint_dir, use_triton)
@@ -230,16 +227,10 @@ def _check_fsdp_training(use_triton=False, checkpoint_dir=None):
         _assert_parameters(model, reference)
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
-
-
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
 @pytest.mark.parametrize("use_triton", [False, True])
 def test_muown_fsdp_ep_checkpoint(tmp_path, use_triton):
-    mp.spawn(_worker, args=(2, _free_port(), str(tmp_path), use_triton), nprocs=2, join=True)
+    mp.spawn(_worker, args=(2, str(tmp_path / "rendezvous"), str(tmp_path), use_triton), nprocs=2, join=True)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4, reason="requires four CUDA devices")
@@ -247,4 +238,4 @@ def test_muown_fsdp_ep_checkpoint(tmp_path, use_triton):
 def test_muown_fsdp_ep_checkpoint_four_ranks(tmp_path, use_triton):
     # Expert mesh (edp=2, ep=2): exercises simultaneous expert-parallel and expert-FSDP
     # matrix sharding plus the both-axes rejection that two ranks cannot reach.
-    mp.spawn(_worker, args=(4, _free_port(), str(tmp_path), use_triton), nprocs=4, join=True)
+    mp.spawn(_worker, args=(4, str(tmp_path / "rendezvous"), str(tmp_path), use_triton), nprocs=4, join=True)

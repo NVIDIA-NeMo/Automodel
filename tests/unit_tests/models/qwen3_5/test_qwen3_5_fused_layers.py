@@ -21,6 +21,7 @@ from unittest import mock
 
 import pytest
 import torch
+from torch.distributed._functional_collectives import AsyncCollectiveTensor
 
 pytest.importorskip("transformers.models.qwen3_5")
 pytest.importorskip("transformers.models.qwen3_5_moe")
@@ -116,18 +117,25 @@ def _case(name, device, dtype):
     return fused_fn, ref_fn, list(fused.parameters()), list(ref.parameters()), inputs, compiled
 
 
-def _forward_backward(fn, inputs, params):
+def _forward_backward(fn, inputs, params, *, collective_input: int | None = None):
     """Run forward and backward with fixed random upstream gradients.
 
     Args:
         fn: Callable under test returning a tensor or a tuple of tensors.
         inputs: Input tensors, each of shape [..., features].
         params: Parameters whose gradients are returned.
+        collective_input: Index of a local activation returned by an async TP projection.
 
     Returns:
         Outputs, input gradients, then parameter gradients.
     """
-    leaves = [t.detach().clone().requires_grad_(True) for t in inputs]
+    leaves = [t.detach().clone() for t in inputs]
+    if collective_input is not None:
+        # DTensor.to_local() attaches the gradient edge to the wrapper, while
+        # the underlying collective buffer has requires_grad=False.
+        leaves[collective_input] = AsyncCollectiveTensor(leaves[collective_input])
+    for leaf in leaves:
+        leaf.requires_grad_()
     outputs = fn(*leaves)
     outputs = outputs if isinstance(outputs, tuple) else (outputs,)
     generator = torch.Generator(device=outputs[0].device).manual_seed(2)
@@ -251,8 +259,13 @@ def test_cpu_matches_replaced_computation_exactly(name, dtype):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused kernels run on CUDA")
 @pytest.mark.usefixtures("_ieee_matmul")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("name", CASES)
-def test_cuda_fused_kernel_matches_replaced_computation(name, dtype):
+@pytest.mark.parametrize(
+    ("name", "collective_input"),
+    [(name, None) for name in CASES] + [("add_rms_norm", 0), ("rms_norm_gated", 1), ("ssm_gate", 0)],
+)
+def test_cuda_fused_kernel_matches_replaced_computation(
+    name: str, dtype: torch.dtype, collective_input: int | None
+) -> None:
     fused_fn, ref_fn, fused_params, ref_params, input_dtypes, compiled_name = _case(name, "cuda", dtype)
     # An odd, non-power-of-two row count exercises the dynamic-shape kernel.
     inputs = _inputs(input_dtypes, (2, 37, HIDDEN), "cuda")
@@ -260,10 +273,11 @@ def test_cuda_fused_kernel_matches_replaced_computation(name, dtype):
     expect_fused = not (name == "rms_norm_gated" and dtype == torch.float32)
 
     with mock.patch.object(layers, compiled_name, wraps=getattr(layers, compiled_name)) as compiled:
-        got = _forward_backward(fused_fn, inputs, fused_params)
+        got = _forward_backward(fused_fn, inputs, fused_params, collective_input=collective_input)
     assert compiled.called == expect_fused
     expected = _forward_backward(ref_fn, inputs, ref_params)
-    for index, (a, b) in enumerate(zip(got, expected)):
+    for index, (a, b) in enumerate(zip(got, expected, strict=True)):
+        assert a is not None, f"{name} lost gradient at index {index}"
         assert a.dtype == b.dtype, index
         if a.dtype == torch.float32:
             # fp32 results differ from eager only in reduction order and transcendental rounding.

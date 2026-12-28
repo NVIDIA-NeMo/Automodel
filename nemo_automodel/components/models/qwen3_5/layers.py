@@ -18,8 +18,9 @@ The reference Qwen3.5 decoder runs its norms, residual adds, SwiGLU activation a
 GatedDeltaNet decay gate as chains of eager elementwise kernels, each a full pass
 over the activation: about seven forward launches per zero-centered RMSNorm and
 nine per gated RMSNorm, with more in backward. On CUDA these modules compile the
-same math into fused Triton kernels for forward and backward. CPU and DTensor
-inputs keep the eager chain, so results match the reference modules.
+same math into fused Triton kernels for forward and backward. Tensor-parallel
+outputs wait at the kernel boundary so their gradients flow back through
+DTensor.to_local(). CPU and DTensor inputs keep the eager chain.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeRMSNormGated
 
+from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import SSMGate
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
 from nemo_automodel.components.moe.layers import MLP
@@ -155,9 +157,11 @@ class Qwen3_5FusedRMSNorm(Qwen3NextRMSNorm):
             Tensor of shape [..., hidden] in x's dtype, or, with ``residual``, the
             pair ``(x + residual, normalized)`` of that shape and dtype.
         """
+        x = wait_for_collective(x)
         if residual is None:
             norm = _zero_centered_rms_norm_compiled if _fusable(x, self.weight) else _zero_centered_rms_norm
             return norm(x, self.weight, self.eps)
+        residual = wait_for_collective(residual)
         fused = _fusable(x, residual, self.weight)
         add_norm = _add_zero_centered_rms_norm_compiled if fused else _add_zero_centered_rms_norm
         return add_norm(x, residual, self.weight, self.eps)
@@ -176,6 +180,8 @@ class Qwen3_5FusedRMSNormGated(Qwen3_5MoeRMSNormGated):
         Returns:
             Tensor of shape [..., hidden] in hidden_states' dtype.
         """
+        hidden_states = wait_for_collective(hidden_states)
+        gate = wait_for_collective(gate)
         # With a weight wider than the activations (no mixed-precision cast), eager rounds an
         # intermediate gradient to the activation dtype and the compiled backward does not.
         fused = _fusable(hidden_states, gate, self.weight) and self.weight.dtype == hidden_states.dtype
@@ -198,6 +204,7 @@ class Qwen3_5FusedMLP(MLP):
         if not self.is_gated or self.swiglu_limit > 0.0:
             return super().forward(x)
         gate, up = self.gate_proj(x), self.up_proj(x)
+        gate, up = wait_for_collective(gate), wait_for_collective(up)
         silu_mul = _silu_mul_compiled if _fusable(gate, up) else _silu_mul
         return self.down_proj(silu_mul(gate, up))
 
@@ -214,5 +221,6 @@ class Qwen3_5FusedSSMGate(SSMGate):
         Returns:
             fp32 tensor of shape [..., value_heads].
         """
+        a = wait_for_collective(a)
         gate = _ssm_gate_compiled if _fusable(a, self.A_log, self.dt_bias) else _ssm_gate
         return gate(a, self.A_log, self.dt_bias)

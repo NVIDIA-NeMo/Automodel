@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -826,6 +827,33 @@ class TestPackedSequenceTHDCollater:
         total_tokens = batch_size * max_len
         assert result["seq_lens_padded"].sum().item() == total_tokens
 
+    def test_unpacked_samples_are_not_modified_and_recollate_identically(self):
+        """Cached samples (LazyMappedDataset) are collated again with other samples in the next epoch."""
+        from nemo_automodel.components.datasets.lazy_mapped_dataset import LazyMappedDataset
+
+        def fmt(n):
+            return {
+                "input_ids": list(range(1, n + 1)),
+                "labels": list(range(1, n + 1)),
+                "attention_mask": [1] * n,
+                "___PAD_TOKEN_IDS___": {"input_ids": 0, "labels": -100, "attention_mask": 0},
+            }
+
+        ds = LazyMappedDataset([3, 5, 4, 6], fmt)
+        snapshot = copy.deepcopy([ds[i] for i in range(4)])
+
+        sftp.packed_sequence_thd_collater([ds[0], ds[1]])
+        sftp.packed_sequence_thd_collater([ds[2], ds[3]])
+        assert [ds[i] for i in range(4)] == snapshot
+
+        # Next epoch: the same cached samples in a different grouping.
+        result = sftp.packed_sequence_thd_collater([ds[2], ds[0]])
+        assert result["seq_lens"].tolist() == [[4], [3]]
+        assert result["seq_lens_padded"].tolist() == [[4], [4]]
+        assert result["input_ids"].tolist() == [[1, 2, 3, 4], [1, 2, 3, 0]]
+        assert result["labels"].tolist() == [[1, 2, 3, 4], [1, 2, 3, -100]]
+        assert [ds[i] for i in range(4)] == snapshot
+
 
 class TestPackedSequenceTHDCollaterVlm:
     """Tests for the packed_sequence_thd_collater_vlm adapter (VLM-recipe call convention)."""
@@ -951,3 +979,25 @@ def test_default_collater_leaves_reused_examples_intact_across_epochs() -> None:
     second = sftp.default_collater(samples)
     assert torch.equal(first["input_ids"], second["input_ids"])
     assert tuple(second["input_ids"].shape) == (2, 3)
+
+
+def test_default_collater_pads_cached_samples_identically_on_reuse() -> None:
+    """Cached samples (LazyMappedDataset) keep their pad token ids for the next epoch."""
+    from nemo_automodel.components.datasets.lazy_mapped_dataset import LazyMappedDataset
+
+    def fmt(n: int) -> dict[str, Any]:
+        ids = list(range(10, 10 + n))
+        return {
+            "input_ids": ids,
+            "decoder_input_ids": list(ids),
+            "___PAD_TOKEN_IDS___": {"input_ids": 7, "decoder_input_ids": 7},
+        }
+
+    ds = LazyMappedDataset([2, 4], fmt)
+
+    for _ in range(2):
+        batch = sftp.default_collater([ds[0], ds[1]])
+        assert set(batch) == {"input_ids", "decoder_input_ids", "padding_mask"}
+        assert batch["input_ids"].tolist() == [[10, 11, 7, 7], [10, 11, 12, 13]]
+        assert batch["decoder_input_ids"].tolist() == [[10, 11, 7, 7], [10, 11, 12, 13]]
+        assert batch["padding_mask"].tolist() == [[False, False, True, True], [False] * 4]

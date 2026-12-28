@@ -22,6 +22,9 @@ from triton.runtime.autotuner import Autotuner
 
 from tests.functional_tests.checkpoint_robustness import test_checkpoint_robustness_llm as harness
 
+# These tests assert that training resumes the native cached Triton configuration.
+pytestmark = pytest.mark.triton_autotune
+
 
 class _Model(torch.nn.Module):
     def __init__(self, kernel: Autotuner) -> None:

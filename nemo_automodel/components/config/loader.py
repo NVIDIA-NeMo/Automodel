@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import ast
+import hashlib
 import importlib
 import importlib.util
 import inspect
@@ -240,7 +241,8 @@ def load_module_from_file(file_path: str | Path) -> types.ModuleType:
         file_path: Path to a ``.py`` file. Symlinks are resolved before the check.
 
     Returns:
-        The executed module, registered in ``sys.modules`` under a generated name.
+        The executed module, registered in ``sys.modules`` under a name generated from its path, the same in
+        every process.
 
     Raises:
         ImportError: If the file is not a ``.py`` file, is outside the package
@@ -257,7 +259,9 @@ def load_module_from_file(file_path: str | Path) -> types.ModuleType:
             "or call set_enable_user_modules(True)."
         )
 
-    unique_part = str(abs(hash(str(resolved))) % (10**8))
+    # Python salts str hash() per process, so a digest of the path names the module alike in every process. Names
+    # derived from it, such as the dataset target in a packing cache key, then agree between ranks and runs.
+    unique_part = hashlib.sha256(str(resolved).encode()).hexdigest()[:8]
     name = f"cfgmod_{unique_part}_{p.stem}"
     spec = importlib.util.spec_from_file_location(name, str(resolved))
     if spec is None or spec.loader is None:

@@ -244,8 +244,8 @@ def test_multimodal_feature_ownership_and_checkpoint_roundtrip() -> None:
     assert model.ModelCapabilities().supports_pp
 
 
-def test_native_lora_checkpoint_layout_roundtrip() -> None:
-    """Shared PEFT prefixes survive while fused/expert adapter axes stay native."""
+def test_lora_checkpoint_layout_roundtrip() -> None:
+    """Shared PEFT prefixes survive; attention adapters take the released names and expert adapters stay native."""
     from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
     from nemo_automodel.components.models.inkling2.model import Inkling2ForCausalLM
 
@@ -270,6 +270,11 @@ def test_native_lora_checkpoint_layout_roundtrip() -> None:
     restored = adapter.from_hf(exported)
     assert restored.keys() == state.keys()
     for name, value in restored.items():
-        assert value is state[name]
+        if ".attn.qkvr." in name:
+            # Split into the six released projections on export and fused again on load.
+            torch.testing.assert_close(value, state[name], rtol=0, atol=0)
+        else:
+            assert value is state[name]
     assert any("lora_gate_and_up_A" in name for name in exported)
-    assert any("qkvr.lora_B.weight" in name for name in exported)
+    assert any("attn.wq_du.lora_B.weight" in name for name in exported)
+    assert not any("qkvr" in name for name in exported)

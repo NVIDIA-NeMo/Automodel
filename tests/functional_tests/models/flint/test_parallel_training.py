@@ -19,7 +19,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
 from datetime import timedelta
 from pathlib import Path
 
@@ -91,16 +90,23 @@ def _batch(rank: int, microbatch: int, *, empty: bool, device: torch.device) -> 
 
 
 def _worker(
-    rank: int, port: int, accumulation: int, clipping: float, ac: bool, bf16: bool, frozen_head: bool, evidence: str
+    rank: int,
+    rendezvous: str,
+    accumulation: int,
+    clipping: float,
+    ac: bool,
+    bf16: bool,
+    frozen_head: bool,
+    evidence: str,
 ) -> None:
     """Run one real two-rank topology; all tensor collectives are rank symmetric."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=5))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=5)
+    )
     handles = []
     try:
         torch.manual_seed(41)
@@ -319,11 +325,13 @@ def test_two_rank_fsdp_matches_independent_global_objective(
     """Spawn exactly two allocated GPUs; no TP/CP/PP/EP capability is implied."""
     if bf16 and not torch.cuda.is_bf16_supported():
         pytest.skip("requires CUDA BF16 support")
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     evidence = tmp_path / "fsdp_metrics.json"
-    mp.spawn(_worker, args=(port, accumulation, clipping, ac, bf16, frozen_head, str(evidence)), nprocs=2, join=True)
+    mp.spawn(
+        _worker,
+        args=(str(tmp_path / "rendezvous"), accumulation, clipping, ac, bf16, frozen_head, str(evidence)),
+        nprocs=2,
+        join=True,
+    )
     assert evidence.is_file()
     print(f"FLINT_FSDP_EVIDENCE={evidence}")
 
@@ -420,16 +428,16 @@ def _union(parts: list[torch.nn.Module], *, gradients: bool = False) -> dict[str
     return result
 
 
-def _parallel_worker(rank: int, port: int, source: str, evidence: str, pp_size: int, ep_size: int) -> None:
+def _parallel_worker(rank: int, rendezvous: str, source: str, evidence: str, pp_size: int, ep_size: int) -> None:
     """Run actual public checkpoint load, full-vocabulary forward, backward and SGD."""
     world = max(ep_size, 1) * pp_size
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     torch.backends.cuda.matmul.allow_tf32 = False
-    dist.init_process_group("nccl", rank=rank, world_size=world, timeout=timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=world, timeout=timedelta(minutes=8)
+    )
     try:
         provenance = _runtime_receipt()
         dp_size, data_rank = world // pp_size, rank % (world // pp_size)
@@ -596,20 +604,23 @@ def test_two_gpu_parallel_training(tmp_path: Path, pp_size: int, ep_size: int) -
     """Keep PR functional tests within two GPUs; composed EP2/PP2 is a scheduled run."""
     source = tmp_path / "source"
     _write_source(source)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     evidence = Path(os.environ.get("FLINT_PARALLEL_EVIDENCE", str(tmp_path)))
     evidence.mkdir(parents=True, exist_ok=True)
     mp.spawn(
         _parallel_worker,
-        args=(port, str(source), str(evidence / f"parallel_ep{ep_size}_pp{pp_size}.json"), pp_size, ep_size),
+        args=(
+            str(tmp_path / "rendezvous"),
+            str(source),
+            str(evidence / f"parallel_ep{ep_size}_pp{pp_size}.json"),
+            pp_size,
+            ep_size,
+        ),
         nprocs=2,
         join=True,
     )
 
 
-def _mixed_te_ep_worker(rank: int, port: int, source: str, evidence: str, peft_enabled: bool) -> None:
+def _mixed_te_ep_worker(rank: int, rendezvous: str, source: str, evidence: str, peft_enabled: bool) -> None:
     """Exercise EP2 FP32 masters/BF16 TE compute against a same-kernel storage control."""
     from safetensors.torch import load_file
     from torch.distributed.tensor import distribute_tensor
@@ -619,13 +630,13 @@ def _mixed_te_ep_worker(rank: int, port: int, source: str, evidence: str, peft_e
     from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
     from tests.functional_tests.models.flint.test_attention import attention_backend, te_config
 
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=8)
+    )
     try:
         provenance = _runtime_receipt()
         setup = DistributedSetup.build(
@@ -1104,12 +1115,14 @@ def test_two_gpu_mixed_precision_te_expert_parallel(tmp_path: Path, peft_enabled
     save_file(model.state_dict_adapter.to_hf(model.state_dict()), source / "model.safetensors")
     directory = Path(os.environ.get("FLINT_PARALLEL_EVIDENCE", str(tmp_path)))
     directory.mkdir(parents=True, exist_ok=True)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     mp.spawn(
         _mixed_te_ep_worker,
-        args=(port, str(source), str(directory / f"mixed_te_ep2_lora_{peft_enabled}.json"), peft_enabled),
+        args=(
+            str(tmp_path / "rendezvous"),
+            str(source),
+            str(directory / f"mixed_te_ep2_lora_{peft_enabled}.json"),
+            peft_enabled,
+        ),
         nprocs=2,
         join=True,
     )
@@ -1213,15 +1226,15 @@ def _independent(
     return slots.sum(1).to(values.dtype)
 
 
-def _lora_worker(rank: int, port: int, dispatcher: str, evidence: str) -> None:
+def _lora_worker(rank: int, rendezvous: str, dispatcher: str, evidence: str) -> None:
     """Compare real EP2 kernels, every adapter/input/router gradient and one SGD update."""
-    os.environ.update(
-        MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank)
-    )
+    os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank))
     torch.cuda.set_device(rank)
     torch.backends.cuda.matmul.allow_tf32 = False
     device = torch.device("cuda", rank)
-    dist.init_process_group("nccl", rank=rank, world_size=2, timeout=timedelta(minutes=8))
+    dist.init_process_group(
+        "nccl", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(minutes=8)
+    )
     try:
         torch.manual_seed(24375)
         mesh = init_device_mesh("cuda", (2,), mesh_dim_names=("ep",))
@@ -1326,11 +1339,11 @@ def _lora_worker(rank: int, port: int, dispatcher: str, evidence: str) -> None:
 @pytest.mark.parametrize("dispatcher", ["torch", "deepep"])
 def test_actual_expert_parallel_lora_kernels(tmp_path: Path, dispatcher: str) -> None:
     """Exercise optional real CUDA communication and grouped GEMMs, never CPU mocks."""
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
     directory = Path(os.environ.get("FLINT_EXPERT_LORA_EVIDENCE", str(tmp_path)))
     directory.mkdir(parents=True, exist_ok=True)
     mp.spawn(
-        _lora_worker, args=(port, dispatcher, str(directory / f"expert_lora_{dispatcher}.json")), nprocs=2, join=True
+        _lora_worker,
+        args=(str(tmp_path / "rendezvous"), dispatcher, str(directory / f"expert_lora_{dispatcher}.json")),
+        nprocs=2,
+        join=True,
     )

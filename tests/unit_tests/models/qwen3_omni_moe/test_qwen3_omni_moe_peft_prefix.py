@@ -16,6 +16,7 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -70,7 +71,7 @@ def test_peft_lora_keys_get_thinker_inside_the_peft_prefix():
     Before the fix every key got "thinker." prepended on the outside,
     producing ``thinker.base_model.model...`` names that HF PEFT cannot
     attach. On the actual HF omni model PEFT names the text modules
-    ``base_model.model.thinker.model.layers...``.
+    ``base_model.model.thinker.model.language_model.layers...``.
     """
     adapter = _tiny_adapter()
     out = adapter.to_hf(_peft_lora_state_dict())
@@ -78,7 +79,7 @@ def test_peft_lora_keys_get_thinker_inside_the_peft_prefix():
     assert out, "no keys came back from to_hf"
     for key in out:
         assert ".lora_" in key, key
-        assert key.startswith("base_model.model.thinker.model.layers."), key
+        assert key.startswith("base_model.model.thinker.model.language_model.layers."), key
     # grouped expert tensors still split into per-expert projections
     assert any(".mlp.experts.0.gate_proj.lora_A.weight" in k for k in out)
     assert any(".mlp.experts.1.down_proj.lora_B.weight" in k for k in out)
@@ -91,7 +92,7 @@ def test_convert_single_tensor_moves_thinker_inside_the_peft_prefix():
         "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight", tensor
     )
 
-    assert result == [("base_model.model.thinker.model.layers.0.self_attn.q_proj.lora_A.weight", tensor)]
+    assert result == [("base_model.model.thinker.model.language_model.layers.0.self_attn.q_proj.lora_A.weight", tensor)]
 
 
 def test_full_weights_still_get_the_thinker_prefix():
@@ -192,13 +193,15 @@ def test_target_modules_follow_the_base_checkpoint_layout():
 
     full_omni = _tiny_adapter()
     assert full_omni._uses_thinker_prefix is True
-    assert full_omni.map_peft_target_module_to_hf(native) == "thinker." + native
+    assert full_omni.map_peft_target_module_to_hf(native) == "thinker.model.language_model.layers.0.self_attn.q_proj"
+    assert full_omni.map_peft_target_module_to_hf("model") == "thinker.model.language_model"
+    assert full_omni.map_peft_target_module_to_hf("model", v4_compatible=True) == "thinker.model"
 
     standalone = _tiny_adapter()
     with patch.object(standalone, "_from_hf_w_merged_experts", side_effect=lambda sd, mesh=None: sd):
         standalone.from_hf({"model.layers.0.mlp.experts.0.gate_proj.weight": torch.randn(16, 32)})
     assert standalone._uses_thinker_prefix is False
-    assert standalone.map_peft_target_module_to_hf(native) == native
+    assert standalone.map_peft_target_module_to_hf(native) == "model.language_model.layers.0.self_attn.q_proj"
 
     # The entry has to name the module the exported tensor key names, which is
     # the invariant the two halves of a checkpoint are matched on.
@@ -206,3 +209,33 @@ def test_target_modules_follow_the_base_checkpoint_layout():
         exported = next(iter(standalone.to_hf({f"base_model.model.{native}.lora_A.weight": torch.randn(4, 32)})))
     module = exported.removeprefix("base_model.model.").rsplit(".lora_", 1)[0]
     assert module == standalone.map_peft_target_module_to_hf(native)
+
+
+@pytest.mark.parametrize("v4_compatible", [False, True])
+@pytest.mark.parametrize(
+    "native,modern",
+    [
+        ("model.layers.0.self_attn.q_proj", "model.language_model.layers.0.self_attn.q_proj"),
+        ("model.embed_tokens", "model.language_model.embed_tokens"),
+        ("model.norm", "model.language_model.norm"),
+        ("audio_tower.layers.0.self_attn.q_proj", "model.audio_tower.layers.0.self_attn.q_proj"),
+        ("visual.patch_embed.proj", "model.visual.patch_embed.proj"),
+        ("lm_head", "lm_head"),
+    ],
+)
+def test_current_and_legacy_peft_layouts(native: str, modern: str, v4_compatible: bool) -> None:
+    """Targets, full modules and streamed/bulk tensors agree in both export formats."""
+    adapter = _tiny_adapter()
+    tensor = torch.randn(4, 32)
+    state = {f"base_model.model.{native}.weight": tensor}
+    expected = native if v4_compatible else modern
+    expected_key = f"base_model.model.thinker.{expected}.weight"
+    exported = adapter.to_hf(state, v4_compatible=v4_compatible)
+    assert list(exported) == [expected_key]
+    assert adapter.map_peft_target_module_to_hf(native, v4_compatible=v4_compatible) == f"thinker.{expected}"
+    streamed = dict(adapter.convert_single_tensor_to_hf(next(iter(state)), tensor, v4_compatible=v4_compatible))
+    assert list(streamed) == [expected_key]
+    torch.testing.assert_close(streamed[expected_key], tensor, rtol=0, atol=0)
+    resumed = adapter.from_hf(exported)
+    assert list(resumed) == list(state)
+    torch.testing.assert_close(resumed[next(iter(state))], tensor, rtol=0, atol=0)

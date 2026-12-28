@@ -178,3 +178,7 @@ ci:
     SBATCH_SEGMENT_SIZE: "16"
     RDZV_TIMEOUT: "900"
     PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # MagiAttention's default ffa kernels run on SM90 only, and its fa4 backend needs flash_attn_cute,
+    # which the image does not ship. The CuTeDSL backend has SM100 kernels for the image's
+    # nvidia-cutlass-dsl 4.8.0 / quack-kernels 0.6.5 pair.
+    MAGI_ATTENTION_KERNEL_BACKEND: cutedsl

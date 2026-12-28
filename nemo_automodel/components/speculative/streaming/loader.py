@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import logging
 import time
+from types import TracebackType
+from typing import Self
 
 import torch
 
@@ -90,7 +92,7 @@ class FeatureDataLoader:
         self._pending_handle: StoreHandle | None = None
         self._closed = False
 
-    def __iter__(self):
+    def __iter__(self) -> Self:
         return self
 
     def __next__(self) -> Eagle3TargetBatch:
@@ -159,10 +161,12 @@ class FeatureDataLoader:
         self._queue.close()
         self._closed = True
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
         self.close()
 
     def _release_pending(self) -> None:
@@ -186,7 +190,7 @@ class FeatureDataLoader:
             self._pending_lease = None
 
 
-def _materialize_batch(algorithm, tensors: dict[str, torch.Tensor]) -> Eagle3TargetBatch:
+def _materialize_batch(algorithm: FeatureAlgorithm, tensors: dict[str, torch.Tensor]) -> Eagle3TargetBatch:
     """Build an :class:`Eagle3TargetBatch` from the store's tensors.
 
     Pulled into a module-level helper so the per-algorithm batch-building

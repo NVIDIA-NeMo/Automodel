@@ -158,8 +158,10 @@ ci:
   time: "01:00:00"
   nproc_per_node: 4
   perf_testing:
+    time: "01:40:00"
     fake_balanced_gate: true
     schedule: weekly
+    warmup_steps: 3
   env_vars:
     # Keep each EP32 group within one NVLink block: 8 nodes x 4 GPUs.
     SBATCH_SEGMENT_SIZE: "8"

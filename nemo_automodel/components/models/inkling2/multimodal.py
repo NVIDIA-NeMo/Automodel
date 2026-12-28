@@ -14,6 +14,7 @@
 
 """Image/text entry point sharing Inkling2's native decoder and checkpoint loader."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -21,8 +22,10 @@ from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.moe.config import MoEConfig
 
 from .config import Inkling2Config, Inkling2TextConfig, resolve_quantization_config
+from .layers import MoEOverrideValue
 from .model import Inkling2ForCausalLM
 from .state_dict_adapter import Inkling2StateDictAdapter
 from .vision import Inkling2VisionEncoder
@@ -50,7 +53,14 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         supports_ep: bool = True
 
     def __init__(
-        self, config: Inkling2Config, *, backend: BackendConfig | None = None, revision: str | None = None
+        self,
+        config: Inkling2Config,
+        *,
+        backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
+        revision: str | None = None,
+        logits_dtype: torch.dtype = torch.float32,
     ) -> None:
         """Build the decoder and vision encoder from the released configuration.
 
@@ -58,10 +68,20 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             config: Released image/text configuration; the sidecar declaration is resolved
                 on it before the text decoder is built from its text configuration.
             backend: Kernel selection shared with the text decoder.
+            moe_config: Optional explicit MoE configuration; mutually exclusive with ``moe_overrides``.
+            moe_overrides: Optional field overrides merged into Inkling2's default ``MoEConfig``.
             revision: Resolved Hub revision of the checkpoint, for the sidecar read.
+            logits_dtype: Dtype of the returned logits, FP32 by default; the projection, softcap and
+                padded-vocabulary mask run in FP32 before the cast.
         """
         resolve_quantization_config(config, revision=revision)
-        super().__init__(config.text_config, backend=backend)
+        super().__init__(
+            config.text_config,
+            backend=backend,
+            moe_config=moe_config,
+            moe_overrides=moe_overrides,
+            logits_dtype=logits_dtype,
+        )
         self.config = config
         assert self.embed_tokens is not None
         self.visual = Inkling2VisionEncoder(
@@ -72,12 +92,17 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
 
     @classmethod
     def from_config(
-        cls, config: Inkling2Config | Inkling2TextConfig, *, backend: BackendConfig | None = None
+        cls,
+        config: Inkling2Config | Inkling2TextConfig,
+        *,
+        backend: BackendConfig | None = None,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: Mapping[str, MoEOverrideValue] | None = None,
     ) -> "Inkling2ForConditionalGeneration":
         """Construct the registered multimodal architecture."""
         if not isinstance(config, Inkling2Config):
             raise TypeError("Inkling2 image/text construction requires Inkling2Config")
-        return cls(config, backend=backend)
+        return cls(config, backend=backend, moe_config=moe_config, moe_overrides=moe_overrides)
 
     @torch.no_grad()
     def initialize_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -147,7 +172,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             output_hidden_states: Return final decoder features for external loss.
 
         Returns:
-            The text decoder's FP32 logits or output object; inputs are not mutated.
+            The text decoder's logits, in its head's logits_dtype, or output object; inputs are not
+            mutated.
         """
         if self.embed_tokens is None:
             # Every stage receives row-chunked token kwargs from the shared

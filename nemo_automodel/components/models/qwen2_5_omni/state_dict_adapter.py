@@ -36,6 +36,18 @@ _PEFT_PREFIX = "base_model.model."
 # parameter). Matched as substrings against the post-prefix-strip key.
 _DROP_THINKER_KEY_SUBSTRINGS = ("audio_tower.audio_bos_eos_token",)
 
+# (checkpoint prefix, module prefix) pairs below the ``thinker.`` namespace.
+# Transformers 5.22 nests the towers and the text model under ``model``
+# (``Qwen2_5OmniThinkerModel``), while the published Qwen/Qwen2.5-Omni-*
+# checkpoints keep them flat. These are the renames Transformers registers for
+# ``Qwen2_5OmniThinkerForConditionalGeneration`` in ``conversion_mapping.py``.
+_CHECKPOINT_TO_MODULE_PREFIXES = (
+    ("audio_tower.", "model.audio_tower."),
+    ("visual.", "model.visual."),
+    ("model.", "model.language_model."),
+)
+_MODULE_PREFIXES = tuple(module for _, module in _CHECKPOINT_TO_MODULE_PREFIXES)
+
 
 class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
     """HF Qwen2.5-Omni checkpoint adapter (thinker-only path).
@@ -44,10 +56,17 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
     prefixes: ``thinker.*``, ``talker.*``, ``token2wav.*``. For ASR/text
     fine-tuning we only train the Thinker, so this adapter:
 
-    - on ``from_hf``: drops ``talker.*`` and ``token2wav.*`` keys and strips
-      the ``thinker.`` prefix so keys align with our NeMo Thinker class.
-    - on ``to_hf``: re-adds the ``thinker.`` prefix so the saved checkpoint
-      can be merged back with the original talker/token2wav shards.
+    - on ``from_hf``: drops ``talker.*`` and ``token2wav.*`` keys, strips
+      the ``thinker.`` prefix, and moves the published names
+      (``audio_tower.*``, ``visual.*``, ``model.*``) to the module layout of
+      Transformers 5.22 (``model.audio_tower.*``, ``model.visual.*``,
+      ``model.language_model.*``). Names already in the module layout pass
+      through, so checkpoints and adapters written in either layout load.
+    - on ``to_hf``: writes base weights under the published names with the
+      ``thinker.`` prefix, so the loader requests names the original shards
+      contain and saved checkpoints can be merged back with the original
+      talker/token2wav shards. PEFT tensors keep the module names, which HF
+      PEFT resolves against the Transformers 5.22 model.
 
     Qwen2.5-Omni-3B is dense (no MoE), so no expert grouping logic is
     needed — this is a thin key-renaming adapter.
@@ -73,10 +92,17 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         quantization: bool = False,
         **kwargs,
     ) -> dict[str, Any]:
-        if self._uses_thinker_prefix:
-            hf_state_dict = {self._add_thinker_prefix(k): v for k, v in state_dict.items()}
-        else:
-            hf_state_dict = dict(state_dict)
+        """Rename native keys to the HF Qwen2.5-Omni checkpoint names.
+
+        Args:
+            state_dict: Native state dict; tensor values of any shape pass through unchanged.
+            exclude_key_regex: Drop converted keys that match this pattern.
+            quantization: Unused; the adapter does not quantize.
+
+        Returns:
+            The same values under their HF checkpoint names.
+        """
+        hf_state_dict = {self._to_hf_key(k): v for k, v in state_dict.items()}
 
         if exclude_key_regex:
             pattern = re.compile(exclude_key_regex)
@@ -89,6 +115,15 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
         device_mesh: Any | None = None,
         **kwargs,
     ) -> dict[str, Any]:
+        """Rename HF Qwen2.5-Omni checkpoint keys to native keys.
+
+        Args:
+            hf_state_dict: HF state dict; tensor values of any shape pass through unchanged.
+            device_mesh: Unused; the dense model has no expert sharding.
+
+        Returns:
+            The thinker's values under native names, without talker, token2wav and deleted keys.
+        """
         out: dict[str, Any] = {}
         saw_thinker = False
         for key, value in hf_state_dict.items():
@@ -105,17 +140,53 @@ class Qwen2_5OmniStateDictAdapter(StateDictAdapter):
             # thinker namespace in either position.
             if stripped != key:
                 saw_thinker = True
-            out[stripped] = value
+            out[self._to_module_key(stripped)] = value
         self._uses_thinker_prefix = saw_thinker or self._uses_thinker_prefix
         return out
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs) -> list[tuple[str, Any]]:
+        """Rename one native key to its HF checkpoint name; ``tensor`` passes through unchanged."""
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
-        key = self._add_thinker_prefix(fqn) if self._uses_thinker_prefix else fqn
+        key = self._to_hf_key(fqn)
         if exclude_key_regex:
             if re.match(exclude_key_regex, key):
                 return []
         return [(key, tensor)]
+
+    def _to_hf_key(self, key: str) -> str:
+        """Name a native key the way the HF omni checkpoint stores it.
+
+        Base weights take the published names. PEFT tensors keep the module
+        names, because HF PEFT matches them against the model's modules.
+        """
+        if not key.startswith(_PEFT_PREFIX):
+            key = self._to_checkpoint_layout(key)
+        return self._add_thinker_prefix(key) if self._uses_thinker_prefix else key
+
+    @classmethod
+    def _to_module_key(cls, key: str) -> str:
+        """Move a thinker-relative key, PEFT-prefixed or not, to the module layout."""
+        if key.startswith(_PEFT_PREFIX):
+            return _PEFT_PREFIX + cls._to_module_layout(key.removeprefix(_PEFT_PREFIX))
+        return cls._to_module_layout(key)
+
+    @staticmethod
+    def _to_module_layout(name: str) -> str:
+        """Map a published thinker name to the Transformers 5.22 module name."""
+        if name.startswith(_MODULE_PREFIXES):
+            return name
+        for checkpoint, module in _CHECKPOINT_TO_MODULE_PREFIXES:
+            if name.startswith(checkpoint):
+                return module + name.removeprefix(checkpoint)
+        return name
+
+    @staticmethod
+    def _to_checkpoint_layout(name: str) -> str:
+        """Map a Transformers 5.22 thinker module name to the published name."""
+        for checkpoint, module in _CHECKPOINT_TO_MODULE_PREFIXES:
+            if name.startswith(module):
+                return checkpoint + name.removeprefix(module)
+        return name
 
     @staticmethod
     def _add_thinker_prefix(key: str) -> str:

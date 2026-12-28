@@ -24,6 +24,7 @@ import torch.nn as nn
 pytest.importorskip("transformers.models.qwen3_5")
 
 import nemo_automodel.components.models.qwen3_5.model as qwen3_5_model_module
+from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.qwen3_5.model import (
     HFQwen3_5Model,
     Qwen3_5ForConditionalGeneration,
@@ -646,7 +647,7 @@ class TestPipelineStageMetas:
         model = Qwen3_5ForConditionalGeneration.__new__(Qwen3_5ForConditionalGeneration)
         nn.Module.__init__(model)
         model.config = types.SimpleNamespace(text_config=types.SimpleNamespace(hidden_size=8, vocab_size=32))
-        model.lm_head = nn.Linear(8, 32, bias=False) if lm_head else None
+        model.lm_head = LMHead(8, 32) if lm_head else None
         model.cp_mesh = _FakeCPMesh(cp_size) if cp_size > 1 else None
         return model
 
@@ -668,3 +669,11 @@ class TestPipelineStageMetas:
         ins, outs = model.get_pipeline_stage_metas(is_first=True, microbatch_size=2, seq_len=5, dtype=torch.float32)
         assert ins[0].shape == (2, 5) and ins[0].dtype == torch.long
         assert outs[0].shape == (2, 5, 32)  # full length, no CP shard
+
+
+class TestPipelineKwargsChunkDims:
+    def test_mrope_position_ids_split_on_batch_axis(self):
+        model = _build_model()
+
+        assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(3, 2, 8)}) == {"position_ids": 1}
+        assert model.get_pipeline_kwargs_chunk_dims({"position_ids": torch.zeros(2, 8)}) == {}

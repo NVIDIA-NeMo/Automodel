@@ -16,7 +16,7 @@
 
 import copy
 import functools
-import socket
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -108,13 +108,6 @@ class _TinyHFModel(nn.Module):
         return self.lm_head(hidden_states)
 
 
-def _free_port() -> int:
-    """Return an available localhost TCP port for the spawned process group."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
 def _full_gradient(parameter: nn.Parameter) -> torch.Tensor:
     """Materialize an FSDP2 parameter gradient on every rank.
 
@@ -133,12 +126,12 @@ def _full_gradient(parameter: nn.Parameter) -> torch.Tensor:
     return parameter.grad
 
 
-def _worker(rank: int, port: int) -> None:
+def _worker(rank: int, rendezvous: str) -> None:
     """Run one rank of the real FSDP2 checkpoint/prefetch regression."""
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
-        init_method=f"tcp://127.0.0.1:{port}",
+        init_method=f"file://{rendezvous}",
         rank=rank,
         world_size=_WORLD_SIZE,
     )
@@ -225,6 +218,6 @@ def _worker(rank: int, port: int) -> None:
     not torch.cuda.is_available() or torch.cuda.device_count() < _WORLD_SIZE,
     reason="requires two CUDA GPUs",
 )
-def test_hf_non_reentrant_checkpointing_avoids_duplicate_fsdp2_all_gathers() -> None:
+def test_hf_non_reentrant_checkpointing_avoids_duplicate_fsdp2_all_gathers(tmp_path: Path) -> None:
     """HF recomputation must preserve gradients without rerunning forward-prefetch collectives."""
-    mp.spawn(_worker, args=(_free_port(),), nprocs=_WORLD_SIZE, join=True)
+    mp.spawn(_worker, args=(str(tmp_path / "rendezvous"),), nprocs=_WORLD_SIZE, join=True)

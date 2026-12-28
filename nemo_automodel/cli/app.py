@@ -72,6 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="automodel",
         description=("CLI for NeMo AutoModel recipes. The YAML config specifies both the recipe and the launcher."),
+        # --benchmark is not an option of this parser: like any other --dotted.key it reaches the workers unchanged,
+        # where it overrides the YAML's `benchmark` switch, so `--benchmark false` and `--benchmark=true` work too.
+        epilog=(
+            "Other --dotted.key value arguments override the YAML. --benchmark (or `benchmark: true` in the YAML) "
+            "applies ci.perf_testing runtime controls to the canonical training recipe (50 steps by default); "
+            "--benchmark false turns it off."
+        ),
     )
     parser.add_argument(
         "config",
@@ -89,11 +96,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Ignored when a skypilot/nemo_run section is present."
         ),
     )
-    parser.add_argument(
-        "--benchmark",
-        action="store_true",
-        help="Apply ci.perf_testing runtime controls to the canonical training recipe (50 steps by default).",
-    )
     return parser
 
 
@@ -107,8 +109,6 @@ def main():
         int: Job's exit code.
     """
     args, extra = build_parser().parse_known_args()
-    if args.benchmark:
-        extra = ["--benchmark", *extra]
     config_path = args.config.resolve()
     logger.info("Config: %s", config_path)
     config = load_yaml(config_path)

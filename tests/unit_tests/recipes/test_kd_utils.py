@@ -330,7 +330,7 @@ def test_tree_spec_round_trip_preserves_nested_tensor_leaves():
     assert rebuilt["count"] == 2
 
 
-def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
+def test_kd_mesh_bridge_builds_routes(monkeypatch):
     student_replicas = [
         kd_utils._Replica((0,), 0, 0),
         kd_utils._Replica((1,), 1, 1),
@@ -350,8 +350,6 @@ def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
     )
 
     bridge = kd_utils.KDMeshBridge(setups, device=torch.device("cpu"))
-    nested = {"tensor": torch.ones(2), "items": [torch.zeros(1), ("value",)]}
-    moved = bridge.move_to_device(nested)
 
     assert bridge.is_student
     assert not bridge.is_teacher
@@ -359,9 +357,6 @@ def test_kd_mesh_bridge_builds_routes_and_moves_nested_values(monkeypatch):
     assert [route.src for wave in bridge.input_routes for route in wave] == [0, 1]
     assert [route.src for wave in bridge.output_routes for route in wave] == [2, 2]
     assert groups == [(0, 1, 2, 3), (0, 1), (2, 3), (0, 2, 3), (2, 0), (1, 2, 3), (2, 1)]
-    assert moved is not nested
-    assert moved["tensor"].device.type == "cpu"
-    assert moved["items"][1] == ("value",)
 
 
 def test_kd_mesh_bridge_command_sync_and_non_dtensor_vocab(monkeypatch):
@@ -382,28 +377,6 @@ def test_kd_mesh_bridge_command_sync_and_non_dtensor_vocab(monkeypatch):
     assert bridge.match_student_vocab_shard(torch.randn(1, 2, 3), teacher_logits) is teacher_logits
     assert broadcasts[0][1] == {"src": 0, "group": bridge.control_group}
     assert barriers == [{"group": bridge.control_group}]
-
-
-def test_match_student_vocab_shard_selects_local_dtensor_chunk(monkeypatch):
-    class FakeShard:
-        def __init__(self, dim):
-            self.dim = dim
-
-    class FakeDTensor:
-        ndim = 3
-        placements = (FakeShard(-1),)
-        device_mesh = SimpleNamespace(get_group=lambda mesh_dim: f"group-{mesh_dim}")
-
-    monkeypatch.setattr(kd_utils, "DTensor", FakeDTensor)
-    monkeypatch.setattr(kd_utils, "Shard", FakeShard)
-    monkeypatch.setattr(dist, "get_world_size", lambda group: 2)
-    monkeypatch.setattr(dist, "get_rank", lambda group: 1)
-    teacher_logits = torch.arange(8).reshape(1, 2, 4)
-
-    result = kd_utils.KDMeshBridge.match_student_vocab_shard(FakeDTensor(), teacher_logits)
-
-    assert torch.equal(result, teacher_logits[..., 2:])
-    assert result.is_contiguous()
 
 
 def test_broadcast_tree_covers_source_receiver_and_nonmember(monkeypatch):

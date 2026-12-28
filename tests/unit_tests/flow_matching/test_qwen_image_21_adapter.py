@@ -166,6 +166,47 @@ class TestForward:
         assert isinstance(create_adapter("qwen_image_21"), QwenImage21Adapter)
 
 
+class TestBatchedPrompts:
+    """``batched_prompts=True`` runs the whole micro-batch as one right-padded, masked transformer call."""
+
+    def test_default_keeps_the_per_sample_loop(self):
+        assert QwenImage21Adapter().batched_prompts is False
+        assert create_adapter("qwen_image_21", batched_prompts=True).batched_prompts is True
+
+    def test_ragged_batch_is_one_padded_call_with_a_mask(self):
+        adapter = QwenImage21Adapter(batched_prompts=True)
+        mask = torch.zeros(3, 8, dtype=torch.bool)
+        mask[0, :5] = True
+        mask[1, :8] = True
+        mask[2, :5] = True
+        ctx = _make_context(batch_size=3, height=4, width=4, text_len=8, text_attention_mask=mask)
+        model = _RecordingModel()
+
+        pred = adapter.forward(model, adapter.prepare_inputs(ctx))
+
+        torch.testing.assert_close(pred, ctx.noisy_latents * 2)
+        assert len(model.calls) == 1
+        call = model.calls[0]
+        assert call["hidden_states"].shape == (3, 16, 64)
+        torch.testing.assert_close(call["encoder_hidden_states"], ctx.batch["text_embeddings"])
+        torch.testing.assert_close(call["encoder_hidden_states_mask"], mask)
+        assert call["img_mask"].shape == (3, 8 + 4)
+        assert not call["img_mask"][:, :8].any()
+        assert call["img_mask"][:, 8:].all()
+        assert call["return_dict"] is False
+
+    def test_equal_lengths_pass_no_mask(self):
+        adapter = QwenImage21Adapter(batched_prompts=True)
+        ctx = _make_context(batch_size=2, height=4, width=4, text_len=5)
+        model = _RecordingModel()
+
+        pred = adapter.forward(model, adapter.prepare_inputs(ctx))
+
+        torch.testing.assert_close(pred, ctx.noisy_latents * 2)
+        assert len(model.calls) == 1
+        assert model.calls[0]["encoder_hidden_states_mask"] is None
+
+
 def _tiny_transformer():
     diffusers = pytest.importorskip("diffusers")
     if not hasattr(diffusers, "QwenImage21Transformer2DModel"):
@@ -254,3 +295,53 @@ def _pipeline_style_call(model, noisy_latents, timesteps, text, text_mask=None):
         return_dict=False,
     )[0][:, -latents.size(1) :]
     return out.transpose(1, 2).reshape(b, c, h, w)
+
+
+class TestBatchedPromptsWithDiffusersTransformer:
+    """Behavior of the batched path on a real (tiny) Diffusers transformer."""
+
+    def test_equal_lengths_match_the_per_sample_loop(self):
+        """Without padding the batched call is the per-sample loop, so the predictions must agree."""
+        model = _tiny_transformer().eval()
+        ctx = _make_context(channels=8, height=4, width=6, text_len=6, text_dim=24)
+
+        with torch.no_grad():
+            looped = QwenImage21Adapter().forward(model, QwenImage21Adapter().prepare_inputs(ctx))
+            batched_adapter = QwenImage21Adapter(batched_prompts=True)
+            batched = batched_adapter.forward(model, batched_adapter.prepare_inputs(ctx))
+
+        torch.testing.assert_close(batched, looped, atol=1e-5, rtol=1e-4)
+
+    def test_padding_content_does_not_change_the_prediction(self):
+        """Padded prompt positions are masked out of attention, so whatever they hold must not matter."""
+        model = _tiny_transformer().eval()
+        adapter = QwenImage21Adapter(batched_prompts=True)
+        mask = torch.zeros(2, 8, dtype=torch.bool)
+        mask[0, :5] = True
+        mask[1, :8] = True
+        ctx = _make_context(channels=8, height=4, width=6, text_len=8, text_dim=24, text_attention_mask=mask)
+        noisy = _make_context(channels=8, height=4, width=6, text_len=8, text_dim=24, text_attention_mask=mask)
+        noisy.noisy_latents, noisy.timesteps = ctx.noisy_latents, ctx.timesteps
+        noisy.batch["text_embeddings"] = ctx.batch["text_embeddings"].clone()
+        noisy.batch["text_embeddings"][0, 5:] = torch.randn(3, 24) * 10
+
+        with torch.no_grad():
+            pred = adapter.forward(model, adapter.prepare_inputs(ctx))
+            pred_other_padding = adapter.forward(model, adapter.prepare_inputs(noisy))
+
+        torch.testing.assert_close(pred_other_padding, pred, atol=1e-5, rtol=1e-4)
+
+    def test_forward_backward(self):
+        model = _tiny_transformer()
+        adapter = QwenImage21Adapter(batched_prompts=True)
+        mask = torch.zeros(2, 8, dtype=torch.bool)
+        mask[0, :5] = True
+        mask[1, :7] = True
+        ctx = _make_context(channels=8, height=4, width=6, text_len=8, text_dim=24, text_attention_mask=mask)
+
+        pred = adapter.forward(model, adapter.prepare_inputs(ctx))
+        assert pred.shape == (2, 8, 4, 6)
+        assert torch.isfinite(pred).all()
+
+        pred.float().pow(2).mean().backward()
+        assert model.img_in.weight.grad is not None

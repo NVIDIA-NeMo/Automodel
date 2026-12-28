@@ -22,7 +22,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
+from nemo_automodel.components.moe.nvfp4_state_dict import ModelOptNVFP4StateDictMixin
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +60,7 @@ def _upcast_mamba_fp32_state_tensor(key: str, value: Any) -> Any:
     return value
 
 
-class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
+class NemotronV3StateDictAdapter(ModelOptNVFP4StateDictMixin, StateDictAdapter):
     """State dict adapter for NemotronV3 models.
 
     Converts between HuggingFace checkpoint format and internal NeMo format.
@@ -261,6 +261,9 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         backbone_state_dict: dict[str, Any] = {}
         for key in list(hf_state_dict.keys()):
             value = hf_state_dict.pop(key)
+            # ModelOpt cache scales belong to the inference runtime. Training attention has no cache.
+            if key.endswith((".mixer.k_proj.k_scale", ".mixer.v_proj.v_scale")):
+                continue
             if key.startswith("mtp."):
                 mtp_state_dict[key] = value
             else:
@@ -295,10 +298,18 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         # experts (moe_config is None) and no '.mixer.experts.' keys, so the merge is a
         # pure pass-through — skip it; the mixin would otherwise dereference
         # moe_config.n_routed_experts.
+        packed, loaded = {}, set()
+        if self.expert_storage_format == "nvfp4":
+            packed, loaded = self._aggregate_nvfp4_experts(renamed_state_dict, device_mesh)
         if self.moe_config is None:
             merged = renamed_state_dict
         else:
             merged = self._from_hf_w_merged_experts(renamed_state_dict, device_mesh)
+
+        merged.update(packed)
+        if loaded:
+            self._inplace_loaded_native_keys.difference_update(loaded)
+            self._view_loaded_native_keys = self.view_loaded_native_keys | loaded
 
         # Re-route MTP keys through the standard merge with prefix stripped.
         if mtp_state_dict:
@@ -339,6 +350,12 @@ class NemotronV3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter
         """
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         v4_compatible = kwargs.get("v4_compatible", False)
+
+        packed = self._convert_nvfp4_expert_to_hf(
+            fqn, tensor, for_checkpoint_load=kwargs.get("for_checkpoint_load", False)
+        )
+        if packed is not None:
+            return [(k, v) for k, v in packed if not exclude_key_regex or not re.match(exclude_key_regex, k)]
 
         # MTP keys live in their own ``mtp.*`` namespace; route them through
         # the standard expert-split path with the prefix overridden so

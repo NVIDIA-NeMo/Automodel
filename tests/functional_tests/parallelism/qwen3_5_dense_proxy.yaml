@@ -1,0 +1,115 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Small randomly-initialized dense Qwen3.6 for the 2-GPU runners, shrunk from
+# `examples/vlm_finetune/qwen3_5/qwen3_6_27b_medpix_cp1_2k_2node_100steps.yaml` (tp4).
+#
+# `make_qwen3_5_proxy_checkpoint.py` writes the weights at test time, and the
+# script points `model.pretrained_model_name_or_path` at them. Loading them
+# builds the recipe's class, `Qwen3_5ForConditionalGeneration`, so tensor
+# parallelism uses the recipe's plan: the language model's Hugging Face plan,
+# which shards attention, the MLP and the linear-attention projections. The
+# text-only `Qwen3_5ForCausalLM` has no TP plan. No Qwen3.5 processor is staged
+# in TEST_DATA_DIR, so the LLM recipe trains the model on synthetic token
+# sequences; the vision tower sees no images.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 2
+  ckpt_every_steps: 1000
+  val_every_steps: 1000
+  # Exercise optimizer state across updates without a convergence-length run.
+  max_steps: 3
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 10
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 42
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: /dev/null  # overridden per-test
+  attn_implementation: sdpa
+  torch_dtype: bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: sdpa
+    linear: torch
+    rms_norm: torch
+    rope_fusion: false
+
+checkpoint:
+  enabled: false
+  checkpoint_dir: checkpoints/qwen3_5_dense_proxy/
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 1
+
+  sequence_parallel: false
+  # Recipe value: the checkpoint wrappers then run around the fused decoder kernels.
+  activation_checkpointing: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+# Synthetic fixed-length token sequences, so the test depends on no staged
+# tokenizer or dataset. What is under test is whether two topologies agree on
+# identical inputs, not what those inputs say.
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.mock.build_unpacked_dataset
+  # Synthetic token IDs need no tokenizer; without this key the recipe loads one from the model path.
+  tokenizer: null
+  num_sentences: 64
+  mean_len: 127
+  std_len: 0
+  vocab_size: 32000
+  max_sentence_len: 128
+  seed: 42
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  shuffle: false
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.llm.mock.build_unpacked_dataset
+  # Synthetic token IDs need no tokenizer; without this key the recipe loads one from the model path.
+  tokenizer: null
+  num_sentences: 8
+  mean_len: 127
+  std_len: 0
+  vocab_size: 32000
+  max_sentence_len: 128
+  seed: 7
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1e-5
+  weight_decay: 0.01
+  betas: [0.9, 0.95]

@@ -218,6 +218,9 @@ class LengthGroupedSampler(Sampler):
         if ip is None:
             return None
         patch_size = getattr(ip, "patch_size", 14)
+        if not isinstance(patch_size, int):
+            # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
+            return None
         merge_size = getattr(ip, "merge_size", 2)
         # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
         # fall back to ip.size dict with both Qwen-style and HF-style keys.
@@ -305,8 +308,11 @@ class LengthGroupedSampler(Sampler):
         else:
             nframes = max(1, int(duration * cfg["fps"]))
 
-        nframes = min(total_frames, cfg["max_frames"], nframes)
-        nframes = max(cfg["min_frames"], nframes)
+        # Raise to min_frames first, then cap by max_frames and the frames the clip has,
+        # as Qwen3-VL's sample_frames does; a clip shorter than min_frames keeps all of its frames.
+        nframes = min(max(nframes, cfg["min_frames"]), cfg["max_frames"])
+        if total_frames > 0:
+            nframes = min(nframes, total_frames)
 
         tp = cfg["temporal_patch_size"]
         if nframes % tp != 0:

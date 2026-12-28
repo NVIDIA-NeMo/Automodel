@@ -8,6 +8,8 @@ slug: model-coverage/vision-language-models/google/gemma-4-31B-it
 
 Set up NeMo AutoModel with the [latest container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/nemo-automodel) or follow the [installation instructions](/get-started/installation).
 
+The full-parameter recipes `gemma4_31b.yaml`, `gemma4_31b_te.yaml` and `gemma4_31b_tp4_pp4.yaml` require Transformer Engine (the `cuda` extra, pre-built in the NeMo AutoModel container).
+
 ## Fine-Tune gemma-4-31B-it
 
 From the repository root, run the 8-GPU recipe:

@@ -46,6 +46,7 @@ from nemo_automodel.components.models.deepseek_v41.config import (
 from nemo_automodel.components.models.deepseek_v41.model import DeepseekV41ForCausalLM
 from nemo_automodel.components.moe.layers import FakeBalancedGate
 from nemo_automodel.components.moe.parallelizer import _is_deepseek_v4_model, apply_ac
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.components.speculative.dspark.target import HFDSparkTargetModel
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 
@@ -115,6 +116,36 @@ def test_full_tiny_ced_model_trains_after_meta_initialization() -> None:
     optimizer.step()
     optimizer.zero_grad()
     assert model(inputs, labels=inputs).loss.item() < initial_loss
+
+
+def test_routing_replay_registers_only_the_installed_vision_gates() -> None:
+    """With routing replay on, each MoE layer owns exactly one ``RouterReplay`` handle, that of the
+    ``DeepseekV4VisionGate`` it routes through, so a recorded selection replays bit for bit."""
+    torch.manual_seed(8)
+    with torch.device("meta"):
+        moe_config = DeepseekV41ForCausalLM(_tiny_config(), backend=_backend()).moe_config
+    RouterReplay.clear_registry()
+    try:
+        with torch.device("meta"):
+            model = DeepseekV41ForCausalLM(
+                _tiny_config(), replace(moe_config, enable_routing_replay=True), backend=_backend()
+            )
+        gates = [layer.ffn.gate for layer in model.model.layers.values()]
+        assert all(isinstance(gate, DeepseekV4VisionGate) for gate in gates)
+        assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+
+        model.to_empty(device="cpu")
+        model.initialize_weights(torch.device("cpu"), dtype=torch.float32)
+        inputs = torch.randint(0, 64, (1, 12))
+        with torch.no_grad(), RouterReplay.record():
+            reference = model(inputs).logits
+        recorded = RouterReplay.collect()
+        assert len(recorded) == len(gates)
+        with torch.no_grad(), RouterReplay.replay(recorded):
+            torch.testing.assert_close(model(inputs).logits, reference, rtol=0, atol=0)
+    finally:
+        RouterReplay.clear_registry()
+        torch.compiler.reset()
 
 
 def test_fake_balanced_gate_is_honored() -> None:

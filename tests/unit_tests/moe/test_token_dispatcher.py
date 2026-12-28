@@ -211,6 +211,36 @@ class TestHybridEPRuntimeInitialization:
         assert initialize_calls[0]["num_tokens"] == 1024
         assert fused_a2a._hybrid_ep_initialized_capacity == 1024
 
+    def test_runtime_capacity_skips_group_max_with_equal_token_counts(self, hybrid_ep_manager, monkeypatch):
+        """Equal EP row counts make the local capacity the group maximum, so prepare() runs no collective.
+
+        prepare() runs before every pipeline step. The functional test
+        tests/functional_tests/distributed/pipelining/test_pp_step_host_syncs.py counts its host syncs on GPUs.
+        """
+        initializer = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16)
+        monkeypatch.setattr(hybrid_ep_manager, "equal_token_counts", True)
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+        reduce_calls = []
+        monkeypatch.setattr(
+            torch.distributed, "all_reduce", lambda tensor, op=None, group=None: reduce_calls.append("all_reduce")
+        )
+        initialize_calls = []
+        monkeypatch.setattr(
+            hybrid_ep_manager,
+            "initialize_runtime",
+            lambda **kwargs: initialize_calls.append(kwargs["num_tokens"]),
+        )
+        fused_a2a.reset_hybrid_ep_buffer()
+
+        for num_tokens in (513, 513, 1100):
+            initializer.prepare(num_tokens=num_tokens, device=torch.device("cpu"))
+
+        assert reduce_calls == []
+        # The local capacity (513 -> 576, 1100 -> 1152); the runtime is rebuilt only when it grows.
+        assert initialize_calls == [576, 1152]
+        assert fused_a2a._hybrid_ep_initialized_capacity == 1152
+
     def test_runtime_state_is_process_global_and_reinitializes_only_on_growth(self, hybrid_ep_manager, monkeypatch):
         with patch(
             "nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch",
@@ -439,6 +469,34 @@ def test_shared_hybridep_manager_rejects_incompatible_settings(monkeypatch, sett
         MoEFlexTokenDispatcher(2, [0, 1], config, group)
 
 
+def test_shared_hybridep_manager_rejects_a_layer_with_a_different_expert_count(monkeypatch):
+    """A shared manager is sized for one expert count; a differently sized layer must not reuse it."""
+    monkeypatch.setattr(MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
+    monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+    group = Mock()
+    group.size.return_value = 4
+    small = TokenDispatcherConfig(moe_flex_dispatcher_backend="hybridep", num_moe_experts=8)
+    large = TokenDispatcherConfig(moe_flex_dispatcher_backend="hybridep", num_moe_experts=16)
+    MoEFlexTokenDispatcher(2, [0, 1], small, group)
+
+    with pytest.raises(ValueError, match="dispatcher_share_token_dispatcher=False"):
+        MoEFlexTokenDispatcher(4, [0, 1, 2, 3], large, group)
+
+
+def test_unshared_hybridep_managers_accept_layers_with_different_expert_counts(monkeypatch):
+    """Without sharing, each layer gets a manager built for its own expert count."""
+    monkeypatch.setattr(MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
+    monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+    group = Mock()
+    group.size.return_value = 4
+    kwargs = dict(moe_flex_dispatcher_backend="hybridep", moe_share_token_dispatcher=False)
+    small = MoEFlexTokenDispatcher(2, [0, 1], TokenDispatcherConfig(num_moe_experts=8, **kwargs), group)
+    large = MoEFlexTokenDispatcher(4, [0, 1, 2, 3], TokenDispatcherConfig(num_moe_experts=16, **kwargs), group)
+
+    assert (small._comm_manager.num_experts, large._comm_manager.num_experts) == (8, 16)
+    assert (small._comm_manager.num_local_experts, large._comm_manager.num_local_experts) == (2, 4)
+
+
 @pytest.mark.parametrize("share_token_dispatcher", [True, False])
 def test_flex_dispatcher_forwards_max_tokens_per_rank_for_both_sharing_modes(monkeypatch, share_token_dispatcher):
     """The capacity hint must reach the HybridEP manager whether or not dispatchers are shared."""
@@ -460,6 +518,60 @@ def test_flex_dispatcher_forwards_max_tokens_per_rank_for_both_sharing_modes(mon
         assert dispatcher._comm_manager is MoEFlexTokenDispatcher.shared_hybridep_manager
     else:
         assert MoEFlexTokenDispatcher.shared_hybridep_manager is None
+
+
+@pytest.mark.parametrize("share_token_dispatcher", [True, False])
+def test_flex_dispatcher_forwards_max_num_local_experts_for_both_sharing_modes(monkeypatch, share_token_dispatcher):
+    """The model-wide maximum must reach the HybridEP manager whether or not dispatchers are shared."""
+    monkeypatch.setattr(MoEFlexTokenDispatcher, "shared_hybridep_manager", None)
+    monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+    config = TokenDispatcherConfig(
+        moe_flex_dispatcher_backend="hybridep", num_moe_experts=8, moe_share_token_dispatcher=share_token_dispatcher
+    )
+    group = Mock()
+    group.size.return_value = 4
+
+    dispatcher = MoEFlexTokenDispatcher(2, [0, 1], config, group, max_num_local_experts=62)
+
+    assert dispatcher._comm_manager.num_local_experts == 2
+    assert dispatcher._comm_manager.max_num_local_experts == 62
+
+
+@pytest.mark.parametrize("max_num_local_experts,expected", [(None, 30), (62, 62), (16, 30)])
+def test_hybridep_manager_buffer_expert_count_is_never_below_its_own(max_num_local_experts, expected):
+    """Without a model-wide maximum (or with a smaller one) the manager asks for its own expert count."""
+    with patch("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", new=lambda *a, **kw: None):
+        manager = _HybridEPManager(
+            group=None,
+            num_local_experts=30,
+            num_experts=240,
+            router_topk=2,
+            max_num_local_experts=max_num_local_experts,
+        )
+
+    assert manager.max_num_local_experts == expected
+
+
+def test_hybridep_manager_forwards_max_num_local_experts_to_dispatch(monkeypatch):
+    """The dispatch call carries the maximum, as it does ``max_tokens_per_rank``."""
+    import nemo_automodel.components.moe.megatron.token_dispatcher as td
+
+    with patch("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", new=lambda *a, **kw: None):
+        manager = _HybridEPManager(
+            group=None, num_local_experts=2, num_experts=8, router_topk=2, max_num_local_experts=62
+        )
+    seen = []
+
+    def fake_dispatch(x, routing_map, probs, num_permuted_tokens=None, **kwargs):
+        seen.append((kwargs["num_local_experts"], kwargs["max_local_experts"]))
+        token_rows = routing_map.nonzero(as_tuple=False)[:, 0]
+        return x[token_rows], probs[routing_map], None, routing_map.sum(dim=0), "runtime-handle"
+
+    monkeypatch.setattr(td, "hybrid_ep_dispatch", fake_dispatch)
+    monkeypatch.setattr(td, "hybrid_ep_combine", lambda x, **kwargs: x.reshape(5, manager.router_topk, 4).sum(dim=1))
+    manager.initialize_runtime(num_tokens=5, hidden_dim=4, dtype=torch.float32, device=torch.device("cpu"))
+
+    assert seen == [(2, 62)]
 
 
 class TestIndicesToMultihot:

@@ -196,6 +196,17 @@ The check covers the same paths as Bandit (`app.py`, `nemo_automodel/`, `example
 python tools/lint_no_globals.py
 ```
 
+`tools/lint_transformers_pin.py` rejects references to a `transformers` module or name that
+the pinned Transformers release lacks, in `nemo_automodel/` and `tests/`: imports (including
+those under `TYPE_CHECKING` and inside functions) and dotted paths in string literals such as
+`pytest.importorskip` targets. Model support must run on the pinned release, so a model it
+does not ship needs a local config registered in `_CUSTOM_CONFIG_REGISTRATIONS` instead of a
+newer Transformers. Run it in the project environment with:
+
+```bash
+python tools/lint_transformers_pin.py
+```
+
 ## Python annotation coverage
 
 Every pull request, including documentation-only changes, runs the **Python type
@@ -425,3 +436,13 @@ If your contribution involves documentation changes, please refer to the [Fern d
       maintained indefinitely and may be redistributed consistent with
       this project or the open source license(s) involved.
   ```
+
+## Maintainer Edits to Your Pull Request
+
+Maintainers may push small commits to your PR to get it merged faster, such as
+formatting, merge-conflict fixes, lock file updates, or small fixes from review.
+We add commits on top of yours instead of rewriting your branch, and leave a
+comment saying what changed. Pull before you push again.
+
+If you open the PR from a fork, keep "Allow edits by maintainers" checked. If
+you'd rather we didn't push to your branch, say so in the PR description.

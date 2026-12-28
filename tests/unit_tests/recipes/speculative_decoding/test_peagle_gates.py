@@ -50,3 +50,23 @@ def test_peagle_gate_rejects_lk_loss():
         _validate_peagle_gates(
             backend="colocated", cached_target_path=None, packed_sequence_size=0, lk_loss_type="alpha"
         )
+
+
+@pytest.mark.parametrize("draft_attn", [None, "eager"])
+def test_peagle_gate_allows_eager_draft_attn(draft_attn):
+    _validate_peagle_gates(
+        backend="colocated",
+        cached_target_path=None,
+        packed_sequence_size=0,
+        draft_attn_implementation=draft_attn,
+    )
+
+
+def test_peagle_gate_rejects_non_eager_draft_attn():
+    with pytest.raises(NotImplementedError, match="flex_attention"):
+        _validate_peagle_gates(
+            backend="colocated",
+            cached_target_path=None,
+            packed_sequence_size=0,
+            draft_attn_implementation="flash_attention_2",
+        )

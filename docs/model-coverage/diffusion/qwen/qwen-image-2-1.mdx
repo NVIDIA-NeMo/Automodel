@@ -4,7 +4,7 @@ description: "Fine-tune Qwen-Image-2.1 text-to-image checkpoints with NeMo AutoM
 slug: model-coverage/diffusion/qwen/Qwen-Image-2.1
 ---
 
-[Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1) is Alibaba Cloud's flow-matching text-to-image model. NeMo AutoModel supports full-parameter and LoRA fine-tuning of Qwen-Image-2.1.
+NeMo AutoModel supports [Qwen-Image-2.1](https://huggingface.co/Qwen/Qwen-Image-2.1), Alibaba Cloud's flow-matching text-to-image model, with checked-in recipes for full-parameter and LoRA fine-tuning, an FP8 full fine-tune path on Hopper or newer GPUs, preprocessing that caches VAE latents and Qwen3-VL prompt embeddings, and image generation from a base or fine-tuned checkpoint.
 
 ## Model Reference
 
@@ -25,12 +25,57 @@ slug: model-coverage/diffusion/qwen/Qwen-Image-2.1
 | Recipe | Description |
 |---|---|
 | [qwen_image_21_t2i_flow.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/qwen_image_21_t2i_flow.yaml) | Full fine-tune of Qwen-Image-2.1 with FSDP2 |
+| [qwen_image_21_t2i_flow_fp8.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/qwen_image_21_t2i_flow_fp8.yaml) | Full fine-tune of Qwen-Image-2.1 with FP8 matrix multiplies (Transformer Engine) on Hopper or newer GPUs |
 | [qwen_image_21_t2i_flow_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/qwen_image_21_t2i_flow_lora.yaml) | LoRA fine-tune of Qwen-Image-2.1 |
 | [generate_qwen_image_21.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/generate/configs/generate_qwen_image_21.yaml) | Generate images with Qwen-Image-2.1 |
 
 ## Overview
 
 Qwen-Image-2.1 is a 7B single-stream, block-causal DiT conditioned on Qwen3-VL hidden states. It uses a 64-channel RGBA VAE with 16x spatial compression, so image sides must be multiples of 32 pixels. It requires a Diffusers build that provides `QwenImage21Pipeline`.
+
+## FP8 Training
+
+[qwen_image_21_t2i_flow_fp8.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/qwen_image_21_t2i_flow_fp8.yaml) fully fine-tunes Qwen-Image-2.1 with FP8 matrix multiplies through Transformer Engine on GPUs with FP8 tensor cores (Hopper or newer). Weights and optimizer state stay in bf16; FP8 applies to the forward and backward GEMMs of the converted linear layers. [qwen_image_21_t2i_flow.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/diffusion/finetune/qwen_image_21_t2i_flow.yaml) is the bf16 recipe and is unchanged.
+
+The recipe sets these `model:` keys:
+
+| Key | Purpose |
+|---|---|
+| `transformer_engine_fp8: true` | Replaces eligible `nn.Linear` layers with Transformer Engine linears and runs each step under FP8 autocast. Their input rows are padded to a multiple of 16 inside the layer, because the adapter feeds `4,096 + prompt length` rows, which FP8 GEMMs reject. |
+| `transformer_engine_fp8_recipe: "current"` | Per-tensor current scaling. |
+| `transformer_engine_fp8_fprop_split_accumulator: true` | Accumulates the forward FP8 GEMM with periodic fp32 promotion (`current` recipe only). |
+| `transformer_engine_fp8_exclude: [txt_in, modulation]` | Linears kept in bf16 because they see a handful of rows per sample. |
+
+FP8 only pays off together with the settings marked "FP8-tuned" in the recipe:
+
+- `flow_matching.adapter_kwargs.batched_prompts: true`. The bf16 recipe runs one transformer call per sample, so a GEMM sees about 4,100 rows, too few for FP8 to beat bf16 (1.00x in the measurements below). With `batched_prompts` a micro-batch goes through one call with right-padded prompts and an attention mask, so a micro-batch of 16 gives about 65,000 rows per GEMM. Padded prompts shift the target image's RoPE positions by the padding length compared with single-prompt inference. The adapter docstring describes the trade-off.
+- Whole-block activation checkpointing. The default policy uses torch's checkpoint, which fails under FP8 (its recompute runs outside the FP8 autocast). For models with Transformer Engine linears, Qwen-Image-2.1 checkpoints whole blocks with Transformer Engine's checkpoint instead. It also keeps about 10x less activation memory per sample, which is what makes a micro-batch of 16 fit on an 80 GB GPU. The bf16 recipe keeps the default policy.
+- `local_batch_size: 16`, `global_batch_size: 128`, `lr: 1.6e-5`. The global batch is 8x the bf16 recipe's, so the learning rate is scaled by 8x. At an unscaled learning rate the 8x fewer optimizer steps converge about 4x slower per sample.
+
+### Compare with bf16
+
+Turn FP8 off from the command line to compare on the same settings:
+
+```bash
+uv run torchrun --nproc-per-node=8 \
+  examples/diffusion/finetune/finetune.py \
+  -c examples/diffusion/finetune/qwen_image_21_t2i_flow_fp8.yaml \
+  --model.transformer_engine_fp8 false --model.transformer_engine_linear true
+```
+
+Keeping the Transformer Engine linears keeps the whole-block checkpointing. With plain torch linears the model falls back to the default policy, which does not fit a micro-batch of 16.
+
+Samples per second on 8 H100 GPUs (1024x1024 images, median step time after 8 warm-up steps):
+
+| Setup | Samples/s | Memory per GPU |
+|---|---|---|
+| bf16 recipe (micro-batch 2, global batch 16) | 12.2 | 60.5 GB |
+| FP8 recipe (micro-batch 16, global batch 128) | 13.4 | 50.5 GB |
+| Same settings with FP8 off | 11.9 | 50.0 GB |
+
+The FP8 recipe is 1.10x faster than the bf16 recipe and 1.13x faster than the same settings in bf16. The FP8 gain comes from batching: with one sample per call, FP8 and bf16 run at the same speed (12.23 against 12.20 samples/s).
+
+Convergence was checked by training the FP8 recipe and the same settings with FP8 off for 304 steps (38,912 samples) and comparing validation loss at micro-batch 2. The final validation loss is 0.15003 with FP8 against 0.14958 in bf16 (+0.30%); the mean of the last five evaluations differs by +0.14%. Validation loss depends on the training micro-batch size, so compare runs at the same validation micro-batch.
 
 ## Prepare the Dataset
 

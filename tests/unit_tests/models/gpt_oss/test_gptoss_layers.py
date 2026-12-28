@@ -769,3 +769,84 @@ def test_fa4_sliding_window_reference_boundary(monkeypatch: pytest.MonkeyPatch, 
     hidden_grad, sink_grad = torch.autograd.grad(output[128, 0], (x, attention.attn_module.softmax_offset))
     assert torch.count_nonzero(hidden_grad.reshape(130, 4)[0]) == 0
     assert torch.count_nonzero(sink_grad) == 0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("backend", "wrapper_window", "kernel_window"),
+    [("te", (127, 0), (127, 0)), ("fa4", (128, 0), (127, None))],
+)
+def test_sliding_window_128_reaches_kernel_as_left_distance_127(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    wrapper_window: tuple[int, int],
+    kernel_window: tuple[int, int | None],
+) -> None:
+    """128 visible keys including the query is a left distance of 127 for the TE and FA4 kernels.
+
+    The shared wrapper takes the key count for FA4 and the distance for TE.
+    """
+    import nemo_automodel.components.models.gpt_oss.layers as layers_module
+
+    class SinkOwner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.softmax_offset = torch.nn.Parameter(torch.zeros(1))
+
+    wrapper_windows: list[tuple[int, int]] = []
+    kernel_windows: list[tuple[int, int | None]] = []
+    preprocess = layers_module.preprocess_args_and_kwargs_for_attn
+
+    def recording_preprocess(q, k, v, attention_mask, attn_impl, **kwargs):
+        wrapper_windows.append(kwargs["window_size"])
+        return preprocess(q, k, v, attention_mask, attn_impl, **kwargs)
+
+    def kernel(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, **kwargs) -> torch.Tensor:
+        kernel_windows.append(kwargs["window_size"])
+        return q
+
+    monkeypatch.setattr(layers_module, "is_te_min_version", lambda version: True)
+    monkeypatch.setattr(layers_module, "initialize_attn_module_and_func", lambda **kwargs: (SinkOwner(), kernel))
+    monkeypatch.setattr(layers_module, "preprocess_args_and_kwargs_for_attn", recording_preprocess)
+    config = GptOssConfig(hidden_size=4, num_attention_heads=1, num_key_value_heads=1, head_dim=4, sliding_window=128)
+    attention = GptOssAttention(config, BackendConfig(attn=backend, linear="torch", rope_fusion=False), True).float()
+    # Identity RoPE: cosine ones followed by sine zeros.
+    frequencies = torch.cat((torch.ones(1, 2, 2), torch.zeros(1, 2, 2)), dim=-1)
+    attention(torch.zeros(1, 2, 4), frequencies)
+    assert wrapper_windows == [wrapper_window]
+    assert kernel_windows == [kernel_window]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the CUDA TE kernel")
+@pytest.mark.parametrize("layout", ["bshd", "thd"])
+def test_te_sliding_window_key_coverage(layout: str) -> None:
+    """On the TE kernel, query p attends exactly the 128 keys p-127..p."""
+    pytest.importorskip("transformer_engine")
+    window, seq = 128, 131
+    config = GptOssConfig(
+        hidden_size=32, num_attention_heads=2, num_key_value_heads=1, head_dim=16, sliding_window=window
+    )
+    with patch("nemo_automodel.components.models.gpt_oss.layers.is_te_min_version", return_value=True):
+        attention = GptOssAttention(config, BackendConfig(attn="te", linear="torch", rope_fusion=False), True).cuda()
+    # Zero queries and keys give uniform attention; value and output keep channel 0 only.
+    with torch.no_grad():
+        for projection in (attention.q_proj, attention.k_proj, attention.v_proj, attention.o_proj):
+            projection.weight.zero_()
+            projection.bias.zero_()
+        attention.v_proj.weight[0, 0] = 1
+        attention.o_proj.weight[0, 0] = 1
+    # Document j marks only key j, so its output at query p is nonzero iff p attends j.
+    x = torch.zeros(seq, seq, config.hidden_size, dtype=torch.bfloat16, device="cuda")
+    x[torch.arange(seq), torch.arange(seq), 0] = 1
+    frequencies = torch.zeros(seq, seq, config.head_dim, dtype=torch.bfloat16, device="cuda")
+    metadata = {}
+    if layout == "thd":
+        x, frequencies = x.flatten(0, 1), frequencies.flatten(0, 1)
+        metadata = dict(
+            cu_seqlens=torch.arange(0, seq * seq + 1, seq, dtype=torch.int32, device="cuda"), max_seqlen=seq
+        )
+    with torch.no_grad():
+        attended = attention(x, frequencies, **metadata).reshape(seq, seq, -1)[..., 0] != 0  # [key, query]
+    key, query = torch.arange(seq, device="cuda")[:, None], torch.arange(seq, device="cuda")[None, :]
+    expected = (key <= query) & (key > query - window)
+    assert (attended != expected).nonzero().tolist() == []  # [key, query] pairs that differ

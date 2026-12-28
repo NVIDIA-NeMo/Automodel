@@ -12,12 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-GPU Uno (diffusion-adapter) training smoke test."""
+"""Two-GPU Uno (diffusion-adapter) training smoke test."""
 
 from __future__ import annotations
 
 import math
-import sys
 
 import datasets
 import pytest
@@ -32,16 +31,6 @@ from nemo_automodel.recipes.dllm.train_ft import DiffusionLMSFTRecipe
 datasets.disable_caching()
 
 
-def _get_cfg_path() -> str:
-    argv = sys.argv[1:]
-    for i, tok in enumerate(argv):
-        if tok in ("--config", "-c"):
-            if i + 1 >= len(argv):
-                raise ValueError("Expected a path after --config")
-            return argv[i + 1]
-    raise ValueError("Expected --config/-c to be provided by the functional-test launcher")
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Uno functional test requires CUDA")
 def test_uno_smoke():
     """End-to-end smoke test of ``dllm.mode: uno``:
@@ -51,7 +40,7 @@ def test_uno_smoke():
       gate needs, and the block-size curriculum is parsed from the config
     - run the training loop and assert every step's loss is finite and the curriculum reached its last stage
     """
-    cfg = parse_args_and_load_config(_get_cfg_path())
+    cfg = parse_args_and_load_config("tests/functional_tests/dllm/uno_smoke.yaml")
     recipe = DiffusionLMSFTRecipe(cfg)
     recipe.setup()
 

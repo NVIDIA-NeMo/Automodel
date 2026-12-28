@@ -16,12 +16,18 @@ import os
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Literal
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
 
 from nemo_automodel._transformers.utils import _should_load_before_shard
+
+if TYPE_CHECKING:
+    from nemo_automodel.components._peft.config import PeftConfig
+    from nemo_automodel.components._peft.osft import OSFTConfig
+    from nemo_automodel.components.distributed import DDPConfig, FSDP2Config
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
@@ -485,6 +491,151 @@ def test_safe_moe_tp_requires_real_checkpoint_source_and_rejects_peft():
 
 
 _INFRA_MODULE = "nemo_automodel._transformers.infrastructure"
+
+
+def _nvfp4_resident_model() -> torch.nn.Module:
+    """A model with ``te_nvfp4.resident_weights`` experts, created without Transformer Engine."""
+    from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
+
+    model = _DummyModel()
+    experts = object.__new__(GroupedExpertsTENVFP4)
+    torch.nn.Module.__init__(experts)
+    model.experts = experts
+    return model
+
+
+@pytest.mark.parametrize(("world_size", "ep_size", "pp_size"), [(2, 2, 1), (4, 2, 2)])
+def test_nvfp4_resident_experts_accept_full_expert_parallelism(world_size: int, ep_size: int, pp_size: int) -> None:
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    validate_nvfp4_resident_experts(
+        _nvfp4_resident_model(),
+        device_mesh=SimpleNamespace(size=lambda: world_size),
+        ep_size=ep_size,
+        pp_size=pp_size,
+        loads_base_checkpoint=True,
+    )
+
+
+@pytest.mark.parametrize(("ep_size", "match"), [(2, "expert-shard"), (1, "ep_size == 1")])
+def test_nvfp4_resident_experts_reject_layouts_that_shard_them(ep_size: int, match: str) -> None:
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    mesh = SimpleNamespace(size=lambda: 4)
+    with pytest.raises(ValueError, match=match):
+        validate_nvfp4_resident_experts(
+            _nvfp4_resident_model(), device_mesh=mesh, ep_size=ep_size, pp_size=1, loads_base_checkpoint=True
+        )
+    # Experts with floating-point weights keep every layout.
+    validate_nvfp4_resident_experts(
+        _DummyModel(), device_mesh=mesh, ep_size=ep_size, pp_size=1, loads_base_checkpoint=True
+    )
+
+
+def test_nvfp4_resident_experts_need_expert_parallelism() -> None:
+    """A student on one rank with its teacher on another: Transformer Engine experts need an expert-parallel group."""
+    from nemo_automodel.components.moe.quantized_experts import (
+        validate_nvfp4_resident_experts,
+        validate_packed_expert_topology,
+    )
+
+    with pytest.raises(ValueError, match="expert parallelism"):
+        validate_nvfp4_resident_experts(
+            _nvfp4_resident_model(),
+            device_mesh=SimpleNamespace(size=lambda: 1),
+            ep_size=1,
+            pp_size=1,
+            loads_base_checkpoint=True,
+        )
+    # Torch packed experts keep the allowance of one rank.
+    validate_packed_expert_topology("nvfp4", world_size=1, ep_size=1)
+
+
+def test_nvfp4_resident_experts_count_the_ranks_of_their_own_mesh() -> None:
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    # A student on two of the job's four ranks, as with a teacher on a separate mesh.
+    with patch("nemo_automodel.components.moe.quantized_experts.get_world_size_safe", return_value=4):
+        validate_nvfp4_resident_experts(
+            _nvfp4_resident_model(),
+            device_mesh=SimpleNamespace(size=lambda: 2),
+            ep_size=2,
+            pp_size=1,
+            loads_base_checkpoint=True,
+        )
+        # Without a mesh the model runs on all four ranks, and EP2 leaves an expert-shard axis.
+        with pytest.raises(ValueError, match="expert-shard"):
+            validate_nvfp4_resident_experts(
+                _nvfp4_resident_model(), device_mesh=None, ep_size=2, pp_size=1, loads_base_checkpoint=True
+            )
+
+
+def test_nvfp4_resident_experts_need_the_base_checkpoint() -> None:
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    with pytest.raises(ValueError, match="load_base_model=True"):
+        validate_nvfp4_resident_experts(
+            _nvfp4_resident_model(), device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=False
+        )
+    validate_nvfp4_resident_experts(_DummyModel(), device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=False)
+
+
+@pytest.mark.parametrize(
+    ("world_size", "load_base_model", "match"), [(4, True, "ep_size == 1"), (1, False, "load_base_model=True")]
+)
+def test_unsupported_nvfp4_resident_setups_stop_before_sharding(
+    world_size: int, load_base_model: bool, match: str
+) -> None:
+    from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+
+    with (
+        patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=world_size),
+        patch("nemo_automodel.components.moe.quantized_experts.get_world_size_safe", return_value=world_size),
+        patch(f"{_INFRA_MODULE}._shard_ep_fsdp") as shard,
+        patch(f"{_INFRA_MODULE}.Checkpointer") as MockCheckpointer,
+    ):
+        with pytest.raises(ValueError, match=match):
+            apply_model_infrastructure(
+                model=_nvfp4_resident_model(),
+                is_meta_device=True,
+                device=torch.device("cpu"),
+                load_base_model=load_base_model,
+                pretrained_model_name_or_path="test/model",
+            )
+
+    shard.assert_not_called()
+    MockCheckpointer.return_value.initialize_model_weights.assert_not_called()
+    MockCheckpointer.return_value.load_base_model.assert_not_called()
+
+
+def test_nvfp4_resident_experts_on_part_of_the_job_pass_the_topology_check() -> None:
+    """A student on two ranks of a four-rank job, with its teacher on a separate mesh: EP2 spans the student's mesh."""
+    from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+
+    mesh = SimpleNamespace(
+        tp_size=1,
+        ep_size=2,
+        pp_size=1,
+        cp_size=1,
+        dp_shard_size=1,
+        process_group=None,
+        device_mesh=SimpleNamespace(size=lambda: 2),
+    )
+    with (
+        patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=4),
+        patch(f"{_INFRA_MODULE}.Checkpointer"),
+        # The step that follows the topology check.
+        patch(f"{_INFRA_MODULE}.select_nvfp4_expert_storage_format", side_effect=RuntimeError("check passed")),
+    ):
+        with pytest.raises(RuntimeError, match="check passed"):
+            apply_model_infrastructure(
+                model=_nvfp4_resident_model(),
+                is_meta_device=True,
+                device=torch.device("cpu"),
+                mesh=mesh,
+                load_base_model=True,
+                pretrained_model_name_or_path="test/model",
+            )
 
 
 def _run_apply_model_infrastructure(*, is_meta_device, load_base_model, model_wrapper=None):
@@ -1255,6 +1406,7 @@ def test_checkpoint_load_order_includes_cp_sharding(dp_shard_size: int, cp_size:
     mesh = SimpleNamespace(
         tp_size=1,
         ep_size=1,
+        pp_size=1,
         cp_size=cp_size,
         dp_shard_size=dp_shard_size,
         process_group=None,
@@ -1289,3 +1441,140 @@ def test_checkpoint_load_order_includes_cp_sharding(dp_shard_size: int, cp_size:
         ["initialize", "load", "shard"] if (dp_shard_size, cp_size) == (1, 1) else ["shard", "initialize", "load"]
     )
     assert [event[0] for event in events.mock_calls] == expected
+
+
+class _TinyOSFTTargetModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.q_proj = torch.nn.Linear(8, 12, bias=True)
+        self.lm_head = torch.nn.Linear(12, 5, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(self.q_proj(x))
+
+
+def _apply_single_rank(
+    model: torch.nn.Module,
+    osft_config: "OSFTConfig",
+    peft_config: "PeftConfig | None" = None,
+    strategy_config: "DDPConfig | FSDP2Config | None" = None,
+) -> torch.nn.Module:
+    from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+    from nemo_automodel.components.distributed import DDPConfig, MeshContext
+
+    with (
+        patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=1),
+        patch(f"{_INFRA_MODULE}._supports_logits_to_keep", return_value=True),
+        patch(f"{_INFRA_MODULE}.print_trainable_parameters"),
+        patch(f"{_INFRA_MODULE}._should_load_before_shard", return_value=False),
+        patch(f"{_INFRA_MODULE}._shard_ep_fsdp", side_effect=lambda model, *a, **k: model),
+        patch(f"{_INFRA_MODULE}.Checkpointer") as MockCheckpointer,
+    ):
+        MockCheckpointer.return_value.config = MagicMock(dequantize_base_checkpoint=False)
+        return apply_model_infrastructure(
+            model=model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            load_base_model=False,
+            model_wrapper=MeshContext(strategy_config=strategy_config or DDPConfig()),
+            osft_config=osft_config,
+            peft_config=peft_config,
+        )
+
+
+def test_apply_model_infrastructure_applies_osft_to_materialized_model() -> None:
+    """Targets are decomposed from already-loaded weights and the HF export layout keeps dense keys only."""
+    from nemo_automodel.components._peft.osft import OSFTConfig, OSFTLinear
+
+    torch.manual_seed(0)
+    model = _TinyOSFTTargetModel()
+    x = torch.randn(3, 8)
+    expected = model(x).detach()
+
+    result = _apply_single_rank(model, osft_config=OSFTConfig(target_modules=["q_proj"]))
+
+    assert isinstance(result.q_proj, OSFTLinear) and result.q_proj._osft_initialized
+    assert type(result.lm_head) is torch.nn.Linear
+    torch.testing.assert_close(result(x), expected, rtol=1e-5, atol=1e-5)
+    keys = set(result._pre_shard_hf_state_dict_keys)
+    assert {"q_proj.weight", "q_proj.bias", "lm_head.weight"} <= keys
+    assert not any(".osft_" in key for key in keys)
+
+
+def test_apply_model_infrastructure_keeps_osft_factors_fp32_on_one_process() -> None:
+    """On one process, the final frozen-dtype cast keeps every OSFT factor in the fp32 master dtype.
+
+    FSDP2Config's default mixed-precision policy computes in bf16, so the cast at the end of
+    apply_model_infrastructure runs; without the OSFT keep_storage the factors would become bf16.
+    """
+    from nemo_automodel.components._peft.osft import OSFTConfig
+    from nemo_automodel.components.distributed import FSDP2Config
+
+    result = _apply_single_rank(
+        _TinyOSFTTargetModel(), osft_config=OSFTConfig(target_modules=["q_proj"]), strategy_config=FSDP2Config()
+    )
+
+    assert {p.dtype for p in result.q_proj.parameters()} == {torch.float32}
+    result(torch.randn(3, 8))
+
+
+def test_apply_model_infrastructure_rejects_unsupported_osft_before_surgery() -> None:
+    """The support check runs inside apply_model_infrastructure, before any module is swapped."""
+    from nemo_automodel.components._peft.osft import OSFTConfig
+
+    model = _TinyOSFTTargetModel()
+    with pytest.raises(NotImplementedError, match="OSFT does not support peft"):
+        _apply_single_rank(model, osft_config=OSFTConfig(target_modules=["q_proj"]), peft_config=MagicMock())
+    assert type(model.q_proj) is torch.nn.Linear
+
+
+def _mesh(tp_size: int = 1, ep_size: int = 1, dp_replicate_size: int | None = None) -> MagicMock:
+    return MagicMock(tp_size=tp_size, ep_size=ep_size, dp_replicate_size=dp_replicate_size)
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("peft", "peft"),
+        ("fp8", "fp8"),
+        ("tp", "tensor parallelism"),
+        ("ep", "expert parallelism"),
+        ("hsdp", "hybrid sharding"),
+    ],
+)
+def test_osft_rejects_unsupported_combinations(case: Literal["peft", "fp8", "tp", "ep", "hsdp"], message: str) -> None:
+    from nemo_automodel._transformers.infrastructure import _validate_osft_support
+    from nemo_automodel.components.quantization.fp8 import FP8Config
+
+    peft_config = MagicMock() if case == "peft" else None
+    fp8_config = FP8Config(enabled=True) if case == "fp8" else None
+    mesh = {"tp": _mesh(tp_size=2), "ep": _mesh(ep_size=2), "hsdp": _mesh(dp_replicate_size=2)}.get(case, _mesh())
+    with pytest.raises(NotImplementedError, match=message):
+        _validate_osft_support(peft_config, None, fp8_config, None, mesh, None)
+
+
+def test_osft_accepts_default_mesh_and_disabled_fp8() -> None:
+    from nemo_automodel._transformers.infrastructure import _validate_osft_support
+    from nemo_automodel.components.distributed import MeshContext
+    from nemo_automodel.components.quantization.fp8 import FP8Config
+
+    _validate_osft_support(None, None, None, None, MeshContext(), None)
+    _validate_osft_support(None, None, FP8Config(enabled=False), None, _mesh(), None)
+
+
+@pytest.mark.parametrize(("config_kwargs", "expected"), [({}, True), ({"pp_p2p_per_edge": False}, False)])
+def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
+    from nemo_automodel._transformers.infrastructure import _instantiate_pipeline
+    from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
+
+    pp_mesh = SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0, get_group=lambda *_, **__: None)
+    mesh = SimpleNamespace(
+        device_mesh={"pp": pp_mesh},
+        moe_mesh=None,
+        pp_size=2,
+        pipeline_axis_kwargs=lambda: {"pp_axis_name": "pp"},
+    )
+
+    pipeline = _instantiate_pipeline(PipelineConfig(**config_kwargs), mesh, device=torch.device("cpu"))
+
+    assert pipeline.pp_p2p_per_edge is expected

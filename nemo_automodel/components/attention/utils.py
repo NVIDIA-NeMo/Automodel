@@ -27,8 +27,11 @@ from nemo_automodel.shared.import_utils import safe_import
 
 # Public source checksums, not credentials. Remove this compatibility gate once
 # upstream FA4 advertises initialized unused seqused output/gradient rows.
-_FA4_ORIGINAL_INTERFACE_SHA256 = (
+_FA4_PREVIOUS_INTERFACE_SHA256 = (
     "4d31465cd46d1737290862bf99fad54e929d7c37cc36807bf2fe56ac56f26646"  # pragma: allowlist secret
+)
+_FA4_ORIGINAL_INTERFACE_SHA256 = (
+    "c3895b66051bf09ca3e98f63e0f4c84e608d2300e2024eb315db9d4ee77c8cd0"  # pragma: allowlist secret
 )
 _FA4_PHYSICAL_INTERFACE_SHA256 = (
     "de3781369943fcfa1df9344999c7ad7496bfb607d80e852406e07ebf8e28ed22"  # pragma: allowlist secret
@@ -204,10 +207,10 @@ def initialize_attn_module_and_func(
             if unexpected_call_kwargs:
                 raise TypeError(f"Unsupported SDPA attention kwargs: {sorted(unexpected_call_kwargs)}")
 
-            attn_mask = cast(torch.Tensor | None, call_kwargs.get("attn_mask", default_attn_mask))
+            attn_mask = cast("torch.Tensor | None", call_kwargs.get("attn_mask", default_attn_mask))
             dropout_p = cast(float, call_kwargs.get("dropout_p", default_dropout_p))
             is_causal = cast(bool, call_kwargs.get("is_causal", default_is_causal))
-            scale = cast(float | None, call_kwargs.get("scale", default_scale))
+            scale = cast("float | None", call_kwargs.get("scale", default_scale))
             enable_gqa = cast(bool, call_kwargs.get("enable_gqa", default_enable_gqa))
             if enable_gqa and attn_mask is not None:
                 groups = q.shape[-3] // k.shape[-3]
@@ -604,6 +607,7 @@ def preprocess_args_and_kwargs_for_attn(
         if is_thd and isinstance(max_seqlen, int) and fa4_physical_layout:
             interface_sha = _fa4_interface_sha256()
             if interface_sha in (
+                _FA4_PREVIOUS_INTERFACE_SHA256,
                 _FA4_ORIGINAL_INTERFACE_SHA256,
                 _FA4_PHYSICAL_INTERFACE_SHA256,
             ):

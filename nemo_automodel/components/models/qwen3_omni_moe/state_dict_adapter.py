@@ -49,6 +49,10 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
     ) -> dict[str, Any]:
         hf_state_dict = self._to_hf_w_split_experts(state_dict, quantization=quantization, **kwargs)
+        hf_state_dict = {
+            self._export_peft_key(key, v4_compatible=kwargs.get("v4_compatible", False)): value
+            for key, value in hf_state_dict.items()
+        }
 
         if self._uses_thinker_prefix:
             hf_state_dict = {self._add_thinker_prefix(key): value for key, value in hf_state_dict.items()}
@@ -82,6 +86,8 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         if self._uses_thinker_prefix:
             hf_state_dict = {self._strip_thinker_prefix(key): value for key, value in hf_state_dict.items()}
 
+        hf_state_dict = {self._import_peft_key(key): value for key, value in hf_state_dict.items()}
+
         return self._from_hf_w_merged_experts(hf_state_dict, device_mesh)
 
     def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
@@ -91,6 +97,8 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         ``thinker.``; ``to_hf`` and ``convert_single_tensor_to_hf`` both honor that
         flag, so target_modules has to honor it too. Otherwise the two halves of one
         checkpoint name different modules and PEFT cannot match them up.
+        Current exports also nest the text/vision/audio modules under ``model``
+        as Transformers 5.22 does; explicit legacy exports keep the native paths.
 
         On the full omni layout the namespace is required: PEFT suffix-matches
         target_modules against the receiving model, so an entry without it also hits
@@ -101,12 +109,58 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
 
         Args:
             name: A target-module name in native layout.
-            v4_compatible: Legacy export selection; omni uses one module layout for both.
+            v4_compatible: Keep the pre-5.22 module layout for legacy consumers.
 
         Returns:
             Target-module name in the layout the exported tensors use.
         """
+        if not v4_compatible:
+            name = self._modern_peft_module(name)
         return self._add_thinker_prefix(name) if self._uses_thinker_prefix else name
+
+    @staticmethod
+    def _modern_peft_module(name: str) -> str:
+        """Map native module names to Transformers 5.22's nested thinker layout."""
+        if name == "model":
+            return "model.language_model"
+        for native, modern in (
+            ("model.layers", "model.language_model.layers"),
+            ("model.embed_tokens", "model.language_model.embed_tokens"),
+            ("model.norm", "model.language_model.norm"),
+            ("visual", "model.visual"),
+            ("audio_tower", "model.audio_tower"),
+        ):
+            if name == native or name.startswith(native + "."):
+                return modern + name[len(native) :]
+        return name
+
+    @classmethod
+    def _export_peft_key(cls, key: str, *, v4_compatible: bool) -> str:
+        """Rename PEFT tensors while preserving ordinary base-checkpoint names.
+
+        Full checkpoints retain the publisher's legacy names for strict DCP reads;
+        HF's full-model loader already converts those names. PEFT resolves exact
+        module targets before loading tensors and needs the current names instead.
+        """
+        prefix = "base_model.model."
+        if not v4_compatible and key.startswith(prefix):
+            return prefix + cls._modern_peft_module(key.removeprefix(prefix))
+        return key
+
+    @staticmethod
+    def _import_peft_key(key: str) -> str:
+        """Accept both current and legacy PEFT names on native training resume."""
+        prefix = "base_model.model."
+        if key.startswith(prefix):
+            name = key.removeprefix(prefix)
+            for modern, native in (
+                ("model.language_model.", "model."),
+                ("model.visual.", "visual."),
+                ("model.audio_tower.", "audio_tower."),
+            ):
+                if name.startswith(modern):
+                    return prefix + native + name.removeprefix(modern)
+        return key
 
     @staticmethod
     def _add_thinker_prefix(key: str) -> str:
@@ -133,6 +187,11 @@ class Qwen3OmniMoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapt
         converted = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **kwargs)
         if converted is None:
             converted = [(fqn, tensor)]
+
+        converted = [
+            (self._export_peft_key(key, v4_compatible=kwargs.get("v4_compatible", False)), value)
+            for key, value in converted
+        ]
 
         if self._uses_thinker_prefix:
             converted = [(self._add_thinker_prefix(key), value) for key, value in converted]

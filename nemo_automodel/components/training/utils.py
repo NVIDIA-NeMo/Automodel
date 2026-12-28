@@ -465,11 +465,24 @@ def _clip_grad_norm_impl(
             "so it cannot be clipped."
         )
 
-    # Clip gradients for each sharding group separately
-    # This is necessary because clip_grads_with_norm_ doesn't support mixing tensors from different device meshes
+    # Scale the local tensors with the coefficient of ``torch.nn.utils.clip_grads_with_norm_``. Through DTensor
+    # the multiply is dispatched tensor by tensor, and on CUDA an FP64 coefficient makes it run in the
+    # broadcasting kernel. CUDA rounds that coefficient to the dtype of the gradient before it multiplies, so
+    # casting it here keeps the values and selects the vectorized kernel. CPU multiplies in higher precision
+    # and keeps the FP64 coefficient.
+    coefficient = torch.clamp(max_norm / (total_norm + 1e-6), max=1.0)
+    local_grads: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
     for _, group_params in sharding_groups.values():
-        if group_params:
-            torch.nn.utils.clip_grads_with_norm_(group_params, max_norm, total_norm, foreach)
+        for p in group_params:
+            g = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+            local_grads.setdefault((g.device, g.dtype), []).append(g)
+    for (device, dtype), grads in local_grads.items():
+        scale = coefficient.to(device=device, dtype=dtype if device.type == "cuda" else None)
+        if foreach is False:
+            for g in grads:
+                g.mul_(scale)
+        else:
+            torch._foreach_mul_(grads, scale)
 
     return total_norm
 

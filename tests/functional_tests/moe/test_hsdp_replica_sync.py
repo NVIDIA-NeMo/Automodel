@@ -20,9 +20,6 @@ produce different local gradients; corresponding parameter shards must remain
 identical after the optimizer step only when replica synchronization is present.
 """
 
-import os
-import socket
-
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -32,6 +29,7 @@ from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismSizes
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.parallelizer import parallelize_model
+from tests.utils.moe_config import make_moe_config
 
 _WORLD_SIZE = 4
 _HIDDEN_SIZE = 8
@@ -68,7 +66,7 @@ class _TinyBackbone(nn.Module):
     def __init__(self) -> None:
         super().__init__()
         self.layers = nn.ModuleList([_TinyBlock()])
-        self.moe_config = type("MoeConfig", (), {"n_routed_experts": 4})()
+        self.moe_config = make_moe_config(n_routed_experts=4, dim=_HIDDEN_SIZE, moe_inter_dim=_HIDDEN_SIZE)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         for layer in self.layers:
@@ -85,21 +83,13 @@ class _TinyModel(nn.Module):
         return self.model(hidden_states)
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _init_process_group(rank: int, rendezvous: str) -> None:
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=_WORLD_SIZE)
 
 
-def _init_process_group(rank: int, port: int) -> None:
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = str(port)
-    dist.init_process_group("gloo", rank=rank, world_size=_WORLD_SIZE)
-
-
-def _replica_sync_worker(rank: int, port: int) -> None:
+def _replica_sync_worker(rank: int, rendezvous: str) -> None:
     try:
-        _init_process_group(rank, port)
+        _init_process_group(rank, rendezvous)
         torch.manual_seed(1234)
         model = _TinyModel()
         mesh_context = MeshContext.build(
@@ -141,11 +131,11 @@ def _replica_sync_worker(rank: int, port: int) -> None:
             dist.destroy_process_group()
 
 
-def test_moe_hsdp_optimizer_step_synchronizes_replicas():
+def test_moe_hsdp_optimizer_step_synchronizes_replicas(tmp_path):
     """Different replica inputs must still produce identical replicated shards."""
     mp.spawn(
         _replica_sync_worker,
-        args=(_free_port(),),
+        args=(str(tmp_path / "rendezvous"),),
         nprocs=_WORLD_SIZE,
         join=True,
     )

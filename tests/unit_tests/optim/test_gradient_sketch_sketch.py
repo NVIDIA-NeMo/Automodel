@@ -100,6 +100,22 @@ def test_select_targets_by_name_and_prefix():
         select_sketch_targets(net, SketchSettings(target_modules=("1",)))
 
 
+def test_select_targets_skips_frozen_parameters():
+    net = _mlp()
+    net[0].requires_grad_(False)
+    targets = select_sketch_targets(net, SketchSettings(target_modules=("0", "2")))
+    assert [t[0] for t in targets] == ["2"]
+
+    net[2].requires_grad_(False)
+    with pytest.raises(ValueError, match="matched no"):
+        select_sketch_targets(net, SketchSettings(target_modules=("0", "2")))
+
+    experts = nn.ModuleDict({"frozen": _FusedExperts(), "trainable": _FusedExperts()})
+    experts["frozen"].up.requires_grad_(False)
+    expert_targets = select_sketch_targets(experts, SketchSettings(target_modules=(), target_parameters=("up",)))
+    assert [t[0] for t in expert_targets] == ["trainable.up"]
+
+
 @pytest.mark.parametrize("recompute", [False, True])
 @pytest.mark.parametrize("distribution", ["rademacher", "gaussian"])
 def test_direct_sketch_matches_projected_dense_gradient(recompute, distribution):

@@ -28,6 +28,7 @@ ruff check .            # exits non-zero on lint violations
 bandit -r app.py nemo_automodel examples scripts tools tutorials -t B614
 python tools/lint_numpy_pickle.py # requires explicit allow_pickle=False on NumPy load/save, including tests
 python tools/lint_no_globals.py   # exits non-zero on globals() / module-namespace mutation
+python tools/lint_transformers_pin.py # exits non-zero on a transformers reference the pinned release lacks, including tests
 ```
 
 To lint a single file or directory:

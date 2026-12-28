@@ -78,6 +78,7 @@ class CheckpointLifecycle:
     ) -> None:
         self.config = config
         self.process_group = process_group
+        self._configured_checkpoint_root = os.fspath(config.checkpoint_dir)
         self._best_val_loss = float("inf")
         self._pending_checkpoint_dir: str | None = None
         self._pending_best_checkpoint: _PendingBestCheckpoint | None = None
@@ -301,10 +302,15 @@ class CheckpointLifecycle:
         self._update_checkpoint_pointer("LATEST", path)
         if not is_cloud_path(path):
             clear_checkpoint_incomplete(path)
+        if self._configured_checkpoint_root != os.fspath(self.config.checkpoint_dir):
+            self._update_checkpoint_pointer("LATEST", path, checkpoint_root=self._configured_checkpoint_root)
 
-    def _update_checkpoint_pointer(self, link_name: str, target_dir: str) -> None:
+    def _update_checkpoint_pointer(
+        self, link_name: str, target_dir: str, *, checkpoint_root: str | None = None
+    ) -> None:
         """Atomically update a checkpoint-root pointer."""
-        checkpoint_root = os.fspath(self.config.checkpoint_dir)
+        if checkpoint_root is None:
+            checkpoint_root = os.fspath(self.config.checkpoint_dir)
         link_path = os.path.join(checkpoint_root, link_name)
         text_path = f"{link_path}.txt"
 

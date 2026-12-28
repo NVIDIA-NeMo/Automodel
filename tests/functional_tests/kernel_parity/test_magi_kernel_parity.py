@@ -27,12 +27,10 @@ def _init_single_rank_cp_group() -> torch.distributed.ProcessGroup:
 
     import torch.distributed as dist
 
-    os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
-    os.environ.setdefault("MASTER_PORT", "29591")
     os.environ.setdefault("RANK", "0")
     os.environ.setdefault("WORLD_SIZE", "1")
     if not dist.is_initialized():
-        dist.init_process_group(backend="nccl", rank=0, world_size=1)
+        dist.init_process_group(backend="nccl", store=dist.HashStore(), rank=0, world_size=1)
     return dist.new_group([0], backend="nccl")
 
 

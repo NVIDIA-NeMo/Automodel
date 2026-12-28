@@ -32,23 +32,27 @@ RUN_DIR=$(mktemp -d)
 cleanup() { rm -rf "$RUN_DIR"; }
 trap cleanup EXIT
 
+# Four 32-wide heads match the HybridEP dispatch width of the ERNIE fixture.
 COMMON_ARGS=(
     --config tests/functional_tests/parallelism/qwen3_5_moe_proxy.yaml
     --model.dtype float32
+    --model.config.hidden_size 128
+    --model.config.num_attention_heads 4
     --model.backend.experts te
     --model.backend.dispatcher hybridep
     --optimizer.foreach false
-    --step_scheduler.max_steps 4
     --distributed.ep_size 2
 )
 
+source tests/functional_tests/parallelism/parity_legs.sh
 for AC in false true; do
-    TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --nproc_per_node=2 --nnodes=1 -m coverage run \
+    start_leg "ac_$AC" env TRANSFORMERS_OFFLINE=1 python -m torch.distributed.run --standalone --nproc_per_node=2 --nnodes=1 -m coverage run \
         examples/llm_finetune/finetune.py \
         "${COMMON_ARGS[@]}" \
         --distributed.activation_checkpointing "$AC" \
         --checkpoint.checkpoint_dir "$RUN_DIR/ac_$AC"
 done
+wait_legs
 
 python tests/functional_tests/parallelism/compare_parallel_parity.py \
     "$RUN_DIR/ac_false/training.jsonl" \

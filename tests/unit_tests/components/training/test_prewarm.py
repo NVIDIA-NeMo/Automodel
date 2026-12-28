@@ -507,6 +507,24 @@ def test_pipeline_stage_prewarm_runs_fwd_bwd_on_every_stage_and_restores_state()
     assert torch.equal(before, after), "RNG state must be restored after the prewarm"
 
 
+def test_pipeline_stage_prewarm_warms_stage_configured_through_user_meta(monkeypatch):
+    """A stage whose static metadata lives in ``_user_meta`` (newer PyTorch) is warmed, not skipped."""
+    from torch.distributed.pipelining import stage as stage_module
+
+    from nemo_automodel.components.distributed.pipelining.functional import _set_stage_metas
+
+    monkeypatch.setattr(stage_module, "extract_tensor_metas", lambda tensors: tensors, raising=False)
+    block = _StageBlock(first=False)
+    block.config = _StageConfig()
+    stage = SimpleNamespace(submod=block, _user_meta=SimpleNamespace(inputs=None, outputs=None))
+    meta = torch.empty(2, 3, 8, device="meta", dtype=torch.float32)
+
+    _set_stage_metas(stage, (meta,), (meta,))
+
+    assert prewarm._prewarm_pipeline_stages([stage], torch.device("cpu")) == 1
+    assert block.calls == 1
+
+
 def test_pipeline_stage_prewarm_noop_without_stages():
     assert prewarm._prewarm_pipeline_stages(None, torch.device("cpu")) == 0
     assert prewarm._prewarm_pipeline_stages([], torch.device("cpu")) == 0

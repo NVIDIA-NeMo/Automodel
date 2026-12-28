@@ -568,6 +568,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
         "    skip_hf_reload_logit_parity: true           # fixture arg, must NOT become top-level\n"
         "    hf_adapter_ignored_key_prefix: base_model.model.mtp.  # fixture arg, must NOT become top-level\n"
         "    capture_router_diagnostics: true           # fixture arg, must NOT become top-level\n"
+        "    deterministic_algorithms: true             # fixture arg, must NOT become top-level\n"
         "    shape_diagnostic:                          # fixture arg, must NOT become top-level\n"
         "      sweep_lengths: [128, 512]\n"
         "    parity_threshold_overrides:                 # fixture arg, must NOT become top-level\n"
@@ -602,6 +603,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
     assert "skip_hf_reload_logit_parity" not in resolved
     assert "hf_adapter_ignored_key_prefix" not in resolved
     assert "capture_router_diagnostics" not in resolved
+    assert "deterministic_algorithms" not in resolved
     assert "shape_diagnostic" not in resolved
     assert "training_reproducibility_loss_threshold" not in resolved
     assert "resume_tolerance_profile" not in resolved
@@ -623,6 +625,7 @@ def test_end_to_end_fixture_keys_not_applied_as_overrides(tmp_path):
     assert resolved["ci"]["checkpoint_robustness"]["skip_hf_reload_logit_parity"] is True
     assert resolved["ci"]["checkpoint_robustness"]["hf_adapter_ignored_key_prefix"] == "base_model.model.mtp."
     assert resolved["ci"]["checkpoint_robustness"]["capture_router_diagnostics"] is True
+    assert resolved["ci"]["checkpoint_robustness"]["deterministic_algorithms"] is True
     assert resolved["ci"]["checkpoint_robustness"]["shape_diagnostic"] == {
         "sweep_lengths": [128, 512],
     }
@@ -769,3 +772,42 @@ def test_end_to_end_dry_run_does_not_write(tmp_path, synthetic_recipe):
     # Resolved YAML body included
     resolved = yaml.load(io.StringIO(result.stdout.split("--- resolved config ---", 1)[1]))
     assert resolved["step_scheduler"]["max_steps"] == 7
+
+
+_LIGHTNING_CP8_RECIPE = (
+    REPO_ROOT / "examples/llm_finetune/nemotron/nemotron_nano_v3_5_lightning_tulu3_packed_cp8_64k.yaml"
+)
+
+
+def test_lightning_cp8_release_warmup_is_shorter_than_decay(tmp_path: Path) -> None:
+    """The two-step release smoke run builds a scheduler whose warmup is shorter than its decay."""
+    import torch
+
+    from nemo_automodel.components.optim.optimizer import LRSchedulerConfig
+
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8", "MAX_STEPS": "2"}
+    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "release", "--output", str(out)], env=env)
+
+    resolved = yaml.load(out)
+    max_steps = resolved["step_scheduler"]["max_steps"]
+    lr_cfg = resolved["lr_scheduler"]
+    assert max_steps == 2
+    assert lr_cfg["lr_warmup_steps"] == 1
+
+    step_scheduler = type("StepScheduler", (), {"epoch_len": None, "num_epochs": 1, "max_steps": max_steps})()
+    optimizer = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=0.01)
+    scheduler = LRSchedulerConfig(lr_warmup_steps=lr_cfg["lr_warmup_steps"]).build(optimizer, step_scheduler)[0]
+    assert scheduler.lr_warmup_steps < scheduler.lr_decay_steps == 2
+
+
+def test_lightning_cp8_nonrelease_keeps_default_warmup(tmp_path: Path) -> None:
+    """Only the release phase shortens warmup; the recipe and other phases keep 10 warmup steps over 100 steps."""
+    base = yaml.load(_LIGHTNING_CP8_RECIPE)
+    assert base["step_scheduler"]["max_steps"] == 100
+    assert base["lr_scheduler"]["lr_warmup_steps"] == 10
+
+    out = tmp_path / "resolved.yaml"
+    env = {"PIPELINE_DIR": str(tmp_path), "TEST_NAME": "lightning_cp8"}
+    _run_resolver(["--base", str(_LIGHTNING_CP8_RECIPE), "--phase", "nightly", "--output", str(out)], env=env)
+    assert yaml.load(out)["lr_scheduler"]["lr_warmup_steps"] == 10
