@@ -239,7 +239,7 @@ def _preload_media(example, processor=None, preserve_video_metadata=False):
             if media_type == "image":
                 img = item.get("image")
                 if isinstance(img, str):
-                    if "::" in img:
+                    if "::" in img and not os.path.isfile(img):  # a file or folder name can contain "::" too
                         item["image"] = _resolve_lmdb_image(img)
                     elif _BYTE_RANGE_RE.match(img):
                         item["image"] = _resolve_byte_range_image(img)

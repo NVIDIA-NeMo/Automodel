@@ -281,6 +281,8 @@ class ParquetStandardIterableDataset(DistributedIterableDataset):
                             row_group_id,
                             parquet_file_path,
                         )
+                        # The resume offset belongs to this row group only.
+                        row_start_id = 0
                         continue
 
                     for row_idx, row in df.iterrows():

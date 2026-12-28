@@ -83,6 +83,7 @@ dataset:
   truncation: true
   seq_length: 32768
   padding: false
+  chat_template: examples/llm_finetune/glm/glm5_2_training_chat_template.jinja
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: zai-org/GLM-5.2

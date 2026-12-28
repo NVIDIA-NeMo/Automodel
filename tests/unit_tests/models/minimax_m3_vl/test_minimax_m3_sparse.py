@@ -18,6 +18,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nemo_automodel.components.models.common.packing import configure_packing_for_models
 from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLTextConfig
 from nemo_automodel.components.models.minimax_m3_vl.layers import (
     MiniMaxM3Indexer,
@@ -196,12 +197,21 @@ def test_sparse_e2e_parity_vs_reference(sparse_model):
     hf = {k: v.float() for k, v in sparse_model.state_dict_adapter.to_hf(sparse_model.state_dict()).items()}
     ids = torch.randint(0, cfg.vocab_size, (2, 16))
     with torch.no_grad():
-        mine = sparse_model(ids).float()
-        ref = _ref_forward_sparse(hf, ids, cfg)
-    max_diff = (mine - ref).abs().max().item()
-    cos = F.cosine_similarity(mine.flatten(), ref.flatten(), dim=0).item()
-    assert max_diff < 1e-4, f"max_diff={max_diff}"
-    assert cos > 0.9999, f"cos_sim={cos}"
+        unpacked = sparse_model(ids).float()
+        unpacked_ref = _ref_forward_sparse(hf, ids, cfg)
+
+        # The second document starts inside a four-token block and spans more than two blocks.
+        configure_packing_for_models([sparse_model])
+        documents = torch.tensor([[1] * 5 + [2] * 11]).expand_as(ids)
+        positions = torch.cat((torch.arange(5), torch.arange(11))).expand_as(ids)
+        packed = sparse_model(input_ids=ids, position_ids=positions, _packed_seq_ids=documents).float()
+        packed_ref = torch.cat([_ref_forward_sparse(hf, part, cfg) for part in ids.split((5, 11), dim=1)], dim=1)
+
+    for mine, ref in ((unpacked, unpacked_ref), (packed, packed_ref)):
+        max_diff = (mine - ref).abs().max().item()
+        cos = F.cosine_similarity(mine.flatten(), ref.flatten(), dim=0).item()
+        assert max_diff < 1e-4, f"max_diff={max_diff}"
+        assert cos > 0.9999, f"cos_sim={cos}"
 
 
 def test_padding_mask_to_keep_mask():

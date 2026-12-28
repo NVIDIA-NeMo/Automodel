@@ -34,7 +34,7 @@ _GLM_MODEL_CASES = (
     ),
     (
         GlmMoeDsaForCausalLM,
-        "nemo_automodel.components.models.glm_moe_dsa.model.GlmMoeDsaModel",
+        "nemo_automodel.components.models.glm_moe_dsa.model.GlmMoeDsaForCausalLM.decoder_cls",
     ),
 )
 

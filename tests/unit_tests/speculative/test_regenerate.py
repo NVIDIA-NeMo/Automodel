@@ -694,3 +694,23 @@ def test_every_manifest_key_is_settable_from_the_cli():
     )
     for key in _build_manifest(_manifest_args()):
         assert key in parser_defaults, f"manifest key {key!r} is not settable from the CLI"
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_reasoning_save_reads_sglang_and_vllm_field_names(field):
+    message = {"role": "assistant", "content": "4", field: "2 + 2 is 4"}
+    session = _SequentialSession([_FakeResponse({"choices": [{"message": message}]})])
+    gen_cfg = GenerationConfig(model="m", max_new_tokens=8, temperature=0.0, top_p=1.0, reasoning="save")
+
+    messages = asyncio.run(
+        _regenerate_one(
+            session,
+            url="http://server/v1/chat/completions",
+            prompt=[{"role": "user", "content": "2 + 2?"}],
+            gen_cfg=gen_cfg,
+            timeout_s=10.0,
+            max_retries=0,
+        )
+    )
+
+    assert messages[-1] == {"role": "assistant", "content": "4", "reasoning_content": "2 + 2 is 4"}

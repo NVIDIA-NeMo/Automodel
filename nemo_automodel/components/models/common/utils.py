@@ -688,10 +688,10 @@ class BackendConfig:
             flash_attn.cute package; models without an FA4 path reject it.
             For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
             document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
-        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron Shortcut GDP mixers). "torch" is
-            the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla" selects
-            flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
-            BF16 CUDA tensors.
+        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron Shortcut and Dory2 GDP mixers).
+            "torch" is the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla"
+            selects flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
+            BF16 CUDA tensors. Dory2 supports "torch" and "fla"; its context parallelism needs "fla".
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -793,8 +793,8 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
-            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2,
+            Mistral Large 4 and the Dory2 GDP output norm), fusing cast/pow/mean/rsqrt/mul into one kernel.
             Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
             controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are

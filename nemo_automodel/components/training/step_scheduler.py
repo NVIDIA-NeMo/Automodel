@@ -18,13 +18,14 @@ import logging
 import signal
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
-from itertools import islice
+from itertools import chain, islice
 from math import ceil
 from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
 from torch.distributed.checkpoint.stateful import Stateful
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_automodel.components.training.signal_handler import DistributedSignalHandler, SignalLike
 
@@ -137,6 +138,8 @@ class StepScheduler(Stateful):
                 "Please ensure that global_batch_size >= (local_batch_size * dp_size)"
             )
         self.dataloader = dataloader
+        # A recipe may wrap the loader in a progress bar before saving.
+        self._stateful_loader = dataloader if isinstance(dataloader, StatefulDataLoader) else None
         self._synchronized_stream = synchronized_stream
         self._completion_group = process_group
         # Whether synchronized source exhaustion ended training before its step cap.
@@ -144,6 +147,8 @@ class StepScheduler(Stateful):
         # reading ahead into the next optimizer step.
         self.stream_exhausted: bool = False
         self._step_in_progress = False
+        self._loader_exhausted = False
+        self._checkpoint_epoch: int | None = None
         self.step = start_step
         if start_step < 0:
             raise ValueError(f"start_step must be greater than or equal to 0, got {start_step}")
@@ -222,8 +227,9 @@ class StepScheduler(Stateful):
         if self._synchronized_stream:
             yield from self._iter_stream()
             return
+        self._loader_exhausted = False
         batch_buffer = []
-        for batch in self.dataloader:
+        for batch in self._epoch_batches(self.dataloader):
             batch_buffer.append(batch)
             if len(batch_buffer) == self.grad_acc_steps:
                 self._step_in_progress = True
@@ -233,12 +239,51 @@ class StepScheduler(Stateful):
                 batch_buffer = []
                 if self.step >= self.max_steps or self.sigterm_flag:
                     return
+        self._loader_exhausted = True
         if batch_buffer:
+            # The loader has already raised StopIteration. A checkpoint while
+            # this last update is running must resume in the next epoch.
             self._step_in_progress = True
             yield batch_buffer
             self.step += 1
             self._step_in_progress = False
         self.epoch += 1
+
+    def _epoch_batches(self, loader: DataLoader) -> Iterator[Any]:
+        """Start the pass selected by set_epoch, including after a deferred loader restore."""
+        resume = self._checkpoint_epoch is not None
+        self._checkpoint_epoch = None
+        stateful = self._stateful_loader
+        if not resume or stateful is None or isinstance(stateful.dataset, torch.utils.data.IterableDataset):
+            return iter(loader)
+
+        # An explicit batch sampler owns the restored cursor (e.g. diffusion).
+        sampler = (
+            stateful.batch_sampler
+            if stateful.batch_size is None and stateful.batch_sampler is not None
+            else stateful.sampler
+        )
+        set_epoch = getattr(sampler, "set_epoch", None)
+        if not callable(set_epoch):
+            return iter(loader)
+
+        # StatefulDataLoader applies saved sampler state lazily in iter(). An
+        # exhausted cursor can leak into the new pass (torchdata #1586), or
+        # workers can prefetch with the saved epoch instead of the selected one.
+        source = iter(stateful)
+        if getattr(sampler, "epoch", self.epoch) != self.epoch:
+            set_epoch(self.epoch)
+            if stateful.num_workers:
+                return iter(loader)  # Discard indices already queued for the old epoch.
+        if loader is not stateful:
+            source = iter(loader)
+        if stateful.num_workers:
+            return source
+
+        # With no workers a deferred end cursor may produce one empty
+        # iterator. Keep the first batch if it was already the new pass.
+        first = list(islice(source, 1))
+        return chain(first, source) if first else iter(loader)
 
     def _iter_stream(self) -> Iterator[list[Mapping[str, object]]]:
         """Yield complete accumulation windows after collective availability checks.
@@ -421,22 +466,31 @@ class StepScheduler(Stateful):
         Get the current state of the scheduler.
 
         Returns:
-            dict: Current state with 'step' and 'epoch' keys.
+            dict: Step and epoch to resume, plus any observed loader or stream exhaustion.
         """
         # In-loop checkpoints include the yielded window before the iterator advances self.step.
         step = min(self.max_steps, self.step + int(self._step_in_progress))
         if self._synchronized_stream:
             return {"step": step, "epoch": self.epoch, "stream_exhausted": self.stream_exhausted}
-        return {"step": step, "epoch": self.epoch}
+        epoch = self.epoch + int(self._loader_exhausted and self._step_in_progress)
+        if self._loader_exhausted and self._stateful_loader is not None:
+            # Old readers still need the original epoch to drain the restored
+            # cursor. Record the next pass separately, including on a re-save.
+            saved_epoch = self.epoch if self._checkpoint_epoch is None else self._checkpoint_epoch
+            return {"step": step, "epoch": saved_epoch, "resume_epoch": epoch}
+        return {"step": step, "epoch": epoch}
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """
         Load the scheduler state from a dictionary.
 
         Args:
-            state_dict (dict): Dictionary containing 'step' and 'epoch'.
+            state_dict (dict): Step and epoch, optionally with the next pass after loader exhaustion.
         """
-        self.step, self.epoch = state_dict["step"], state_dict["epoch"]
+        self.step = state_dict["step"]
+        self.epoch = state_dict.get("resume_epoch", state_dict["epoch"])
+        self._loader_exhausted = "resume_epoch" in state_dict
+        self._checkpoint_epoch = state_dict["epoch"] if self._loader_exhausted else None
         self.stream_exhausted = bool(state_dict.get("stream_exhausted", False))
         self._step_in_progress = False
 
