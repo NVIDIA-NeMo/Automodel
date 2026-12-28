@@ -101,8 +101,14 @@ class _DispatchManager(ABC):
         pass
 
     @abstractmethod
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Get the permuted hidden states by instances."""
+    def get_permuted_hidden_states_by_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return expert-ordered rows [N, H] and their routing weights [N].
+
+        Consume the weights once per dispatch. A manager that transfers its stored
+        weights can return None when no dispatch is pending.
+        """
         pass
 
     @abstractmethod
@@ -306,10 +312,11 @@ class _DeepepManager(_DispatchManager):
         self._release_dispatch_state()
         return hidden_states
 
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """
-        - Convert routing map and probabilities to multihot format
-        - Permute tokens using fused kernel
+    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Permute received rows and routing weights into local expert order.
+
+        The returned weights have one entry per output row, including padding,
+        and use FP64 when the router is configured for it.
         """
         if self.permute_fusion:
             self.dispatched_routing_map, self.dispatched_probs = fused_indices_to_multihot(
@@ -774,8 +781,13 @@ class _HybridEPManager(_DispatchManager):
     def get_dispatched_metadata(self) -> torch.Tensor:
         return None, self.dispatched_probs
 
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Hand the probabilities to the experts and stop holding them here.
+    def get_permuted_hidden_states_by_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Return the packed input by reference and transfer the pending FP32 weights.
+
+        The weights are None before dispatch or after the previous handoff.
+        """
         dispatched_probs, self.dispatched_probs = self.dispatched_probs, None
         return hidden_states, dispatched_probs
 
