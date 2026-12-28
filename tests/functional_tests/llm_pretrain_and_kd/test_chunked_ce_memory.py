@@ -74,7 +74,8 @@ def test_chunked_projection_peak_memory(compiled, training):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA BF16 and autocast")
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("autocast", [False, True])
-def test_cuda_gradient_parity(compiled, autocast):
+@pytest.mark.parametrize("precompute_grads", [False, True])
+def test_cuda_gradient_parity(compiled, autocast, precompute_grads):
     torch.manual_seed(23)
     dtype = torch.float32 if autocast else torch.bfloat16
     hidden = (torch.randn(2, 17, 64, device="cuda", dtype=dtype) * 0.2).requires_grad_()
@@ -84,7 +85,9 @@ def test_cuda_gradient_parity(compiled, autocast):
     ref_hidden = hidden.detach().clone().requires_grad_()
     ref_weight = weight.detach().clone().requires_grad_()
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
-        loss = ChunkedCrossEntropy(7, compile=compiled)(hidden, labels, weight, num_label_tokens=27)
+        loss = ChunkedCrossEntropy(7, compile=compiled, precompute_grads=precompute_grads)(
+            hidden, labels, weight, num_label_tokens=27
+        )
         reference = F.cross_entropy(F.linear(ref_hidden, ref_weight).float().flatten(0, 1), labels.flatten())
     # Backward deliberately runs outside autocast, as in normal AMP training.
     (loss * 1.7).backward()
@@ -96,14 +99,17 @@ def test_cuda_gradient_parity(compiled, autocast):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA mixed-dtype projection")
 @pytest.mark.parametrize("compiled", [False, True])
-def test_fp32_head_preserves_bf16_logits_rounding(compiled):
+@pytest.mark.parametrize("precompute_grads", [False, True])
+def test_fp32_head_preserves_bf16_logits_rounding(compiled, precompute_grads):
     torch.manual_seed(67)
     hidden = torch.randn(1, 19, 32, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     weight = torch.randn(67, 32, device="cuda", requires_grad=True)
     labels = torch.randint(67, (1, 19), device="cuda")
     ref_hidden = hidden.detach().clone().requires_grad_()
     ref_weight = weight.detach().clone().requires_grad_()
-    loss = ChunkedCrossEntropy(4, compile=compiled)(hidden, labels, weight, logits_dtype=torch.bfloat16)
+    loss = ChunkedCrossEntropy(4, compile=compiled, precompute_grads=precompute_grads)(
+        hidden, labels, weight, logits_dtype=torch.bfloat16
+    )
     reference = F.cross_entropy(
         F.linear(ref_hidden.float(), ref_weight).bfloat16().float().flatten(0, 1), labels.flatten(), reduction="sum"
     )
@@ -112,3 +118,23 @@ def test_fp32_head_preserves_bf16_logits_rounding(compiled):
     torch.testing.assert_close(loss, reference, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(hidden.grad, ref_hidden.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(weight.grad, ref_weight.grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA FP16 and autocast")
+@pytest.mark.parametrize("mode", ["native", "autocast", "logits"])
+def test_precompute_preserves_fp16_loss_scaling(mode):
+    # exp(-20) underflows in FP16 unless the upstream scale reaches CE backward first.
+    dtype = torch.float16 if mode == "native" else torch.float32
+    hidden = torch.tensor([[1.0, 0.0]], device="cuda", dtype=dtype, requires_grad=True)
+    weight = torch.tensor([[20.0, 0.0], [0.0, 1.0]], device="cuda", dtype=dtype, requires_grad=True)
+    labels = torch.tensor([0], device="cuda")
+    logits_dtype = torch.float16 if mode == "logits" else None
+    with torch.autocast("cuda", dtype=torch.float16, enabled=mode == "autocast"):
+        loss = ChunkedCrossEntropy(compile=False, precompute_grads=True)(
+            hidden, labels, weight, logits_dtype=logits_dtype
+        )
+        reference = F.cross_entropy(F.linear(hidden, weight).half().float(), labels, reduction="sum")
+    actual = torch.autograd.grad(loss * 32768, (hidden, weight))
+    expected = torch.autograd.grad(reference * 32768, (hidden, weight))
+    assert expected[0][0, 1] > 0
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
