@@ -927,6 +927,12 @@ class BackendConfig:
     # __post_init__), where that metadata is constant by construction. Default False.
     benchmark_static_routing: bool = False
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
+    # Inkling 2 capped SwiGLU backward. ``auto`` prefers Triton when this model enables
+    # ``compile_norm`` and otherwise uses ``tiled``. ``triton`` prefers the one-pass CUDA
+    # kernel even without compilation. Both fall back to ``tiled`` for unsupported inputs
+    # or missing Triton. ``tiled`` bounds eager scratch on large routed batches; ``eager``
+    # always runs the original full-batch derivative. Other models ignore this field.
+    swiglu_backward: Literal["auto", "eager", "tiled", "triton"] = "auto"
 
     def __post_init__(self) -> None:
         # benchmark_static_routing caches routing metadata across microbatches, which is
@@ -944,6 +950,10 @@ class BackendConfig:
             )
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
+        if self.swiglu_backward not in ("auto", "eager", "tiled", "triton"):
+            raise ValueError(
+                f"Unsupported swiglu_backward={self.swiglu_backward!r}; expected one of ('auto', 'eager', 'tiled', 'triton')."
+            )
         if self.cp_query_layout not in ("contiguous", "head_tail"):
             raise ValueError(
                 f"Unsupported cp_query_layout={self.cp_query_layout!r}; expected 'contiguous' or 'head_tail'."

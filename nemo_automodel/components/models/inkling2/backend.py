@@ -15,7 +15,7 @@
 """Inkling2 runtime kernel selection."""
 
 from dataclasses import dataclass
-from typing import Literal, get_args
+from typing import Literal
 
 from nemo_automodel.components.models.common import AttentionBackend, BackendConfig
 
@@ -39,10 +39,3 @@ class Inkling2BackendConfig(BackendConfig):
     rms_norm: Literal["torch", "torch_fp32", "te", "quack"] = "torch"
     experts: Literal["torch", "te", "gmm", "torch_mm", "torch_mm_mxfp8"] = "torch"
     dispatcher: Literal["torch", "deepep", "hybridep", "uccl_ep", "nccl_ep", "mok"] = "torch"
-    swiglu_backward: SwiGLUBackward = "auto"
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        choices = get_args(SwiGLUBackward)
-        if self.swiglu_backward not in choices:
-            raise ValueError(f"Unsupported swiglu_backward={self.swiglu_backward!r}; expected one of {choices}.")

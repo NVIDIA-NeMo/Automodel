@@ -34,7 +34,7 @@ from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExperts
 from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.utils.compile_utils import configure_torch_dynamo
 
-from .backend import Inkling2BackendConfig, SwiGLUBackward
+from .backend import SwiGLUBackward
 from .config import Inkling2TextConfig
 from .context_parallel import convolution_prefix
 from .triton_activation import HAVE_TRITON as _HAVE_TRITON_ACTIVATION
@@ -879,7 +879,7 @@ class Inkling2MoE(MoE):
         super().__init__(resolved_moe_config, backend)
         self.moe_config = resolved_moe_config
         # Resolve auto per model, before another model can rebind the shared compiled chains.
-        backward_backend = backend.swiglu_backward if isinstance(backend, Inkling2BackendConfig) else "auto"
+        backward_backend = backend.swiglu_backward
         if backward_backend == "auto":
             backward_backend = "triton" if backend.compile_norm else "tiled"
         activation = partial(
