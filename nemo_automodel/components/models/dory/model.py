@@ -37,7 +37,8 @@ last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (groupe
 state: it is a :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`, whose trainer draws each
 step's loop count and passes it to the forward as ``num_loops``, and a
 :class:`~nemo_automodel.components.optim.hypersphere.UnitHypersphereWeights`, whose optimizers project the nGPT weights
-back onto the unit hypersphere after every step.
+back onto the unit hypersphere after every step. Packed training with an explicitly configured document router
+can keep destination-owned inputs and supervision together during the decoder pass.
 """
 
 from __future__ import annotations
@@ -52,12 +53,13 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
-from typing_extensions import Unpack
+from typing_extensions import NotRequired, Unpack
 
 from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
@@ -70,7 +72,8 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
+from nemo_automodel.components.models.dory.parallelization import PARALLELIZER, _check_recurrent_block_is_root_owned
+from nemo_automodel.components.models.dory.routing import PackedDocumentPlan, PackedDocumentRouter
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
@@ -120,6 +123,14 @@ class PackedSequenceKwargs(TypedDict, total=False):
     cu_seqlens: torch.Tensor
     cu_seqlens_padded: torch.Tensor
     max_seqlen: int
+
+
+class _DoryFusedOutput(TypedDict):
+    loss: torch.Tensor | None
+    logits: None
+    hidden_states: tuple[torch.Tensor, ...] | None
+    past_key_values: None
+    document_routing_plan: NotRequired[PackedDocumentPlan | None]
 
 
 class _BlockInputs(PackedSequenceKwargs, total=False):
@@ -1225,6 +1236,51 @@ class DoryBackbone(nn.Module):
             **kw,
         )
 
+    def _run_detached_prefix(
+        self,
+        input_h: torch.Tensor,
+        recurrent: list[DoryBlock],
+        rope: dict[str, RopeTables],
+        plan: PackedDocumentPlan,
+        kw: SegmentKwargs,
+    ) -> torch.Tensor:
+        """Apply the earlier detached visits only to deep documents.
+
+        Args:
+            input_h: Routed input-layer output ``[tokens, hidden]``.
+            recurrent: Root-owned recurrent blocks, in layer order.
+            rope: Full destination RoPE tables (see :meth:`_run_segment`).
+            plan: Destination geometry ordered with deep documents first.
+            kw: Full destination attention metadata (see :meth:`_run_segment`).
+
+        Returns:
+            Recurrent state ``[tokens, hidden]``, with detached deep rows and
+            unchanged shallow rows. The final visit also uses input_h for its
+            differentiable residual.
+        """
+        count = plan.deep_tokens
+        if not count:
+            return input_h
+        prefix_rope = {
+            kind: (cos[:count], sin[:count], inv, angle[:count]) for kind, (cos, sin, inv, angle) in rope.items()
+        }
+        prefix_kw: SegmentKwargs = {
+            **kw,
+            "positions": plan.positions[:count],
+            "cu_seqlens": plan.offsets[: plan.deep_docs + 1],
+            "max_seqlen": plan.deep_longest,
+        }
+        with torch.no_grad():
+            deep_input = input_h[:count]
+            state = deep_input
+            for loop in range(plan.deep_loops - 1):
+                h = justnorm(state + deep_input)
+                h = self._run_segment(
+                    recurrent, h, prefix_rope, loop * self.config.num_hidden_layers, None, **prefix_kw
+                )
+                state = justnorm(h)
+        return torch.cat((state, input_h[count:]), dim=0) if count != input_h.shape[0] else state
+
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -1233,6 +1289,8 @@ class DoryBackbone(nn.Module):
         past_key_values: Cache | None = None,
         num_loops: int | None = None,
         output_hidden_states: bool = False,
+        *,
+        document_plan: PackedDocumentPlan | None = None,
         **kwargs: Unpack[PackedSequenceKwargs],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Input block, ``num_loops`` recurrent loops and output block.
@@ -1246,6 +1304,7 @@ class DoryBackbone(nn.Module):
             past_key_values: Optional KV cache with one slot per (recurrent loop, layer).
             num_loops: Recurrent loops; ``None`` uses ``config.n_recurrent_loops``.
             output_hidden_states: Whether to return block outputs.
+            document_plan: Admitted destination layout for packed whole-document routing.
             **kwargs: Packed-attention arguments (``qkv_format="thd"``, ``cu_seqlens``, ...).
 
         Returns:
@@ -1288,6 +1347,9 @@ class DoryBackbone(nn.Module):
         # transform, with nGPT boundary normalization.
         input_h = h
         state = input_h
+        if document_plan is not None:
+            state = self._run_detached_prefix(input_h, blocks[n_in : n_in + n_rec], rope, document_plan, kw)
+            num_loops = 1
         truncation = self.truncation_depth if self.training else None
         grad_start = 0 if truncation is None or truncation >= num_loops else num_loops - truncation
         for loop_idx in range(num_loops):
@@ -1553,6 +1615,7 @@ class DoryForCausalLM(
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
         self.loop_schedule = loop_schedule
+        self._document_router: PackedDocumentRouter | None = None
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
             config,
@@ -1563,6 +1626,32 @@ class DoryForCausalLM(
         )
         self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)
         self.post_init()
+
+    def configure_document_routing(self, router: PackedDocumentRouter | None) -> None:
+        """Attach a setup-owned router to the packed training path.
+
+        Args:
+            router: Router driven by the trainer before each packed training
+                forward, or ``None`` to detach it. The trainer closes the router
+                before releasing its process groups.
+
+        Raises:
+            ValueError: If the model cannot execute variable detached loop counts
+                with a single shared differentiable visit.
+        """
+        if router is not None:
+            if self.backend.attn != "te" or self.backbone.truncation_depth != 1:
+                raise ValueError("Dory document routing requires TE packed attention and truncation_depth=1")
+            _check_recurrent_block_is_root_owned(self)
+            start = self.config.n_input_layers
+            recurrent = self.backbone.layers[start : start + self.config.n_recurrent_layers]
+            if any(isinstance(module, FSDPModule) for module in recurrent.modules()):
+                raise ValueError("Dory document routing requires unwrapped recurrent blocks in the root FSDP unit")
+            for block in self.backbone.layers:
+                mixer = block.mixer
+                if mixer.tp_group is not None or (isinstance(mixer, DoryAttention) and mixer.cp_size != 1):
+                    raise ValueError("Dory document routing does not support tensor or context parallelism")
+        self._document_router = router
 
     def get_input_embeddings(self) -> nn.Module:
         """Return the token embedding.
@@ -1730,8 +1819,9 @@ class DoryForCausalLM(
         return_dict: bool | None = None,
         compute_logits: bool = True,
         num_loops: int | None = None,
+        document_routing_step: int | None = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast:
+    ) -> CausalLMOutputWithPast | _DoryFusedOutput:
         """Run the looped decoder and the LM head.
 
         Args:
@@ -1754,6 +1844,8 @@ class DoryForCausalLM(
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
                 draw); ``None`` runs ``config.n_recurrent_loops``.
+            document_routing_step: Consume the staged routing proposal for this optimizer step. Requires the
+                packed training path with fused external loss. Only the final hidden state is returned.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
                 and ``max_seqlen`` as an int or a one-element tensor). Typed ``Any`` because the set of keys and
@@ -1765,6 +1857,8 @@ class DoryForCausalLM(
             non-ignored labels) when ``labels`` are given, the cache, and the hidden states (a tuple of
             ``[batch, sequence, hidden]`` or ``[tokens, hidden]`` unit-norm tensors) when requested. With
             ``compute_logits=False``, a plain dict with the same keys, ``logits`` and ``past_key_values`` ``None``.
+            With document routing, ``document_routing_plan`` maps targets to the same destination layout as
+            the final hidden state, or is ``None`` if this pack retains its source ownership.
 
         Raises:
             ValueError: For packed (THD) input without ``backend.attn="te"``, or without ``position_ids``.
@@ -1776,6 +1870,29 @@ class DoryForCausalLM(
                 "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
                 f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
             )
+        router = self._document_router
+        selected_depth = self.config.n_recurrent_loops if num_loops is None else num_loops
+        if document_routing_step is not None:
+            if router is None:
+                raise ValueError("Dory document routing must be configured before training")
+            if (
+                not (is_thd and self.training and output_hidden_states)
+                or compute_logits
+                or labels is not None
+                or past_key_values is not None
+                or position_ids is None
+                or (inputs_embeds is None and input_ids is None)
+                or not isinstance(kwargs.get("cu_seqlens"), torch.Tensor)
+                or (
+                    kwargs.get("cu_seqlens_padded") is not None
+                    and not isinstance(kwargs["cu_seqlens_padded"], torch.Tensor)
+                )
+                or type(selected_depth) is not int
+                or not 1 <= selected_depth <= 4
+            ):
+                # Even a locally incompatible input must join the same admission as its peers.
+                router._finish(step=document_routing_step, num_loops=selected_depth)
+                raise RuntimeError("Dory document routing requires packed training with external fused loss")
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
@@ -1814,16 +1931,38 @@ class DoryForCausalLM(
             if past_key_values is None and not use_cache:
                 past_key_values = None
 
+        document_plan = None
+        if document_routing_step is not None and router is not None:
+            document_plan = router._finish(
+                step=document_routing_step,
+                num_loops=selected_depth,
+                positions=positions,
+                offsets=packed.get("cu_seqlens"),
+                padded_offsets=packed.get("cu_seqlens_padded"),
+                rows=inputs_embeds,
+            )
+            if document_plan is not None:
+                inputs_embeds = document_plan.move(inputs_embeds)
+                positions = document_plan.positions
+                packed = {
+                    "qkv_format": "thd",
+                    "cu_seqlens": document_plan.offsets,
+                    "max_seqlen": document_plan.longest,
+                }
+
         hidden, all_hidden = self.backbone(
             inputs_embeds,
             positions,
             attention_mask=attention_mask,
             past_key_values=past_key_values if use_cache else None,
             num_loops=num_loops,
-            output_hidden_states=bool(output_hidden_states),
+            output_hidden_states=bool(output_hidden_states) and document_routing_step is None,
+            document_plan=document_plan,
             **packed,
         )
-        if output_hidden_states:
+        if document_routing_step is not None:
+            all_hidden = (hidden,)
+        elif output_hidden_states:
             all_hidden = all_hidden + (hidden,)
         logits = self.lm_head(hidden) if compute_logits else None
         if logits is not None and is_thd:
@@ -1839,7 +1978,15 @@ class DoryForCausalLM(
             )
         if logits is None:
             # Fused-CE training path: a plain dict keeps ``out["logits"]`` accessible (HF ModelOutput drops None).
-            return {"loss": loss, "logits": None, "hidden_states": all_hidden, "past_key_values": None}
+            result: _DoryFusedOutput = {
+                "loss": loss,
+                "logits": None,
+                "hidden_states": all_hidden,
+                "past_key_values": None,
+            }
+            if document_routing_step is not None:
+                result["document_routing_plan"] = document_plan
+            return result
         return DoryCausalLMOutput(
             loss=loss,
             logits=logits,
