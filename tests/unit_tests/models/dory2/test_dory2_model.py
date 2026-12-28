@@ -801,6 +801,46 @@ def test_uniform_document_depth_matches_scalar_path():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("depths, recurrent_maxima", [((1, 4), [8, 4, 4, 4]), ((4, 4), [8, 8, 8, 8])])
+def test_document_depths_use_physical_thd_boundaries(depths, recurrent_maxima):
+    """Trailing padding inside a pack must not receive the next document's recurrence budget."""
+    model = conditioned_model(checkpoint_group_size=2)
+    reference = copy.deepcopy(model)
+    reference.model.checkpoint_group_size = 0
+    generator = torch.Generator().manual_seed(3)
+    inputs = torch.randn(1, 12, model.config.hidden_size, generator=generator).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    maxima = []
+    recurrent = model.model.layers[model.config.n_input_layers]
+    with recurrent.register_forward_pre_hook(lambda _layer, args: maxima.append(args[1].max_seqlen)):
+        mixed = model(
+            inputs_embeds=inputs,
+            qkv_format="thd",
+            cu_seqlens=torch.tensor([[0, 4, 8, -1000]], dtype=torch.int32),
+            cu_seqlens_padded=torch.tensor([[0, 8, 12, -1000]], dtype=torch.int32),
+            max_seqlen=4,
+            document_num_loops=depths,
+        ).logits
+    real = torch.cat((mixed[:, :4], mixed[:, 8:]), dim=1)
+    separate = torch.cat(
+        (
+            reference(inputs_embeds=separate_inputs[:, :8], num_loops=depths[0]).logits[:, :4],
+            reference(inputs_embeds=separate_inputs[:, 8:], num_loops=depths[1]).logits,
+        ),
+        dim=1,
+    )
+    torch.testing.assert_close(real, separate, atol=2e-6, rtol=2e-5)
+    assert maxima == recurrent_maxima
+    weights = torch.randn(real.shape, generator=generator)
+    (real * weights).sum().backward()
+    (separate * weights).sum().backward()
+    torch.testing.assert_close(inputs.grad, separate_inputs.grad, atol=1e-5, rtol=1e-4)
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        torch.testing.assert_close(parameter.grad, reference_parameters[name].grad, atol=1e-5, rtol=1e-4, msg=name)
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("depths", [(1,), (1, 0), (True, 1)])
 def test_document_depths_validate_count_and_value(depths):
     model = conditioned_model()

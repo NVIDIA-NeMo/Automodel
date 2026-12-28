@@ -223,7 +223,20 @@ class Dory2Model(nn.Module):
         input_h: torch.Tensor,
         layout: _MixedDepth,
     ) -> torch.Tensor:
-        """Run each loop over the remaining documents and restore the original row order."""
+        """Run recurrence on the active prefix and return states in source order.
+
+        Args:
+            recurrent_layers: Root-owned recurrent layers in execution order.
+            output_layers: Output layers in execution order.
+            input_h: Local BF16 or FP32 activations of shape [tokens, hidden], in source row order.
+                Read-only. Reordering allocates new storage when needed.
+            layout: Local token grouping on the same device, with conditioning indexed by depth.
+
+        Returns:
+            Final activations of shape [tokens, hidden] on the input device and in the input dtype.
+            Active and finished slices initially share the current state's storage. Finished slices
+            remain on the graph until concatenation so every executed recurrent loop receives gradients.
+        """
         if layout.order is not None:
             input_h = input_h.index_select(0, layout.order)
         depths = tuple(group.loops for group in layout.groups)
@@ -609,10 +622,12 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             document_num_loops: Positive recurrence count per THD document, in the input order. Overrides
                 ``num_loops``. Gradients flow through every loop. Requires the FSDP2 root unit to own the
                 recurrent layers, if sharded. Does not support tensor or context parallelism, FP8 or a KV cache.
-                Implicit tail padding uses one loop. Only the final hidden states are returned when requested.
+                Uses physical document boundaries when ``cu_seqlens_padded`` is supplied. Implicit tail padding
+                uses one loop. Only the final hidden states are returned when requested.
             **kwargs: Batch keys from the collater or ``generate``. Read: packed-sequence metadata
-                (``qkv_format="thd"``, int32 ``cu_seqlens`` possibly padded with ``-1000``, ``max_seqlen``) and the
-                document ids ``_packed_seq_ids`` of shape [batch, sequence] (0 = padding).
+                (``qkv_format="thd"``, int32 ``cu_seqlens`` and optional ``cu_seqlens_padded``, each possibly padded
+                with ``-1000``, and ``max_seqlen``) and the document ids ``_packed_seq_ids`` of shape
+                [batch, sequence] (0 = padding).
 
         Returns:
             :class:`CausalLMOutputWithPast` with ``logits`` of shape [batch, sequence, vocab] (packed: [1, tokens,
@@ -650,7 +665,14 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if cp is not None:
                 stream = _Stream(cp.conv.cu_seqlens.to(torch.int32), 0, cp=cp, fp8_recipe=fp8_recipe)
             else:
-                stream = _thd_stream(kwargs.get("cu_seqlens"), kwargs.get("max_seqlen"), flat.shape[0], fp8_recipe)
+                offsets = kwargs.get("cu_seqlens")
+                max_seqlen = kwargs.get("max_seqlen")
+                padded_offsets = kwargs.get("cu_seqlens_padded") if document_num_loops is not None else None
+                if offsets is not None and padded_offsets is not None:
+                    # The packed tensor includes inter-document padding. Its physical spans determine both
+                    # document membership and the maximum passed to the packed kernels.
+                    offsets, max_seqlen = padded_offsets, None
+                stream = _thd_stream(offsets, max_seqlen, flat.shape[0], fp8_recipe)
             hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states), document_num_loops)
             hidden = hidden.view(*inputs_embeds.shape[:-1], -1)
             if all_hidden is not None:

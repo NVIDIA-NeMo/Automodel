@@ -38,7 +38,18 @@ class _DepthGroup:
 
 @dataclass(frozen=True)
 class _MixedDepth:
-    """Group local documents by depth, retaining the original token positions."""
+    """Group unsharded THD rows by depth while preserving source positions.
+
+    Attributes:
+        stream: Layout in grouped row order. Its int32 offsets have shape [sequences + 1]
+            on the token device. The original stream is reused if already grouped, otherwise
+            the layout owns new offsets.
+        groups: Groups in decreasing recurrence depth, with stable source document order within a group.
+        order: Owned int64 indices of shape [tokens] on the token device. For each grouped row,
+            the index identifies its source row. None when the rows are already grouped.
+        inverse_order: Owned int64 indices of shape [tokens] on the token device. For each
+            source row, the index identifies its grouped row. None when no reorder is needed.
+    """
 
     stream: _Stream
     groups: tuple[_DepthGroup, ...]
@@ -47,9 +58,19 @@ class _MixedDepth:
 
     @property
     def sizes(self) -> tuple[int, ...]:
+        """Return the row counts of the depth groups in grouped order."""
         return tuple(group.tokens for group in self.groups)
 
     def prefix_stream(self, groups: int) -> _Stream:
+        """Return the stream of the first ``groups`` active groups.
+
+        Args:
+            groups: Number of leading groups to include, at least one.
+
+        Returns:
+            A stream with a read-only view of the first [active sequences + 1]
+            int32 offsets in the grouped stream, on the same device.
+        """
         active = self.groups[:groups]
         documents = sum(group.documents for group in active)
         return _Stream(
@@ -60,6 +81,18 @@ class _MixedDepth:
 
     @classmethod
     def from_documents(cls, stream: _Stream, loop_counts: Sequence[int]) -> _MixedDepth:
+        """Build a local layout from physical document offsets in source row order.
+
+        Args:
+            stream: Read-only int32 offsets of shape [sequences + 1] on the token device.
+            loop_counts: Positive Python integers in source document order, excluding any implicit tail.
+
+        Returns:
+            A layout over the same tokens. Any implicit padding tail forms a one-loop sequence.
+
+        Raises:
+            ValueError: For invalid depths, offsets, or a mismatch between documents and depths.
+        """
         offsets = stream.cu_seqlens.tolist()
         lengths = [end - start for start, end in zip(offsets, offsets[1:])]
         if len(loop_counts) != len(lengths) - int(stream.padded_tail) or not loop_counts:

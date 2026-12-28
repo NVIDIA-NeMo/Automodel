@@ -121,6 +121,15 @@ def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_
     )
     try:
         device = torch.device(device_type, rank) if device_type == "cuda" else torch.device("cpu")
+        rejected = conditioned_model(tiny_config(num_key_value_heads=1)).to(device)
+        tokens = torch.arange(8, device=device).view(1, -1)
+        packed = dict(qkv_format="thd", cu_seqlens=tokens.new_tensor([0, 4, 8]), document_num_loops=(1, 4))
+        with torch.no_grad():
+            before = rejected(tokens, **packed).logits
+            with pytest.raises(ValueError, match="num_key_value_heads"):
+                _parallelize(rejected, world_size, tp_size=tp_size)
+            torch.testing.assert_close(rejected(tokens, **packed).logits, before, atol=0, rtol=0)
+        del rejected
         reference, model = _model_pair(device)
         model, mesh = _parallelize(model, world_size, tp_size=tp_size)
         params = dict(model.named_parameters())

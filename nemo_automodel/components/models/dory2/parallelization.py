@@ -234,17 +234,17 @@ class Dory2ModelParallelizer(ModelParallelizer):
             _check_recurrent_block_is_root_owned(dory2)
         if activation_checkpointing and dory2.model.checkpoint_group_size:
             raise ValueError("checkpoint_group_size replaces per-layer activation checkpointing: disable one of them")
-        if device_mesh[tp_mesh_name].size() > 1:
+        uses_tensor_parallel = device_mesh[tp_mesh_name].size() > 1
+        if uses_tensor_parallel:
             if sequence_parallel:
                 raise ValueError("Dory2 tensor parallelism does not support sequence_parallel=True.")
             if tp_shard_plan is not None:
                 raise ValueError("Dory2 uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
             tp_shard_plan = dory2_tensor_parallel_plan(model)
-            dory2._uses_tensor_parallel = True
         has_cp = "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1
         if has_cp and dory2.backend.gated_delta_product != "fla":
             raise ValueError("Dory2 context parallelism requires backend.gated_delta_product='fla'")
-        return super()._apply(
+        result = super()._apply(
             model=model,
             device_mesh=device_mesh,
             mp_policy=mp_policy,
@@ -265,6 +265,8 @@ class Dory2ModelParallelizer(ModelParallelizer):
             frozen_multimodal_sharding=frozen_multimodal_sharding,
             reapply_trainability=reapply_trainability,
         )
+        dory2._uses_tensor_parallel = uses_tensor_parallel
+        return result
 
     def _apply_fsdp_sharding(
         self,
