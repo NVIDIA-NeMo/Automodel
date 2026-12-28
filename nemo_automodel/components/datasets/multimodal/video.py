@@ -118,19 +118,18 @@ def sort_frames(frame_paths):
 
 def read_frames_folder(video_path, num_frames, sample="rand", fix_start=None, min_num_frames=4):
     """Read sampled frames from a directory of extracted frame images."""
-    image_list = sort_frames(list(os.listdir(video_path)))
-    frames = []
-    for image in image_list:
-        fp = os.path.join(video_path, image)
-        frame = Image.open(fp).convert("RGB")
-        frames.append(frame)
-    vlen = len(frames)
-
+    image_list = sort_frames(os.listdir(video_path))
+    vlen = len(image_list)
     t_num_frames = np.random.randint(min_num_frames, num_frames + 1)
 
     if vlen > t_num_frames:
         frame_indices = get_frame_indices(t_num_frames, vlen, sample=sample, fix_start=fix_start)
-        frames = [frames[i] for i in frame_indices]
+        image_list = [image_list[i] for i in frame_indices]
+
+    frames = []
+    for image in image_list:
+        with Image.open(os.path.join(video_path, image)) as frame:
+            frames.append(frame.convert("RGB"))
     return frames
 
 
