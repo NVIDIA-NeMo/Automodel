@@ -29,6 +29,7 @@ from nemo_automodel.components.datasets.packing import (
     build_packed_sequence_metadata,
     resolve_packing_contract,
 )
+from nemo_automodel.components.datasets.vlm.conversation import ConversationMessage
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 
 try:
@@ -67,7 +68,7 @@ from nemo_automodel.components.datasets.vlm.fake_image import (  # noqa: F401
     inject_fake_image_into_conversation,
     mask_fake_vision_tokens_batch,
 )
-from nemo_automodel.components.datasets.vlm.samplers import _smart_resize_image
+from nemo_automodel.components.datasets.vlm.samplers import _image_token_counter
 from nemo_automodel.components.datasets.vlm.utils import default_stop_tokens
 
 # ---------------------------------------------------------------------------
@@ -1237,42 +1238,19 @@ def _ensure_rgb(conversations, preserve_alpha: bool = False):
     return conversations
 
 
-def _extract_image_config(processor):
-    """Extract image processing config from processor for token estimation."""
-    ip = getattr(processor, "image_processor", None)
-    if ip is None:
-        return None
-    patch_size = getattr(ip, "patch_size", 14)
-    if not isinstance(patch_size, int):
-        # Pixtral-style processors store {"height", "width"} and do not resize with smart_resize.
-        return None
-    merge_size = getattr(ip, "merge_size", 2)
-    # Qwen2VL/Qwen3VL store min/max_pixels as direct attributes;
-    # fall back to ip.size dict with both Qwen-style and HF-style keys.
-    size = getattr(ip, "size", {}) or {}
-    min_pixels = getattr(ip, "min_pixels", None) or size.get("min_pixels") or size.get("shortest_edge") or 56 * 56
-    max_pixels = (
-        getattr(ip, "max_pixels", None) or size.get("max_pixels") or size.get("longest_edge") or 14 * 14 * 4 * 1280
-    )
-    return {
-        "patch_size": patch_size,
-        "merge_size": merge_size,
-        "factor": patch_size * merge_size,
-        "min_pixels": min_pixels,
-        "max_pixels": max_pixels,
-    }
-
-
-def _estimate_media_tokens(conversation, processor):
+def _estimate_media_tokens(
+    conversation: Sequence[ConversationMessage], count_image_tokens: Callable[[int, int], int | None] | None
+) -> int:
     """Estimate expanded media token count from image/video dimensions.
 
     Returns total extra tokens beyond the single-placeholder-per-media count
     that tokenization produces.  Only images with known dimensions (PIL Image
-    objects or loadable paths) are estimated; unknown media items contribute 0
-    extra tokens (the placeholder is still counted in the base tokenization).
+    objects or loadable paths) are estimated, with ``count_image_tokens`` from
+    ``_image_token_counter``; unknown media items, and every item when
+    ``count_image_tokens`` is ``None``, contribute 0 extra tokens (the
+    placeholder is still counted in the base tokenization).
     """
-    image_cfg = _extract_image_config(processor)
-    if image_cfg is None:
+    if count_image_tokens is None:
         return 0
 
     extra = 0
@@ -1296,18 +1274,9 @@ def _estimate_media_tokens(conversation, processor):
             except Exception:
                 continue
 
-            resized_h, resized_w = _smart_resize_image(
-                height,
-                width,
-                factor=image_cfg["factor"],
-                min_pixels=image_cfg["min_pixels"],
-                max_pixels=image_cfg["max_pixels"],
-            )
-            merge_length = image_cfg["merge_size"] ** 2
-            image_seq_len = (
-                (resized_h // image_cfg["patch_size"]) * (resized_w // image_cfg["patch_size"]) // merge_length
-            )
-            extra += image_seq_len - 1  # -1: placeholder already counted in base tokenization
+            image_seq_len = count_image_tokens(height, width)
+            if image_seq_len is not None:
+                extra += image_seq_len - 1  # -1: placeholder already counted in base tokenization
 
     return extra
 
@@ -1324,6 +1293,7 @@ def _drop_overlong_samples(conversations, processor, max_length):
         return conversations, list(range(len(conversations)))
 
     tokenizer = getattr(processor, "tokenizer", processor)
+    count_image_tokens = _image_token_counter(processor)
     filtered = []
     kept_indices = []
 
@@ -1333,7 +1303,7 @@ def _drop_overlong_samples(conversations, processor, max_length):
             if isinstance(text, list):
                 text = text[0]
             base_tokens = len(tokenizer.encode(text, add_special_tokens=False))
-            extra_tokens = _estimate_media_tokens(conv, processor)
+            extra_tokens = _estimate_media_tokens(conv, count_image_tokens)
             total = base_tokens + extra_tokens
             if total > max_length:
                 logger.warning(

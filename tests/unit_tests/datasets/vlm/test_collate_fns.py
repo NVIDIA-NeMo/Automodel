@@ -3059,7 +3059,7 @@ def test_estimate_media_tokens_with_pil_image(collate_mod):
             merge_size = 2
             size = {"shortest_edge": 56 * 56, "longest_edge": 14 * 14 * 4 * 1280}
 
-    extra = collate_mod._estimate_media_tokens(conversation, ProcWithImageProcessor())
+    extra = collate_mod._estimate_media_tokens(conversation, collate_mod._image_token_counter(ProcWithImageProcessor()))
     # 560x560 → smart_resize → 560x560 (already aligned)
     # tokens = (560/14) * (560/14) / (2*2) = 40*40/4 = 400
     # extra = 400 - 1 = 399
@@ -3080,7 +3080,7 @@ def test_estimate_media_tokens_no_image_processor(collate_mod):
     class ProcNoIP:
         pass
 
-    assert collate_mod._estimate_media_tokens(conversation, ProcNoIP()) == 0
+    assert collate_mod._estimate_media_tokens(conversation, collate_mod._image_token_counter(ProcNoIP())) == 0
 
 
 # ---------------------------------------------------------------------------
