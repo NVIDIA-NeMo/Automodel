@@ -510,6 +510,41 @@ class TestDeltaLakeSqlQueryExecution:
         assert executed["query"] == f"SELECT a FROM ({base_query}) AS _q"
         assert rows == [{"a": 1}]
 
+    @pytest.mark.parametrize(
+        ("version", "expected_query"),
+        [
+            (None, "SELECT * FROM catalog.schema.table"),
+            (0, "SELECT * FROM catalog.schema.table VERSION AS OF 0"),
+            (5, "SELECT * FROM catalog.schema.table VERSION AS OF 5"),
+        ],
+    )
+    def test_databricks_sql_reads_requested_version(self, version, expected_query):
+        """A pinned table version must reach the query instead of silently reading the latest one."""
+        from nemo_automodel.components.datasets.llm import delta_lake_dataset as mod
+
+        fake_databricks = types.ModuleType("databricks")
+        fake_databricks.sql = MagicMock()
+        connection = fake_databricks.sql.connect.return_value.__enter__.return_value
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.description = [("a",)]
+        cursor.fetchmany.side_effect = [[(1,)], []]
+        storage_opts = {
+            "DATABRICKS_HOST": "https://workspace",
+            "DATABRICKS_TOKEN": "dapi...",
+            "DATABRICKS_HTTP_PATH": "/sql",
+        }
+
+        with patch.dict(sys.modules, {"databricks": fake_databricks}):
+            with patch.object(mod, "_check_databricks_sql_available", return_value=True):
+                with patch.object(mod, "_get_spark_session", return_value=None):
+                    it = mod.DeltaLakeIterator(
+                        table_path="delta://catalog.schema.table", storage_options=storage_opts, version=version
+                    )
+                    rows = list(it)
+
+        cursor.execute.assert_called_once_with(expected_query)
+        assert rows == [{"a": 1}]
+
 
 class TestDeletionVectorsFallback:
     """Tests for deletion-vectors fallbacks without requiring real deltalake/pyspark installs."""
