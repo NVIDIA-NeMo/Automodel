@@ -178,6 +178,8 @@ def _tensor_parallel_worker(rank: int, world_size: int, rendezvous: str, device_
                 torch.testing.assert_close(_full(param.detach()), reference_params[name].detach(), **grad_tolerance)
             optimizer.zero_grad()
             reference_optimizer.zero_grad()
+        with pytest.raises(ValueError, match="does not support tensor parallelism"):
+            model(ids[rows][:1], qkv_format="thd", cu_seqlens=ids.new_tensor([0, 12]), document_num_loops=(2,))
     finally:
         dist.destroy_process_group()
 
@@ -412,14 +414,15 @@ def test_tensor_parallel_plan_covers_attention_and_mlp_only():
     assert sharded_layers == set(np.flatnonzero(layer_types != "linear_attention").tolist())
 
 
-def _document_depth_worker(rank: int, world_size: int, rendezvous: str) -> None:
+def _document_depth_worker(rank: int, world_size: int, rendezvous: str, dp_replicate_size: int) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        reference, model = _model_pair("cpu", truncation_depth=1, fsdp_root_layers="3-5", checkpoint_group_size=2)
-        model, _ = _parallelize(model, world_size)
+        reference, model = _model_pair("cpu", fsdp_root_layers="3-5", checkpoint_group_size=2)
+        reference.model.checkpoint_group_size = 0
+        model, _ = _parallelize(model, world_size, dp_replicate_size=dp_replicate_size)
         documents = torch.randint(0, 64, (world_size, 2, 4), generator=torch.Generator().manual_seed(7))
         offsets = torch.tensor([0, 4, 8], dtype=torch.int32)
-        depths = [(1, 1), (3, 2)]
+        depths = [(1, 1), (3, 2), (2, 1), (4, 4)][:world_size]
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         expected_optimizer = torch.optim.SGD(reference.parameters(), lr=0.1)
         for _ in range(2):
@@ -440,6 +443,11 @@ def _document_depth_worker(rank: int, world_size: int, rendezvous: str) -> None:
             torch.testing.assert_close(logits, reference_logits[rank], atol=2e-6, rtol=2e-5)
             logits.square().mean().backward()
             (sum(output.square().mean() for output in reference_logits) / world_size).backward()
+            reference_params = dict(reference.named_parameters())
+            for name, param in model.named_parameters():
+                torch.testing.assert_close(
+                    _full(param.grad), reference_params[name].grad, atol=1e-5, rtol=1e-4, msg=name
+                )
             optimizer.step()
             expected_optimizer.step()
             for (name, actual), expected in zip(model.named_parameters(), reference.parameters(), strict=True):
@@ -447,11 +455,24 @@ def _document_depth_worker(rank: int, world_size: int, rendezvous: str) -> None:
             optimizer.zero_grad()
             expected_optimizer.zero_grad()
             depths.reverse()
+
+        if dp_replicate_size == 1:
+            unsupported, _ = _parallelize(conditioned_model(), world_size)
+            with pytest.raises(ValueError, match="fsdp_root_layers to cover the recurrent block"):
+                unsupported(packed, qkv_format="thd", cu_seqlens=offsets, document_num_loops=depths[rank])
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.cpu_only
-def test_packed_document_depths_under_fsdp2_match_independent_forwards(tmp_path: Path) -> None:
-    """Alternate local loop depths across two ranks with grouped activation recomputation."""
-    mp.spawn(_document_depth_worker, args=(2, (tmp_path / "rendezvous").as_uri()), nprocs=2, join=True)
+@pytest.mark.parametrize("world_size,dp_replicate_size", [(2, 1), (4, 2)], ids=["fsdp2", "hsdp"])
+def test_packed_document_depths_under_fsdp2_match_independent_forwards(
+    tmp_path: Path, world_size: int, dp_replicate_size: int
+) -> None:
+    """Alternate local loop depths across ranks with grouped activation recomputation."""
+    mp.spawn(
+        _document_depth_worker,
+        args=(world_size, (tmp_path / "rendezvous").as_uri(), dp_replicate_size),
+        nprocs=world_size,
+        join=True,
+    )

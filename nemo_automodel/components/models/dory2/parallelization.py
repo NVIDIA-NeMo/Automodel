@@ -99,9 +99,8 @@ def _check_recurrent_block_is_root_owned(model: "Dory2ForCausalLM") -> None:
     owned = set(model.fsdp_root_layers)
     missing = [i for i in range(c.n_input_layers, c.n_input_layers + c.n_recurrent_layers) if i not in owned]
     if missing:
-        option = "truncation_depth=1" if model.model.truncation_depth == 1 else "loop_schedule"
         raise ValueError(
-            f"{option} with data parallelism needs the recurrent block owned by the root FSDP unit: set "
+            "loop_schedule with data parallelism needs the recurrent block owned by the root FSDP unit: set "
             f"fsdp_root_layers to cover {c.n_input_layers}-{c.n_input_layers + c.n_recurrent_layers - 1} "
             f"(missing {missing})"
         )
@@ -227,23 +226,21 @@ class Dory2ModelParallelizer(ModelParallelizer):
         Raises:
             ValueError: For ``sequence_parallel=True`` or a custom ``tp_shard_plan`` under tensor parallelism,
                 context parallelism without the ``"fla"`` GDP kernel, both activation-checkpointing schemes at once,
-                truncation with tensor parallelism, or a loop schedule or truncation with more than one
-                data-parallel rank while ``fsdp_root_layers`` misses a recurrent layer.
+                or a ``loop_schedule`` with more than one data-parallel rank while ``fsdp_root_layers`` misses a
+                recurrent layer.
         """
         dory2 = cast("Dory2ForCausalLM", model)
-        truncated = dory2.model.truncation_depth == 1
-        if (dory2.loop_schedule is not None or truncated) and get_flat_mesh(device_mesh, "dp").size() > 1:
+        if dory2.loop_schedule is not None and get_flat_mesh(device_mesh, "dp").size() > 1:
             _check_recurrent_block_is_root_owned(dory2)
         if activation_checkpointing and dory2.model.checkpoint_group_size:
             raise ValueError("checkpoint_group_size replaces per-layer activation checkpointing: disable one of them")
         if device_mesh[tp_mesh_name].size() > 1:
-            if truncated:
-                raise ValueError("Dory2 truncation_depth=1 does not support tensor parallelism")
             if sequence_parallel:
                 raise ValueError("Dory2 tensor parallelism does not support sequence_parallel=True.")
             if tp_shard_plan is not None:
                 raise ValueError("Dory2 uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
             tp_shard_plan = dory2_tensor_parallel_plan(model)
+            dory2._uses_tensor_parallel = True
         has_cp = "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1
         if has_cp and dory2.backend.gated_delta_product != "fla":
             raise ValueError("Dory2 context parallelism requires backend.gated_delta_product='fla'")

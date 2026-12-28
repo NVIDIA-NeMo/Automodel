@@ -651,10 +651,13 @@ class Dory2DecoderLayer(nn.Module):
                 # processes the whole stream with block-diagonal boundaries.
                 sizes = stream.conditioning_group_sizes
                 inputs, gates = zip(
-                    *(self.loop_conditioning.modulate(part, c) for part, c in zip(hidden.split(sizes), cond))
+                    *(
+                        self.loop_conditioning.modulate(part, c)
+                        for part, c in zip(hidden.split(sizes), cond, strict=True)
+                    )
                 )
                 mixed = self.mixer(torch.cat(inputs), stream, slot)
-                return x + torch.cat([part * gate for part, gate in zip(mixed.split(sizes), gates)])
+                return x + torch.cat([part * gate for part, gate in zip(mixed.split(sizes), gates, strict=True)])
             hidden, gate = self.loop_conditioning.modulate(hidden, cond)
         hidden = self.mixer(hidden, stream, slot)
         if gate is not None:
