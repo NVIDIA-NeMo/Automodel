@@ -224,26 +224,36 @@ def _parameter_schemas(tools: Sequence[Mapping[str, JsonValue]] | None, name: st
     return {}
 
 
-def _is_string_schema(schema: JsonValue) -> bool:
-    """Whether a parameter holds a string, or a string or null, by its type, its alternatives or its allowed values."""
+def _is_string_schema(schema: JsonValue, *, allow_null: bool, nested: bool = False) -> bool:
+    """Whether a parameter holds only strings, by its type, its alternatives or its allowed values.
+
+    ``allow_null`` accepts null next to the strings. ``nested`` marks an alternative, whose list of types may name
+    nothing else; at the top level a list with ``"string"`` is enough.
+    """
     if not isinstance(schema, dict):
         return False
     declared = schema.get("type")
+    if nested and isinstance(declared, list):
+        return "string" in declared and all(t == "string" or (allow_null and t == "null") for t in declared)
     if declared is not None:
         return declared == "string" or (isinstance(declared, list) and "string" in declared)
     for key in ("anyOf", "oneOf"):
         options = schema.get(key)
         if isinstance(options, list):
-            options = [option for option in options if option != {"type": "null"}]
-            return bool(options) and all(_is_string_schema(option) for option in options)
+            if allow_null:
+                options = [option for option in options if option != {"type": "null"}]
+            return bool(options) and all(
+                _is_string_schema(option, allow_null=allow_null, nested=True) for option in options
+            )
     allowed = schema.get("enum", [schema.get("const")])
-    values = [value for value in allowed if value is not None] if isinstance(allowed, list) else []
+    values = [value for value in allowed if value is not None or not allow_null] if isinstance(allowed, list) else []
     return bool(values) and all(isinstance(value, str) for value in values)
 
 
 def _tagged_value(text: str, schema: JsonValue) -> JsonValue:
     """Read an argument written as plain text: verbatim for a string parameter, otherwise as JSON if it parses."""
-    if _is_string_schema(schema):
+    # The templates write null as ``None`` or ``null``, so that text is a string only when the schema rules null out.
+    if _is_string_schema(schema, allow_null=text not in ("None", "null")):
         return text
     if text in _PYTHON_LITERALS:
         return _PYTHON_LITERALS[text]

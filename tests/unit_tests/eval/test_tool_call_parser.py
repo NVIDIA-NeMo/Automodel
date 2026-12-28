@@ -483,9 +483,30 @@ def test_metrics_first_wrong_second_right():
         ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, 10001),
         ({"enum": [10001, 94105]}, 10001),
         ({"description": "no type given"}, 10001),
+        ({"anyOf": [{"type": ["string", "integer"], "enum": [10001, "Z1"]}, {"type": "null"}]}, 10001),
+        ({"anyOf": [{"type": ["string", "null"]}]}, "10001"),
     ],
 )
 def test_tagged_value_follows_schemas_without_a_top_level_type(schema, expected):
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"zip": schema}}}}]
     text = "<tool_call><function=f><parameter=zip>\n10001\n</parameter></function></tool_call>"
     assert parse_tool_calls(text, tools=tools)[0].arguments == {"zip": expected}
+
+
+@pytest.mark.parametrize("text", ["None", "null"])
+@pytest.mark.parametrize(
+    ("schema", "nullable"),
+    [
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, True),
+        ({"oneOf": [{"type": "null"}, {"enum": ["10001", "94105"]}]}, True),
+        ({"enum": ["10001", "94105", None]}, True),
+        ({"anyOf": [{"type": ["string", "null"]}]}, True),
+        ({"anyOf": [{"type": "string"}, {"enum": ["10001"]}]}, False),
+        ({"enum": ["None", "null"]}, False),
+        ({"type": "string"}, False),
+    ],
+)
+def test_tagged_null_is_a_string_only_when_the_schema_has_no_null(schema, nullable, text):
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"properties": {"zip": schema}}}}]
+    call = f"<tool_call><function=f><parameter=zip>\n{text}\n</parameter></function></tool_call>"
+    assert parse_tool_calls(call, tools=tools)[0].arguments == {"zip": None if nullable else text}
