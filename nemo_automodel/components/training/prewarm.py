@@ -52,6 +52,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from types import FunctionType
 from typing import Any, Protocol, runtime_checkable
 
 import torch
@@ -296,8 +297,10 @@ def _prewarm_fla_gdn_autotune(
     return _prewarm_fla_gdn_end_to_end(shapes, device, seq_len, batch_size)
 
 
-def _launch_fla_cp_op(op: Callable[..., None], **kwargs: torch.Tensor | int | float | bool) -> None:
+def _launch_fla_cp_op(op: FunctionType, **kwargs: torch.Tensor | int | float | bool) -> None:
     """Skip a prewarm if the installed FLA wrapper no longer accepts its arguments."""
+    # FLA has no argument compatibility API. Bind first so a TypeError raised
+    # inside the wrapper is not reported as signature drift.
     try:
         inspect.signature(op).bind(**kwargs)
     except (TypeError, ValueError):
