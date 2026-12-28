@@ -39,7 +39,7 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding,
 from nemo_automodel.components.models.gpt_oss.state_dict_adapter import GPTOSSStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -313,12 +313,19 @@ class GptOssForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         *,
         logits_dtype: torch.dtype | None = None,
         moe_overrides: dict | None = None,
+        hf_reference_selected_softmax: bool = False,
     ):
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = backend or BackendConfig(attn="flex")
         self.model = GptOssModel(config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides)
+        if hf_reference_selected_softmax:
+            # Match the HF GPT-OSS router without overriding explicit precision settings.
+            for layer in self.model.layers.values():
+                gate = layer.mlp.gate
+                if isinstance(gate, Gate) and gate.gate_precision is None and not gate.router_weights_fp32:
+                    gate.selected_softmax_in_input_dtype = True
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:

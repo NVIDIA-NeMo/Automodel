@@ -337,6 +337,7 @@ class Gate(nn.Module):
         # reference routers require (AM-821: Qwen3-MoE, GPT-OSS, DSV4,
         # Laguna project in bf16 while scoring in fp32).
         self.score_dtype = gate_precision if gate_precision is not None else torch.float32
+        self.selected_softmax_in_input_dtype = False
 
         if self.bias_update_factor > 0:
             assert self.train_gate, "Require train_gate to be set to True to apply the bias update"
@@ -494,7 +495,9 @@ class Gate(nn.Module):
                     # replayed experts. Skipped (zero overhead) on the default path.
                     values = scores.gather(1, replayed)
                     indices = replayed
-                weights = values.softmax(dim=1, dtype=self.score_dtype)
+                # Only the selected weights use the reference dtype. Keep auxiliary scores unchanged.
+                selected_dtype = values.dtype if self.selected_softmax_in_input_dtype else self.score_dtype
+                weights = values.softmax(dim=1, dtype=selected_dtype)
                 # Use full softmax for aux_loss so P_i represents proper probabilities.
                 # Raw logits can be negative, causing aux_loss to diverge negative.
                 original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)

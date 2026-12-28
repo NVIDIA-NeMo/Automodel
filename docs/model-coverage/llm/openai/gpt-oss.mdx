@@ -18,6 +18,17 @@ From the repository root, run:
 uv run automodel --nproc-per-node=8 examples/llm_finetune/gpt_oss/gpt_oss_20b_te_packed_sequence.yaml
 ```
 
+## Match Hugging Face selected expert scoring
+
+By default, the GPT-OSS router computes the softmax over the selected logits in FP32.
+To use the logits' own dtype for this operation, set `hf_reference_selected_softmax: true`
+under `model`, alongside `backend`. For BF16 logits, this can change the backward
+pass even when the BF16 weights sent to experts are identical.
+
+This option leaves the projection, top-k selection and FP32 auxiliary softmax unchanged.
+An explicit `backend.gate_precision` or `moe_overrides.router_weights_fp32: true`
+takes precedence. Pass the option again when reloading the model.
+
 ## Choose a Workflow
 
 | Goal | Start Here |
