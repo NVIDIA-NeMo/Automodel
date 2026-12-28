@@ -47,6 +47,7 @@ enabling them does not change the subsequent training trajectory.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import time
 from collections.abc import Callable
@@ -58,7 +59,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.training._mamba_ssd_prewarm import _prewarm_mamba_ssd_autotune
 from nemo_automodel.components.training._prewarm_utils import _resolve_cuda_device
-from nemo_automodel.shared.import_utils import safe_import, safe_import_from
+from nemo_automodel.shared.import_utils import safe_import_from
 
 logger = logging.getLogger(__name__)
 
@@ -295,247 +296,64 @@ def _prewarm_fla_gdn_autotune(
     return _prewarm_fla_gdn_end_to_end(shapes, device, seq_len, batch_size)
 
 
-# Keyword arguments the launches in _prewarm_fla_gdn_cp_kernels pass to the
-# private fla CP kernels. pyproject only lower-bounds the fla version, so the
-# installed kernels' parameter lists are validated against this hand-derived
-# launch contract before launching; on drift the prewarm is skipped.
-_FLA_PRE_PROCESS_BWD_KERNEL_ARGS = frozenset(
-    (
-        "q",
-        "k",
-        "w",
-        "g",
-        "gk",
-        "do",
-        "dhm",
-        "dv",
-        "cu_seqlens",
-        "scale",
-        "T",
-        "H",
-        "HV",
-        "K",
-        "V",
-        "BT",
-        "BK1",
-        "BLOCK_SIZE",
-        "USE_BG",
-    )
-)
-_FLA_MERGE_FWD_BWD_KERNEL_ARGS = frozenset(
-    (
-        "h",
-        "ag_hm",
-        "pre_or_post_num_ranks",
-        "rank",
-        "seq_offsets",
-        "init_offsets",
-        "h0_seq_ids",
-        "h0",
-        "HV",
-        "K",
-        "V",
-        "BK",
-        "FORWARD",
-        "INTRACARD_MODE",
-        "NUM_SEQ_ENTRIES",
-    )
-)
+def _launch_fla_cp_op(op: Callable[..., None], **kwargs: torch.Tensor | int | float | bool) -> None:
+    """Skip a prewarm if the installed FLA wrapper no longer accepts its arguments."""
+    try:
+        inspect.signature(op).bind(**kwargs)
+    except (TypeError, ValueError):
+        logger.warning("Skipping FLA CP prewarm because the signature of %s has drifted.", op.__name__)
+        return
+    op(**kwargs)
 
 
-def _triton_kernel_accepts(kernel: object, expected_args: frozenset[str], kernel_name: str) -> bool:
-    """Check that a (possibly wrapped) Triton kernel accepts the expected launch arguments.
-
-    Unwraps autotuner/heuristics layers via their ``fn`` attribute until an
-    object exposing the JITFunction's ``arg_names`` is found.
-
-    Args:
-        kernel: The Triton kernel object (a JITFunction, or an Autotuner /
-            Heuristics wrapper around one).
-        expected_args: Keyword-argument names the prewarm launch will pass.
-        kernel_name: Kernel name used in log messages.
-
-    Returns:
-        True when every expected argument is in the kernel's parameter list.
-    """
-    arg_names = None
-    unwrapped = kernel
-    for _ in range(8):
-        if unwrapped is None:
-            break
-        arg_names = getattr(unwrapped, "arg_names", None)
-        if arg_names is not None:
-            break
-        unwrapped = getattr(unwrapped, "fn", None)
-    if arg_names is None:
-        logger.warning(
-            "Cannot determine the parameter list of fla kernel %s; skipping its prewarm.",
-            kernel_name,
-        )
-        return False
-    missing = expected_args - set(arg_names)
-    if missing:
-        logger.warning(
-            "fla kernel %s does not accept expected parameter(s) %s; the installed fla version has drifted "
-            "from the prewarm launch contract, skipping its prewarm.",
-            kernel_name,
-            sorted(missing),
-        )
-        return False
-    return True
-
-
+@torch.no_grad()
 def _prewarm_fla_gdn_cp_kernels(
     shapes: dict[tuple[int, int, int, torch.dtype], str],
     device: torch.device,
     seq_len: int,
 ) -> None:
-    """Warm the fla context-parallel GDN backward kernels (best-effort).
-
-    These kernels only fire on the context-parallel code path, which the
-    end-to-end warmup in :func:`_prewarm_fla_gdn_end_to_end` does not reach,
-    so they are launched once directly with zero-filled tiny tensors (the
-    autotuner only measures timing; values are irrelevant). fla builds without
-    CP kernels are skipped, as are kernels whose parameter list no longer
-    matches the launch contract here (the kernels are private fla API, so the
-    signature is validated before every launch attempt).
-
-    Args:
-        shapes: Mapping of ``(num_v_heads, head_k_dim, head_v_dim, dtype)`` to
-            a module name, as returned by :func:`_collect_gdn_autotune_shapes`.
-        device: Target CUDA device.
-        seq_len: Warmup sequence length (not part of the autotune key).
-    """
-    has_triton, triton = safe_import("triton")
-    has_pre_process, pre_process_bwd_kernel_merged = safe_import_from(
-        "fla.ops.cp.chunk_delta_h", "pre_process_bwd_kernel_merged"
-    )
-    if not (has_triton and has_pre_process):
+    """Warm the local backward summary and both boundary merges without a CP collective."""
+    has_bwd, bwd = safe_import_from("fla.ops.cp.chunk_bwd", "chunk_cp_bwd_dh")
+    has_merge, merge = safe_import_from("fla.ops.cp.chunk_merge", "chunk_cp_merge")
+    if not (has_bwd or has_merge):
         logger.info("Skipping fla CP GDN kernel prewarm: fla CP kernels not importable.")
         return
-    has_merge, merge_fwd_bwd_kernel = safe_import_from("fla.ops.cp.chunk_delta_h", "merge_fwd_bwd_kernel")
-    if not has_merge:
-        logger.info("fla merge_fwd_bwd_kernel not present in this fla version; skipping its prewarm.")
 
-    warm_pre_process = _triton_kernel_accepts(
-        pre_process_bwd_kernel_merged, _FLA_PRE_PROCESS_BWD_KERNEL_ARGS, "pre_process_bwd_kernel_merged"
-    )
-    warm_merge = has_merge and _triton_kernel_accepts(
-        merge_fwd_bwd_kernel, _FLA_MERGE_FWD_BWD_KERNEL_ARGS, "merge_fwd_bwd_kernel"
-    )
-    if not (warm_pre_process or warm_merge):
-        return
-
-    with torch.no_grad():
-        # num_heads is the value-head count. The GDN modules repeat q and k to it before
-        # calling fla, so the kernels see H == HV.
-        for (num_heads, head_k_dim, head_v_dim, dtype), module_name in shapes.items():
-            block_size = 32 if head_k_dim <= 64 else 64
-            bk1 = triton.next_power_of_2(head_k_dim)
-
-            if warm_pre_process:
-                grid = (
-                    triton.cdiv(head_v_dim, block_size) + triton.cdiv(head_k_dim, block_size),
-                    num_heads,
-                )
-
-                q = torch.zeros((1, seq_len, num_heads, head_k_dim), device=device, dtype=dtype)
-                k = torch.zeros_like(q)
-                w = torch.zeros_like(q)
-                g = torch.zeros((1, seq_len, num_heads), device=device, dtype=torch.float32)
-                do = torch.zeros((1, seq_len, num_heads, head_v_dim), device=device, dtype=dtype)
-                dv = torch.zeros_like(do)
-                dhm = torch.zeros((num_heads, head_k_dim, head_v_dim + head_k_dim), device=device, dtype=torch.float32)
-                cu_seqlens = torch.tensor([0, seq_len], device=device, dtype=torch.long)
-
-                logger.info(
-                    "Prewarming fla CP GDN bwd kernel | module=%s H=%d K=%d V=%d dtype=%s",
-                    module_name,
-                    num_heads,
-                    head_k_dim,
-                    head_v_dim,
-                    dtype,
-                )
-                try:
-                    pre_process_bwd_kernel_merged[grid](
-                        q=q,
-                        k=k,
-                        w=w,
-                        g=g,
-                        gk=None,
-                        do=do,
-                        dhm=dhm,
-                        dv=dv,
-                        cu_seqlens=cu_seqlens,
-                        scale=1.0,
-                        T=seq_len,
-                        H=num_heads,
-                        HV=num_heads,
-                        K=head_k_dim,
-                        V=head_v_dim,
-                        BT=64,
-                        BK1=bk1,
-                        BLOCK_SIZE=block_size,
-                        USE_BG=False,
-                    )
-                    torch.cuda.synchronize(device)
-                except Exception:
-                    logger.exception("fla CP GDN pre-process prewarm failed for %s; continuing.", module_name)
-                finally:
-                    del q, k, w, g, do, dv, dhm, cu_seqlens
-                    torch.cuda.empty_cache()
-
-            if not warm_merge:
-                continue
-
-            # Also warm the CP-mode state merge kernel. In fla's CP GDN
-            # backward the first CP rank skips pre_process_bwd_kernel_merged
-            # and hits merge_fwd_bwd_kernel cold; its autotuner then
-            # benchmarks its configs at peak backward memory. The autotune
-            # key is (HV, K, V) -- num_ranks and rank are not part of it --
-            # so a tiny launch here caches the winning config for real world
-            # sizes.
-            #
-            # CP-mode indexing inside the kernel: the BWD variant reads
-            # all-gathered rank-slices rank+1 .. rank+num_ranks and the FWD
-            # variant reads rank-num_ranks .. rank-1. Allocate 2 rank-slices
-            # and launch with num_ranks=1 so BWD (rank=0) touches slice 1 and
-            # FWD (rank=1) touches slice 0 -- both in bounds.
-            h_state = torch.zeros((num_heads, head_k_dim, head_v_dim), device=device, dtype=torch.float32)
-            ag_hm = torch.zeros(
-                (2 * num_heads, head_k_dim, head_v_dim + head_k_dim),
-                device=device,
-                dtype=torch.float32,
-            )
-
-            def _merge_grid(meta: dict[str, Any], _V: int = head_v_dim, _H: int = num_heads) -> tuple[int, int]:
-                return (triton.cdiv(_V, meta["BV"]), _H)
-
+    for (heads, key_dim, value_dim, dtype), module_name in shapes.items():
+        if has_bwd:
             try:
-                for forward_mode, warm_rank in ((False, 0), (True, 1)):
-                    merge_fwd_bwd_kernel[_merge_grid](
-                        h=h_state,
-                        ag_hm=ag_hm,
-                        pre_or_post_num_ranks=1,
-                        rank=warm_rank,
-                        seq_offsets=None,
-                        init_offsets=None,
-                        h0_seq_ids=None,
-                        h0=None,
-                        HV=num_heads,
-                        K=head_k_dim,
-                        V=head_v_dim,
-                        BK=bk1,
-                        FORWARD=forward_mode,
-                        INTRACARD_MODE=False,
-                        NUM_SEQ_ENTRIES=0,
-                    )
+                q = torch.zeros((1, seq_len, heads, key_dim), device=device, dtype=dtype)
+                do = q.new_zeros((1, seq_len, heads, value_dim))
+                _launch_fla_cp_op(
+                    bwd,
+                    q=q,
+                    k=q,
+                    w=q,
+                    do=do,
+                    dv=do,
+                    dhm=q.new_zeros((heads, key_dim, value_dim + key_dim), dtype=torch.float32),
+                    g=q.new_zeros((1, seq_len, heads), dtype=torch.float32),
+                    scale=key_dim**-0.5,
+                    cu_seqlens=torch.tensor([0, seq_len], device=device, dtype=torch.long),
+                    chunk_size=64,
+                )
                 torch.cuda.synchronize(device)
+                del q, do
+            except Exception:
+                logger.exception("fla CP GDN backward prewarm failed for %s; continuing.", module_name)
+
+        if has_merge:
+            try:
+                # Forward rank 1 reads slice 0; backward rank 0 reads slice 1.
+                gathered = torch.zeros((2, heads, key_dim, value_dim + key_dim), device=device, dtype=torch.float32)
+                h = gathered.new_zeros((heads, key_dim, value_dim))
+                for forward, rank in ((False, 0), (True, 1)):
+                    _launch_fla_cp_op(merge, h=h, ag_hm=gathered, num_ranks=1, rank=rank, forward=forward)
+                torch.cuda.synchronize(device)
+                del h, gathered
             except Exception:
                 logger.exception("fla CP GDN merge prewarm failed for %s; continuing.", module_name)
-            finally:
-                del h_state, ag_hm
-                torch.cuda.empty_cache()
+    torch.cuda.empty_cache()
 
 
 def _prewarm_fla_gdn_end_to_end(
