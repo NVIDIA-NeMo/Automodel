@@ -42,6 +42,30 @@ def _layer_has_indexer(config: GlmMoeDsaConfig, layer_idx: int) -> bool:
     return indexer_types is None or indexer_types[layer_idx] != "shared"
 
 
+def _decoder_projection_macs(config: GlmMoeDsaConfig, layer_ids: range) -> int:
+    """Per-token MACs of MLA projections, the dense or active expert MLPs, and the router for physical layers."""
+    hidden = config.hidden_size
+    heads = config.num_attention_heads
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    # q_a, q_b, kv_a (latent plus the shared rope key), kv_b and o projections.
+    attention_params = (
+        hidden * config.q_lora_rank
+        + config.q_lora_rank * heads * qk_head_dim
+        + hidden * (config.kv_lora_rank + config.qk_rope_head_dim)
+        + config.kv_lora_rank * heads * (config.qk_nope_head_dim + config.v_head_dim)
+        + heads * config.v_head_dim * hidden
+    )
+    dense_ffn_params = 3 * hidden * config.intermediate_size
+    moe_ffn_params = 3 * hidden * config.moe_intermediate_size * (config.num_experts_per_tok + config.n_shared_experts)
+    router_params = hidden * config.n_routed_experts
+    moe_layers = sum(_layer_is_moe(config, i) for i in layer_ids)
+    return (
+        len(layer_ids) * attention_params
+        + (len(layer_ids) - moe_layers) * dense_ffn_params
+        + moe_layers * (router_params + moe_ffn_params)
+    )
+
+
 def model_flops(config: GlmMoeDsaConfig, *, gbs: int = 1, seq_len: int | None = None) -> float:
     """Count useful GEMM FLOPs for one optimizer step of full-parameter GLM MoE DSA training.
 
@@ -81,17 +105,6 @@ def model_flops(config: GlmMoeDsaConfig, *, gbs: int = 1, seq_len: int | None = 
     hidden = config.hidden_size
     heads = config.num_attention_heads
     qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
-    # q_a, q_b, kv_a (latent plus the shared rope key), kv_b and o projections.
-    attention_params = (
-        hidden * config.q_lora_rank
-        + config.q_lora_rank * heads * qk_head_dim
-        + hidden * (config.kv_lora_rank + config.qk_rope_head_dim)
-        + config.kv_lora_rank * heads * (config.qk_nope_head_dim + config.v_head_dim)
-        + heads * config.v_head_dim * hidden
-    )
-    dense_ffn_params = 3 * hidden * config.intermediate_size
-    moe_ffn_params = 3 * hidden * config.moe_intermediate_size * (config.num_experts_per_tok + config.n_shared_experts)
-    router_params = hidden * config.n_routed_experts
     # Indexer wq_b, wk and weights_proj.
     indexer_params = (
         config.q_lora_rank * config.index_n_heads * config.index_head_dim
@@ -99,12 +112,9 @@ def model_flops(config: GlmMoeDsaConfig, *, gbs: int = 1, seq_len: int | None = 
         + hidden * config.index_n_heads
     )
 
-    per_token = hidden * config.vocab_size  # LM head
-    indexer_layers = 0
-    for layer_idx in range(config.num_hidden_layers):
-        per_token += attention_params
-        per_token += moe_ffn_params + router_params if _layer_is_moe(config, layer_idx) else dense_ffn_params
-        indexer_layers += int(_layer_has_indexer(config, layer_idx))
+    physical_layers = range(config.num_hidden_layers)
+    per_token = hidden * config.vocab_size + _decoder_projection_macs(config, physical_layers)
+    indexer_layers = sum(_layer_has_indexer(config, i) for i in physical_layers)
 
     attention_macs = (
         config.num_hidden_layers * _causal_capped_pairs(length, topk) * heads * (qk_head_dim + config.v_head_dim)

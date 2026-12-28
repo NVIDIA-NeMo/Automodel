@@ -824,6 +824,8 @@ class Checkpointer:
             v4_compatible=self.config.v4_compatible,
             legacy_paramwrapper_layout=self.config.legacy_paramwrapper_layout,
         )
+        if not self.config.is_peft:
+            state_dict.update(_adapter_tensors_outside_state_dict(model_state.model[0]))
         if self.config.model_save_format == SerializationFormat.SAFETENSORS:
             # Module metadata (e.g. Transformer Engine state) is not part of HF weights.
             state_dict = {key: value for key, value in state_dict.items() if not key.endswith("_extra_state")}
@@ -1197,9 +1199,13 @@ class Checkpointer:
         # Keep a full-state CPU path for legacy .bin checkpoints and base-checkpoint conversions that cannot safely
         # expose DCP destinations. Standard HF safetensors and explicitly low-memory adapters use DCP below.
         is_safetensors = _is_safetensors_checkpoint(model_path)
+        # Full safetensors checkpoints include frozen adapter assets. PEFT resumes still use the base.
+        if is_init_step or (is_safetensors and not self.config.is_peft):
+            _set_adapter_base_checkpoint_dir(model_state.model[0], model_path)
         is_custom_model = _is_custom_model(model_state.model[0])
         # Models with standard HF state-dict keys need no conversion, so DCP can load their tensors directly. Custom
         # adapters may also opt in when most tensors load into model weight memory and any temporary tensors are small.
+        # A quantized checkpoint takes the same direct load when the model stores its quantized tensors as they are.
         # A quantized adapter may instead describe small, self-contained groups that DCP can load and convert in
         # sequence. Other quantized initialization keeps the existing fallback: full CPU conversion on one device,
         # or rank-local DCP conversion for a distributed custom model.
@@ -1211,7 +1217,10 @@ class Checkpointer:
             world_size = int(os.environ.get("WORLD_SIZE", "1"))
         state_dict_adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         uses_standard_hf_state_dict = state_dict_adapter is None
-        can_use_low_memory_dcp = not should_dequantize_base_checkpoint and (
+        loads_quantized_in_place = (
+            isinstance(state_dict_adapter, StateDictAdapter) and state_dict_adapter.loads_quantized_checkpoint_in_place
+        )
+        can_use_low_memory_dcp = (not should_dequantize_base_checkpoint or loads_quantized_in_place) and (
             uses_standard_hf_state_dict
             or (isinstance(state_dict_adapter, StateDictAdapter) and state_dict_adapter.supports_low_memory_dcp_load)
         )
@@ -3259,6 +3268,32 @@ def _maybe_adapt_state_dict_to_hf(
     if adapter:
         return adapter.to_hf(state_dict, exclude_key_regex=r".*_extra_state.*", quantization=quantization, **kwargs)
     return state_dict
+
+
+def _set_adapter_base_checkpoint_dir(model_part: nn.Module, model_path: str) -> None:
+    """Name the base checkpoint directory to a state-dict adapter that reads checkpoint files directly.
+
+    ``model_path`` is the snapshot the base weights load from. An adapter that
+    reads other checkpoint files itself (for example a frozen table kept
+    outside the state dict) must read them from this directory, never from its
+    own resolution of a Hub ID, which can select another revision.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    set_base_checkpoint_dir = getattr(adapter, "set_base_checkpoint_dir", None)
+    if callable(set_base_checkpoint_dir):
+        set_base_checkpoint_dir(model_path)
+
+
+def _adapter_tensors_outside_state_dict(model_part: nn.Module) -> dict[str, torch.Tensor]:
+    """Return the HF-named tensors a state-dict adapter saves although the model's state dict lacks them.
+
+    A frozen tensor kept outside the state dict, the optimizer and FSDP must
+    still be in a saved checkpoint, so that the checkpoint and its consolidated
+    export load without the base checkpoint.
+    """
+    adapter = getattr(unwrap_ddp_model(model_part), "state_dict_adapter", None)
+    tensors_outside_state_dict = getattr(adapter, "hf_tensors_outside_state_dict", None)
+    return dict(tensors_outside_state_dict()) if callable(tensors_outside_state_dict) else {}
 
 
 def _materialize_to_hf_views_for_save(state_dict: dict[str, torch.Tensor]) -> None:

@@ -104,6 +104,7 @@ runs:
         persist-credentials: false
 
     - name: Normalize repo name to lowercase
+      id: names
       shell: bash
       env:
         REPO: ${{ inputs.repo-name }}
@@ -113,8 +114,8 @@ runs:
           echo "::error::Repository and registry names must fit on one line."
           exit 1
         fi
-        echo "REPO_LOWER=${REPO,,}" >> "$GITHUB_ENV"
-        echo "container-registry=${REGISTRY}" >> "$GITHUB_ENV"
+        echo "REPO_LOWER=${REPO,,}" >> "$GITHUB_OUTPUT"
+        echo "container-registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
 
     - name: Get last merged PR
       shell: bash
@@ -123,6 +124,7 @@ runs:
         GH_TOKEN: ${{ github.token }}
         REPO_NAME: ${{ inputs.repo-name }}
         REGISTRY: ${{ inputs.container-registry }}
+        REPO_LOWER: ${{ steps.names.outputs.REPO_LOWER }}
       run: |
         # shellcheck disable=SC2016
         LAST_PRS=$(gh api graphql \
@@ -190,12 +192,12 @@ runs:
         build-args: |
           BASE_IMAGE=pytorch
         cache-from: |
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:main-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:main-buildcache,mode=max
           ${{ steps.cache_from.outputs.LAST_PRS }}
         cache-to: |
-          type=registry,ref=${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
+          type=registry,ref=${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}-buildcache,mode=max
         no-cache: false
         tags: |
-          ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}
-          ${{ env.container-registry }}/${{ env.REPO_LOWER }}:${{ github.sha }}
+          ${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ steps.revision.outputs.pr_number || '0' }}
+          ${{ steps.names.outputs.container-registry }}/${{ steps.names.outputs.REPO_LOWER }}:${{ github.sha }}

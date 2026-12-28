@@ -24,7 +24,6 @@ from nemo_automodel.components.distributed.activation_checkpointing import unwra
 from nemo_automodel.components.models.common import (
     BackendConfig,
     get_rope_config,
-    initialize_rms_norm_module,
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -195,9 +194,8 @@ class Qwen3NextModel(nn.Module):
         self.layers = torch.nn.ModuleDict()
         for layer_id in range(config.num_hidden_layers):
             self.layers[str(layer_id)] = Block(layer_id, config, self.moe_config, backend)
-        self.norm = initialize_rms_norm_module(
-            backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
-        )
+        # HF scales by (1 + weight) in every Qwen3-Next RMSNorm, the final one included.
+        self.norm = Qwen3NextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         # Rotary embedding cache compatible with our rope_utils functions
         self.max_seq_len = config.max_position_embeddings

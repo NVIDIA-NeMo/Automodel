@@ -188,6 +188,22 @@ class TestBucketLookup:
         result = calc.get_bucket_by_resolution(*resolution)
         assert result == known_bucket
 
+    def test_lookup_preserves_bucket_record(self):
+        """All lookup methods retain the exact four-field record and its identity."""
+        calc = MultiTierBucketCalculator(max_pixels=512 * 512)
+        bucket = calc.get_bucket_for_image(1920, 1080)
+
+        assert set(bucket) == {"id", "resolution", "aspect_ratio", "pixels"}
+        assert isinstance(bucket["id"], int)
+        assert isinstance(bucket["resolution"], tuple)
+        assert len(bucket["resolution"]) == 2
+        assert all(isinstance(dimension, int) for dimension in bucket["resolution"])
+        assert isinstance(bucket["aspect_ratio"], float)
+        assert isinstance(bucket["pixels"], int)
+        assert calc.get_bucket_by_resolution(*bucket["resolution"]) is bucket
+        assert calc.get_bucket_by_id(bucket["id"]) is bucket
+        assert calc.get_all_buckets()[bucket["id"]] is bucket
+
     def test_get_bucket_by_resolution_nonexisting(self):
         """Test get_bucket_by_resolution for non-existing resolution."""
         calc = MultiTierBucketCalculator()
@@ -278,6 +294,24 @@ class TestResizeAndCrop:
         cropped, offset = calc.resize_and_crop(img_array, 64, 64, crop_mode="center")
 
         assert cropped.size == (64, 64)
+
+    @pytest.mark.parametrize("crop_mode", ["center", "random", "smart"])
+    @pytest.mark.parametrize(
+        "image_size, target_size",
+        [
+            ((736, 1104), (832, 1216)),  # int(736 * (832 / 736)) == 831
+            ((1104, 736), (1216, 832)),
+        ],
+    )
+    def test_resize_crop_has_no_padding(self, image_size, target_size, crop_mode):
+        """The resized image covers the target, so the crop never reads outside it and pads with black."""
+        img = Image.new("RGB", image_size, color="white")
+
+        cropped, (left, top) = MultiTierBucketCalculator().resize_and_crop(img, *target_size, crop_mode=crop_mode)
+
+        assert cropped.size == target_size
+        assert left >= 0 and top >= 0
+        assert np.asarray(cropped).min() == 255
 
 
 class TestDynamicBatchSize:

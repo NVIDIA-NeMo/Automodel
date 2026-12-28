@@ -89,7 +89,8 @@ class CaptionLoader(ABC):
             verbose: If True, print progress information
 
         Returns:
-            Dict mapping filename (not full path) to caption text
+            Dict mapping media path (``str(path)``) to caption text. Media files are scanned
+            recursively, so the same filename can occur in several directories.
         """
         pass
 
@@ -171,7 +172,7 @@ class JSONSidecarCaptionLoader(CaptionLoader):
             verbose: If True, print progress information
 
         Returns:
-            Dict mapping filename to caption text
+            Dict mapping media path to caption text
         """
         captions, _ = self.load_captions_with_stats(media_files, caption_field, verbose)
         return captions
@@ -214,7 +215,7 @@ class JSONSidecarCaptionLoader(CaptionLoader):
                 stats.files_parsed += 1
                 caption = data.get(caption_field)
                 if caption:
-                    captions[media_path.name] = caption
+                    captions[str(media_path)] = caption
                     stats.loaded_count += 1
 
             except json.JSONDecodeError as e:
@@ -270,7 +271,7 @@ class MetaJSONCaptionLoader(CaptionLoader):
             verbose: If True, print progress information
 
         Returns:
-            Dict mapping filename to caption text
+            Dict mapping media path to caption text
         """
         captions, _ = self.load_captions_with_stats(media_files, caption_field, verbose)
         return captions
@@ -327,7 +328,7 @@ class MetaJSONCaptionLoader(CaptionLoader):
                     caption = item.get(caption_field)
 
                     if file_name and caption:
-                        captions[file_name] = caption
+                        captions[str(directory / file_name)] = caption
                         stats.loaded_count += 1
 
             except json.JSONDecodeError as e:
@@ -382,7 +383,7 @@ class JSONLCaptionLoader(CaptionLoader):
             verbose: If True, print progress information
 
         Returns:
-            Dict mapping filename to caption text
+            Dict mapping media path to caption text
         """
         captions, _ = self.load_captions_with_stats(media_files, caption_field, verbose)
         return captions
@@ -449,7 +450,7 @@ class JSONLCaptionLoader(CaptionLoader):
                             caption = entry.get(caption_field)
 
                             if file_name and caption and file_name in file_names:
-                                captions[file_name] = caption
+                                captions[str(json_path.parent / file_name)] = caption
                                 stats.loaded_count += 1
 
                         except json.JSONDecodeError as e:

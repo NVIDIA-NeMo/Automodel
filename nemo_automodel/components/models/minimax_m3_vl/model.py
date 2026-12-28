@@ -105,6 +105,7 @@ def build_moe_config(config: Any, dtype: torch.dtype) -> MoEConfig:
         # it fp32 so every construction path keeps the gate's FSDP dtype group
         # uniform with its fp32 bias buffer (AMINT-286 pattern).
         gate_dtype=torch.float32,
+        router_weights_fp32=True,
         dtype=dtype,
     )
 

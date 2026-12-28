@@ -238,6 +238,20 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."
             )
         self.mask_token_id = int(self.mask_token_id)
+        self.load_checkpoint(self._deferred_restore_from)
+
+    def load_checkpoint(self, restore_from: str | None = None) -> None:
+        """Resume once the strategy is set up, since ``setup_extra`` may add trainable modules to the model.
+
+        The parent ``setup`` calls this before the strategy exists; that call only records ``restore_from``.
+
+        Args:
+            restore_from: Checkpoint to restore, as accepted by the base recipe's ``load_checkpoint``.
+        """
+        if not hasattr(self, "dllm_strategy"):
+            self._deferred_restore_from = restore_from
+            return
+        super().load_checkpoint(restore_from)
 
     def _wrap_dataloader_collate(self):
         """Replace dataloader collate functions with the dLLM single-pass collater.

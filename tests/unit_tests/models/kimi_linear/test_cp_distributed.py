@@ -14,11 +14,8 @@
 
 """Two-rank CPU regression tests for Kimi Linear context parallelism.
 
-The rest of ``test_cp.py`` drives a fake mesh with no process group, so the one
-collective Kimi Linear owns end to end -- the ``_AllGatherSequence`` autograd
-Function that MLA uses to gather the compressed KV latent -- is never actually
-executed. These tests run it on two gloo ranks, where a wrong backward (missing
-all-reduce, or narrowing to the wrong shard) shows up immediately.
+Use real Gloo ranks to check that MLA gathers the compressed KV latent
+in rank order and sums every consumer's gradient at the owning rank.
 """
 
 from __future__ import annotations
@@ -61,7 +58,7 @@ def _global_sequence() -> torch.Tensor:
 
 
 def _upstream_for(rank: int) -> torch.Tensor:
-    """Per-rank upstream gradient, different on each rank so the all-reduce matters."""
+    """Per-rank upstream gradient, different on each rank so the reduction matters."""
     return (rank + 1) * torch.arange(1, WORLD_SIZE * LOCAL_LEN * HIDDEN + 1, dtype=torch.float32).reshape(1, -1, HIDDEN)
 
 
@@ -78,12 +75,22 @@ def _all_gather_worker(rank: int, world_size: int, store_path: str) -> None:
         # Forward: shards land in rank order, rebuilding the global sequence.
         torch.testing.assert_close(gathered, full)
 
-        (gathered * _upstream_for(rank)).sum().backward()
+        upstream = _upstream_for(rank)
+        gathered.backward(upstream)
+        torch.testing.assert_close(upstream, _upstream_for(rank))
 
-        # Backward: every rank's contribution is summed, then narrowed back to the
-        # shard this rank owns.
+        # Every rank contributes to the gradient of this rank's shard.
         expected = sum(_upstream_for(other) for other in range(world_size))[:, start : start + LOCAL_LEN]
         torch.testing.assert_close(local.grad, expected)
+
+        # A flat split of [batch, sequence, hidden] would give each rank a
+        # whole batch row. Use distinct rows and a non-contiguous input.
+        rows = torch.stack((full[0], full[0] + 1))
+        shard = rows[:, start : start + LOCAL_LEN].requires_grad_()
+        result = all_gather_sequence(shard, dist.group.WORLD, dim=-2)
+        torch.testing.assert_close(result, rows)
+        result.backward(rows * (rank + 1))
+        torch.testing.assert_close(shard.grad, shard.detach() * sum(range(1, world_size + 1)))
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

@@ -544,14 +544,16 @@ class GroupedExpertsLoRA(GroupedExperts):
             gate_up_proj_bias = _to_local(self.gate_up_proj_bias).to(x.dtype)
             down_proj_bias = _to_local(self.down_proj_bias).to(x.dtype)
 
-        active_local_experts = 0
+        has_routes = False
         for i in range(experts_start_idx, experts_end_idx):
             indices_mask = torch.logical_and(indices == i, token_mask.unsqueeze(-1))
             idx, top = torch.where(indices_mask)
 
-            if idx.numel() == 0:
+            # On an idle rank, run the last expert on zero rows so autograd
+            # still reaches the inputs, routing weights and adapters.
+            if idx.numel() == 0 and (has_routes or i + 1 < experts_end_idx):
                 continue
-            active_local_experts += 1
+            has_routes = True
 
             local_idx = i - experts_start_idx
             idx_b = idx[:, None].expand(-1, x.size(1))
@@ -583,7 +585,8 @@ class GroupedExpertsLoRA(GroupedExperts):
                 )
 
             if post_expert_output is not None:
-                expert_out = post_expert_output(expert_out)
+                # FP32 routing weights can promote the weighted bias, even for zero rows.
+                expert_out = post_expert_output(expert_out.to(x.dtype))
 
             if apply_after_down:
                 expert_out = _apply_router_weight_fp32(expert_out, w, torch.float32)
@@ -592,23 +595,6 @@ class GroupedExpertsLoRA(GroupedExperts):
                 y.view(-1, x.size(1)).scatter_add_(dim=0, index=slot_ids_b, src=expert_out)
             else:
                 y.scatter_add_(dim=0, index=idx_b, src=expert_out.float())
-
-        # Keep empty/fully masked ranks attached without indexing nonexistent tokens.
-        if active_local_experts == 0:
-            # Save the zero output for backward so checkpoint replays the EP gather
-            # before its backward collectives, even when this rank owns no routes.
-            y = y * (
-                x.sum(dtype=torch.float32)
-                + weights.sum(dtype=torch.float32)
-                + gate_and_up_projs.sum(dtype=torch.float32)
-                + down_projs.sum(dtype=torch.float32)
-                + lora_gate_and_up_A.sum(dtype=torch.float32)
-                + lora_gate_and_up_B.sum(dtype=torch.float32)
-                + lora_down_A.sum(dtype=torch.float32)
-                + lora_down_B.sum(dtype=torch.float32)
-            )
-            if post_expert_output is not None:
-                y = y + post_expert_output(x.new_zeros((1, x.size(1)))).sum(dtype=torch.float32) * 0.0
 
         return y
 
@@ -643,7 +629,7 @@ class GroupedExpertsLoRA(GroupedExperts):
             lora_gate_and_up_B: Contiguous local tensor [local_experts, rank, up].
             lora_down_A: Contiguous local tensor [local_experts, intermediate, rank].
             lora_down_B: Contiguous local tensor [local_experts, rank, hidden].
-                Adapter ranks are padded for 16-byte stride alignment outside QAT.
+                Adapter ranks are padded for 16-byte stride alignment.
             n_local_experts: Number of local experts.
             experts_start_idx: First global expert ID on this rank.
             post_expert_output: Optional transform preserving [routed_tokens, hidden],
@@ -722,25 +708,25 @@ class GroupedExpertsLoRA(GroupedExperts):
                 scatter_ids = sorted_token_ids.unsqueeze(1).expand_as(output2)
                 y.scatter_add_(0, scatter_ids, output2.float())
         else:
-            # Multiplication saves y even when empty, keeping checkpoint gather
-            # replay ordered with the ranks that executed the grouped GEMMs.
-            y = y * (
-                x.sum(dtype=torch.float32)
-                + weights.sum(dtype=torch.float32)
-                + gate_and_up_projs.sum(dtype=torch.float32)
-                + down_projs.sum(dtype=torch.float32)
-                + lora_gate_and_up_A.sum(dtype=torch.float32)
-                + lora_gate_and_up_B.sum(dtype=torch.float32)
-                + lora_down_A.sum(dtype=torch.float32)
-                + lora_down_B.sum(dtype=torch.float32)
+            # Use zero rows with ordinary matmul when grouped GEMM has no work.
+            # A fabricated row would let a biased transform contribute to the output.
+            empty_x = x[:0]
+            empty_probs = weights[:0, :1]
+            output1 = empty_x @ gate_and_up_projs[0]
+            output1 = output1 + (empty_x @ lora_gate_and_up_A[0] @ lora_gate_and_up_B[0]) * self.scale
+            activation_weight = (
+                torch.ones_like(empty_probs) if self.config.apply_router_weight_after_down else empty_probs
             )
-            if post_expert_output is not None or per_expert_output is not None:
-                output2 = x.new_zeros((1, x.size(1)))
-                if post_expert_output is not None:
-                    output2 = post_expert_output(output2)
-                if per_expert_output is not None:
-                    output2 = _apply_per_expert_output(per_expert_output, output2, None)
-                y = y + output2.sum(dtype=torch.float32) * 0.0
+            activated = self.expert_activation_grouped(output1, activation_weight)
+            output2 = activated @ down_projs[0]
+            output2 = output2 + (activated @ lora_down_A[0] @ lora_down_B[0]) * self.scale
+            if post_expert_output is not None:
+                output2 = post_expert_output(output2)
+            if per_expert_output is not None:
+                output2 = _apply_per_expert_output(per_expert_output, output2, tokens_per_expert)
+            if self.config.apply_router_weight_after_down:
+                output2 = _apply_router_weight_fp32(output2, empty_probs, torch.float32)
+            y.add_(output2.sum(dtype=torch.float32))
 
         return y
 

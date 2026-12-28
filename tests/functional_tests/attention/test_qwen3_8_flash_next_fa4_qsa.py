@@ -201,7 +201,8 @@ def test_4k_routes_with_sampled_fp64_backward() -> None:
         _assert_parity(actual, expected)
 
 
-def test_model_qsa_layer_parameter_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("backend_name", ["fa4", "triton"])
+def test_model_qsa_layer_parameter_gradients(backend_name: str) -> None:
     import copy
 
     from nemo_automodel.components.models.common import BackendConfig
@@ -230,7 +231,7 @@ def test_model_qsa_layer_parameter_gradients(monkeypatch: pytest.MonkeyPatch) ->
         partial_rotary_factor=0.25,
         rope_parameters={"rope_theta": 10000.0, "rope_type": "default", "partial_rotary_factor": 0.25},
     )
-    backend = BackendConfig(attn="fa4", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
+    backend = BackendConfig(attn=backend_name, linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
     layer = Qwen3_8_FlashNextQSAAttention(config, layer_idx=0, backend=backend).cuda()
     layer.init_weights(buffer_device=torch.device("cuda"))
     reference = copy.deepcopy(layer)
@@ -238,9 +239,9 @@ def test_model_qsa_layer_parameter_gradients(monkeypatch: pytest.MonkeyPatch) ->
     xr = x.detach().clone().requires_grad_()
     freqs = torch.cat((torch.ones(1, 33, 32), torch.zeros(1, 33, 32)), dim=-1).cuda()
     actual = layer(x, freqs_cis=freqs)
-    with monkeypatch.context() as patch:
-        patch.setattr(qsa, "fa4_sparse_gqa_attention", qsa.gathered_qsa_gqa_attention)
-        expected = reference(xr, freqs_cis=freqs)
+
+    reference.qsa_cuda_kernel = qsa.gathered_qsa_gqa_attention
+    expected = reference(xr, freqs_cis=freqs)
     dy = torch.randn_like(actual)
     actual.backward(dy)
     expected.backward(dy)
