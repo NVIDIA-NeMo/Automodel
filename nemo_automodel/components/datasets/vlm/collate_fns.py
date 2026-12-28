@@ -2129,18 +2129,20 @@ def nemotron_omni_collate_fn(
         sample_audio[idx] = waveform
 
     all_images: list[list[PILImage.Image]] = []
-    all_videos: list[tuple[list[PILImage.Image], VideoMetadata | None] | None] = []
+    all_videos: list[tuple[list[PILImage.Image], VideoMetadata] | None] = []
     texts: List[str] = []
 
     for conversation in conversations:
         conv_images: list[PILImage.Image] = []
-        conv_video: tuple[list[PILImage.Image], VideoMetadata | None] | None = None
+        conv_video: tuple[list[PILImage.Image], VideoMetadata] | None = None
         text_conversation = []
         for message in conversation:
             content = message.get("content")
             if isinstance(content, list):
-                text_parts = []
+                text_parts: list[str] = []
                 for item in content:
+                    if isinstance(item, str):
+                        text_parts.append(item)
                     if not isinstance(item, dict):
                         continue
                     t = item.get("type")
@@ -2158,18 +2160,26 @@ def nemotron_omni_collate_fn(
                         if isinstance(vid, str):
                             conv_video = _read_omni_video(vid, max_video_frames)
                         elif isinstance(vid, list):
-                            conv_video = (vid, item.get("metadata"))
+                            metadata = item.get("metadata")
+                            if metadata is None:
+                                # Decoded frames follow Bridge's one-fps timeline unless the source supplies one.
+                                metadata = VideoMetadata(
+                                    total_num_frames=len(vid),
+                                    fps=1.0,
+                                    duration=float(len(vid)),
+                                    frames_indices=list(range(len(vid))),
+                                )
+                            conv_video = (vid, metadata)
                         else:
                             raise ValueError(f"Unsupported video type: {type(vid)}")
                         text_parts.append(video_token)
                     elif t == "text":
                         text_parts.append(item.get("text", ""))
-                text_conversation.append(
-                    {
-                        "role": message["role"],
-                        "content": "".join(text_parts),
-                    }
-                )
+                # Separate parts as in Bridge, preserving any newlines already in the source.
+                for j in range(1, len(text_parts)):
+                    if not text_parts[j - 1].endswith("\n") and not text_parts[j].startswith("\n"):
+                        text_parts[j - 1] += "\n"
+                text_conversation.append({**message, "content": "".join(text_parts)})
             else:
                 text_conversation.append(message)
 
@@ -2213,8 +2223,7 @@ def nemotron_omni_collate_fn(
         if video is not None:
             frames, metadata = video
             kwargs["videos"] = frames
-            if metadata is not None:
-                kwargs["videos_kwargs"] = {"video_metadata": metadata}
+            kwargs["videos_kwargs"] = {"video_metadata": metadata}
         if i in sample_audio:
             kwargs["audio"] = [sample_audio[i]]
 
@@ -2243,14 +2252,21 @@ def nemotron_omni_collate_fn(
     seq_lengths = [ids.shape[0] for ids in all_input_ids]
     target_len = max_length if max_length is not None else max(seq_lengths)
 
+    # Label the rendered ChatML replies before truncation so partial answers keep their prefix.
+    assistant_marker = tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
+    stop_id, newline_id = tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+    labels = all_input_ids[0].new_full((len(all_input_ids), target_len), -100)
     padded_input_ids = []
     padded_attention_masks = []
     for i, (input_ids, attn_mask) in enumerate(zip(all_input_ids, all_attention_masks)):
         seq_len = input_ids.shape[0]
+        row = _build_labels_from_markers(input_ids.unsqueeze(0), assistant_marker, stop_id)[0]
+        # Bridge also supervises the newline immediately after each assistant stop token.
+        row[1:].masked_fill_((row[:-1] == stop_id) & (input_ids[1:] == newline_id), newline_id)
+        labels[i, :seq_len] = row[:target_len]
         if seq_len > target_len and i in sample_pixel_values_videos:
             # Bridge rejects truncation that would leave a video with no training signal.
-            labels = build_labels(input_ids.unsqueeze(0), [conversations[i]], processor)[0, 1:]
-            if (labels != -100).any() and not (labels[: target_len - 1] != -100).any():
+            if (row[1:] != -100).any() and not (labels[i, 1:] != -100).any():
                 raise ValueError(
                     f"Truncating video sample {i} from {seq_len} to {target_len} tokens removes every supervised "
                     "token. Increase max_length or filter overlength samples."
@@ -2355,7 +2371,6 @@ def nemotron_omni_collate_fn(
             if "attention_mask" in audio_inputs:
                 result["sound_attention_mask"] = audio_inputs["attention_mask"].to(torch.long)
 
-    labels = build_labels(result["input_ids"], conversations, processor)
     result["labels"] = labels[:, 1:]
 
     input_shape = result["input_ids"].shape
