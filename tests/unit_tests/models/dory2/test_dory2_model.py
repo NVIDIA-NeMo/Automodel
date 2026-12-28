@@ -20,6 +20,8 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -394,6 +396,60 @@ def test_grouped_activation_checkpointing_gives_identical_gradients(group_size, 
         assert torch.equal(actual[name], grad), name
 
 
+@pytest.mark.cpu_only
+def test_delayed_fp8_groups_select_te_checkpoint_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from torch.utils.checkpoint import checkpoint
+
+    from nemo_automodel.components.models.dory2 import model as dory2_model
+    from nemo_automodel.components.models.dory2.streams import _Stream
+
+    class DelayedRecipe:
+        def delayed(self) -> bool:
+            return True
+
+    class Layer(torch.nn.Module):
+        layer_idx = 0
+
+        def forward(self, hidden: torch.Tensor, stream: _Stream, cond: torch.Tensor | None, slot: int) -> torch.Tensor:
+            """Apply sin to the hidden states ``[tokens, hidden]``.
+
+            Args:
+                hidden: Group input ``[tokens, hidden]``.
+                stream: Packed stream metadata.
+                cond: Optional conditioning vector ``[cond_dim]``, unused.
+                slot: Unused cache slot.
+
+            Returns:
+                Hidden states of the same shape.
+            """
+            return hidden.sin()
+
+    recipe = DelayedRecipe()
+    replay_events = []
+    imported = []
+
+    @contextmanager
+    def autocast(*, enabled: bool, recipe: DelayedRecipe) -> Iterator[None]:
+        replay_events.append((enabled, recipe))
+        yield
+
+    def import_checkpoint(module: str, symbol: str, *, msg: str) -> tuple[bool, Callable[..., torch.Tensor]]:
+        imported.append((module, symbol))
+        return True, checkpoint
+
+    monkeypatch.setattr(dory2_model, "te_autocast", autocast)
+    monkeypatch.setattr(dory2_model, "safe_import_from", import_checkpoint)
+    model = Dory2ForCausalLM(tiny_config(), backend=reference_backend(), checkpoint_group_size=1).train()
+    h = torch.ones((2, 32), requires_grad=True)
+    stream = _Stream(torch.tensor([0, 2], dtype=torch.int32), 2, fp8_recipe=recipe)
+    result = model.model._run_segment([Layer()], h, stream, None, 0, None)
+    assert replay_events == []
+    result.sum().backward()
+    assert imported == [("transformer_engine.pytorch", "checkpoint")]
+    assert replay_events == [(False, recipe)]
+    torch.testing.assert_close(h.grad, h.detach().cos())
+
+
 def test_checkpoint_group_size_rejects_trainer_activation_checkpointing():
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
@@ -661,6 +717,94 @@ def test_te_attention_linears_and_fp8_run_the_released_path():
     with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
         logits = model(rows, attention_mask=mask).logits
     assert torch.isfinite(logits).all()
+
+
+@requires_cuda
+@pytest.mark.parametrize("num_loops", [1, 2])
+def test_delayed_fp8_grouped_checkpoint_preserves_resumed_projection_state(
+    monkeypatch: pytest.MonkeyPatch, num_loops: int
+) -> None:
+    pytest.importorskip("transformer_engine.pytorch")
+    import transformer_engine.pytorch as te
+    from transformer_engine.common.recipe import DelayedScaling
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    available, reason = FP8GlobalStateManager.is_fp8_available()
+    if not available:
+        pytest.skip(reason)
+
+    config = tiny_config(hidden_size=128, intermediate_size=256, num_attention_heads=4, head_dim=32)
+    backend = reference_backend(linear="te")
+    recipe = DelayedScaling(amax_history_len=16, reduce_amax=False)
+    ids = torch.arange(32, device="cuda").reshape(2, 16)
+
+    def build(group_size: int) -> Dory2ForCausalLM:
+        return Dory2ForCausalLM(config, backend, checkpoint_group_size=group_size).cuda().to(torch.bfloat16).train()
+
+    ScalingState = dict[str, tuple[torch.Tensor, torch.Tensor]]
+    Update = tuple[torch.Tensor, dict[str, torch.Tensor | None], tuple[ScalingState, ScalingState]]
+
+    def state(model: Dory2ForCausalLM, direction: str) -> ScalingState:
+        """Snapshot each TE Linear's scale ``[quantizers]`` and history ``[steps, quantizers]``."""
+        result = {}
+        for name, module in model.named_modules():
+            if isinstance(module, te.Linear):
+                scaling = module.fp8_meta[direction]
+                result[name] = scaling.scale.clone(), scaling.amax_history.clone()
+        return result
+
+    def resumed_update(group_size: int) -> tuple[list[Update], dict[str, torch.Tensor]]:
+        FP8GlobalStateManager.reset()
+        model = build(group_size)
+        # The test generated this state locally. Limit TE's legacy pickle opt-in to this load.
+        with monkeypatch.context() as checkpoint_env:
+            checkpoint_env.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
+            model.load_state_dict(saved)
+        attention = model.model.layers[1].mixer
+        assert attention.q_proj.fp8_meta["scaling_fwd"].scale[0].item() == 2
+        assert attention.k_proj.fp8_meta["scaling_fwd"].scale[0].item() == 16
+        optimizer = torch.optim.SGD(model.parameters(), lr=1e-3)
+        updates = []
+        for offset in (7, 13):
+            batch = (ids + offset) % config.vocab_size
+            optimizer.zero_grad(set_to_none=True)
+            with te.autocast(enabled=True, recipe=recipe):
+                output = model(batch, labels=batch, num_loops=num_loops)
+            forward_state = state(model, "scaling_fwd")
+            output.loss.backward()
+            after_backward = state(model, "scaling_fwd")
+            torch.testing.assert_close(after_backward, forward_state, rtol=0, atol=0)
+            updates.append(
+                (
+                    output.logits.detach(),
+                    {name: p.grad for name, p in model.named_parameters()},
+                    (after_backward, state(model, "scaling_bwd")),
+                )
+            )
+            optimizer.step()
+        return updates, {name: param.detach() for name, param in model.named_parameters()}
+
+    FP8GlobalStateManager.reset()
+    try:
+        torch.manual_seed(42)
+        initial = build(0)
+        with te.autocast(enabled=True, recipe=recipe):
+            warmup = initial(ids, labels=ids, num_loops=num_loops).loss
+        warmup.backward()
+        # Projections that consume the same activation can have distinct saved input scales.
+        projections = initial.model.layers[1].mixer
+        with torch.no_grad():
+            projections.q_proj.fp8_meta["scaling_fwd"].scale[0].fill_(2)
+            projections.k_proj.fp8_meta["scaling_fwd"].scale[0].fill_(16)
+        saved = copy.deepcopy(initial.state_dict())
+        ordinary, ordinary_parameters = resumed_update(0)
+        grouped, grouped_parameters = resumed_update(2)
+        for actual, expected in zip(grouped, ordinary, strict=True):
+            torch.testing.assert_close(actual[:2], expected[:2], rtol=3e-3, atol=3e-4)
+            torch.testing.assert_close(actual[2], expected[2], rtol=0, atol=0)
+        torch.testing.assert_close(grouped_parameters, ordinary_parameters, rtol=3e-3, atol=3e-4)
+    finally:
+        FP8GlobalStateManager.reset()
 
 
 def test_dory2_imports_and_runs_on_cpu_without_fla_and_transformer_engine():

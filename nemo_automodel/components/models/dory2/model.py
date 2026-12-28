@@ -44,7 +44,9 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -74,6 +76,7 @@ from nemo_automodel.components.models.dory2.layers import (
     Dory2RMSNorm,
     Dory2StateUpdate,
     ZeroInitLinear,
+    te_autocast,
 )
 from nemo_automodel.components.models.dory2.parallelization import PARALLELIZER
 from nemo_automodel.components.models.dory2.streams import (
@@ -88,6 +91,7 @@ from nemo_automodel.components.models.dory2.streams import (
     _thd_stream,
 )
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
+from nemo_automodel.shared.import_utils import safe_import_from
 
 if TYPE_CHECKING:
     pass
@@ -242,6 +246,23 @@ class Dory2Model(nn.Module):
             return h
         from torch.utils.checkpoint import checkpoint
 
+        checkpoint_group = partial(checkpoint, use_reentrant=False)
+        recipe = stream.fp8_recipe
+        if recipe is not None and recipe.delayed():
+            _, te_checkpoint = safe_import_from(
+                "transformer_engine.pytorch",
+                "checkpoint",
+                msg="Dory2 delayed FP8 activation checkpointing requires Transformer Engine's checkpoint API",
+            )
+
+            def replay_contexts() -> tuple[AbstractContextManager, AbstractContextManager]:
+                # TE checkpoint restores the saved delayed scales for the replay
+                # and opens its own FP8 autocast there. An enclosing disabled
+                # context keeps replay from advancing the live amax history.
+                return nullcontext(), te_autocast(enabled=False, recipe=recipe)
+
+            checkpoint_group = partial(te_checkpoint, use_reentrant=False, context_fn=replay_contexts)
+
         def run_group(x: torch.Tensor, group: list[Dory2DecoderLayer], c: torch.Tensor | None) -> torch.Tensor:
             """Run ``group`` on ``x`` of shape [tokens, hidden] with the conditioning vector ``c`` of shape
             [cond_dim] (or None); returns [tokens, hidden]."""
@@ -255,7 +276,7 @@ class Dory2Model(nn.Module):
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group, cond)
             else:
-                h = checkpoint(run_group, h, group, cond, use_reentrant=False)
+                h = checkpoint_group(run_group, h, group, cond)
             if all_hidden is not None:
                 all_hidden.append(h)
         return h
