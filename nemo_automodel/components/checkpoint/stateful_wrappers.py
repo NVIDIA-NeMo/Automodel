@@ -78,6 +78,13 @@ _PREFIX = "model."
 
 
 @runtime_checkable
+class WeightDerivedStateOptimizer(Protocol):
+    """Optimizer whose constructor copies model weights into state that ``step`` writes back (Muown, gradient sketch)."""
+
+    def reset_master_weights(self) -> None: ...
+
+
+@runtime_checkable
 class SketchStateOptimizer(Protocol):
     """Optimizer exposing extra state that DCP's optimizer state dict does not carry (gradient sketch).
 

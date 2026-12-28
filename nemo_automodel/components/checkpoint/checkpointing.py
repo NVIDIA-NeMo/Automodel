@@ -79,7 +79,11 @@ from nemo_automodel.components.checkpoint.conversion_mapping import (
 )
 from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
 from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart, StateDictAdapter
-from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState, OptimizerState
+from nemo_automodel.components.checkpoint.stateful_wrappers import (
+    ModelState,
+    OptimizerState,
+    WeightDerivedStateOptimizer,
+)
 from nemo_automodel.components.checkpoint.utils import (
     ensure_tied_lm_head,
     estimate_state_dict_bytes,
@@ -956,7 +960,8 @@ class Checkpointer:
         Load optimizer (and optional scheduler) state from `weights_path/optim` using DCP.
 
         If `save_optimizer` recorded that it skipped this checkpoint's optimizer state, the
-        optimizer and scheduler are left at their freshly-constructed state and a warning is
+        optimizer and scheduler are left at their freshly-constructed state, except that state
+        copied from the model weights is rebased onto the loaded weights, and a warning is
         logged. Otherwise missing optimizer state is an error.
 
         Args:
@@ -974,6 +979,11 @@ class Checkpointer:
                 "checkpoint was written). Resuming with a freshly-initialized optimizer/scheduler.",
                 optimizer_path,
             )
+            # The optimizer was built before the checkpoint weights were loaded. Without this, its first step
+            # writes the pre-load values back into the model.
+            for part in [optimizer] if isinstance(optimizer, torch.optim.Optimizer) else optimizer:
+                if isinstance(part, WeightDerivedStateOptimizer):
+                    part.reset_master_weights()
             return
 
         optimizer_state = OptimizerState(
