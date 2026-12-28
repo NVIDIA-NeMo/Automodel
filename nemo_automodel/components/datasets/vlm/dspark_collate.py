@@ -38,6 +38,7 @@ from torch.utils.data import DataLoader, DistributedSampler
 from nemo_automodel.components.datasets.vlm.collate_fns import (
     HAVE_QWEN_VL_UTILS,
     _ensure_rgb,
+    _refuse_train_on_last_turn_only,
     build_labels_from_template,
 )
 from nemo_automodel.components.datasets.vlm.fake_image import (
@@ -86,6 +87,7 @@ def dspark_vlm_collate_fn(
     tokens in ``attention_mask`` does not prevent that, because the span lookup
     never consults ``attention_mask``.
     """
+    _refuse_train_on_last_turn_only(examples, "dspark_vlm_collate_fn")
     if not HAVE_QWEN_VL_UTILS:
         raise ImportError(MISSING_QWEN_VL_UTILS_MSG)
 

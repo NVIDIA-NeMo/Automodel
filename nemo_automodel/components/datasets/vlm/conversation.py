@@ -40,3 +40,4 @@ class ConversationSample(TypedDict, total=False):
     conversation: list[ConversationMessage]
     mm_inputs_meta: dict[str, MediaValue]
     _text_tokens: int
+    train_on_last_turn_only: bool
