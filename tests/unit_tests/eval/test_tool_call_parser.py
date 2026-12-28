@@ -200,6 +200,61 @@ def test_parse_invoke_reads_a_marked_string_verbatim():
     assert parse_tool_calls(text)[0].arguments == {"content": '\n{"a": 1}\n'}
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"), [("null", None), ("3", 3), ("true", True), ('["a"]', ["a"]), ('"a"', "a")]
+)
+def test_parse_invoke_reads_a_value_marked_as_json_without_the_schema(value, expected):
+    schema = {"type": ["string", "null", "integer", "boolean", "array"]}
+    tools = [{"type": "function", "function": {"name": "echo", "parameters": {"properties": {"v": schema}}}}]
+    text = f'<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="v" string="false">{value}</｜DSML｜parameter>\n</｜DSML｜invoke>'
+    [call] = parse_tool_calls(text, tools=tools)
+    assert (call.arguments, call.arguments_valid_json) == ({"v": expected}, True)
+
+
+def test_parse_invoke_flags_a_value_marked_as_json_that_is_not_json():
+    text = '<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="v" string="false">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>'
+    [call] = parse_tool_calls(text)
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("echo", {}, False)
+
+
+INVOKE_QUOTE = '<invoke name="x"></invoke>'
+DSML_QUOTE = '<｜DSML｜invoke name="x"><｜DSML｜parameter name="k" string="true">1</｜DSML｜parameter></｜DSML｜invoke>'
+KIMI_QUOTE = "<|tool_call_begin|>functions.x:0<|tool_call_argument_begin|>{}<|tool_call_end|>"
+DEEPSEEK_QUOTE = "<｜tool▁call▁begin｜>x<｜tool▁sep｜>{}<｜tool▁call▁end｜>"
+
+
+@pytest.mark.parametrize(
+    ("template", "quote"),
+    [
+        ('<invoke name="write">\n<parameter name="text">QUOTE</parameter>\n</invoke>', INVOKE_QUOTE),
+        ('<invoke name="write">\n<parameter name="text">QUOTE</parameter>\n</invoke>', DSML_QUOTE),
+        (
+            '<｜DSML｜invoke name="write">\n<｜DSML｜parameter name="text" string="true">QUOTE</｜DSML｜parameter>\n</｜DSML｜invoke>',
+            '<invoke name="x"><parameter name="k">1</parameter></invoke>',
+        ),
+        (
+            '<|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{"text": "QUOTE"}<|tool_call_end|>',
+            KIMI_QUOTE,
+        ),
+        ('<｜tool▁call▁begin｜>write<｜tool▁sep｜>{"text": "QUOTE"}<｜tool▁call▁end｜>', DEEPSEEK_QUOTE),
+        ('[TOOL_CALLS]write[ARGS]{"text": "QUOTE"}', KIMI_QUOTE),
+        ('[TOOL_CALLS][{"name": "write", "arguments": {"text": "QUOTE"}}]', DEEPSEEK_QUOTE),
+        ('<|python_tag|>{"name": "write", "parameters": {"text": "QUOTE"}}', KIMI_QUOTE),
+        ('{"name": "write", "arguments": {"text": "QUOTE"}}', DEEPSEEK_QUOTE),
+    ],
+)
+def test_parse_calls_ignores_call_syntax_quoted_in_an_argument(template, quote):
+    [call] = parse_tool_calls(template.replace("QUOTE", quote))
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("write", {"text": quote}, True)
+
+
+@pytest.mark.parametrize("quote", [KIMI_QUOTE, DEEPSEEK_QUOTE])
+def test_parse_named_call_ignores_call_syntax_quoted_in_a_list_argument(quote):
+    text = f'<|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{{"lines": ["{quote}"]}}<|tool_call_end|>'
+    [call] = parse_tool_calls(text)
+    assert (call.name, call.arguments) == ("write", {"lines": [quote]})
+
+
 def test_parse_llama_python_tag():
     text = '<|python_tag|>{"name": "search", "parameters": {"q": "cats"}}<|eom_id|>'
     calls = parse_tool_calls(text)
