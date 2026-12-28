@@ -14,15 +14,14 @@
 
 """Fused nGPT kernels: L2 normalization, scaled L2 normalization and SLERP residual updates.
 
-Each kernel handles one row of the last dimension per Triton program, accumulates in fp32 and writes
-the input dtype, which reproduces the reference Triton nGPT kernels' forward numerics.
+The normalization kernels accumulate in fp32 and write the input dtype, which reproduces the reference
+Triton nGPT kernels' forward numerics.
 CPU tensors (and environments without Triton) use the equivalent PyTorch expressions.
 
 Tensor contracts: the public functions and autograd functions document their shapes. The ``@triton.jit`` kernels
 and the ``torch.library`` custom ops operate on row-major ``[rows, D]`` views of those tensors (all leading
-dimensions flattened into rows, unit stride along ``D``), one program per row (SwiGLU: per element block); per-channel
-scales are ``[D]`` (``scaled_l2norm``: ``[num_scale_rows, D]``, indexed by ``row % num_scale_rows``). They take
-plain local tensors: DTensor shards are unwrapped by the callers.
+dimensions flattened into rows, unit stride along ``D``). Per-channel scales are ``[D]`` (``scaled_l2norm``: ``[num_scale_rows, D]``,
+indexed by ``row % num_scale_rows``). Callers unwrap DTensor shards before passing local tensors.
 """
 
 from __future__ import annotations
@@ -448,39 +447,92 @@ if HAVE_TRITON:
 
     @triton.jit
     def _slerp_bwd(
-        DY, A, B, LR, DA, DB, DLR_PART, stride, D: tl.constexpr, eps, BLOCK_D: tl.constexpr, WRITE_PART: tl.constexpr
+        DY,
+        A,
+        B,
+        LR,
+        DA,
+        DB,
+        DLR_PART,
+        n_rows,
+        stride,
+        D: tl.constexpr,
+        eps,
+        BLOCK_D: tl.constexpr,
+        WRITE_PART: tl.constexpr,
+        ROWS_PER_PROGRAM: tl.constexpr,
     ):
-        """Backward of :func:`_slerp_fwd` for one row.
+        """Backward of :func:`_slerp_fwd` for a group of rows.
 
-        ``DY`` / ``DA`` / ``DB``: incoming gradient and the gradients of ``A`` / ``B``, ``[rows, D]`` with the shared
-        row stride ``stride``; ``A`` / ``B`` / ``LR`` / ``eps``: as in the forward. ``DLR_PART``: contiguous fp32
-        ``[rows, D]`` per-row partials of the ``LR`` gradient, written only when the constexpr ``WRITE_PART`` is set.
-        ``D`` / ``BLOCK_D`` as in the forward.
+        ``DY`` / ``DA`` / ``DB``: incoming gradient and the gradients of ``A`` / ``B``, ``[n_rows, D]`` with a shared
+        row stride. ``DLR_PART``: contiguous fp32 ``[ceil(n_rows / ROWS_PER_PROGRAM), D]`` partials of the
+        ``LR`` gradient, written only when ``WRITE_PART`` is set. ``A`` / ``B`` / ``LR`` / ``eps``: as in the forward.
         """
-        # Recompute the forward in fp32, then back-propagate through the three normalizations.
-        row = tl.program_id(0).to(tl.int64)  # int64: row * stride exceeds 2^31 at >130k tokens
+        program = tl.program_id(0).to(tl.int64)  # Row offsets can exceed 2^31.
         cols = tl.arange(0, BLOCK_D)
-        mask = cols < D
-        a = tl.load(A + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
-        b = tl.load(B + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(DY + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
-        lr = tl.load(LR + cols, mask=mask, other=0.0)
-        ra = 1.0 / tl.sqrt(tl.sum(a * a, axis=0) + eps)
-        rb = 1.0 / tl.sqrt(tl.sum(b * b, axis=0) + eps)
-        ya = a * ra
-        yb = b * rb
-        s = ya + lr * (yb - ya)
-        rs = 1.0 / tl.sqrt(tl.sum(s * s, axis=0) + eps)
-        y = s * rs
-        ds = (dy - y * tl.sum(dy * y, axis=0)) * rs
-        dya = ds * (1.0 - lr)
-        dyb = ds * lr
-        da = (dya - ya * tl.sum(dya * ya, axis=0)) * ra
-        db = (dyb - yb * tl.sum(dyb * yb, axis=0)) * rb
-        tl.store(DA + row * stride + cols, da.to(DA.dtype.element_ty), mask=mask)
-        tl.store(DB + row * stride + cols, db.to(DB.dtype.element_ty), mask=mask)
+        lr = tl.load(LR + cols, mask=cols < D, other=0.0)
+        partial = tl.full((BLOCK_D,), 0.0, tl.float32)
+        for offset in tl.static_range(ROWS_PER_PROGRAM):
+            row = program * ROWS_PER_PROGRAM + offset
+            mask = cols < D
+            if ROWS_PER_PROGRAM > 1:
+                mask = mask & (row < n_rows)
+            # Recompute the forward in fp32, then differentiate the three normalizations.
+            a = tl.load(A + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
+            b = tl.load(B + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
+            dy = tl.load(DY + row * stride + cols, mask=mask, other=0.0).to(tl.float32)
+            ra = 1.0 / tl.sqrt(tl.sum(a * a, axis=0) + eps)
+            rb = 1.0 / tl.sqrt(tl.sum(b * b, axis=0) + eps)
+            ya = a * ra
+            yb = b * rb
+            s = ya + lr * (yb - ya)
+            rs = 1.0 / tl.sqrt(tl.sum(s * s, axis=0) + eps)
+            y = s * rs
+            ds = (dy - y * tl.sum(dy * y, axis=0)) * rs
+            dya = ds * (1.0 - lr)
+            dyb = ds * lr
+            da = (dya - ya * tl.sum(dya * ya, axis=0)) * ra
+            db = (dyb - yb * tl.sum(dyb * yb, axis=0)) * rb
+            tl.store(DA + row * stride + cols, da.to(DA.dtype.element_ty), mask=mask)
+            tl.store(DB + row * stride + cols, db.to(DB.dtype.element_ty), mask=mask)
+            if WRITE_PART:
+                contribution = ds * (yb - ya)
+                if ROWS_PER_PROGRAM > 1:
+                    contribution = tl.where(row < n_rows, contribution, 0.0)
+                partial += contribution
         if WRITE_PART:
-            tl.store(DLR_PART + row * D + cols, ds * (yb - ya), mask=mask)
+            tl.store(DLR_PART + program * D + cols, partial, mask=cols < D)
+
+    def _launch_slerp_backward(
+        dy: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lr: torch.Tensor, eps: float, need_lr: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Return activation gradients and an optional fp32 step gradient for contiguous ``[rows, D]`` inputs."""
+        n_rows, width = a.shape
+        da, db = torch.empty_like(a), torch.empty_like(b)
+        # Keep enough independent programs on short inputs and bound each program's register use.
+        rows_per_program = 4 if need_lr and n_rows >= 4096 and width <= 4096 else 1
+        programs = triton.cdiv(n_rows, rows_per_program)
+        partials = torch.empty((programs, width), dtype=torch.float32, device=a.device) if need_lr else da
+        if n_rows:
+            _slerp_bwd[(programs,)](
+                dy,
+                a,
+                b,
+                lr,
+                da,
+                db,
+                partials,
+                n_rows,
+                a.stride(0),
+                width,
+                eps,
+                BLOCK_D=triton.next_power_of_2(width),
+                WRITE_PART=need_lr,
+                ROWS_PER_PROGRAM=rows_per_program,
+                num_warps=8 if rows_per_program > 1 and width > 1024 else 4,
+            )
+        dlr = partials.sum(0) if need_lr else None
+        return da, db, dlr
 
 
 class _L2NormContext(Protocol):
@@ -621,7 +673,6 @@ class _SlerpL2NormContext(Protocol):
 
     alpha_scale: float
     eps: float
-    block: int
     b_dtype: torch.dtype
 
     @property
@@ -662,7 +713,7 @@ class _SlerpL2Norm(torch.autograd.Function):
         block = triton.next_power_of_2(d)
         _slerp_fwd[(a2.shape[0],)](a2, b2, lr, y, a2.stride(0), d, eps, BLOCK_D=block)
         ctx.save_for_backward(a2, b2, alpha, lr)
-        ctx.alpha_scale, ctx.eps, ctx.block, ctx.b_dtype = alpha_scale, eps, block, b.dtype
+        ctx.alpha_scale, ctx.eps, ctx.b_dtype = alpha_scale, eps, b.dtype
         return y.view(a.shape)
 
     @staticmethod
@@ -676,24 +727,20 @@ class _SlerpL2Norm(torch.autograd.Function):
 
         Returns:
             ``(da, db, dalpha, None, None)``: ``da`` with the shape of ``dy`` in ``a``'s dtype; ``db`` with that shape
-            in ``b``'s original dtype; ``dalpha`` ``[D]`` in ``alpha``'s dtype (the fp32 per-row partials summed over
+            in ``b``'s original dtype; ``dalpha`` ``[D]`` in ``alpha``'s dtype (the fp32 partials summed over
             all leading dimensions, times ``sign(alpha * alpha_scale) * alpha_scale``) or ``None`` when ``alpha``
             needs no gradient; no gradients for ``alpha_scale`` and ``eps``.
         """
         a2, b2, alpha, lr = ctx.saved_tensors
         d = a2.shape[1]
         dy2 = dy.contiguous().view(-1, d).to(a2.dtype)
-        da, db = torch.empty_like(a2), torch.empty_like(b2)
         need_alpha = ctx.needs_input_grad[2]
-        dlr_part = torch.empty(a2.shape, dtype=torch.float32, device=a2.device) if need_alpha else da
-        _slerp_bwd[(a2.shape[0],)](
-            dy2, a2, b2, lr, da, db, dlr_part, a2.stride(0), d, ctx.eps, BLOCK_D=ctx.block, WRITE_PART=need_alpha
-        )
+        da, db, dlr = _launch_slerp_backward(dy2, a2, b2, lr, ctx.eps, need_alpha)
         dalpha = None
-        if need_alpha:
+        if dlr is not None:
             # lr = |alpha * c|  =>  d alpha = d lr * sign(alpha * c) * c
             scaled = alpha.float() * ctx.alpha_scale
-            dalpha = (dlr_part.sum(0) * torch.sign(scaled) * ctx.alpha_scale).to(alpha.dtype)
+            dalpha = (dlr * torch.sign(scaled) * ctx.alpha_scale).to(alpha.dtype)
         return da.view(dy.shape), db.view(dy.shape).to(ctx.b_dtype), dalpha, None, None
 
 
@@ -1332,17 +1379,10 @@ if HAVE_TRITON:
 
         Returns:
             ``(da, db, dlr)``: ``da`` / ``db`` ``[rows, D]`` in ``a2``'s / ``b2``'s dtype; ``dlr`` fp32 ``[D]`` (the
-            per-row partials summed over the rows), or zeros when ``need_lr`` is false.
+            partials summed over the rows), or zeros when ``need_lr`` is false.
         """
-        d = a2.shape[1]
-        da, db = torch.empty_like(a2), torch.empty_like(b2)
-        part = torch.empty(a2.shape, dtype=torch.float32, device=a2.device) if need_lr else da
-        if a2.shape[0]:
-            _slerp_bwd[(a2.shape[0],)](
-                dy2, a2, b2, lr, da, db, part, a2.stride(0), d, eps, BLOCK_D=_block(d), WRITE_PART=need_lr
-            )
-        dlr = part.sum(0) if need_lr else torch.zeros_like(lr)
-        return da, db, dlr
+        da, db, dlr = _launch_slerp_backward(dy2, a2, b2, lr, eps, need_lr)
+        return da, db, dlr if dlr is not None else torch.zeros_like(lr)
 
     @_op_slerp_bwd.register_fake
     def _(
