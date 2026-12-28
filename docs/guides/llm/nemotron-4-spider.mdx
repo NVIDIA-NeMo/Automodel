@@ -92,7 +92,9 @@ train_spider() {
 }
 ```
 
-Select the command for your model and training method. The YAML defaults are for Lightning. The last two arguments set the node count and peak learning rate. Full SFT uses `5e-6` for Lightning and `1e-6` for Super. LoRA uses `2e-4` for both models.
+Select the command for your model and training method. The YAML defaults are for Lightning. The last two arguments set the node count and peak learning rate.
+
+For full SFT, we kept `5e-6` for Lightning, chose `1e-6` over `5e-6` for Super based on Spider development accuracy, and recommend tuning the learning rate on your own validation set. LoRA uses `2e-4` for both models.
 
 ```bash
 train_spider lightning lora "$LIGHTNING" 1 2.0e-4
