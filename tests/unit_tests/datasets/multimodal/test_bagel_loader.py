@@ -14,7 +14,7 @@
 
 """Tests for typed BAGEL dataset and dataloader construction."""
 
-from unittest.mock import ANY, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 from torch.utils.data import IterableDataset
@@ -22,6 +22,7 @@ from torch.utils.data import IterableDataset
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.multimodal.datasets import BagelDatasetConfig
 from nemo_automodel.components.datasets.multimodal.loader import BagelDataloaderConfig
+from nemo_automodel.components.datasets.multimodal.packing import PackedDataset
 from nemo_automodel.recipes._typed_config import RecipeConfig
 
 
@@ -145,3 +146,33 @@ def test_recipe_config_resolves_bagel_dataset_and_dataloader_fields():
     assert config.num_workers == 2
     assert config.pin_memory is False
     assert config.prefetch_factor == 4
+
+
+@pytest.mark.parametrize(("global_seed", "expected"), [(0, 1), (None, 35), (23, 47)])
+def test_packing_seed_prefers_explicit_global_seed(global_seed: int | None, expected: int) -> None:
+    # Stop at group iteration, after seeding but before any sample is consumed.
+    group = Mock()
+    group.__iter__ = Mock(side_effect=RuntimeError("group reached"))
+    with patch.object(PackedDataset, "build_datasets", return_value=([group], [False], [1])):
+        dataset = PackedDataset(
+            data_config=BagelDatasetConfig(),
+            tokenizer=None,
+            special_tokens={},
+            local_rank=1,
+            world_size=2,
+            num_workers=1,
+            dataset_info={},
+            global_seed=global_seed,
+        )
+    dataset.set_epoch(17)
+
+    with (
+        patch("random.seed") as python_seed,
+        patch("numpy.random.seed") as numpy_seed,
+        patch("torch.manual_seed") as torch_seed,
+        pytest.raises(RuntimeError, match="group reached"),
+    ):
+        next(iter(dataset))
+
+    for seed in (python_seed, numpy_seed, torch_seed):
+        seed.assert_called_once_with(expected)
