@@ -32,14 +32,21 @@ def test_model_shares_one_rope_cache_without_checkpoint_changes() -> None:
     )
 
 
-def test_logits_do_not_depend_on_absolute_position() -> None:
-    """Local layers see relative positions and global layers none, so a common offset must not change the output."""
-    config = tiny_config(hidden_size=64, head_dim=16, max_position_embeddings=1_048_576)
-    model = ErgoForCausalLM(config, backend=backend())
-    model.initialize_weights(torch.device("cpu"), torch.float32)
-    ids = torch.tensor([[2, 3, 5, 7, 11, 13, 17, 19]])
-    positions = torch.arange(ids.shape[1]).unsqueeze(0)
-    reference = model(ids, position_ids=positions).logits
-    for offset in (130_000, 1_000_000):
-        shifted = model(ids, position_ids=positions + offset).logits
-        torch.testing.assert_close(shifted, reference, rtol=1e-4, atol=1e-5)
+def test_long_positions_use_execution_device_fp32_table() -> None:
+    """SGLang's FP32 angles intentionally differ from the old FP64 CPU table."""
+    from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
+
+    config = tiny_config(hidden_size=64, head_dim=16, max_position_embeddings=1_000_010)
+    cache = ErgoRotaryFrequencies(config)
+    positions = torch.tensor([[0, 519, 130_000, 1_000_000]])
+    actual = cache(positions)
+    inv_freq = 1.0 / (config.rope_theta ** (torch.arange(0, 16, 2).float() / 16))
+    angles = torch.einsum("i,j->ij", torch.arange(config.max_position_embeddings).float(), inv_freq)
+    expected = torch.complex(angles.cos(), angles.sin())[positions]
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    old_angles = positions.double().unsqueeze(-1) * inv_freq.double()
+    old = torch.polar(torch.ones_like(old_angles), old_angles).to(torch.complex64)
+    assert not torch.equal(actual, old)
+    cache.to(dtype=torch.bfloat16)
+    assert cache._device_frequencies is None
+    assert cache(positions).dtype == torch.complex64

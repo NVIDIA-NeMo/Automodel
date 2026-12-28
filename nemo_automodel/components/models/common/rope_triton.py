@@ -36,6 +36,8 @@ Numerics follow the eager path by construction wherever PyTorch allows it:
   and devices. A small eager multiplication selects the matching order once per device;
   only that choice is cached for the process lifetime. The same order is used for the
   conjugate in the backward. Unrecognized arithmetic defaults to the first-product order.
+* Callers with real-valued rotary arithmetic can set ``fuse_multiply_add=False`` to
+  preserve separately rounded products in both forward and backward.
 * The FP32 result is rounded to ``values.dtype`` with round-to-nearest-even, exactly as
   ``Tensor.to`` rounds.
 """
@@ -109,6 +111,7 @@ if HAVE_TRITON:
         stride_head,
         NEGATE_SIN: tl.constexpr,
         IMAGINARY_SECOND_PRODUCT: tl.constexpr,
+        FUSE_MULTIPLY_ADD: tl.constexpr,
         BLOCK_R: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
@@ -137,6 +140,8 @@ if HAVE_TRITON:
             NEGATE_SIN: Rotate by the conjugate frequency.
             IMAGINARY_SECOND_PRODUCT: Fuse ``x1 * cos`` in the imaginary component
                 to match the installed eager CUDA complex multiplication.
+            FUSE_MULTIPLY_ADD: Match complex multiplication's fused products; false
+                preserves separately rounded products for real-valued RoPE.
             BLOCK_R: Rows handled by one program.
             BLOCK_K: Power-of-two pair extent per row, at least ``pair_offset + pairs``.
         """
@@ -166,22 +171,28 @@ if HAVE_TRITON:
 
         x0_fp32 = x0.to(tl.float32)
         x1_fp32 = x1.to(tl.float32)
-        rotated0 = tl.fma(x0_fp32, cos, -(x1_fp32 * sin))
-        # Both branches compute x0 * sin + x1 * cos. FMA rounds its product and
-        # sum together; the other product rounds separately, so swapping the
-        # fused product can change the last bits. Match the contraction order
-        # observed in PyTorch's complex multiply on this device for exact parity.
-        if IMAGINARY_SECOND_PRODUCT:
-            rotated1 = tl.fma(x1_fp32, cos, x0_fp32 * sin)
+        if FUSE_MULTIPLY_ADD:
+            rotated0 = tl.fma(x0_fp32, cos, -(x1_fp32 * sin))
+            # Both branches compute x0 * sin + x1 * cos. FMA rounds its product and
+            # sum together; the other product rounds separately, so swapping the
+            # fused product can change the last bits. Match the contraction order
+            # observed in PyTorch's complex multiply on this device for exact parity.
+            if IMAGINARY_SECOND_PRODUCT:
+                rotated1 = tl.fma(x1_fp32, cos, x0_fp32 * sin)
+            else:
+                rotated1 = tl.fma(x0_fp32, sin, x1_fp32 * cos)
         else:
-            rotated1 = tl.fma(x0_fp32, sin, x1_fp32 * cos)
+            rotated0 = x0_fp32 * cos - x1_fp32 * sin
+            rotated1 = x1_fp32 * cos + x0_fp32 * sin
         y0 = tl.where(rotary_mask[None, :], rotated0.to(x0.dtype), x0)
         y1 = tl.where(rotary_mask[None, :], rotated1.to(x1.dtype), x1)
         output_offset = row * channels
         tl.store(output_ptr + output_offset[:, None, None] + channel[None, :, :], tl.join(y0, y1), mask=mask)
 
 
-def _launch(values: torch.Tensor, frequencies: torch.Tensor, *, negate_sin: bool) -> torch.Tensor:
+def _launch(
+    values: torch.Tensor, frequencies: torch.Tensor, *, negate_sin: bool, fuse_multiply_add: bool
+) -> torch.Tensor:
     """Run the fused kernel over ``values`` and return a new contiguous tensor.
 
     Args:
@@ -190,6 +201,8 @@ def _launch(values: torch.Tensor, frequencies: torch.Tensor, *, negate_sin: bool
             strided channel dimension is made contiguous first.
         frequencies: Contiguous FP32 tensor of shape [batch, sequence, pairs, 2].
         negate_sin: Rotate by the conjugate frequency.
+        fuse_multiply_add: Fuse products as in complex multiplication; false rounds
+            each FP32 product separately before addition.
 
     Returns:
         Contiguous tensor with the shape and dtype of ``values``.
@@ -225,10 +238,12 @@ def _launch(values: torch.Tensor, frequencies: torch.Tensor, *, negate_sin: bool
         values.stride(1),
         stride_head,
         NEGATE_SIN=negate_sin,
-        IMAGINARY_SECOND_PRODUCT=_imaginary_fma_uses_second_product(values.device),
+        IMAGINARY_SECOND_PRODUCT=_imaginary_fma_uses_second_product(values.device) if fuse_multiply_add else False,
+        FUSE_MULTIPLY_ADD=fuse_multiply_add,
         BLOCK_R=block_r,
         BLOCK_K=block_k,
         num_warps=num_warps,
+        enable_fp_fusion=fuse_multiply_add,
     )
     return output
 
@@ -237,6 +252,7 @@ class _RopeContext(Protocol):
     saved_tensors: tuple[torch.Tensor, ...]
     needs_input_grad: tuple[bool, ...]
     inverse: bool
+    fuse_multiply_add: bool
 
     def save_for_backward(self, *tensors: torch.Tensor) -> None: ...
 
@@ -245,26 +261,56 @@ class _FusedRope(torch.autograd.Function):
     """Rotate with the fused kernel and rotate the gradient by the conjugate frequency."""
 
     @staticmethod
-    def forward(ctx: _RopeContext, values: torch.Tensor, frequencies: torch.Tensor, inverse: bool) -> torch.Tensor:
+    def forward(
+        ctx: _RopeContext, values: torch.Tensor, frequencies: torch.Tensor, inverse: bool, fuse_multiply_add: bool
+    ) -> torch.Tensor:
+        """Rotate input channel pairs and save frequencies for backward.
+
+        Args:
+            ctx: Autograd context that owns the saved frequencies.
+            values: Tensor of shape [batch, sequence, channels] or [batch, sequence, heads, channels].
+            frequencies: FP32 tensor of shape [batch, sequence, pairs, 2], with cosine/sine in the last axis.
+            inverse: Conjugate the rotation.
+            fuse_multiply_add: Preserve complex-product contraction when true.
+
+        Returns:
+            Rotated tensor with the shape and dtype of ``values``.
+        """
         ctx.save_for_backward(frequencies)
         ctx.inverse = inverse
-        return _launch(values, frequencies, negate_sin=inverse)
+        ctx.fuse_multiply_add = fuse_multiply_add
+        return _launch(values, frequencies, negate_sin=inverse, fuse_multiply_add=fuse_multiply_add)
 
     @staticmethod
-    def backward(ctx: _RopeContext, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, None, None]:
+    def backward(ctx: _RopeContext, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, None, None, None]:
+        """Conjugate-rotate input gradients with the forward's rounding policy.
+
+        Args:
+            ctx: Autograd context holding frequencies and the rotation policy.
+            grad_output: Gradient of shape [batch, sequence, channels] or [batch, sequence, heads, channels].
+
+        Returns:
+            Input gradient with the shape and dtype of ``grad_output``, or None
+            if unneeded, followed by None for frequencies and the two policies.
+        """
         if not ctx.needs_input_grad[0]:
-            return None, None, None
+            return None, None, None, None
         (frequencies,) = ctx.saved_tensors
-        return _launch(grad_output, frequencies, negate_sin=not ctx.inverse), None, None
+        grad = _launch(grad_output, frequencies, negate_sin=not ctx.inverse, fuse_multiply_add=ctx.fuse_multiply_add)
+        return grad, None, None, None
 
 
-def _apply_rope_torch(values: torch.Tensor, frequencies: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+def _apply_rope_torch(
+    values: torch.Tensor, frequencies: torch.Tensor, *, inverse: bool = False, fuse_multiply_add: bool = True
+) -> torch.Tensor:
     """Eager rotation, mirroring ``attention._apply_rope`` so the fallback needs no circular import.
 
     Args:
         values: Tensor of shape [batch, sequence, channels] or [batch, sequence, heads, channels].
         frequencies: Complex tensor of shape [batch, sequence, rotary_pairs].
         inverse: Conjugate the rotation.
+        fuse_multiply_add: Use complex multiplication; false evaluates separate
+            real FP32 products and sums.
 
     Returns:
         Tensor with the shape and dtype of ``values``, in independent storage.
@@ -275,7 +321,12 @@ def _apply_rope_torch(values: torch.Tensor, frequencies: torch.Tensor, *, invers
         frequencies = frequencies.unsqueeze(2)
     if inverse:
         frequencies = frequencies.conj()
-    rotated = torch.view_as_real(pairs * frequencies).flatten(-2).to(values.dtype)
+    if fuse_multiply_add:
+        rotated = torch.view_as_real(pairs * frequencies).flatten(-2).to(values.dtype)
+    else:
+        real = pairs.real * frequencies.real - pairs.imag * frequencies.imag
+        imag = pairs.imag * frequencies.real + pairs.real * frequencies.imag
+        rotated = torch.stack((real, imag), dim=-1).flatten(-2).to(values.dtype)
     return torch.cat((values[..., :-rotary_dim], rotated), dim=-1)
 
 
@@ -331,7 +382,9 @@ def apply_rope_triton(values: torch.Tensor, angles: torch.Tensor, *, inverse: bo
     return apply_complex_rope(values, frequencies, inverse=inverse)
 
 
-def apply_complex_rope(values: torch.Tensor, frequencies: torch.Tensor, *, inverse: bool = False) -> torch.Tensor:
+def apply_complex_rope(
+    values: torch.Tensor, frequencies: torch.Tensor, *, inverse: bool = False, fuse_multiply_add: bool = True
+) -> torch.Tensor:
     """Rotate trailing channel pairs using a model's cached complex frequencies.
 
     Args:
@@ -342,11 +395,15 @@ def apply_complex_rope(values: torch.Tensor, frequencies: torch.Tensor, *, inver
             and cached complex64 frequencies use Triton; other inputs use eager
             operations, preserving frequency gradients when required.
         inverse: Whether to conjugate the rotation.
+        fuse_multiply_add: Match complex multiplication's contraction order. False
+            rounds each FP32 product before addition, matching real-valued RoPE.
 
     Returns:
         New contiguous tensor with the shape and dtype of ``values``. Its input
         gradient uses the conjugate rotation with the same FP32 rounding order.
     """
     if _uses_fused_kernel(values, frequencies):
-        return _FusedRope.apply(values, torch.view_as_real(frequencies.resolve_conj()).contiguous(), inverse)
-    return _apply_rope_torch(values, frequencies, inverse=inverse)
+        return _FusedRope.apply(
+            values, torch.view_as_real(frequencies.resolve_conj()).contiguous(), inverse, fuse_multiply_add
+        )
+    return _apply_rope_torch(values, frequencies, inverse=inverse, fuse_multiply_add=fuse_multiply_add)
