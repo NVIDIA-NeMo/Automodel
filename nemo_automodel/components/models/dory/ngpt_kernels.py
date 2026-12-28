@@ -506,7 +506,21 @@ if HAVE_TRITON:
     def _launch_slerp_backward(
         dy: torch.Tensor, a: torch.Tensor, b: torch.Tensor, lr: torch.Tensor, eps: float, need_lr: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Return activation gradients and an optional fp32 step gradient for contiguous ``[rows, D]`` inputs."""
+        """Compute SLERP gradients on one CUDA device.
+
+        Args:
+            dy: Contiguous output gradient of shape ``[rows, hidden]`` in ``a``'s dtype.
+            a: Contiguous input of shape ``[rows, hidden]``.
+            b: Contiguous input of shape ``[rows, hidden]`` in ``a``'s dtype.
+            lr: Contiguous fp32 interpolation step of shape ``[hidden]``.
+            eps: Stabilizer for the squared norms.
+            need_lr: Compute the gradient of ``lr``.
+
+        Returns:
+            ``da`` and ``db`` have the shapes and dtypes of ``a`` and ``b``. ``dlr`` has shape
+            ``[hidden]`` and dtype fp32 if requested, otherwise it is ``None``. All tensors are local
+            and on the input CUDA device.
+        """
         n_rows, width = a.shape
         da, db = torch.empty_like(a), torch.empty_like(b)
         # Keep enough independent programs on short inputs and bound each program's register use.
