@@ -461,7 +461,7 @@ if HAVE_TRITON:
         BLOCK_D: tl.constexpr,
         WRITE_PART: tl.constexpr,
         ROWS_PER_PROGRAM: tl.constexpr,
-    ):
+    ):  # pragma: no cover - Triton JIT executes on the GPU, outside Python tracing.
         """Backward of :func:`_slerp_fwd` for a group of rows.
 
         ``DY`` / ``DA`` / ``DB``: incoming gradient and the gradients of ``A`` / ``B``, ``[n_rows, D]`` with a shared
