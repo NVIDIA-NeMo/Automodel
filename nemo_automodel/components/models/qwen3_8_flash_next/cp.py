@@ -30,6 +30,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     ShardLayout,
     shard_batch_contiguous,
 )
+from nemo_automodel.components.models.qwen3_8_flash_next.vision import (
+    qwen3_8_flash_next_image_feature_index,
+    qwen3_8_flash_next_image_position_ids,
+)
 
 
 @dataclass(frozen=True)
@@ -214,8 +218,10 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     loss_mask: torch.Tensor | None = None,
     padding_token_id: int = 0,
     pad_multiple: int = 4,
+    image_token_id: int | None = None,
+    spatial_merge_size: int | None = None,
 ) -> tuple[Callable[[], contextlib.AbstractContextManager[Any]], dict[str, Any], ShardLayout]:
-    """Validate, pad, and contiguously shard a Qwen3.8-Flash-Next text batch.
+    """Validate, pad, and contiguously shard a Qwen3.8-Flash-Next text or image-text batch.
 
     Args:
         cp_mesh: One-dimensional CP device mesh. Rank ``r`` owns the contiguous
@@ -225,21 +231,30 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         batch: Mutable full-sequence batch. ``input_ids``, ``labels``, and
             optional ``attention_mask``/``padding_mask`` have shape ``[batch,
             global_sequence]``; ``position_ids`` has shape ``[batch,
-            global_sequence]``. A packed row uses batch size one plus
-            ``cu_seqlens``, loader ``seq_lens`` or the batched collater's
-            ``_packed_seq_ids`` ``[1, global_sequence]``; the
+            global_sequence]``, or ``[3, batch, global_sequence]`` for the
+            three-axis text/image positions of an image batch. A packed row uses
+            batch size one plus ``cu_seqlens``, loader ``seq_lens`` or the batched
+            collater's ``_packed_seq_ids`` ``[1, global_sequence]``; the
             ``attention_mask`` and ``padding_mask`` next to the IDs restate
-            them and are dropped.
+            them and are dropped. With images the batch also carries
+            ``pixel_values`` and ``image_grid_thw``, which stay whole.
         loss_mask: Optional tensor of shape ``[batch, global_sequence]`` used
             by the shared sharder when labels are absent.
         padding_token_id: Raw token ID appended for CP divisibility.
         pad_multiple: Required multiple of every rank's local sequence length.
             QSA requires its compression ratio, four for the released model.
+        image_token_id: ID of the image placeholder token. Together with a batch that carries
+            ``pixel_values`` this turns on image support: the placeholders are numbered on the
+            whole rows and the numbering is sharded with the sequence. ``None`` keeps the
+            text-only behaviour and rejects nothing.
+        spatial_merge_size: Side of the square of patches merged into one language token;
+            required with ``image_token_id`` and a batch that carries ``pixel_values``.
 
     Returns:
         A null context factory, the mutated batch containing local token
         tensors plus a replicated :class:`Qwen3_8_FlashNextCPContext`, and the global
-        pre/post-padding :class:`ShardLayout`.
+        pre/post-padding :class:`ShardLayout`. With images the batch also holds this rank's
+        slice of ``image_feature_index``, of shape ``[batch, padded_sequence / cp_size]``.
     """
     if tp_mesh is not None and tp_mesh.size() > 1:
         raise NotImplementedError("Qwen3.8-Flash-Next context parallelism cannot be composed with tensor parallelism")
@@ -347,6 +362,77 @@ def shard_batch_for_qwen3_8_flash_next_cp(
     # with True by the shared sharder.
     batch["padding_mask"] = global_valid_mask.logical_not()
 
+    # A rank holds only part of an image's placeholder run, so it cannot count the features of
+    # the whole batch on its own. Number the placeholders on the whole rows here; the shared
+    # sharder pads and slices that tensor with the sequence and every rank reads its own.
+    image_numbered = False
+    if image_token_id is not None and batch.get("pixel_values") is not None:
+        image_grid_thw = batch.get("image_grid_thw")
+        if image_grid_thw is None:
+            raise ValueError("Qwen3.8-Flash-Next CP image input requires image_grid_thw next to pixel_values")
+        if spatial_merge_size is None:
+            raise ValueError("Qwen3.8-Flash-Next CP image input requires spatial_merge_size")
+        if packed_cu_seqlens is not None:
+            # Packed documents have independent mRoPE origins, but their images share one
+            # vision output tensor. Reset positions per document and only offset feature IDs.
+            bounds = packed_cu_seqlens.tolist()
+            if document_ids is not None:
+                global_valid_mask = document_ids.reshape_as(full_input_ids).to(full_input_ids.device) > 0
+            elif loader_seq_lens is not None:
+                used = loader_seq_lens[loader_seq_lens > 0].sum().to(full_input_ids.device)
+                global_valid_mask = (torch.arange(full_input_ids.shape[1], device=full_input_ids.device) < used)[None]
+            batch["padding_mask"] = ~global_valid_mask
+            is_image = full_input_ids == image_token_id
+            if bool((is_image & ~global_valid_mask).any()):
+                raise ValueError("packed image placeholder in tail padding")
+            grid_start = feature_start = 0
+            indices, positions = [], []
+            for start, end in zip(bounds, bounds[1:]):
+                ids = full_input_ids[:, start:end]
+                mask = is_image[:, start:end]
+                runs = int(mask[:, :1].sum() + (mask[:, 1:] & ~mask[:, :-1]).sum())
+                grids = image_grid_thw[grid_start : grid_start + runs]
+                index = qwen3_8_flash_next_image_feature_index(
+                    ids, grids, image_token_id=image_token_id, spatial_merge_size=spatial_merge_size
+                )
+                indices.append(torch.where(mask, index + feature_start, index))
+                positions.append(
+                    qwen3_8_flash_next_image_position_ids(
+                        mask.long(), grids, global_valid_mask[:, start:end], spatial_merge_size=spatial_merge_size
+                    )
+                )
+                grid_start += runs
+                feature_start += int(mask.sum())
+            if grid_start != len(image_grid_thw):
+                raise ValueError("packed image run count does not match image_grid_thw")
+            batch["image_feature_index"] = torch.cat(indices, dim=1)
+            expected = torch.cat(positions, dim=-1)
+            supplied = batch.get("position_ids")
+            if supplied is not None and (
+                supplied.shape != expected.shape
+                or not torch.equal(supplied[:, global_valid_mask], expected[:, global_valid_mask])
+            ):
+                raise ValueError("packed image position_ids must match the three-axis positions of each document")
+            batch["position_ids"] = expected
+        else:
+            batch["image_feature_index"] = qwen3_8_flash_next_image_feature_index(
+                full_input_ids,
+                image_grid_thw,
+                image_token_id=image_token_id,
+                spatial_merge_size=spatial_merge_size,
+            )
+            if batch.get("position_ids") is None:
+                # The three-axis text/image positions are built on the whole rows as well; the
+                # shared sharder pads and slices a [3, batch, sequence] position tensor on its
+                # last axis. Without this a rank would keep the sharder's default arange.
+                batch["position_ids"] = qwen3_8_flash_next_image_position_ids(
+                    (full_input_ids == image_token_id).long(),
+                    image_grid_thw,
+                    global_valid_mask,
+                    spatial_merge_size=spatial_merge_size,
+                )
+        image_numbered = True
+
     original_sequence_length = full_input_ids.shape[1]
     ctx_factory, sharded_batch, layout = shard_batch_contiguous(
         cp_mesh,
@@ -355,6 +441,8 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         loss_mask=loss_mask,
         padding_token_id=padding_token_id,
         pad_multiple=pad_multiple,
+        extra_seq_keys={"image_feature_index": 1} if image_numbered else None,
+        extra_pad_values={"image_feature_index": -1} if image_numbered else None,
     )
     if layout is None or layout.padded_seq_len is None:
         raise RuntimeError("Qwen3.8-Flash-Next CP sharding did not report its padded global sequence length")

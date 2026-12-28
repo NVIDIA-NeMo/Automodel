@@ -31,6 +31,7 @@ import torch
 from nemo_automodel._transformers.utils import resolve_get_rope_index
 from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import _compute_mrope_position_ids
+from nemo_automodel.components.models.qwen3_8_flash_next.cp import shard_batch_for_qwen3_8_flash_next_cp
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from nemo_automodel.components.moe.layers import Gate
 from tests.unit_tests.models.qwen3_8_flash_next.test_qwen3_8_flash_next_vision import (
@@ -384,21 +385,37 @@ def test_packed_image_rows_reject_missing_positions_and_cut_images(
     inputs = dict(row.inputs)
     inputs["input_ids"] = row.inputs["input_ids"].clone()
     inputs["input_ids"][0, int((row.inputs["input_ids"][0] == _IMAGE).nonzero()[-1])] = 1
-    with pytest.raises(ValueError, match="image placeholder tokens but the images produce"):
+    with pytest.raises(ValueError, match="does not match its grid"):
         model(**inputs)
 
 
-@pytest.mark.parametrize("parallelism", ["context_parallel", "pipeline"])
-def test_packed_image_rows_stay_rejected_under_cp_and_pp(parallelism: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+@pytest.mark.parametrize("lengths", [True, False])
+def test_cp_sharder_builds_mrope_per_document(model, layout, lengths):
+    from unittest.mock import Mock
+
+    row = _pack(model, _LAYOUTS[layout])
+    batch = dict(row.inputs)
+    expected = batch.pop("position_ids")
+    if lengths:
+        batch.pop("_packed_seq_ids")
+        batch.pop("attention_mask")
+        batch["seq_lens"] = torch.tensor([[end - start for start, end in row.spans]])
+    batch["labels"] = batch["input_ids"].clone()
+    mesh = Mock()
+    mesh.size.return_value = 1
+    mesh.get_local_rank.return_value = 0
+    _, local, _ = shard_batch_for_qwen3_8_flash_next_cp(mesh, None, batch, image_token_id=_IMAGE, spatial_merge_size=2)
+    n = expected.shape[-1]
+    assert torch.equal(local["position_ids"][:, :, :n], expected)
+    index = local["image_feature_index"]
+    assert torch.equal(index[index >= 0], torch.arange(int((row.inputs["input_ids"] == _IMAGE).sum())))
+    assert local["padding_mask"][0, row.spans[-1][1] :].all()
+
+
+def test_packed_image_rows_stay_rejected_under_pp(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _build_model()
     row = _pack(model, _LAYOUTS["image_at_document_edges"])
-    if parallelism == "context_parallel":
-        with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
-            model.prepare_model_inputs_for_cp(dict(row.inputs))
-        monkeypatch.setattr(model, "_cp_enabled", True, raising=False)
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with context parallelism"):
-            model(**row.inputs)
-    else:
-        monkeypatch.setattr(model, "lm_head", None)
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
-            model(**row.inputs)
+    monkeypatch.setattr(model, "lm_head", None)
+    with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
+        model(**row.inputs)

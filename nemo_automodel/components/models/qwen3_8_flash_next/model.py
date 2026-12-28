@@ -32,8 +32,8 @@ Image inputs are supported for padded ``[batch, sequence]`` batches when the
 configuration is not ``language_model_only``: the vision tower's merged features
 replace the image placeholder embeddings, the QSA rotary positions become the
 three-axis text/image positions, and PLE still hashes the raw token IDs. Video
-inputs, and image inputs combined with context parallelism, pipeline
-parallelism, or packed sequences, are rejected.
+inputs and image inputs combined with pipeline parallelism are rejected. CP supports
+padded images and packed image rows with per-document rotary positions.
 """
 
 from __future__ import annotations
@@ -97,7 +97,11 @@ from .engram import (
 from .layers import Qwen3_8_FlashNextDecoderLayer, Qwen3_8_FlashNextHyperConnection
 from .mtp import Qwen3_8_FlashNextMTP, Qwen3_8_FlashNextMTPBatch, next_token_embeddings
 from .state_dict_adapter import Qwen3_8_FlashNextStateDictAdapter
-from .vision import Qwen3_8_FlashNextVisionModel, qwen3_8_flash_next_image_position_ids
+from .vision import (
+    Qwen3_8_FlashNextVisionModel,
+    qwen3_8_flash_next_image_feature_index,
+    qwen3_8_flash_next_image_position_ids,
+)
 
 # Batch keys that describe packed documents in one physical row.
 _PACKED_SEQUENCE_KEYS = (
@@ -500,16 +504,10 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 raise ValueError(
                     "Qwen3.8-Flash-Next context parallelism requires global position_ids from its batch sharder"
                 )
-            candidate_positions = (
-                position_ids[1:] if position_ids.ndim == 3 and position_ids.shape[0] == 4 else position_ids
-            )
-            if candidate_positions.ndim == 3 and candidate_positions.shape[0] > 1:
-                repeated_text_positions = candidate_positions[:1].expand_as(candidate_positions)
-                if not bool(torch.equal(candidate_positions, repeated_text_positions)):
-                    raise NotImplementedError(
-                        "Qwen3.8-Flash-Next CP supports ordinary text positions only; genuinely different multi-axis mRoPE "
-                        "streams and packed THD are unsupported"
-                    )
+            # The batch sharder builds the three-axis text/image positions on whole rows and slices them
+            # with the sequence, so this rank holds the mRoPE positions of its own tokens. The rotary
+            # embedding is applied per token and the GDN context-parallel core ignores position_ids, so
+            # genuinely multi-axis positions are as valid here as they are without context parallelism.
         if position_ids is None:
             positions = torch.arange(sequence_length, device=inputs_embeds.device)
             position_ids = positions.view(1, 1, -1).expand(3, batch_size, -1)
@@ -653,6 +651,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
         input_ids: torch.Tensor,
         pixel_values: torch.Tensor,
         image_grid_thw: torch.Tensor,
+        image_feature_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Embed token IDs and write the image features over the image placeholders.
 
@@ -664,6 +663,11 @@ class Qwen3_8_FlashNextModel(nn.Module):
                 concatenated over all images in order of appearance.
             image_grid_thw: Integer tensor ``[images, 3]`` with each image's
                 unmerged (frames, height, width) patch counts.
+            image_feature_index: Optional long tensor ``[batch, sequence]`` from
+                :func:`qwen3_8_flash_next_image_feature_index`, holding the feature index at an
+                image placeholder and -1 elsewhere. Under context parallelism this is the rank's
+                slice of the numbering made on the whole rows. ``None`` numbers the placeholders
+                of ``input_ids`` here, which is only correct for whole rows.
 
         Returns:
             Embeddings of shape ``[batch, sequence, hidden_size]``. Placeholder
@@ -681,14 +685,25 @@ class Qwen3_8_FlashNextModel(nn.Module):
         inputs_embeds = self.language_model.embed_tokens(input_ids)
         image_embeds = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw).pooler_output
         image_embeds = image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-        image_mask = input_ids == self.config.image_token_id
-        placeholders = int(image_mask.sum())
-        if placeholders != image_embeds.shape[0]:
-            raise ValueError(
-                f"input_ids hold {placeholders} image placeholder tokens but the images produce "
-                f"{image_embeds.shape[0]} features"
+        if image_feature_index is None:
+            image_feature_index = qwen3_8_flash_next_image_feature_index(
+                input_ids,
+                image_grid_thw,
+                image_token_id=self.config.image_token_id,
+                spatial_merge_size=self.config.vision_config.spatial_merge_size,
             )
-        return inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), image_embeds)
+            placeholders = int((image_feature_index >= 0).sum())
+            if placeholders != image_embeds.shape[0]:
+                raise ValueError(
+                    f"input_ids hold {placeholders} image placeholder tokens but the images produce "
+                    f"{image_embeds.shape[0]} features"
+                )
+        # The numbering addresses the features of every image, so a sliced index reads the
+        # features of this rank's own placeholders out of the same global tensor.
+        placeholder_mask = image_feature_index >= 0
+        return inputs_embeds.masked_scatter(
+            placeholder_mask.unsqueeze(-1), image_embeds[image_feature_index[placeholder_mask]]
+        )
 
     def get_rope_index(
         self,
@@ -735,6 +750,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
+        image_feature_index: torch.Tensor | None = None,
         past_key_values: Cache | None = None,
         output_hidden_states: bool | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
@@ -786,7 +802,7 @@ class Qwen3_8_FlashNextModel(nn.Module):
                 raise ValueError(
                     "Qwen3.8-Flash-Next image input requires input_ids and image_grid_thw, and no inputs_embeds"
                 )
-            inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw)
+            inputs_embeds = self.embed_image_text(input_ids, pixel_values, image_grid_thw, image_feature_index)
             packed = any(kwargs.get(key) is not None for key in ("seq_lens", "_packed_seq_ids", "cu_seqlens"))
             if packed and (position_ids is None or position_ids.ndim != 3):
                 # Positions built here run over the whole row; a packed document needs its own.
@@ -815,7 +831,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
 
     ``config.language_model_only`` builds the decoder alone; otherwise
     ``model.visual`` holds the vision tower and padded image-text batches are
-    accepted, also as packed rows of documents (no video, and no images under CP or PP).
+    accepted, also as packed rows of documents (no video, and no images under PP).
 
     ``num_nextn_predict_layers=1`` adds the checkpoint's MTP head as ``mtp`` and,
     in training, returns its states in ``mtp_per_depth_h`` for the auxiliary
@@ -829,6 +845,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     # so a frozen tower (or a fully frozen model) keeps the exact FP32 values
     # instead of their BF16 rounding.
     _keep_in_fp32_modules = ["rotary_emb", "rotary_pos_emb"]
+    supports_packed_mrope_cp = True
     _owns_cp_attention = True
     # The batched collaters hand packed documents over as document IDs.
     packed_mask_type: PackedMaskType = "document_ids"
@@ -1145,18 +1162,25 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             padded_global_sequence / cp_size, ...]``.
 
         Raises:
-            NotImplementedError: If the batch carries image or video input.
+            NotImplementedError: If the batch carries video input.
         """
-        if any(batch.get(key) is not None for key in ("pixel_values", "pixel_values_videos")):
+        if batch.get("pixel_values_videos") is not None:
             raise NotImplementedError(
-                "Qwen3.8-Flash-Next image and video inputs are not supported with context parallelism; use cp_size=1"
+                "Qwen3.8-Flash-Next video inputs are not supported with context parallelism; use cp_size=1"
             )
         del num_chunks
+        # Image input is numbered on the whole rows by the batch sharder, which then slices the
+        # numbering with the sequence; the forward reads this rank's slice of it.
+        vision_config = getattr(self.config, "vision_config", None)
         return {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=partial(
                     shard_batch_for_qwen3_8_flash_next_cp,
                     pad_multiple=self.config.text_config.indexer_compress_ratio,
+                    image_token_id=getattr(self.config, "image_token_id", None),
+                    spatial_merge_size=(
+                        getattr(vision_config, "spatial_merge_size", None) if vision_config is not None else None
+                    ),
                 ),
                 local_token_global_indices=contiguous_local_indices,
             )
@@ -1176,6 +1200,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
+        image_feature_index: torch.Tensor | None = None,
         n_images_per_sample: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
@@ -1265,14 +1290,21 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                     "use pp_size=1"
                 )
         else:
-            if self._cp_enabled or _qwen3_8_flash_next_cp_context is not None:
-                raise NotImplementedError(
-                    "Qwen3.8-Flash-Next image inputs are not supported with context parallelism; use cp_size=1"
-                )
             if self.lm_head is None or self.model.language_model.embed_tokens is None:
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next image inputs are not supported with pipeline parallelism; use pp_size=1"
                 )
+            # Under context parallelism a rank holds only part of an image's placeholder run, so
+            # the features are addressed by the numbering the batch sharder made on the whole
+            # rows. Without it this rank would count its own placeholders against all features.
+            cp_active = self._cp_enabled or _qwen3_8_flash_next_cp_context is not None
+            if cp_active and image_feature_index is None:
+                raise NotImplementedError(
+                    "Qwen3.8-Flash-Next image inputs under context parallelism need the "
+                    "image_feature_index its batch sharder writes; use cp_size=1"
+                )
+            if not cp_active and image_feature_index is not None:
+                raise ValueError("Qwen3.8-Flash-Next takes image_feature_index from its context-parallel sharder only")
         language_model = self.model.language_model
         mtp_enabled = self.mtp_config.enabled
         run_mtp = mtp_enabled and self.training
@@ -1303,6 +1335,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             pixel_values=pixel_values,
             image_grid_thw=image_grid_thw,
             mm_token_type_ids=mm_token_type_ids,
+            image_feature_index=image_feature_index,
             past_key_values=past_key_values,
             output_hidden_states=capture_all_hidden_states,
             mtp=self.mtp if run_mtp else None,

@@ -164,3 +164,76 @@ def qwen3_8_flash_next_image_position_ids(
     if next_grid != len(grids):
         raise ValueError(f"image_grid_thw has {len(grids)} grids but the batch has {next_grid} image runs")
     return positions.to(mm_token_type_ids.device)
+
+
+def qwen3_8_flash_next_image_feature_index(
+    input_ids: torch.Tensor,
+    image_grid_thw: torch.Tensor,
+    *,
+    image_token_id: int,
+    spatial_merge_size: int,
+    document: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Number the image placeholder tokens of whole rows in the order of the image features.
+
+    Context parallelism slices the sequence, so a rank can hold only part of an image's
+    placeholder run and cannot count the features of the whole batch on its own. Numbering the
+    tokens here, on the whole rows, gives every token the index of its feature; the
+    context-parallel sharder then slices that tensor with the sequence and each rank reads the
+    features of its own tokens.
+
+    Args:
+        input_ids: Token IDs of shape ``[batch, sequence]``: whole rows, before any
+            context-parallel slicing.
+        image_grid_thw: Integer tensor ``[images, 3]`` with the unmerged
+            (frames, height, width) patch counts of every image, in order of appearance.
+        image_token_id: ID of the image placeholder token.
+        spatial_merge_size: Side of the square of patches merged into one language token.
+        document: Optional integer tensor ``[batch, sequence]`` with a number shared by the
+            tokens of one document and negative at padding. An image's placeholders must then
+            lie inside one document.
+
+    Returns:
+        Long tensor ``[batch, sequence]``: at an image placeholder the index of its feature
+        among the features of all images, and -1 elsewhere.
+
+    Raises:
+        ValueError: If an image's placeholder run does not have the token count of its grid,
+            crosses a document boundary, or the number of runs differs from the number of grids.
+    """
+    device = input_ids.device
+    is_image = (input_ids == image_token_id).to(torch.long)
+    grids = image_grid_thw.tolist()
+    index = torch.full(input_ids.shape, -1, dtype=torch.long, device=device)
+    next_grid = 0
+    feature = 0
+    for row in range(input_ids.shape[0]):
+        kinds, counts = torch.unique_consecutive(is_image[row], return_counts=True)
+        start = 0
+        for kind, count in zip(kinds.tolist(), counts.tolist()):
+            if kind == 0:
+                start += count
+                continue
+            if next_grid == len(grids):
+                raise ValueError(f"image_grid_thw has {len(grids)} grids but the batch has more image runs")
+            frames, height, width = grids[next_grid]
+            next_grid += 1
+            rows, cols = height // spatial_merge_size, width // spatial_merge_size
+            if frames * rows * cols != count:
+                raise ValueError(
+                    f"an image run of {count} placeholder tokens does not match its grid "
+                    f"(frames={frames}, height={height}, width={width}, spatial_merge_size={spatial_merge_size})"
+                )
+            if document is not None:
+                segment = document[row, start : start + count]
+                if bool((segment != segment[0]).any()) or int(segment[0]) < 0:
+                    raise ValueError(
+                        "an image's placeholder tokens must lie inside one document; "
+                        "its run crosses a document boundary or padding"
+                    )
+            index[row, start : start + count] = torch.arange(feature, feature + count, device=device)
+            feature += count
+            start += count
+    if next_grid != len(grids):
+        raise ValueError(f"image_grid_thw has {len(grids)} grids but the batch has {next_grid} image runs")
+    return index

@@ -754,10 +754,9 @@ def test_image_inputs_with_mtp_keep_the_rejected_combinations(
         "image_grid_thw": batch.image_grid_thw,
     }
     if combination == "context_parallel":
-        with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
-            model.prepare_model_inputs_for_cp(dict(inputs))
+        assert "cp_sharder" in model.prepare_model_inputs_for_cp(dict(inputs))
         monkeypatch.setattr(model, "_cp_enabled", True, raising=False)
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with context parallelism"):
+        with pytest.raises(NotImplementedError, match="image_feature_index"):
             model(**inputs)
     else:
         monkeypatch.setattr(model, "lm_head", None)
@@ -787,12 +786,11 @@ def test_video_inputs_are_rejected(pair: _Pair) -> None:
         )
 
 
-def test_image_inputs_with_context_parallelism_are_rejected(pair: _Pair, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_image_inputs_with_context_parallelism_require_sharded_index(pair: _Pair, monkeypatch: pytest.MonkeyPatch) -> None:
     batch = _make_batch(_ROWS)
-    with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
-        pair.am.prepare_model_inputs_for_cp(_image_inputs(batch))
+    assert "cp_sharder" in pair.am.prepare_model_inputs_for_cp(_image_inputs(batch))
     monkeypatch.setattr(pair.am, "_cp_enabled", True, raising=False)
-    with pytest.raises(NotImplementedError, match="image inputs are not supported with context parallelism"):
+    with pytest.raises(NotImplementedError, match="image_feature_index"):
         pair.am(**_image_inputs(batch))
 
 
@@ -824,7 +822,7 @@ def test_image_placeholder_count_mismatch_is_rejected(pair: _Pair) -> None:
     input_ids = batch.input_ids.clone()
     input_ids[0, 4] = 0  # one placeholder of the first image becomes text
 
-    with pytest.raises(ValueError, match="15 image placeholder tokens but the images produce 16 features"):
+    with pytest.raises(ValueError, match="image run of 5 placeholder tokens does not match its grid"):
         pair.am(**{**_image_inputs(batch), "input_ids": input_ids})
     with pytest.raises(ValueError, match="requires input_ids and image_grid_thw"):
         pair.am(input_ids=batch.input_ids, pixel_values=batch.pixel_values)

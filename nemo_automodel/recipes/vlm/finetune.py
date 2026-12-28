@@ -1026,6 +1026,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
             and self.mesh_context.cp_size > 1
             and isinstance(position_ids, torch.Tensor)
             and position_ids.ndim == 3
+            and not getattr(self.model_parts[0], "supports_packed_mrope_cp", False)
         ):
             raise NotImplementedError(
                 "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented; "
