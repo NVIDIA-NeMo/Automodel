@@ -30,7 +30,8 @@ The recurrent block runs ``num_loops`` times on a latent state:
 * every recurrent- and output-block layer is conditioned (AdaLN scale and shift, a gated low-rank adapter and an
   output gate) on a vector of the loop's progress and the loop budget.
 
-The loop count can change from one forward to the next (mixed-depth training) and every loop is backpropagated.
+The loop count can change between forwards. Packed documents can also use different recurrence depths when
+training through the last loop only.
 
 All layers work on a flat token stream ``[tokens, hidden]`` with the sequence boundaries ``cu_seqlens``: packed THD
 batches arrive in that form, padded batches are flattened to their valid tokens and document-id batches are split
@@ -44,6 +45,7 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -75,6 +77,7 @@ from nemo_automodel.components.models.dory2.layers import (
     Dory2StateUpdate,
     ZeroInitLinear,
 )
+from nemo_automodel.components.models.dory2.mixed_depth import _MixedDepth
 from nemo_automodel.components.models.dory2.parallelization import PARALLELIZER
 from nemo_automodel.components.models.dory2.streams import (
     Dory2Cache,
@@ -105,6 +108,7 @@ class Dory2Model(nn.Module):
         *,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        truncation_depth: int | None = None,
     ) -> None:
         """Create the modules.
 
@@ -113,11 +117,13 @@ class Dory2Model(nn.Module):
             backend: Kernel selection, passed to every layer.
             checkpoint_group_size: See :class:`Dory2ForCausalLM`.
             checkpoint_free_layers: See :class:`Dory2ForCausalLM`.
+            truncation_depth: See :class:`Dory2ForCausalLM`.
         """
         super().__init__()
         self.config = config
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
+        self.truncation_depth = truncation_depth
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Dory2DecoderLayer(config, i, backend) for i in range(config.num_hidden_layers)])
         self.norm_f = Dory2RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -152,6 +158,7 @@ class Dory2Model(nn.Module):
         stream: _Stream,
         num_loops: int | None = None,
         output_hidden_states: bool = False,
+        document_num_loops: Sequence[int] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Input block, ``num_loops`` recurrent loops, output block and final norm.
 
@@ -160,6 +167,7 @@ class Dory2Model(nn.Module):
             stream: Layout of the token stream.
             num_loops: Recurrent loops; ``None`` uses ``config.n_recurrent_loops``.
             output_hidden_states: Whether to return layer outputs.
+            document_num_loops: Packed document loop counts, if supplied.
 
         Returns:
             The final hidden states of shape [tokens, hidden] and, if requested, the tuple of layer (or checkpoint
@@ -179,33 +187,108 @@ class Dory2Model(nn.Module):
                 "activation checkpointing"
             )
         c = self.config
+        layout = None
+        if document_num_loops is not None:
+            layout = _MixedDepth.from_documents(stream, document_num_loops)
+            num_loops = layout.groups[0].loops
         num_loops = c.n_recurrent_loops if num_loops is None else int(num_loops)
         if num_loops < 1:
             raise ValueError(f"num_loops must be >= 1, got {num_loops}")
         n_in, n_rec = c.n_input_layers, c.n_recurrent_layers
+        all_hidden = [] if output_hidden_states and layout is None else None
         conds = self.loop_conditions(num_loops)
-        all_hidden = [] if output_hidden_states else None
         # Dory2DecoderLayers, possibly inside the trainer's checkpoint wrappers (which forward attribute access).
         layers = cast(list[Dory2DecoderLayer], list(self.layers))
+        input_h = self._run_segment(layers[:n_in], inputs_embeds, stream, None, 0, all_hidden)
+        if layout is not None and len(layout.groups) > 1:
+            h = self._run_document_loops(layers[n_in : n_in + n_rec], layers[n_in + n_rec :], input_h, layout, conds)
+        else:
+            state = input_h
+            for loop in range(num_loops):
+                detach = self.training and self.truncation_depth == 1 and loop < num_loops - 1
+                with torch.no_grad() if detach else nullcontext():
+                    entry = state + input_h
+                    x = entry if loop == 0 else self.loop_seam.entry(entry, input_h, conds[loop])
+                    x = self._run_segment(
+                        layers[n_in : n_in + n_rec],
+                        x,
+                        stream,
+                        conds[loop],
+                        loop * c.num_hidden_layers,
+                        None if detach else all_hidden,
+                    )
+                    state = self.loop_seam.exit(state, self.state_update(state, x, entry), conds[loop], loop)
+            if num_loops == 1 and torch.is_grad_enabled():
+                # Keep the entry-head gradients present even on ranks that execute only one loop.
+                touch = self.loop_seam.entry(state[:1], input_h[:1], conds[0]).sum()
+                state = state + 0.0 * touch
+            h = self._run_segment(layers[n_in + n_rec :], state, stream, conds[num_loops], 0, all_hidden)
+        hidden = tuple(all_hidden) if all_hidden is not None else () if output_hidden_states else None
+        return self.norm_f(h), hidden
 
-        h = self._run_segment(layers[:n_in], inputs_embeds, stream, None, 0, all_hidden)
-        input_h, state = h, h
-        for loop in range(num_loops):
-            loop_input = state + input_h
-            x = loop_input if loop == 0 else self.loop_seam.entry(loop_input, input_h, conds[loop])
-            x = self._run_segment(
-                layers[n_in : n_in + n_rec], x, stream, conds[loop], loop * c.num_hidden_layers, all_hidden
-            )
-            new_state = self.state_update(state, x, loop_input)
-            state = self.loop_seam.exit(state, new_state, conds[loop], loop)
-        if num_loops == 1 and torch.is_grad_enabled():
-            # Only loops after the first use the entry heads. Give them a zero gradient here, so that data-parallel
-            # ranks drawing different loop counts still reduce gradients of the same parameters (FSDP2 reduces only
-            # the parameters that received a gradient, and mismatched sizes hang or corrupt the reduction).
-            touch = self.loop_seam.entry(state[:1], input_h[:1], conds[0]).sum()
-            state = state + 0.0 * touch
-        h = self._run_segment(layers[n_in + n_rec :], state, stream, conds[num_loops], 0, all_hidden)
-        return self.norm_f(h), (tuple(all_hidden) if all_hidden is not None else None)
+    def _run_document_loops(
+        self,
+        recurrent_layers: list[Dory2DecoderLayer],
+        output_layers: list[Dory2DecoderLayer],
+        input_h: torch.Tensor,
+        layout: _MixedDepth,
+        deepest_conditions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run the earlier loops without gradients and one final pass over the full pack."""
+        if layout.order is not None:
+            input_h = input_h.index_select(0, layout.order)
+        depths = tuple(group.loops for group in layout.groups)
+        inputs = input_h.split(layout.sizes)
+        states = list(inputs)
+        conditions = [deepest_conditions, *(self.loop_conditions(depth) for depth in depths[1:])]
+        with torch.no_grad():
+            for loop in range(depths[0] - 1):
+                active = sum(depth > loop + 1 for depth in depths)
+                prefix = layout.prefix_stream(active)
+                sizes = layout.sizes[:active]
+                state = torch.cat(states[:active])
+                entry = state + torch.cat(inputs[:active])
+                cond = torch.stack([table[loop] for table in conditions[:active]])
+                x = (
+                    entry
+                    if loop == 0
+                    else torch.cat(
+                        [
+                            self.loop_seam.entry(part, initial, c)
+                            for part, initial, c in zip(entry.split(sizes), inputs[:active], cond, strict=True)
+                        ]
+                    )
+                )
+                x = self._run_segment(recurrent_layers, x, prefix, cond, 0, None)
+                updated = self.state_update(state, x, entry)
+                states[:active] = [
+                    self.loop_seam.exit(old, new, c, loop)
+                    for old, new, c in zip(states[:active], updated.split(sizes), cond, strict=True)
+                ]
+
+        # Keep the original input-block residual differentiable. Earlier
+        # recurrent state is detached only for documents that used a prefix.
+        state = torch.cat(states)
+        entry = state + input_h
+        cond = torch.stack([table[-2] for table in conditions])
+        x = torch.cat(
+            [
+                self.loop_seam.entry(part, initial, c) if depth > 1 else part
+                for part, initial, c, depth in zip(entry.split(layout.sizes), inputs, cond, depths, strict=True)
+            ]
+        )
+        stream = layout.prefix_stream(len(depths))
+        x = self._run_segment(recurrent_layers, x, stream, cond, 0, None)
+        updated = self.state_update(state, x, entry)
+        state = torch.cat(
+            [
+                self.loop_seam.exit(old, new, c, depth - 1)
+                for old, new, c, depth in zip(states, updated.split(layout.sizes), cond, depths, strict=True)
+            ]
+        )
+        cond = torch.stack([table[-1] for table in conditions])
+        h = self._run_segment(output_layers, state, stream, cond, 0, None)
+        return h if layout.inverse_order is None else h.index_select(0, layout.inverse_order)
 
     def _run_segment(
         self,
@@ -322,12 +405,16 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             forwards as ``num_loops`` (see :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`;
             in YAML, a block with ``_target_: nemo_automodel.components.models.dory2.LoopSchedule``). ``None`` always
             runs ``config.n_recurrent_loops`` loops.
+        truncation_depth: Training only. Set to 1 to backpropagate through the last recurrent loop only.
+            This also enables explicit packed document depths and requires no tensor parallelism.
+            The default runs every loop with gradients.
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive layers of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-layer activation checkpointing.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` layers are never checkpointed.
         fsdp_root_layers: Layers (``"14-37"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run with a ``loop_schedule``:
             ranks may draw different loop counts, and per-layer units would then issue mismatched collectives.
+            Also required for ``truncation_depth=1``, which allows different packed document depths per rank.
         logits_dtype: Dtype of the logits (see :class:`~nemo_automodel.components.models.common.lm_head.LMHead`).
             ``None`` keeps the weight dtype.
     """
@@ -359,6 +446,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         backend: BackendConfig | None = None,
         *,
         loop_schedule: LoopSchedule | None = None,
+        truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
@@ -375,6 +463,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         config.validate_layer_type()
         config.validate_architecture()
         super().__init__(config)
+        if truncation_depth is not None and (type(truncation_depth) is not int or truncation_depth != 1):
+            raise ValueError("Dory2 truncation_depth must be None or 1")
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         self.backend = (
@@ -389,6 +479,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             self.backend,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            truncation_depth=truncation_depth,
         )
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
@@ -514,6 +605,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         compute_logits: bool = True,
         logits_to_keep: int | torch.Tensor = 0,
         num_loops: int | None = None,
+        document_num_loops: Sequence[int] | None = None,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast | dict[str, torch.Tensor | tuple[torch.Tensor, ...] | None]:
         """Run the looped decoder and the LM head.
@@ -537,6 +629,9 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
                 are computed; ``0`` computes all of them.
             num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
                 draw); ``None`` runs ``config.n_recurrent_loops``.
+            document_num_loops: Positive recurrence count per THD document, in the input order. Overrides
+                ``num_loops``. Requires ``truncation_depth=1`` and a non-FP8, non-CP forward without a KV cache.
+                Implicit tail padding uses one loop. Only the final hidden states are returned when requested.
             **kwargs: Batch keys from the collater or ``generate``. Read: packed-sequence metadata
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` possibly padded with ``-1000``, ``max_seqlen``) and the
                 document ids ``_packed_seq_ids`` of shape [batch, sequence] (0 = padding).
@@ -556,6 +651,13 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         is_thd = kwargs.get("qkv_format") == "thd"
         cp = _current_context_parallel(self.config)
         fp8_recipe = _fp8_recipe()
+        if document_num_loops is not None:
+            if self.model.truncation_depth != 1:
+                raise ValueError("document_num_loops requires truncation_depth=1")
+            if not is_thd or cp is not None or use_cache or past_key_values is not None:
+                raise ValueError("document_num_loops requires THD input without context parallelism or a KV cache")
+            if fp8_recipe is not None:
+                raise ValueError("document_num_loops does not support FP8 autocast")
         generation = None
         if is_thd or cp is not None:
             if past_key_values is not None or use_cache:
@@ -567,7 +669,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
                 stream = _Stream(cp.conv.cu_seqlens.to(torch.int32), 0, cp=cp, fp8_recipe=fp8_recipe)
             else:
                 stream = _thd_stream(kwargs.get("cu_seqlens"), kwargs.get("max_seqlen"), flat.shape[0], fp8_recipe)
-            hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states))
+            hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states), document_num_loops)
             hidden = hidden.view(*inputs_embeds.shape[:-1], -1)
             if all_hidden is not None:
                 all_hidden = tuple(h.view(*inputs_embeds.shape[:-1], -1) for h in all_hidden)

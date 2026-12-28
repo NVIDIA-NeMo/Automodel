@@ -1,0 +1,91 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Local mixed-depth layout for packed, independent documents."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import accumulate, groupby
+
+import torch
+
+from nemo_automodel.components.models.dory2.streams import _Stream
+
+
+@dataclass(frozen=True)
+class _DepthGroup:
+    """A contiguous group of documents with the same recurrence depth."""
+
+    loops: int
+    documents: int
+    tokens: int
+    max_seqlen: int
+
+
+@dataclass(frozen=True)
+class _MixedDepth:
+    """Group local documents by depth, retaining the original token positions."""
+
+    stream: _Stream
+    groups: tuple[_DepthGroup, ...]
+    order: torch.Tensor | None = None
+    inverse_order: torch.Tensor | None = None
+
+    @property
+    def sizes(self) -> tuple[int, ...]:
+        return tuple(group.tokens for group in self.groups)
+
+    def prefix_stream(self, groups: int) -> _Stream:
+        active = self.groups[:groups]
+        documents = sum(group.documents for group in active)
+        return _Stream(
+            self.stream.cu_seqlens[: documents + 1],
+            max(group.max_seqlen for group in active),
+            conditioning_group_sizes=self.sizes[:groups],
+        )
+
+    @classmethod
+    def from_documents(cls, stream: _Stream, loop_counts: Sequence[int]) -> _MixedDepth:
+        offsets = stream.cu_seqlens.tolist()
+        lengths = [end - start for start, end in zip(offsets, offsets[1:])]
+        if len(loop_counts) != len(lengths) - int(stream.padded_tail) or not loop_counts:
+            raise ValueError("document_num_loops needs one loop count per packed document")
+        if any(type(count) is not int or count < 1 for count in loop_counts):
+            raise ValueError("document_num_loops must contain positive integers")
+        if offsets[0] != 0 or any(length < 1 for length in lengths):
+            raise ValueError("Mixed-depth document offsets must start at zero and increase")
+        counts = (*loop_counts, 1) if stream.padded_tail else tuple(loop_counts)
+        indices = sorted(range(len(counts)), key=counts.__getitem__, reverse=True)
+        groups = []
+        for depth, docs in groupby(indices, key=counts.__getitem__):
+            sizes = [lengths[index] for index in docs]
+            groups.append(_DepthGroup(depth, len(sizes), sum(sizes), max(sizes)))
+
+        if indices == list(range(len(counts))):
+            return cls(stream, tuple(groups))
+
+        ordered_lengths = [lengths[index] for index in indices]
+        offsets_tensor = stream.cu_seqlens.new_tensor([0, *accumulate(ordered_lengths)])
+        starts = offsets_tensor.new_tensor([offsets[index] for index in indices], dtype=torch.long)
+        tokens = offsets[-1]
+        rows = torch.arange(tokens, device=offsets_tensor.device)
+        order = rows + torch.repeat_interleave(
+            starts - offsets_tensor[:-1], offsets_tensor.diff().long(), output_size=tokens
+        )
+        inverse = torch.empty_like(order).scatter_(0, order, rows)
+        ordered_stream = _Stream(offsets_tensor, stream.max_seqlen)
+        return cls(ordered_stream, tuple(groups), order, inverse)

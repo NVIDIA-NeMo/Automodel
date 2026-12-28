@@ -688,3 +688,89 @@ print("ok")
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ))
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-2000:]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("checkpoint_group_size", [0, 2])
+def test_document_depths_match_independent_truncated_forwards(checkpoint_group_size):
+    """Compare ordered logits and every gradient against independent document forwards."""
+    model = conditioned_model(truncation_depth=1, checkpoint_group_size=checkpoint_group_size)
+    reference = copy.deepcopy(model)
+    lengths, depths = (5, 3, 4, 2), (2, 1, 3, 2)
+    offsets = torch.tensor([[0, 5, 8, 12, 14, -1000]], dtype=torch.int32)
+    generator = torch.Generator().manual_seed(3)
+    inputs = torch.randn(1, 16, model.config.hidden_size, generator=generator).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    recurrent_calls = []
+    hook = model.model.layers[model.config.n_input_layers].register_forward_pre_hook(
+        lambda _layer, args: recurrent_calls.append((args[0].shape[0], torch.is_grad_enabled()))
+    )
+
+    mixed = model(
+        inputs_embeds=inputs,
+        qkv_format="thd",
+        cu_seqlens=offsets,
+        document_num_loops=depths,
+        num_loops=1,
+        output_hidden_states=True,
+    )
+    hook.remove()
+    assert recurrent_calls == [(11, False), (4, False), (16, True)]
+    separate = torch.cat(
+        [
+            reference(inputs_embeds=document, num_loops=depth).logits
+            for document, depth in zip(separate_inputs.split((*lengths, 2), dim=1), (*depths, 1), strict=True)
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(mixed.logits, separate, atol=2e-6, rtol=2e-5)
+    assert len(mixed.hidden_states) == 1
+    torch.testing.assert_close(model.lm_head(mixed.hidden_states[0]), mixed.logits)
+    with torch.no_grad():
+        hidden_only = model(
+            inputs_embeds=inputs,
+            qkv_format="thd",
+            cu_seqlens=offsets,
+            document_num_loops=depths,
+            compute_logits=False,
+            output_hidden_states=True,
+        )
+    assert hidden_only["logits"] is None
+    torch.testing.assert_close(hidden_only["hidden_states"], mixed.hidden_states)
+    loss_weights = torch.randn(mixed.logits.shape, generator=generator)
+    (mixed.logits * loss_weights).sum().backward()
+    (separate * loss_weights).sum().backward()
+    torch.testing.assert_close(inputs.grad, separate_inputs.grad, atol=1e-5, rtol=1e-4)
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        expected = reference_parameters[name].grad
+        if expected is None:
+            assert parameter.grad is None, name
+        else:
+            torch.testing.assert_close(parameter.grad, expected, atol=1e-5, rtol=1e-4, msg=name)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("depths", [(1,), (1, 0), (True, 1)])
+def test_document_depths_validate_count_and_value(depths):
+    model = conditioned_model(truncation_depth=1)
+    _, packed, offsets = _documents([3, 4], model.config.vocab_size)
+    with pytest.raises(ValueError, match="document_num_loops"):
+        model(input_ids=packed, qkv_format="thd", cu_seqlens=offsets, document_num_loops=depths)
+
+
+@pytest.mark.cpu_only
+def test_document_depths_require_truncation_and_disallow_cached_generation():
+    model = conditioned_model()
+    _, packed, offsets = _documents([3, 4], model.config.vocab_size)
+    packed_args = dict(input_ids=packed, qkv_format="thd", cu_seqlens=offsets, document_num_loops=(2, 1))
+    with pytest.raises(ValueError, match="requires truncation_depth=1"):
+        model(**packed_args)
+    model = conditioned_model(truncation_depth=1).eval()
+    with pytest.raises(ValueError, match="without context parallelism or a KV cache"):
+        model(**packed_args, use_cache=True)
+    with torch.no_grad():
+        prefill = model(input_ids=packed[:, :-2], use_cache=True, num_loops=2)
+        step = model(input_ids=packed[:, -2:], past_key_values=prefill.past_key_values, use_cache=True, num_loops=2)
+        expected = conditioned_model().eval()(input_ids=packed, num_loops=2).logits[:, -2:]
+    torch.testing.assert_close(step.logits, expected, atol=2e-6, rtol=2e-5)
