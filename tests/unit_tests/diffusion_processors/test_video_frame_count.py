@@ -83,6 +83,12 @@ def test_video_mode_encodes_the_full_video_by_default(frame_counts, processor):
     assert frame_counts("--processor", processor) == [CLIP_FRAMES]
 
 
+def test_ltx2_without_a_frame_count_stops_before_writing(frame_counts, tmp_path):
+    with pytest.raises(ValueError, match="--target_frames or --num_frames"):
+        frame_counts("--processor", "ltx2")
+    assert not (tmp_path / "cache").exists()
+
+
 @pytest.mark.parametrize("option", ["--target_frames", "--num_frames"])
 def test_video_mode_uses_the_requested_frame_count(frame_counts, option):
     assert frame_counts("--processor", "wan", option, "17") == [17]

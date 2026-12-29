@@ -108,6 +108,11 @@ class LTX2Processor(BaseVideoProcessor):
         return "8n+1"
 
     @property
+    def requires_frame_count(self) -> bool:
+        # Frames are picked at 24 fps from t=0, so the count sets the length of the sample.
+        return True
+
+    @property
     def quantization(self) -> int:
         # Video VAE downsamples spatially by 32; pixel dims must be divisible by 32.
         return 32

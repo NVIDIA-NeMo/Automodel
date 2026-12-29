@@ -913,7 +913,7 @@ def preprocess_video_dataset(
     dataset_dir: str | None = None,
     dataset_streaming: bool = False,
     dataset_trust_remote_code: bool | None = None,
-):
+) -> None:
     """
     Preprocess video dataset with one process per GPU.
 
@@ -947,7 +947,14 @@ def preprocess_video_dataset(
         dataset_dir: Optional directory for materialized HF media.
         dataset_streaming: Whether to stream the HF dataset.
         dataset_trust_remote_code: Optional trust_remote_code value for HF datasets.
+
+    Raises:
+        ValueError: If the processor requires a frame count in 'video' mode and none is given.
     """
+    processor = ProcessorRegistry.get(processor_name)
+    if mode == "video" and not (target_frames or num_frames) and getattr(processor, "requires_frame_count", False):
+        raise ValueError(f"'{processor_name}' requires a frame count: set --target_frames or --num_frames")
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -988,8 +995,6 @@ def preprocess_video_dataset(
     if num_frames is None and mode == "frames":
         num_frames = 10
 
-    # Get processor and resolve model name
-    processor = ProcessorRegistry.get(processor_name)
     if model_name is None:
         model_name = processor.default_model_name
 

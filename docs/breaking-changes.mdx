@@ -9,7 +9,8 @@ position: 6
 
 In `video` mode, `tools/diffusion/preprocessing_multiprocess.py` now encodes the full clip when you set neither
 `--target_frames` nor `--num_frames`. Previously, it used 10 frames spread over the clip for Wan, and HunyuanVideo
-rejected that count. Existing caches are not affected.
+rejected that count. LTX-2.3 now stops with an error, because it requires a frame count. Existing caches are not
+affected.
 
 Full clips need more memory and time, and clips of different lengths never share a batch. To restore the previous
 behavior for Wan, pass `--target_frames 10`. See
