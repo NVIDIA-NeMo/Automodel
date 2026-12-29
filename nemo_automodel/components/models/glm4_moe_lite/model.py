@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
@@ -249,6 +250,15 @@ class Glm4MoeLiteModel(nn.Module):
         h = self.norm(h) if self.norm else h
         return h.unsqueeze(0) if h.dim() == 2 else h  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
 
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        with torch.no_grad():
+            for block in self.layers.values():
+                # ``activation_checkpointing: moe`` wraps the MoE sub-block itself.
+                moe = unwrap_checkpoint_wrapper(block.mlp)
+                if isinstance(moe, MoE) and moe.gate.bias_update_factor > 0:
+                    moe.gate.update_bias()
+
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
         buffer_device = buffer_device or torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -396,6 +406,10 @@ class Glm4MoeLiteForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
         logits = hidden if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
         return CausalLMOutputWithPast(logits=logits, hidden_states=hidden if output_hidden_states else None)
+
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        self.model.update_moe_gate_bias()
 
     @torch.no_grad()
     def initialize_weights(

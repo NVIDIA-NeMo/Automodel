@@ -250,8 +250,9 @@ does not stop these buffer updates. Adapter-only checkpoints omit the buffer,
 so reloading can change expert selection and resumed training.
 
 For models using the shared gate with a pretrained `e_score_correction_bias`,
-such as DeepSeek V3/V3.2 and GLM MoE DSA (including GLM-5.1), add these settings
-to the existing `model` section of the PEFT recipe:
+such as DeepSeek V3/V3.2, GLM-4 MoE, GLM-4 MoE Lite, GLM MoE DSA (including
+GLM-5.1) and MiniMax-M2, add these settings to the existing `model` section of
+the PEFT recipe:
 
 ```yaml
 model:
