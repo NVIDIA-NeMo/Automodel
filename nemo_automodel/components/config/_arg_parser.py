@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import sys
+from typing import Any
 
 from nemo_automodel.components.config.loader import ConfigNode, load_yaml_config, translate_value
 
@@ -109,6 +110,31 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
     # load the base YAML
     cfg = load_yaml_config(cfg_path)
 
+    apply_config_overrides(cfg, overrides)
+    return cfg
+
+
+def _has_env_reference(value: Any) -> bool:
+    if isinstance(value, ConfigNode):
+        return any(_has_env_reference(item) for item in value.to_dict().values())
+    if isinstance(value, dict):
+        return any(_has_env_reference(item) for item in value.values())
+    if isinstance(value, (tuple, list)):
+        return any(_has_env_reference(item) for item in value)
+    return isinstance(value, str) and "$" in value
+
+
+def apply_config_overrides(cfg: ConfigNode, overrides: list[str], *, defer_env: bool = False) -> bool:
+    """Apply recipe overrides and runtime switches to a loaded config.
+
+    Args:
+        cfg: Configuration to update in place.
+        overrides: Normalized key=value overrides from parse_cli_argv.
+        defer_env: Leave runtime switches containing unresolved environment references untouched in a static preview.
+
+    Returns:
+        Whether benchmark defaults require runtime resolution.
+    """
     # A mapping under `benchmark` is the section of the deprecated benchmarking recipes, not the switch.
     legacy_benchmark_section = isinstance(cfg.get("benchmark"), ConfigNode)
     explicit_keys: set[str] = set()
@@ -125,15 +151,23 @@ def parse_args_and_load_config(default_cfg_path: str | None = None, argv: list[s
         cfg.set_by_dotted(dotted, translate_value(val_str))
         explicit_keys.add(dotted)
 
-    if _resolve_benchmark_switch(cfg):
+    benchmark = cfg.get("benchmark", False)
+    benchmark_deferred = defer_env and (
+        isinstance(benchmark, str)
+        and _has_env_reference(benchmark)
+        or benchmark is True
+        and _has_env_reference(cfg.get("ci.perf_testing"))
+    )
+    if not benchmark_deferred and _resolve_benchmark_switch(cfg):
         _apply_benchmark_overrides(cfg, explicit_keys=explicit_keys)
 
-    # Resolve the optional `wandb.enable` / `trackio.enable` toggles after overrides, so that
-    # `wandb.enable=true` passed on the CLI is honored.
-    _resolve_logger_enable(cfg, "wandb")
-    _resolve_logger_enable(cfg, "trackio")
+    # Resolve the optional logger toggles after overrides, preserving unresolved
+    # environment references during a static preview.
+    for section in ("wandb", "trackio"):
+        if not defer_env or not _has_env_reference(cfg.get(f"{section}.enable")):
+            _resolve_logger_enable(cfg, section)
 
-    return cfg
+    return benchmark_deferred
 
 
 def _resolve_benchmark_switch(cfg: ConfigNode) -> bool:

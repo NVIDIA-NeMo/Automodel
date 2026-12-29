@@ -22,6 +22,9 @@ Usage
     # Recommended — the CLI handles torchrun internally:
     automodel <config.yaml> [--nproc-per-node N] [--key.subkey=override ...]
 
+    # Preview routing, overrides and schedule before submitting:
+    automodel <config.yaml> --preview [--key.subkey=override ...]
+
     # Also supported — external torchrun launch:
     torchrun --nproc-per-node N -m nemo_automodel.cli.app <config.yaml> [--key.subkey=override ...]
 
@@ -77,7 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=(
             "Other --dotted.key value arguments override the YAML. --benchmark (or `benchmark: true` in the YAML) "
             "applies ci.perf_testing runtime controls to the canonical training recipe (50 steps by default); "
-            "--benchmark false turns it off."
+            "--benchmark false turns it off. Use --preview to show launch routing, recipe overrides "
+            "and the static schedule without starting a job."
         ),
     )
     parser.add_argument(
@@ -109,9 +113,20 @@ def main():
         int: Job's exit code.
     """
     args, extra = build_parser().parse_known_args()
+    # Match the option exactly: argparse abbreviations must not consume
+    # existing arbitrary recipe overrides such as --prev.
+    preview = "--preview" in extra
+    if preview:
+        extra = [arg for arg in extra if arg != "--preview"]
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
     config_path = args.config.resolve()
     logger.info("Config: %s", config_path)
-    config = load_yaml(config_path)
+    try:
+        config = load_yaml(config_path)
+    except OSError:
+        if preview:
+            return 1
+        raise
 
     recipe_section = config.get("recipe")
     if isinstance(recipe_section, str) and recipe_section.strip():
@@ -139,7 +154,29 @@ def main():
         sys.exit(1)
     logger.info("Recipe: %s", recipe_target)
 
-    if skypilot_config := config.pop("skypilot", None):
+    # Use the same launcher selection for preview and actual execution.
+    skypilot_config = config.pop("skypilot", None)
+    nemo_run_config = None if skypilot_config else config.pop("nemo_run", None)
+    if preview:
+        from nemo_automodel.cli.preview import preview_launch
+
+        if skypilot_config:
+            launcher, launcher_config = "skypilot", skypilot_config
+        elif nemo_run_config:
+            launcher, launcher_config = "nemo_run", nemo_run_config
+        else:
+            launcher, launcher_config = "interactive", None
+            # The interactive launcher reloads the original YAML.
+            config = load_yaml(config_path)
+        if args.nproc_per_node is not None:
+            logger.info(
+                "CLI nproc_per_node: %s (%s)",
+                args.nproc_per_node,
+                "effective device count requires runtime" if launcher_config is None else "ignored by launcher",
+            )
+        return preview_launch(config, config_path, recipe_target, launcher, launcher_config, extra)
+
+    if skypilot_config:
         logger.info("Launching job via SkyPilot")
         from nemo_automodel.components.launcher.skypilot.launcher import SkyPilotLauncher
 
@@ -151,7 +188,7 @@ def main():
             extra,
         )
 
-    elif nemo_run_config := config.pop("nemo_run", None):
+    elif nemo_run_config:
         logger.info("Launching job via NeMo-Run")
         from nemo_automodel.components.launcher.nemo_run.launcher import NemoRunLauncher
 
@@ -167,4 +204,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
