@@ -28,8 +28,11 @@ parallelizer file stays small.
 import functools
 import logging
 import os
+import weakref
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
+from threading import Lock
 from types import ModuleType
 from typing import List
 
@@ -47,6 +50,7 @@ from torch.utils.checkpoint import CheckpointPolicy, create_selective_checkpoint
 from nemo_automodel.shared.import_utils import get_torch_version, safe_import
 
 __all__ = [
+    "CheckpointInputOffload",
     "SELECTIVE_AC_WRAPPER_FLAG",
     "apply_full_layer_checkpointing_to_layers",
     "apply_selective_checkpointing_to_layers",
@@ -66,6 +70,95 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _TORCH_PROFILER_SAC_IGNORE_MIN_VERSION = (2, 13)
+
+
+@dataclass(frozen=True)
+class _PinnedInput:
+    storage: tuple[torch.device, torch.Tensor]
+
+
+class CheckpointInputOffload:
+    """Bound pinned storage for live inputs of non-reentrant activation checkpoints.
+
+    Share one instance across a model's checkpoint groups. Each eligible tensor
+    reserves its payload bytes until the saved input is released, including
+    when multiple forward graphs are alive. Inputs that would exceed the
+    budget remain on the accelerator. The byte limit covers live saved
+    payloads. Allocator caching and in-flight copies follow PyTorch's pinned
+    memory allocator.
+
+    Args:
+        max_bytes: Maximum total live input bytes in pinned host memory.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        if max_bytes < 0:
+            raise ValueError("Checkpoint input offload budget must be nonnegative")
+        self._max_bytes = max_bytes
+        self._live_bytes = 0
+        self._lock = Lock()
+
+    def __getstate__(self) -> dict[str, int]:
+        """Copy only the configured budget when serializing the owning model."""
+        return {"max_bytes": self._max_bytes}
+
+    def __setstate__(self, state: dict[str, int]) -> None:
+        """Restore the budget with no outstanding saved inputs."""
+        self.__init__(state["max_bytes"])
+
+    @property
+    def live_bytes(self) -> int:
+        """Return the currently reserved byte count."""
+        with self._lock:
+            return self._live_bytes
+
+    def _release(self, size: int) -> None:
+        with self._lock:
+            self._live_bytes -= size
+
+    def save(self, activation: torch.Tensor) -> AbstractContextManager[None]:
+        """Wrap one non-reentrant checkpoint call over its local CUDA inputs.
+
+        Args:
+            activation: The primary input tensor in the checkpoint's original
+                device, typically a dense [tokens, hidden] activation. Eligible
+                auxiliary CUDA tensor inputs also count against the same limit.
+                Treat the input tensors as read-only until replay finishes.
+
+        Returns:
+            A saved-input hook scope in eager CUDA training. CPU, compile and
+            CUDA graph capture use the default checkpoint storage.
+        """
+        if self._max_bytes == 0 or not activation.is_cuda or torch.compiler.is_compiling():
+            return nullcontext()
+        with torch.cuda.device(activation.device):
+            if torch.cuda.is_current_stream_capturing():
+                return nullcontext()
+
+        cpu = torch.autograd.graph.save_on_cpu(pin_memory=True)
+
+        def pack(tensor: torch.Tensor) -> torch.Tensor | _PinnedInput:
+            # Only save ordinary contiguous activations. The copy preserves their layout.
+            if type(tensor) is not torch.Tensor or not tensor.is_cuda or not tensor.is_contiguous():
+                return tensor.detach()
+            size = tensor.nbytes
+            with self._lock:
+                if size == 0 or self._live_bytes + size > self._max_bytes:
+                    return tensor.detach()
+                self._live_bytes += size
+            try:
+                with torch.device("cpu"):
+                    saved = _PinnedInput(cpu.pack_hook(tensor))
+                weakref.finalize(saved, self._release, size)
+            except BaseException:
+                self._release(size)
+                raise
+            return saved
+
+        def unpack(saved: torch.Tensor | _PinnedInput) -> torch.Tensor:
+            return cpu.unpack_hook(saved.storage) if isinstance(saved, _PinnedInput) else saved
+
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
 
 def unwrap_checkpoint_wrapper(module: nn.Module) -> nn.Module:
