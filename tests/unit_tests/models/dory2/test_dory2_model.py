@@ -451,6 +451,42 @@ def test_packed_gdp_workspace_preserves_documents_outputs_and_gradients(
 
 
 @pytest.mark.cpu_only
+def test_split_fla_conv_reuses_offsets_across_layers_and_checkpoint_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record the offsets object at the FLA boundary while executing the Torch reference kernels."""
+    seen = []
+
+    def record_conv(
+        x: torch.Tensor, *, weight: torch.Tensor, activation: str, cu_seqlens: torch.Tensor
+    ) -> tuple[torch.Tensor, None]:
+        assert activation == "silu"
+        assert cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous()
+        seen.append(cu_seqlens)
+        y = gdp.causal_conv1d(x.squeeze(0), weight, cu_seqlens, kernel="torch")
+        return y.unsqueeze(0), None
+
+    monkeypatch.setattr(gdp, "_fla_causal_conv1d", lambda: record_conv)
+    monkeypatch.setitem(gdp._KERNELS, "fla", gdp._KERNELS["torch"])
+    model = conditioned_model(
+        backend=reference_backend(gated_delta_product="fla"), gdp_workspace_tokens=6, checkpoint_group_size=2
+    )
+    _, ids, offsets = _documents([3, 4, 9], model.config.vocab_size)
+    logits = model(ids, qkv_format="thd", cu_seqlens=offsets).logits
+    forward_calls = len(seen)
+    logits.square().mean().backward()
+    assert len(seen) > forward_calls >= 3
+    first = seen[0]
+    assert first.tolist() == [0, 3, 7, 16]
+    assert all(entry is first for entry in seen)
+
+    seen.clear()
+    _, ids, offsets = _documents([4, 6, 6], model.config.vocab_size)
+    model(ids, qkv_format="thd", cu_seqlens=offsets)
+    second = seen[0]
+    assert second is not first and second.tolist() == [0, 4, 10, 16]
+    assert all(entry is second for entry in seen)
+
+
+@pytest.mark.cpu_only
 def test_packed_gdp_workspace_skips_empty_partitions() -> None:
     offsets = torch.tensor([0, 0, 13, 13, 15, 15], dtype=torch.int32)
     parts = _gdp_partitions(offsets, limit=8)

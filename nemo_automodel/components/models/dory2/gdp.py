@@ -197,7 +197,8 @@ def causal_conv1d(
     Args:
         x: Tensor of shape [tokens, channels].
         weight: Tensor of shape [channels, width]; tap ``width - 1`` multiplies the current token.
-        cu_seqlens: Int32 tensor of shape [sequences + 1] with the sequence boundaries over ``tokens``.
+        cu_seqlens: Int32 or int64 tensor of shape [sequences + 1] with the sequence boundaries over ``tokens``.
+            Reuse a contiguous int64 tensor across calls with the same layout to let FLA cache its chunk indices.
         kernel: ``"fla"`` (Triton kernel) or ``"torch"`` (one product per tap).
         cp_context: fla context-parallel context of the token stream; only with ``kernel="fla"``. The first tokens
             of a rank then read the last tokens of the rank before it.

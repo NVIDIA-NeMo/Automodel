@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -139,6 +140,11 @@ class _Stream:
     generation: _Generation | None = None
     fp8_recipe: Recipe | None = None
     gdp_partitions: tuple[_GDPPartition, ...] = ()
+
+    @cached_property
+    def fla_conv_cu_seqlens(self) -> torch.Tensor:
+        """Contiguous int64 boundaries shared by the split FLA convolutions of this stream."""
+        return self.cu_seqlens.long().contiguous()
 
 
 # ---------------------------------------------------------------------------------------------------

@@ -345,8 +345,11 @@ class Dory2GatedDeltaProduct(nn.Module):
             # Depthwise convolution has no dependencies across projection channels. Avoid materializing the
             # concatenated projections and leave each result contiguous for the partitioned recurrence.
             weights = self.conv1d.weight.squeeze(1).split(self.conv_blocks)
+            conv_kernel = self._conv_kernel()
+            # FLA can reuse its chunk indices when the convolution calls receive the same offsets tensor.
+            conv_offsets = stream.fla_conv_cu_seqlens if conv_kernel == "fla" else stream.cu_seqlens
             value, key, query = (
-                gdp.causal_conv1d(_project(projection, x), weight, stream.cu_seqlens, kernel=self._conv_kernel())
+                gdp.causal_conv1d(_project(projection, x), weight, conv_offsets, kernel=conv_kernel)
                 for projection, weight in zip(projections, weights, strict=True)
             )
             b, a = self.b_proj(x), self.a_proj(x)
