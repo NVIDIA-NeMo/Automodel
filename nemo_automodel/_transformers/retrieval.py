@@ -1158,6 +1158,16 @@ class RetrieverStudentWithProjection(nn.Module):
         )
         return cls(student=student, teacher_hidden_size=teacher_hidden_size, capture_layers=capture_layers)
 
+    @property
+    def pooling(self) -> str:
+        """Pooling mode of the wrapped student, which decides how validation scores its embeddings."""
+        return self.student.pooling
+
+    @property
+    def l2_normalize(self) -> bool:
+        """Whether the wrapped student normalizes its embeddings."""
+        return self.student.l2_normalize
+
     def attach_intermediate_capture(self, layer_indices: Iterable[int]) -> "RetrieverStudentWithProjection":
         self._capture.attach(_get_layers(self.student.model), layer_indices)
         return self
