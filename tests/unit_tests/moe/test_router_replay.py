@@ -480,3 +480,174 @@ def test_routing_replay_reaches_deepseek_backbone(config_cls, model_cls) -> None
         model = model_cls.from_config(config, backend=backend, moe_overrides={"enable_routing_replay": True})
     gate = model.model.language_model.model.layers["0"].mlp.gate
     assert RouterReplay.instances() == [gate.router_replay]
+
+
+_MTP_FAMILIES = ("shortcut", "chonk", "m3", "m3_vl")
+
+
+def _mtp_model(family: str, *, replay: bool) -> tuple[torch.nn.Module, list[Gate], Gate]:
+    """Construct a tiny public model with its backbone gates and a single physical prediction gate."""
+    torch.manual_seed(5494)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    backend = BackendConfig(
+        attn="sdpa",
+        linear="torch",
+        rms_norm="torch_fp32",
+        experts="torch",
+        dispatcher="torch",
+        gated_delta_product="torch",
+    )
+    overrides = {"enable_routing_replay": replay}
+    if family in ("shortcut", "chonk"):
+        from nemo_automodel.components.models.nemotron_shortcut.config import Nemotron4Config
+        from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
+        from tests.unit_tests.models.nemotron_shortcut.test_nemotron4_model import tiny_text_config
+
+        if family == "shortcut":
+            config = Nemotron4Config(text_config=tiny_text_config(num_nextn_predict_layers=2), dtype=dtype)
+            model = Nemotron4ForConditionalGeneration.from_config(config, backend, moe_overrides=overrides)
+        else:
+            from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig, config_dict_from_params
+            from nemo_automodel.components.models.nemochonk.model import NemoChonkForCausalLM
+            from tests.unit_tests.models.nemochonk.test_nemochonk import tiny_params
+
+            params = tiny_params()
+            params["mtp"]["depth"] = 2
+            chonk = config_dict_from_params(params)
+            chonk["dtype"] = "bfloat16" if dtype == torch.bfloat16 else "float32"
+            model = NemoChonkForCausalLM.from_config(NemoChonkConfig(**chonk), backend, moe_overrides=overrides)
+        indices = ("2", "3") if family == "shortcut" else ("1", "2")
+        gates = [model.model.language_model.layers[i].moe.gate for i in indices]
+        assert len(model.mtp.layers) == 1
+        prediction = model.mtp.layers[0].moe.gate
+    else:
+        from nemo_automodel.components.models.minimax_m3_vl.config import MiniMaxM3VLConfig, MiniMaxM3VLTextConfig
+        from nemo_automodel.components.models.minimax_m3_vl.model import (
+            MiniMaxM3SparseForCausalLM,
+            MiniMaxM3SparseForConditionalGeneration,
+        )
+        from tests.unit_tests.models.minimax_m3_vl.conftest import (
+            IMAGE_TOKEN_INDEX,
+            SPARSE_ATTENTION_CONFIG,
+            TINY_CFG,
+            VISION_CONFIG,
+        )
+
+        # Exercise the released default of one prediction module, which TINY_CFG normally disables.
+        text = {**TINY_CFG, "moe_layer_freq": None, "sparse_attention_config": dict(SPARSE_ATTENTION_CONFIG)}
+        del text["num_mtp_modules"]
+        text_config = MiniMaxM3VLTextConfig(torch_dtype=dtype, **text)
+        if family == "m3":
+            model = MiniMaxM3SparseForCausalLM.from_config(text_config, backend=backend, moe_overrides=overrides)
+        else:
+            vl = MiniMaxM3VLConfig(
+                text_config=text_config,
+                vision_config=dict(VISION_CONFIG),
+                image_token_index=IMAGE_TOKEN_INDEX,
+                projector_hidden_size=text_config.hidden_size,
+            )
+            model = MiniMaxM3SparseForConditionalGeneration.from_config(vl, backend=backend, moe_overrides=overrides)
+        gates = [layer.mlp.gate for layer in model.model.layers.values()]
+        assert len(model.model.mtp.layers) == 1
+        prediction = model.model.mtp.layers[0].transformer_layer.mlp.gate
+    model.to(device)
+    model.initialize_weights(buffer_device=device, dtype=dtype)
+    assert model.get_input_embeddings().weight.dtype == dtype
+    return model, gates, prediction
+
+
+@pytest.mark.parametrize("family", _MTP_FAMILIES)
+def test_mtp_eval_collects_only_backbone_routes(family: str) -> None:
+    model, gates, prediction = _mtp_model(family, replay=True)
+    ids = torch.arange(1, 17, device=gates[0].weight.device)[None]
+    inputs = {}
+    if family == "m3_vl":
+        from tests.unit_tests.models.minimax_m3_vl.test_minimax_m3_vlm import _make_image_inputs
+
+        pixels, grid, n_tokens = _make_image_inputs(model)
+        ids[0, 3 : 3 + n_tokens] = model.image_token_index
+        inputs = {"pixel_values": pixels.to(ids.device), "image_grid_thw": grid}
+    model.eval()
+    with torch.no_grad(), RouterReplay.record():
+        reference = model(ids, **inputs)
+    routes = RouterReplay.collect()
+    assert prediction.router_replay is None
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+    with torch.no_grad(), RouterReplay.replay(routes):
+        torch.testing.assert_close(model(ids, **inputs), reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("family", _MTP_FAMILIES)
+@pytest.mark.parametrize("replay", [False, True])
+def test_mtp_losses_and_gradients_round_trip(family: str, replay: bool) -> None:
+    from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+    from nemo_automodel.components.loss.mtp import calculate_mtp_loss
+
+    model, gates, prediction = _mtp_model(family, replay=replay)
+    model.train()
+    ids = torch.arange(1, 17, device=prediction.weight.device)[None]
+    params = [p for p in model.parameters() if p.requires_grad]
+    shared = family in ("shortcut", "chonk")
+
+    def step() -> tuple[list[torch.Tensor], list[tuple[torch.Tensor | None, ...]]]:
+        """Return each depth's scalar CE and gradients in trainable parameter order."""
+        output = model(ids)
+        losses = calculate_mtp_loss(
+            MaskedCrossEntropy(),
+            mtp_per_depth_h=output.mtp_per_depth_h if shared else None,
+            mtp_per_depth_logits=None if shared else output.mtp_per_depth_logits,
+            labels=ids + 1,
+            model=model,
+            num_label_tokens=ids.numel(),
+            return_per_depth=True,
+        ).per_depth_losses
+        assert len(losses) == (2 if shared else 1)
+        grads = [
+            torch.autograd.grad(loss, params, retain_graph=i + 1 < len(losses), allow_unused=True)
+            for i, loss in enumerate(losses)
+        ]
+        return losses, grads
+
+    with RouterReplay.record():
+        losses, gradients = step()
+    with RouterReplay.replay(RouterReplay.collect()):
+        actual_losses, actual_gradients = step()
+    torch.testing.assert_close(actual_losses, losses, rtol=0, atol=0)
+    torch.testing.assert_close(actual_gradients, gradients, rtol=0, atol=0)
+    assert RouterReplay.instances() == ([gate.router_replay for gate in gates] if replay else [])
+    for grads in gradients:
+        by_param = dict(zip(params, grads, strict=True))
+        assert by_param[prediction.weight].abs().sum() > 0
+
+
+@pytest.mark.parametrize("family", _MTP_FAMILIES)
+def test_mtp_backbone_replays_live_weights_on_recompute(family: str) -> None:
+    from torch.utils.checkpoint import checkpoint
+
+    model, gates, _ = _mtp_model(family, replay=True)
+    ids = torch.arange(1, 17, device=gates[0].weight.device)[None]
+    with torch.no_grad(), RouterReplay.record():
+        model.eval()(ids)
+    # Supply only decoder IDs, deliberately different from the natural selections.
+    targets = [(gate.router_replay.recorded_indices + 1) % gate.weight.shape[0] for gate in gates]
+    visits = {gate: [] for gate in gates}
+    for gate in gates:
+        gate.register_forward_hook(
+            lambda module, args, out: visits[module].append((args[0].detach(), out[0].detach(), out[1]))
+        )
+    with RouterReplay.replay(targets):
+        output = checkpoint(model.train(), ids.flip(1), use_reentrant=False)
+        output.logits.float().square().mean().backward()
+
+    for gate, target in zip(gates, targets, strict=True):
+        assert len(visits[gate]) == 2
+        for x, weights, indices in visits[gate]:
+            torch.testing.assert_close(indices, target)
+            scores = torch.nn.functional.linear(x.float(), gate.weight.float()).sigmoid()
+            native = scores.topk(target.size(1)).indices
+            assert not torch.equal(native.sort().values, target.sort().values)
+            selected = scores.gather(1, target)
+            expected = selected / selected.sum(-1, keepdim=True) * gate.route_scale
+            torch.testing.assert_close(weights, expected, rtol=0, atol=0)
+        assert torch.isfinite(gate.weight.grad).all() and gate.weight.grad.abs().sum() > 0

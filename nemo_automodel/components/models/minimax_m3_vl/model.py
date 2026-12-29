@@ -191,7 +191,11 @@ class MiniMaxM3TextModel(nn.Module):
 
         # Multi-token prediction (DeepSeek-V3 style); shares the main lm_head.
         num_mtp = int(getattr(config, "num_mtp_modules", 0) or 0)
-        self.mtp = MiniMaxM3MTP(config, self.moe_config, backend, num_mtp) if num_mtp > 0 else None
+        self.mtp = None
+        if num_mtp > 0:
+            # Rollouts only supply expert IDs for the decoder.
+            mtp_moe_config = replace(self.moe_config, enable_routing_replay=False)
+            self.mtp = MiniMaxM3MTP(config, mtp_moe_config, backend, num_mtp)
 
     def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
         return position_ids_to_freqs_cis(

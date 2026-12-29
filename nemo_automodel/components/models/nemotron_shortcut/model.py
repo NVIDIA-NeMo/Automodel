@@ -329,7 +329,9 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         )
         self.mtp = None
         if self.mtp_config.enabled:
-            self.mtp = nemotron4_mtp(text_config, self.moe_config, backend, dtype, self.mtp_config)
+            # Rollouts skip the prediction head, whose gate can also be shared across depths.
+            mtp_moe_config = replace(self.moe_config, enable_routing_replay=False)
+            self.mtp = nemotron4_mtp(text_config, mtp_moe_config, backend, dtype, self.mtp_config)
         if indexer_loss_coeff is not None and indexer_loss_coeff < 0:
             raise ValueError(f"Nemotron Shortcut indexer_loss_coeff must not be negative, got {indexer_loss_coeff}")
         if indexer_loss_coeff:
