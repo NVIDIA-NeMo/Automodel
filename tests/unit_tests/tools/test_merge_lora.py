@@ -230,6 +230,16 @@ class TestCleanQuantizationConfig:
 # ---------------------------------------------------------------------------
 
 
+class _FakeQuantState:
+    """Mimics ``bitsandbytes.functional.QuantState``: attributes plus a read-only ``__getitem__``."""
+
+    def __init__(self, dtype: torch.dtype) -> None:
+        self.dtype = dtype
+
+    def __getitem__(self, idx: int) -> torch.dtype | None:
+        return [None, None, self.dtype][idx]
+
+
 class _FakeLinear4bit(nn.Module):
     """Mimics ``bnb.nn.Linear4bit`` as a real ``nn.Module`` subclass."""
 
@@ -238,7 +248,7 @@ class _FakeLinear4bit(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.weight = nn.Parameter(torch.randn(out_features, in_features))
-        self.weight.quant_state = quant_state or [None, None, torch.float16]
+        self.weight.quant_state = quant_state or _FakeQuantState(torch.float16)
         if bias:
             self.bias = nn.Parameter(torch.randn(out_features))
         else:
@@ -275,6 +285,23 @@ class TestDequantizeModel:
         assert result.layer.weight.dtype == torch.float16
         assert result.layer.bias is None
         assert result.is_loaded_in_4bit is False
+
+    def test_dequantizes_to_requested_dtype(self) -> None:
+        """The requested dtype reaches ``dequantize_4bit`` without changing the stored quant state."""
+        from tools.merge_lora import dequantize_model
+
+        layer = _FakeLinear4bit(16, 32, bias=False)
+        stored_state = layer.weight.quant_state
+        model = nn.Module()
+        model.add_module("layer", layer)
+
+        fake_dequant = MagicMock(return_value=torch.randn(32, 16).to(torch.bfloat16))
+        with self._patch_bnb(fake_dequant):
+            result = dequantize_model(model, dtype=torch.bfloat16, device="cpu")
+
+        assert fake_dequant.call_args.kwargs["quant_state"].dtype == torch.bfloat16
+        assert stored_state.dtype == torch.float16
+        assert result.layer.weight.dtype == torch.bfloat16
 
     def test_handles_nested_module_replacement(self):
         """Verify that a 4-bit module nested inside a submodule gets replaced."""
