@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
 import os
 import sys
@@ -24,6 +25,9 @@ import pytest
 import torch
 import torch.nn as nn
 
+from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
+from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.diffusion.loader import DiffusionDataloaderBuild
 from nemo_automodel.components.datasets.diffusion.sampler import SequentialBucketSampler
@@ -31,6 +35,7 @@ from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config
 from nemo_automodel.components.flow_matching.adapters.simple import SimpleAdapter
 from nemo_automodel.components.flow_matching.pipeline import FlowMatchingPipeline
 from nemo_automodel.components.training.rng import ScopedRNG
+from nemo_automodel.components.training.step_scheduler import StepScheduler
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.diffusion import train as diffusion_train
 from nemo_automodel.recipes.diffusion.train import (
@@ -1376,9 +1381,9 @@ def test_run_validation_epoch_reduces_sum_and_count_over_dp_group(monkeypatch):
     assert val_loss == pytest.approx(3.0)
 
 
-@pytest.mark.parametrize("with_val_dataloader", [True, False])
-def test_run_train_validation_loop_validates_only_with_a_val_dataloader(monkeypatch, with_val_dataloader):
-    batch_group = [{"video_latents": torch.zeros(2, 1), "text_embeddings": torch.zeros(2, 1)}]
+@pytest.mark.parametrize(("with_val_dataloader", "is_async"), [(True, False), (True, True), (False, False)])
+def test_run_train_validation_loop_saves_current_validation_loss(monkeypatch, tmp_path, with_val_dataloader, is_async):
+    batch = {"video_latents": torch.zeros(2, 1), "text_embeddings": torch.zeros(2, 1)}
 
     monkeypatch.setitem(sys.modules, "tqdm", SimpleNamespace(tqdm=lambda iterable, desc: iterable))
     monkeypatch.setattr(diffusion_train, "prepare_for_grad_accumulation", MagicMock())
@@ -1401,11 +1406,19 @@ def test_run_train_validation_loop_validates_only_with_a_val_dataloader(monkeypa
     recipe.world_size = 1
     recipe.num_epochs = 1
     recipe.sampler = None
-    recipe.dataloader = [object()]
-    recipe.step_scheduler = _FakeStepScheduler(batch_group, is_val_step=True)
-    recipe.optimizer = [SimpleNamespace(zero_grad=MagicMock(), step=MagicMock(), param_groups=[{"lr": 0.01}])]
+    recipe.dataloader = [batch] * 4
+    recipe.step_scheduler = StepScheduler(
+        global_batch_size=2,
+        local_batch_size=2,
+        dp_size=1,
+        dataloader=recipe.dataloader,
+        ckpt_every_steps=1,
+        num_epochs=1,
+        preemption_signal=None,
+    )
     recipe.lr_scheduler = None
     recipe.model = nn.Linear(1, 1)
+    recipe.optimizer = [torch.optim.SGD(recipe.model.parameters(), lr=0.01)]
     recipe.device_mesh = None
     recipe.moe_mesh = None
     recipe._get_cp_group_size = MagicMock(return_value=1)
@@ -1423,22 +1436,60 @@ def test_run_train_validation_loop_validates_only_with_a_val_dataloader(monkeypa
     recipe._elapsed_seconds_since = MagicMock(return_value=(2.0, 10.0))
     recipe._count_global_samples = MagicMock(return_value=2)
     recipe._get_memory_metrics = MagicMock(return_value={"mem": 0.0, "max_memory_allocated_gb": 0.0})
-    recipe.save_checkpoint = MagicMock()
-    recipe.val_dataloader = [{"video_latents": torch.zeros(1, 1)}] if with_val_dataloader else None
-    recipe._run_validation_epoch = MagicMock(return_value=1.25)
-    recipe.flow_matching_pipeline = SimpleNamespace(
-        step=MagicMock(return_value=(None, torch.tensor(2.0, requires_grad=True), None, {}))
+    recipe.cfg = ConfigNode({})
+    recipe.peft_config = None
+    config = CheckpointingConfig(checkpoint_dir=tmp_path, max_recent_checkpoints=1, is_async=is_async)
+    lifecycle = CheckpointLifecycle(config=config, process_group=None)
+    recipe.checkpointer = SimpleNamespace(
+        config=config,
+        lifecycle=lifecycle,
+        async_wait=MagicMock(),
+        save_model=MagicMock(),
+        save_optimizer=MagicMock(),
+        save_distributed_state=MagicMock(),
+        finalize=lifecycle.complete_pending,
     )
+    recipe.val_dataloader = [{"video_latents": torch.zeros(1, 1)}] if with_val_dataloader else None
+    recipe._run_validation_epoch = MagicMock(side_effect=[1.25, 1.0, 1.5])
 
+    def train_step(**kwargs):
+        # An arriving preemption signal requests a final save without validation.
+        if recipe.step_scheduler.step == 3:
+            recipe.step_scheduler.sigterm_flag = True
+        loss = recipe.model.weight.sum() * 0 + 2.5
+        return None, loss, None, {}
+
+    recipe.flow_matching_pipeline = SimpleNamespace(step=train_step)
+    save_checkpoint = recipe.save_checkpoint
+    expected_losses = [1.25, 1.0, 1.5, None] if with_val_dataloader else [None] * 4
+
+    def check_save(epoch, step, train_loss, **kwargs):
+        save_checkpoint(epoch, step, train_loss, **kwargs)
+        recipe.checkpointer.async_wait()
+        lifecycle.complete_pending()
+        checkpoint = tmp_path / f"epoch_{epoch}_step_{step}"
+        expected = {"train_loss": 2.5}
+        if expected_losses[step] is not None:
+            expected["val_loss"] = expected_losses[step]
+        assert json.loads((checkpoint / "losses.json").read_text()) == expected
+        assert read_checkpoint_pointer(tmp_path, "LATEST") == checkpoint
+        best_step = min(step, 1) if with_val_dataloader else None
+        best = tmp_path / f"epoch_0_step_{best_step}" if best_step is not None else None
+        assert read_checkpoint_pointer(tmp_path, "LOWEST_VAL") == best
+
+    recipe.save_checkpoint = check_save
     recipe.run_train_validation_loop()
 
     recipe.wandb_run.finish.assert_called_once_with()
     if with_val_dataloader:
-        recipe._run_validation_epoch.assert_called_once_with(1)
-        assert call({"val_loss": 1.25}, step=1) in recipe.wandb_run.log.call_args_list
+        assert recipe._run_validation_epoch.call_args_list == [call(0), call(1), call(2)]
+        for step, loss in enumerate(expected_losses[:3]):
+            assert call({"val_loss": loss}, step=step) in recipe.wandb_run.log.call_args_list
+        assert {path.name for path in tmp_path.glob("epoch_*")} == {"epoch_0_step_1", "epoch_0_step_3"}
     else:
         recipe._run_validation_epoch.assert_not_called()
         assert all(call_args.args[0].keys() != {"val_loss"} for call_args in recipe.wandb_run.log.call_args_list)
+        assert {path.name for path in tmp_path.glob("epoch_*")} == {"epoch_0_step_3"}
 
 
 def _distributed_validation_worker(rank: int, rendezvous: str) -> None:
