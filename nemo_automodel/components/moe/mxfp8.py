@@ -115,13 +115,14 @@ def _resolve_mxfp8_grouped_mm():
 def _mxfp8_grouped_mm_or_none():
     """Return the MXFP8 grouped-GEMM callable iff it is usable on this device.
 
-    Requires CUDA with compute capability >= 10 (GB200/sm_100+) AND a successful
+    Requires CUDA with compute capability 10.x (SM100/SM103; torchao's MXFP8 MoE
+    CUDA kernels are gated on SM10x and are unavailable on SM120) AND a successful
     torchao import. Otherwise returns ``None`` (callers fall back to
     ``torch._grouped_mm``). Emits a one-time warning when MXFP8 was requested but is
     unavailable.
     """
     global _MXFP8_FALLBACK_WARNED, _MXFP8_ACTIVE_ANNOUNCED
-    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10:
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10:
         fn = _resolve_mxfp8_grouped_mm()
         if fn is not None:
             if not _MXFP8_ACTIVE_ANNOUNCED:
@@ -139,7 +140,7 @@ def _mxfp8_grouped_mm_or_none():
         _MXFP8_FALLBACK_WARNED = True
         warnings.warn(
             "experts='torch_mm_mxfp8' requested but MXFP8 grouped GEMM is unavailable "
-            "(requires CUDA compute capability >= 10 and an importable "
+            "(requires CUDA compute capability 10.x and an importable "
             "torchao.prototype.moe_training; note torchao may be absent from the base "
             "image). Falling back to torch._grouped_mm.",
             category=UserWarning,
