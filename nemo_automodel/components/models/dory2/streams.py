@@ -92,10 +92,12 @@ class _GDPPartition:
         tokens: Number of physical token positions in this partition.
         cu_seqlens: Fresh int32 boundaries of shape [documents + 1] on the stream device, from zero to
             ``tokens``. The partition owns the rebased offsets.
+        cu_seqlens_cpu: Int64 CPU tensor of shape [documents + 1] with the same rebased offsets.
     """
 
     tokens: int
     cu_seqlens: torch.Tensor
+    cu_seqlens_cpu: torch.Tensor
 
 
 def _gdp_partitions(
@@ -121,12 +123,24 @@ def _gdp_partitions(
         start_token = boundaries[first]
         # Empty sequences can repeat offsets. Only cut when both sides contain rows.
         if start_token < split_token < boundaries[end] and boundaries[end] - start_token > limit:
-            partitions.append(_GDPPartition(split_token - start_token, cu_seqlens[first:end] - start_token))
+            partitions.append(
+                _GDPPartition(
+                    split_token - start_token,
+                    cu_seqlens[first:end] - start_token,
+                    torch.tensor(boundaries[first:end], dtype=torch.int64, device="cpu") - start_token,
+                )
+            )
             first = end - 1
     if not partitions:
         return ()
     start_token = boundaries[first]
-    partitions.append(_GDPPartition(boundaries[-1] - start_token, cu_seqlens[first:] - start_token))
+    partitions.append(
+        _GDPPartition(
+            boundaries[-1] - start_token,
+            cu_seqlens[first:] - start_token,
+            torch.tensor(boundaries[first:], dtype=torch.int64, device="cpu") - start_token,
+        )
+    )
     return tuple(partitions)
 
 
@@ -166,15 +180,6 @@ class _Stream:
         if not self.gdp_workspace_tokens:
             return ()
         return _gdp_partitions(self.cu_seqlens, self.gdp_workspace_tokens, host_offsets=self.host_cu_seqlens)
-
-    @cached_property
-    def fla_conv_cu_seqlens(self) -> torch.Tensor:
-        """Contiguous int64 copy of the boundaries, of shape [sequences + 1] on the stream device.
-
-        The split FLA convolutions share this tensor across layers and checkpoint replay. Keep the
-        stream boundaries fixed throughout both.
-        """
-        return self.cu_seqlens.long().contiguous()
 
 
 # ---------------------------------------------------------------------------------------------------

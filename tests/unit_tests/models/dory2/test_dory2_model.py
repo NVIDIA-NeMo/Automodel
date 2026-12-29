@@ -533,39 +533,63 @@ def test_row_gdp_workspace_keeps_whole_stream_without_a_qualifying_pack(
 
 
 @pytest.mark.cpu_only
-def test_split_fla_conv_reuses_offsets_across_layers_and_checkpoint_replay(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record the offsets object at the FLA boundary while executing the Torch reference kernels."""
-    seen = []
+def test_partitioned_gdp_passes_virtual_offsets_and_releases_virtual_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the local workspace call at the FLA API boundary."""
 
-    def record_conv(
-        x: torch.Tensor, *, weight: torch.Tensor, activation: str, cu_seqlens: torch.Tensor
+    def record_fla(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_cpu: torch.Tensor,
+        **_kwargs,
     ) -> tuple[torch.Tensor, None]:
-        assert activation == "silu"
-        assert cu_seqlens.dtype == torch.int64 and cu_seqlens.is_contiguous()
-        seen.append(cu_seqlens)
-        y = gdp.causal_conv1d(x.squeeze(0), weight, cu_seqlens, kernel="torch")
-        return y.unsqueeze(0), None
+        """Receive the virtual rows and return a virtual readout.
 
-    monkeypatch.setattr(gdp, "_fla_causal_conv1d", lambda: record_conv)
-    monkeypatch.setitem(gdp._KERNELS, "fla", gdp._KERNELS["torch"])
-    model = conditioned_model(
-        backend=reference_backend(gated_delta_product="fla"), gdp_workspace_tokens=6, checkpoint_group_size=2
+        Args:
+            q: Tensor of shape [1, virtual_tokens, key_heads, key_dim].
+            k: Tensor of shape [1, virtual_tokens, key_heads, key_dim].
+            v: Tensor of shape [1, virtual_tokens, value_heads, value_dim].
+            g: Tensor of shape [1, virtual_tokens, value_heads].
+            beta: Tensor of shape [1, virtual_tokens, value_heads].
+            cu_seqlens: Tensor of shape [sequences + 1] with the virtual boundaries.
+            cu_seqlens_cpu: CPU tensor of shape [sequences + 1] with the same virtual boundaries.
+            **_kwargs: Unused FLA options.
+
+        Returns:
+            Tensor of shape [1, virtual_tokens, value_heads, value_dim] and no final state.
+        """
+        assert cu_seqlens.tolist() == cu_seqlens_cpu.tolist() == [0, 6, 15]
+        assert cu_seqlens_cpu.dtype == torch.int64 and cu_seqlens_cpu.device.type == "cpu"
+        assert not q[:, 0::3].any()
+        return v.clone(), None
+
+    monkeypatch.setattr(gdp, "_fla_gated_delta_rule", lambda: record_fla)
+    query = torch.ones(5, 2, 4, dtype=torch.bfloat16)
+    key = torch.ones(15, 2, 4, dtype=torch.bfloat16)
+    value = torch.arange(15 * 4 * 2, dtype=torch.bfloat16).reshape(15, 4, 2).requires_grad_()
+    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
+    output, state = gdp.gated_delta_product(
+        query,
+        key,
+        value,
+        torch.zeros(5, 4),
+        torch.ones(15, 4, dtype=torch.bfloat16),
+        offsets,
+        kernel="fla",
+        cu_seqlens_cpu=offsets.long(),
     )
-    _, ids, offsets = _documents([3, 4, 9], model.config.vocab_size)
-    logits = model(ids, qkv_format="thd", cu_seqlens=offsets).logits
-    forward_calls = len(seen)
-    logits.square().mean().backward()
-    assert len(seen) > forward_calls >= 3
-    first = seen[0]
-    assert first.tolist() == [0, 3, 7, 16]
-    assert all(entry is first for entry in seen)
-
-    seen.clear()
-    _, ids, offsets = _documents([4, 6, 6], model.config.vocab_size)
-    model(ids, qkv_format="thd", cu_seqlens=offsets)
-    second = seen[0]
-    assert second is not first and second.tolist() == [0, 4, 10, 16]
-    assert all(entry is second for entry in seen)
+    assert state is None
+    torch.testing.assert_close(output, value[2::3], rtol=0, atol=0)
+    assert output.is_contiguous()
+    assert output.untyped_storage().nbytes() == output.nbytes
+    output.sum().backward()
+    expected_grad = torch.zeros_like(value)
+    expected_grad[2::3] = 1
+    torch.testing.assert_close(value.grad, expected_grad, rtol=0, atol=0)
 
 
 @pytest.mark.cpu_only
@@ -573,6 +597,7 @@ def test_packed_gdp_workspace_skips_empty_partitions() -> None:
     offsets = torch.tensor([0, 0, 13, 13, 15, 15], dtype=torch.int32)
     parts = _gdp_partitions(offsets, limit=8)
     assert [(part.tokens, part.cu_seqlens.tolist()) for part in parts] == [(13, [0, 0, 13, 13]), (2, [0, 2, 2])]
+    assert all(part.cu_seqlens_cpu.tolist() == part.cu_seqlens.tolist() for part in parts)
     assert _gdp_partitions(offsets[:4], limit=8) == ()
     assert _gdp_partitions(offsets[:2], limit=8) == ()
 

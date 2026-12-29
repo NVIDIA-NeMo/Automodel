@@ -340,24 +340,10 @@ class Dory2GatedDeltaProduct(nn.Module):
         """
         tokens, m = x.shape[0], self.num_householder
         gate = _project(self.z_proj, x)
-        projections = (self.v_proj, self.k_proj, self.q_proj)
-        if stream.gdp_partitions:
-            # Depthwise convolution has no dependencies across projection channels. Avoid materializing the
-            # concatenated projections and leave each result contiguous for the partitioned recurrence.
-            weights = self.conv1d.weight.squeeze(1).split(self.conv_blocks)
-            conv_kernel = self._conv_kernel()
-            # FLA can reuse its chunk indices when the convolution calls receive the same offsets tensor.
-            conv_offsets = stream.fla_conv_cu_seqlens if conv_kernel == "fla" else stream.cu_seqlens
-            value, key, query = (
-                gdp.causal_conv1d(_project(projection, x), weight, conv_offsets, kernel=conv_kernel)
-                for projection, weight in zip(projections, weights, strict=True)
-            )
-            b, a = self.b_proj(x), self.a_proj(x)
-        else:
-            mixed = torch.cat([_project(projection, x) for projection in projections], dim=-1)
-            b, a = self.b_proj(x), self.a_proj(x)
-            convolved = self._convolve(mixed, stream, slot)
-            value, key, query = convolved.split(self.conv_blocks, dim=-1)
+        mixed = torch.cat([_project(self.v_proj, x), _project(self.k_proj, x), _project(self.q_proj, x)], dim=-1)
+        b, a = self.b_proj(x), self.a_proj(x)
+        convolved = self._convolve(mixed, stream, slot)
+        value, key, query = convolved.split(self.conv_blocks, dim=-1)
         value = value.reshape(tokens * m, -1, self.value_head_dim)
         key = key.reshape(tokens * m, -1, self.key_head_dim)
         query = query.reshape(tokens, -1, self.key_head_dim)
@@ -445,7 +431,9 @@ class Dory2GatedDeltaProduct(nn.Module):
                 )
                 return torch.cat(
                     [
-                        gdp.gated_delta_product(q, k, v, g, b, part.cu_seqlens, kernel=self.kernel)[0]
+                        gdp.gated_delta_product(
+                            q, k, v, g, b, part.cu_seqlens, kernel=self.kernel, cu_seqlens_cpu=part.cu_seqlens_cpu
+                        )[0]
                         for q, k, v, g, b, part in parts
                     ]
                 )
