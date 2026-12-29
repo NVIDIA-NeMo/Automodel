@@ -31,6 +31,7 @@ from typing import Any, List, Tuple, Union
 import torch
 import torch.nn as nn
 from transformers import AutoConfig, AutoModel
+from transformers.activations import GELUActivation
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -47,7 +48,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, initialize_rms_norm_module
 from nemo_automodel.components.models.nemotron_v3.model import (
     NemotronHForCausalLM as NemotronV3ForCausalLM,
 )
@@ -231,9 +232,12 @@ class SoundProjection(nn.Module):
         projection_hidden_size: int,
         llm_hidden_size: int,
         bias: bool = False,
+        rms_norm_impl: str = "torch_fp32",
     ):
         super().__init__()
-        self.norm = RMSNorm(sound_hidden_size, eps=1e-5)
+        self.norm = initialize_rms_norm_module(
+            rms_norm_impl, sound_hidden_size, eps=1e-5, dtype=torch.get_default_dtype()
+        )
         self.linear1 = nn.Linear(sound_hidden_size, projection_hidden_size, bias=bias)
         self.activation = SquaredReLU()
         self.linear2 = nn.Linear(projection_hidden_size, llm_hidden_size, bias=bias)
@@ -494,6 +498,11 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             # this exact name/path fall back to the generic, registry-based resolution.
             self.vision_model = AutoModel.from_config(vision_config, trust_remote_code=True)
         _timm_set_fused_attn(True)  # Restore default for any subsequent timm usage
+        # Megatron Bridge uses Core's tanh fast_gelu in RADIO, while the checkpoint uses exact GELU.
+        for name, module in self.vision_model.named_modules():
+            if isinstance(module, (nn.GELU, GELUActivation)):
+                self.vision_model.set_submodule(name, nn.GELU(approximate="tanh"))
+
         # WAR for transformers issue 38358
         if hasattr(self.vision_model, "model") and hasattr(self.vision_model.model, "_init_weights"):
             self.vision_model.model._initialize_weights = self.vision_model.model._init_weights
@@ -578,6 +587,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 # Build ParakeetEncoderConfig from sound_config
                 parakeet_config_dict = {
                     "attention_bias": getattr(sound_config, "attention_bias", False),
+                    "scale_input": False,
                     "hidden_size": sound_hidden_size,
                     "num_attention_heads": getattr(sound_config, "num_attention_heads", 8),
                     "num_hidden_layers": getattr(sound_config, "num_hidden_layers", 24),
@@ -604,6 +614,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 projection_hidden_size=sound_proj_hidden_size,
                 llm_hidden_size=llm_hidden_size,
                 bias=sound_proj_bias,
+                rms_norm_impl=self.backend.rms_norm,
             ).to(dtype)
             logger.info(
                 f"NemotronOmni: Sound projector created "
@@ -729,11 +740,18 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 batch mixes resolutions and cannot be stacked. The collate fn
                 (`nemotron_omni_collate_fn`) emits the list form whenever the
                 dataset is variable-resolution and `local_batch_size > 1`.
+                A list entry of shape [1, frames, C, H, W] is one video at its
+                placeholder position among the images.
 
         Returns:
             Vision embeddings [num_tiles, num_tokens, llm_hidden_size], or, for
             list input, one such tensor per list element. Each element keeps its
-            own `num_tokens` because that depends on the image resolution.
+            own `num_tokens` because that depends on the image resolution. A
+            video entry gives [groups, num_tokens, llm_hidden_size], as
+            `extract_video_feature` does.
+
+        Raises:
+            ValueError: If a video entry's leading dimension is not 1.
         """
         # Force vision model to eval mode for deterministic spectral reparam.
         # RADIO uses spectral reparameterization with power iteration that is
@@ -751,8 +769,19 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
                 tile_counts: list[int] = []
                 token_counts: list[int] = []
                 for pixels in pixel_values:
-                    pixels = pixels[None] if pixels.dim() == 3 else pixels
-                    features, (height, width) = self._extract_raw_vision_features(pixels)
+                    if pixels.dim() == 5:
+                        # A video at its placeholder position among the images. Images
+                        # and videos both expand to `img_context_token_id`, so a mixed
+                        # sample carries them in one ordered list; the video's frame
+                        # groups join the images' tiles in the single projector call.
+                        if pixels.shape[0] != 1:
+                            raise ValueError(
+                                f"A video entry in pixel_values must be [1, frames, C, H, W]; got {tuple(pixels.shape)}."
+                            )
+                        features, (height, width) = self._extract_raw_video_features(pixels[0])
+                    else:
+                        pixels = pixels[None] if pixels.dim() == 3 else pixels
+                        features, (height, width) = self._extract_raw_vision_features(pixels)
                     tiles = features.shape[0]
                     raw_features.append(features.reshape(1, -1, features.shape[-1]))
                     patch_grids.extend([(height, width)] * tiles)
@@ -922,6 +951,25 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             ceil(frames / video_temporal_patch_dim) and image_tokens is the
             spatial patch count after pixel shuffle.
         """
+        vit_embeds, patch_grid = self._extract_raw_video_features(pixel_values_videos)
+        return self.vision_projector(vit_embeds, patch_grid_shapes=[patch_grid], ps_version=self.ps_version)
+
+    def _extract_raw_video_features(self, pixel_values_videos: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
+        """Encode consecutive frame groups before projector-owned normalization.
+
+        Args:
+            pixel_values_videos: Tensor of shape [frames, channels, height, width].
+                Frames belong to one video and share a spatial grid. The final
+                frame is repeated to complete a temporal group when necessary.
+
+        Returns:
+            BF16 features [groups, patches, vision_hidden], where groups is
+            ceil(frames / video_temporal_patch_dim), and their (height, width)
+            grid in patches.
+
+        Raises:
+            ValueError: If the model config has no `video_temporal_patch_size`.
+        """
         if self.video_temporal_patch_dim is None:
             raise ValueError("Video encoding requires video_temporal_patch_size in the model config.")
         pixel_values_videos = pixel_values_videos.to(dtype=next(self.vision_model.parameters()).dtype)
@@ -957,10 +1005,7 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
         finally:
             self.vision_model.train(was_training)
 
-        vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-        return self.vision_projector(
-            vit_embeds, patch_grid_shapes=[(H // patch_size, W // patch_size)], ps_version=self.ps_version
-        )
+        return vit_embeds.to(dtype=torch.bfloat16), (H // patch_size, W // patch_size)
 
     def extract_sound_feature(
         self,
@@ -1514,52 +1559,33 @@ class NemotronOmniForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEF
             and self.sound_context_token_id is not None
         )
         if has_sound:
-            _embeds_shape_s = inputs_embeds.shape
-            C_s = _embeds_shape_s[-1]
-            inputs_embeds = inputs_embeds.reshape(-1, C_s)
-            input_ids_flat_sound = input_ids.reshape(-1)
+            sound_selected = input_ids == self.sound_context_token_id
+            sound_features = sound_features.to(inputs_embeds)
+            if sound_attention_mask is not None:
+                sound_attention_mask = sound_attention_mask.to(inputs_embeds.device)
+            with cp_dispatcher_suspended(self.cp_mesh):
+                sound_embeds = self.extract_sound_feature(sound_features, sound_attention_mask)
 
-            sound_selected = input_ids_flat_sound == self.sound_context_token_id
-            num_sound_tokens = sound_selected.sum().item()
+            # Parakeet retains a padded boundary frame. Select each clip's valid prefix
+            # before flattening so padding cannot displace the next clip's embeddings.
+            if sound_attention_mask is not None:
+                lengths = self.sound_encoder._get_subsampling_output_length(sound_attention_mask.sum(dim=-1))
+                if not _thd_cp and sound_selected.ndim == 2 and sound_selected.size(0) > 1:
+                    counts = sound_selected.sum(dim=-1)
+                    if not torch.equal(counts[counts > 0], lengths):
+                        raise ValueError("Sound placeholder counts must match projected lengths per audio row.")
+                steps = torch.arange(sound_embeds.size(1), device=sound_embeds.device)
+                sound_embeds = sound_embeds[steps < lengths[:, None]]
 
-            if num_sound_tokens > 0 or mtp_per_depth_input_ids is not None:
-                # Move sound features to correct device/dtype
-                target_dtype = inputs_embeds.dtype
-                sound_features = sound_features.to(dtype=target_dtype, device=inputs_embeds.device)
-                if sound_attention_mask is not None:
-                    sound_attention_mask = sound_attention_mask.to(device=inputs_embeds.device)
-
-                # Extract and project sound features
-                with cp_dispatcher_suspended(self.cp_mesh):
-                    sound_embeds = self.extract_sound_feature(sound_features, sound_attention_mask)
-                sound_embeds_flat = _local_media(
-                    sound_embeds.reshape(-1, C_s), _global_sound_mask, sound_selected, self.sound_context_token_id
-                )
-
-                if torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
-                    logger.info(
-                        f"NemotronOmni: sound tokens: {num_sound_tokens}, "
-                        f"sound_embeds shape: {sound_embeds.shape}, "
-                        f"sound_features shape: {sound_features.shape}"
-                    )
-
-                try:
-                    inputs_embeds[sound_selected] = inputs_embeds[sound_selected] * 0.0 + sound_embeds_flat.to(
-                        inputs_embeds.dtype
-                    )
-                except Exception as e:
-                    logger.warning(
-                        f"Sound shape mismatch: {e}, "
-                        f"inputs_embeds[sound_selected].shape={inputs_embeds[sound_selected].shape}, "
-                        f"sound_embeds_flat.shape={sound_embeds_flat.shape}"
-                    )
-                    inputs_embeds[sound_selected] = inputs_embeds[sound_selected] * 0.0 + sound_embeds_flat[
-                        :num_sound_tokens
-                    ].to(inputs_embeds.dtype)
-
-                del sound_embeds, sound_embeds_flat
-
-            inputs_embeds = inputs_embeds.reshape(_embeds_shape_s)
+            sound_embeds = sound_embeds.reshape(-1, inputs_embeds.size(-1))
+            anchors = _global_sound_mask if _thd_cp and _global_sound_mask is not None else sound_selected
+            expected = anchors.sum().item()
+            if expected != sound_embeds.size(0):
+                raise ValueError(f"Found {expected} sound placeholders for {sound_embeds.size(0)} projected vectors.")
+            sound_embeds = _local_media(
+                sound_embeds, _global_sound_mask, sound_selected.reshape(-1), self.sound_context_token_id
+            )
+            inputs_embeds[sound_selected] = sound_embeds.to(inputs_embeds.dtype)
 
         # packed_sequence_thd_vlm_collater / packed_sequence_thd_collater emit
         # seq_lens/seq_lens_padded (not cu_seqlens): the generic TE-THD CP sharder

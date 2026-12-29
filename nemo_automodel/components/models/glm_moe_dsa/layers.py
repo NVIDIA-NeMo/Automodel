@@ -18,47 +18,13 @@ Contains the GlmMoeDsaIndexer for top-k sparse attention selection
 and GlmMoeDsaMLA which integrates the indexer with Multi-head Latent Attention.
 """
 
+import math
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 from torch.utils._python_dispatch import _disable_current_modes
-
-# Try to import fast_hadamard_transform, fall back to torch implementation
-try:
-    from fast_hadamard_transform import hadamard_transform
-
-    _FAST_HADAMARD_AVAILABLE = True
-except ImportError:
-    _FAST_HADAMARD_AVAILABLE = False
-
-    # Taken from https://github.com/HazyResearch/structured-nets/blob/master/pytorch/structure/hadamard.py#L26
-    def hadamard_transform_torch(u, scale: float, normalize=False):
-        """Multiply H_n @ u where H_n is the Hadamard matrix of dimension n x n.
-        n must be a power of 2.
-        Parameters:
-            u: Tensor of shape (..., n)
-            normalize: if True, divide the result by 2^{m/2} where m = log_2(n).
-        Returns:
-            product: Tensor of shape (..., n)
-        """
-        import math
-
-        n = u.shape[-1]
-        m = int(math.log2(n))
-        assert n == 1 << m, "n must be a power of 2"
-        x = u.unsqueeze(-1)
-        for _ in range(m):
-            x = torch.cat((x[..., ::2, :] + x[..., 1::2, :], x[..., ::2, :] - x[..., 1::2, :]), dim=-1)
-        x = x.squeeze(-2) / 2 ** (m / 2) if normalize else x.squeeze(-2)
-        return x * scale
-
-    def hadamard_transform(x: torch.Tensor, scale: float) -> torch.Tensor:
-        """Fallback hadamard_transform when fast_hadamard_transform is not available."""
-        return hadamard_transform_torch(x, scale)
-
-
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
 from nemo_automodel.components._peft.lora import LinearLoRA
@@ -88,8 +54,41 @@ from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     tilelang_sparse_attention,
 )
 from nemo_automodel.components.models.glm_moe_dsa.rope_utils import mla_softmax_scale
+from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.recompute_replay import RecomputeReplay
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
+
+
+# Taken from https://github.com/HazyResearch/structured-nets/blob/master/pytorch/structure/hadamard.py#L26
+def hadamard_transform_torch(u: torch.Tensor, scale: float, normalize: bool = False) -> torch.Tensor:
+    """Multiply a power-of-two final dimension by its Walsh-Hadamard matrix.
+
+    Args:
+        u: Input of shape [..., n].
+        scale: Multiplicative factor applied to the transformed result.
+        normalize: Divide by the square root of n before applying scale.
+
+    Returns:
+        The transformed tensor with the input shape and dtype.
+    """
+    n = u.shape[-1]
+    m = int(math.log2(n))
+    assert n == 1 << m, "n must be a power of 2"
+    x = u.unsqueeze(-1)
+    for _ in range(m):
+        x = torch.cat((x[..., ::2, :] + x[..., 1::2, :], x[..., ::2, :] - x[..., 1::2, :]), dim=-1)
+    x = x.squeeze(-2) / 2 ** (m / 2) if normalize else x.squeeze(-2)
+    return x * scale
+
+
+def _hadamard_fallback(x: torch.Tensor, scale: float) -> torch.Tensor:
+    return hadamard_transform_torch(x, scale)
+
+
+_FAST_HADAMARD_AVAILABLE, hadamard_transform = safe_import_from(
+    "fast_hadamard_transform", "hadamard_transform", alt=_hadamard_fallback
+)
+
 
 # Record/replay channel for the frozen DSA selection across an activation-checkpoint recompute
 # (bound per checkpointed block call by ``Block.nemo_checkpoint_context_fn``).
@@ -179,6 +178,8 @@ class GlmMoeDsaIndexer(nn.Module):
     - ReLU activation on attention scores before weighting
     """
 
+    supports_dense_cp = False
+
     def __init__(self, config: GlmMoeDsaConfig, backend: BackendConfig):
         super().__init__()
 
@@ -224,6 +225,21 @@ class GlmMoeDsaIndexer(nn.Module):
         # the FP8 GEMM that ``backend.linear='te'`` would pick for it, and it follows the GLM-5.3 RL
         # trainer / SGLang precision in every configuration.
         self.weights_proj = nn.Linear(self.hidden_size, self.num_heads, bias=False, dtype=dtype)
+
+    def _rotate_projected(self, x: torch.Tensor, freqs_cis: torch.Tensor, qkv_format: str) -> torch.Tensor:
+        """Apply indexer RoPE to the leading channels of a projected query or key.
+
+        Args:
+            x: Tensor of shape [batch, sequence, heads, channels] or packed [tokens, heads, channels].
+            freqs_cis: Complex frequencies of shape [batch, sequence, rope_pairs] or [tokens, rope_pairs].
+            qkv_format: Axis layout of the input, BSHD or THD.
+
+        Returns:
+            Tensor with the shape and dtype of x.
+        """
+        rotated, plain = x.split((self.qk_rope_head_dim, self.qk_nope_head_dim), dim=-1)
+        rotate = apply_rotary_emb if self.rope_interleave else _apply_index_rope_half_split
+        return torch.cat((rotate(rotated, freqs_cis, qkv_format), plain), dim=-1)
 
     def _head_weights(self, x: torch.Tensor) -> torch.Tensor:
         """Per-head indexer weights in fp32.
@@ -297,28 +313,8 @@ class GlmMoeDsaIndexer(nn.Module):
         else:
             q = q.view(bsz, seq_len, self.num_heads, self.head_dim)
 
-        # Split Q into pe and nope parts. The indexer lays out the rope slice FIRST
-        # ([rope, nope]) — unlike the MLA path ([nope, rope]) — matching the DSA reference / HF.
-        q_pe, q_nope = torch.split(q, [self.qk_rope_head_dim, self.qk_nope_head_dim], dim=-1)
-
-        # Project K from hidden states
-        k = self.k_norm(self.wk(x))
-
-        # Split K into pe and nope parts (rope slice first, matching Q)
-        k_pe, k_nope = torch.split(k, [self.qk_rope_head_dim, self.qk_nope_head_dim], dim=-1)
-
-        # Honor the checkpoint's indexer layout independently of the MLA path.
-        # Missing/false flags preserve the legacy half-split rotation.
-        if self.rope_interleave:
-            q_pe = apply_rotary_emb(q_pe, freqs_cis, qkv_format)
-            k_pe = apply_rotary_emb(k_pe.unsqueeze(-2), freqs_cis, qkv_format).squeeze(-2)
-        else:
-            q_pe = _apply_index_rope_half_split(q_pe, freqs_cis, qkv_format)
-            k_pe = _apply_index_rope_half_split(k_pe, freqs_cis, qkv_format)
-
-        # Combine pe and nope parts (rope slice first, matching the reference layout)
-        q = torch.cat([q_pe, q_nope], dim=-1)
-        k = torch.cat([k_pe, k_nope], dim=-1)
+        q = self._rotate_projected(q, freqs_cis, qkv_format)
+        k = self._rotate_projected(self.k_norm(self.wk(x)).unsqueeze(-2), freqs_cis, qkv_format).squeeze(-2)
         cp_group = attn_kwargs.get("_glm_dsa_cp_group")
         cp_enabled = glm_dsa_cp_enabled(cp_group)
         dsa_backend = _dsa_kernel_backend(self.backend)
@@ -393,7 +389,7 @@ class GlmMoeDsaIndexer(nn.Module):
                 ),
             )
 
-        if cp_enabled:
+        if cp_enabled and not self.supports_dense_cp:
             raise NotImplementedError(
                 "GLM DSA context parallelism is implemented only for backend.attn in {'tilelang', 'cudnn'}."
             )
@@ -446,11 +442,15 @@ class GlmMoeDsaIndexer(nn.Module):
         # path) makes attention bidirectional and leaks the next token. Matches the reference,
         # which causal-masks the index scores. Combines with any additive attention_mask above.
         q_len, k_len = scores.shape[-2], scores.shape[-1]
-        causal = torch.ones(q_len, k_len, dtype=torch.bool, device=scores.device).triu(1)
+        if cp_enabled:
+            query_rows = attn_kwargs["glm_dsa_cp_query_indices"].reshape(-1, 1)
+            causal = torch.arange(k_len, device=scores.device) > query_rows
+        else:
+            causal = torch.ones(q_len, k_len, dtype=torch.bool, device=scores.device).triu(1)
         scores = scores.masked_fill(causal, float("-inf"))
 
         # Select top-k indices
-        actual_topk = min(self.index_topk, seq_len)
+        actual_topk = min(self.index_topk, k_len)
         topk_indices = scores.topk(actual_topk, dim=-1).indices
 
         return topk_indices
@@ -540,12 +540,17 @@ class GlmMoeDsaMLA(nn.Module):
     to attend to.
     """
 
-    def __init__(self, config: GlmMoeDsaConfig, backend: BackendConfig, skip_topk: bool = False):
+    indexer_cls = GlmMoeDsaIndexer
+
+    def __init__(
+        self, config: GlmMoeDsaConfig, backend: BackendConfig, skip_topk: bool = False, *, latent_norm_eps: float = 1e-6
+    ) -> None:
         """Initialize MLA with an optional sparse-attention indexer.
 
         Args:
             config: Model config carrying MLA and indexer dimensions.
             backend: Backend selection for attention/linear/norm kernels.
+            latent_norm_eps: Epsilon used by both compressed query and key/value RMSNorms.
             skip_topk: When ``True``, this layer owns no indexer and instead reuses the
                 top-k selection of the previous "full" indexer layer (GLM IndexShare).
                 ``forward`` then requires ``prev_topk_indices`` to be supplied. Defaults
@@ -588,7 +593,7 @@ class GlmMoeDsaMLA(nn.Module):
         self.q_a_layernorm = initialize_rms_norm_module(
             rms_norm_impl=rms_norm_impl,
             dim=self.q_lora_rank,
-            eps=1e-6,
+            eps=latent_norm_eps,
             dtype=dtype,
         )
         self.q_b_proj = initialize_linear_module(
@@ -609,7 +614,7 @@ class GlmMoeDsaMLA(nn.Module):
         self.kv_a_layernorm = initialize_rms_norm_module(
             rms_norm_impl=rms_norm_impl,
             dim=self.kv_lora_rank,
-            eps=1e-6,
+            eps=latent_norm_eps,
             dtype=dtype,
         )
         self.kv_b_proj = initialize_linear_module(
@@ -645,7 +650,14 @@ class GlmMoeDsaMLA(nn.Module):
 
         # Initialize the Indexer. "shared" layers (GLM IndexShare) own no indexer and
         # reuse the previous full layer's top-k indices passed in via `prev_topk_indices`.
-        self.indexer = None if skip_topk else GlmMoeDsaIndexer(config, backend)
+        self.indexer = None if skip_topk else self.indexer_cls(config, backend)
+
+    def _kv_b_weight(self) -> torch.Tensor:
+        """Return the live [heads * (key_dim + value_dim), latent_dim] projection weight."""
+        # torchao can replace the original linear with Float8Linear after construction.
+        # Read the current layer: only adapters expose a differentiable effective weight.
+        materialize = getattr(self.kv_b_proj, "materialize_effective_weight", None)
+        return self.kv_b_proj.weight if materialize is None else materialize()
 
     def _indexer_draws_random_numbers(self) -> bool:
         """Return whether the indexer forward draws random numbers: LoRA dropout on one of its projections."""
@@ -890,11 +902,7 @@ class GlmMoeDsaMLA(nn.Module):
                     f"{dsa_backend} DSA sparse attention requires THD/packed sequences (qkv_format='thd'); "
                     f"got '{qkv_format}'. Use backend.attn in {{te, sdpa}} for the BSHD dense path."
                 )
-            materialize_effective_weight = getattr(self.kv_b_proj, "materialize_effective_weight", None)
-            kv_b_weight = (
-                materialize_effective_weight() if materialize_effective_weight is not None else self.kv_b_proj.weight
-            )
-            w = kv_b_weight.view(self.n_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
+            w = self._kv_b_weight().view(self.n_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
             w_kc = w[:, : self.qk_nope_head_dim, :]
             w_vc = w[:, self.qk_nope_head_dim :, :]
             q_sparse = absorbed_sparse_query(q_nope, q_pe.to(q_nope.dtype), w_kc.to(q_nope.dtype))

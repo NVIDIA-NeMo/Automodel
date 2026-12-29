@@ -6,6 +6,7 @@ End-to-end tutorials covering the LLM customization lifecycle using [NeMo AutoMo
 | --- | --- | --- | --- | --- |
 | Domain Adaptive Pre-Training (DAPT) | Domain-specific text corpus | Continued pre-training of a foundation model on domain data to improve in-domain performance. | Coming soon | Coming soon |
 | Supervised Fine-Tuning (SFT) | Instruction tuning data | Full-parameter fine-tuning to adapt a pre-trained model to follow instructions. | Coming soon | Coming soon |
+| [**Fine-Tune Dory 2.0 on Riemann-8K**](../docs/guides/llm/dory2-riemann.mdx) | [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT) | Compare Lean proof success before and after one epoch of full-parameter SFT. | 4 × GB200 | — |
 | [**Parameter-Efficient Fine-Tuning (PEFT)**](./llama-peft/finetune.ipynb) | [SQuAD](https://huggingface.co/datasets/rajpurkar/squad) | Memory-efficient LoRA fine-tuning for task adaptation. | L40S | [![Launch on Brev](https://brev-assets.s3.us-west-1.amazonaws.com/nv-lb-dark.svg)](https://brev.nvidia.com/launchable/deploy/now?launchableID=env-3DzJSOSWZJuHOqMbZ43Z0knmToC) |
 | Evaluation | Standard benchmarks | Evaluate AutoModel checkpoints with lm-evaluation-harness. | Coming soon | Coming soon |
 | Reasoning SFT | Reasoning instruction data | Fine-tune a model to selectively enable chain-of-thought reasoning via system prompt control. | Coming soon | Coming soon |

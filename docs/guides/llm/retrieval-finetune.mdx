@@ -237,9 +237,9 @@ across epochs when a record has multiple positives. Negatives are taken from `ne
 negatives than requested, they are repeated cyclically to fill the group. Treat repetition as a fallback for shape
 compatibility. Prefer enough distinct negatives.
 
-The training recipe does not load a separate qrels file. Materialize qrels into retrieval records before fine-tuning.
-Keep every known positive in `pos_doc` so the miner can exclude those IDs. To train on every positive in one
-epoch, leave `cycle_positive_docs: false` and expand the records before mining:
+Neither the training recipe nor the miner reads a separate qrels file. Include every known positive in `pos_doc` so
+the miner can exclude those IDs from the negatives. To train on every positive in one epoch, leave
+`cycle_positive_docs: false` and expand the records before mining:
 
 ```bash
 uv run python examples/retrieval/data_utils/unroll_pos_docs.py ./fever/train.json --output ./fever/expanded.json
@@ -248,8 +248,13 @@ uv run python examples/retrieval/data_utils/unroll_pos_docs.py ./fever/train.jso
 For each multi-positive query, this command writes one row per positive with a unique suffixed `question_id`.
 Each row lists the supervised positive first, retains sibling positives in `pos_doc`, removes all known positives
 from `neg_doc`, and preserves custom fields. Use `original_question_id` to trace an expanded row back to its
-source question if you need that lineage. The current miner also normalizes rows to the required retrieval fields and
-retains `original_question_id` when present. Keep sibling-positive rows out of the same in-batch-negative training batch,
+source question.
+
+The miner copies each input row and preserves custom fields, including
+`original_question_id` when present. It replaces `neg_doc`, updates positive scores, and removes the legacy
+`pos_score` and `neg_scores` fields.
+
+Keep sibling-positive rows out of the same in-batch-negative training batch,
 disable distributed in-batch negatives, or add qrels-aware sampling or masking. Keep the original qrels for offline
 recall at K (Recall@K), mean reciprocal rank at K (MRR@K), and normalized discounted cumulative gain at K (nDCG@K)
 evaluation.
@@ -636,17 +641,12 @@ passages from a corpus. The miner accepts the corpus ID-based local JSON format 
 [Retrieval Dataset](/datasets/retrieval-dataset). It does not accept inline JSONL or `hf://` sources directly. Mine one
 corpus-backed JSON file at a time.
 
-The miner enforces that the input resolves to exactly one corpus, but it does not enforce every required data invariant.
-Validate these conditions before launch:
+The miner checks that the input references exactly one corpus, every row's `corpus_id` matches that corpus, and
+each `question_id` is unique. Choose a `train_file_output_path` different from `train_qa_file_path`. To replace an
+existing output, set `mining.overwrite_output: true` in the configuration or pass `--mining.overwrite_output true`.
 
-- Every row's `corpus_id` must match the declared corpus.
-- Every `question_id` must be unique. Duplicate IDs overwrite entries in the miner's result lookup.
-- Use an absolute corpus path, or keep the output beside the input. Relative `corpus` paths are copied without being
-  rewritten when the output moves.
-- Make `train_file_output_path` different from `train_qa_file_path`, and make sure the output does not already exist.
-  The miner opens the output in write mode and overwrites an existing file without confirmation.
-- Keep lineage or custom metadata in a separate table. Mined rows are rebuilt from normalized retrieval fields, so
-  arbitrary row-level fields are not preserved.
+The miner creates the output directory, preserves custom row fields and rewrites relative corpus paths for the
+output location. It replaces the negative list and updates the document scores.
 
 The bi-encoder and cross-encoder quickstarts use `hf://` sources. For `nvidia/embed-nemotron-dataset-v1`, use the
 following command to restore the maintained local layout:
@@ -717,17 +717,20 @@ uv run torchrun \
 ```
 
 The mining script loads a concrete Hugging Face model path. It does not resolve NeMo AutoModel's `LATEST` keyword or pointer
-files. It creates the output parent directory and overwrites `train_file_output_path` if that file already exists. The
-miner preserves the input's top-level `corpus` value without rewriting relative paths.
+files.
 
 Match these mining settings to training:
 
 - Set `query_prefix` and `passage_prefix` to the same text used for training. Include the trailing space in mining
   prefixes because the miner concatenates prefixes directly, while `BiEncoderCollator` inserts the space.
+- For text mining, set `mining.tokenizer_backend` to match the training setting `tokenizer.tokenizer_backend`.
+  For example, set `tokenizer_backend: tokenizers` under `mining` for the Ministral 3 bi-encoder recipe.
+  If you omit the setting, NeMo AutoModel selects the backend automatically. The legacy option
+  `tokenizer_force_default: true` selects `nemo_wrapped_auto` and conflicts with any other explicit backend.
 - Match `query_max_length`, `passage_max_length`, `add_bos_token`, and `add_eos_token` to the training tokenizer and
   truncation behavior.
-- Set `use_negatives_from_file` when you want to keep existing negatives before appending mined negatives. Deduplicate
-  and audit the combined list.
+- Set `use_negatives_from_file: true` to keep supplied negatives first. The miner removes known positives and
+  duplicates. Supplied negatives receive their mined score when available and `-1` otherwise.
 
 The miner does not accept `pooling` or `l2_normalize` settings. It calls
 `NeMoAutoModelBiEncoder.from_pretrained` without those arguments. The loader restores pooling and normalization from
@@ -735,15 +738,18 @@ supported Sentence Transformers checkpoint metadata. If the metadata is unavaila
 configuration or `avg`, and L2 normalization is enabled. Confirm that these fallback settings match training before
 mining from a legacy or external checkpoint.
 
-Use a new, empty `cache_embeddings_dir` for every model, input, prefix, sequence length, `corpus_chunk_size`, and world
-size. The miner reuses expected shard files even when `load_embeddings_from_cache` is `false`, and it does not record
-a fingerprint for the model, data, or embedding settings. Set `load_embeddings_from_cache: true` only when rerunning an
-unchanged job with both consolidated embedding archives present.
+To reuse text embeddings, set `load_embeddings_from_cache: true`. The miner compares the current run with
+`embedding_cache_metadata.json` in `cache_embeddings_dir`. It checks the model and tokenizer paths, local file
+sizes and modification times, query and corpus content, embedding settings, chunk size and world size.
+If the fingerprint differs or cache reuse is disabled, the miner recomputes the embeddings.
 
-`hard_negatives_to_mine` sets the maximum number of mined negatives per query. The miner can return fewer when the
-corpus has too few non-positive candidates. Margin filtering can leave `-inf` entries in the top results when too few
-finite candidates remain. Inspect the scores and per-query counts before training. The checked-in
-`examples/retrieval/data_utils/mining_config.yaml` documents the remaining mining defaults.
+Use a fresh cache directory if a remote model or tokenizer revision changes, or if you replace local weights
+without changing file sizes or modification times. Multimodal mining uses temporary storage and requires
+`load_embeddings_from_cache: false`.
+
+`hard_negatives_to_mine` limits how many negatives the miner selects per query. It can return fewer, including
+none, after excluding positives, non-finite scores and candidates above the margin threshold. Check the counts
+before training. Refer to `examples/retrieval/data_utils/mining_config.yaml` for the default settings.
 
 Hard-negative mining distributes embedding generation, but rank `0` assembles the cache, performs final exact scoring,
 and materializes the full document embedding matrix. Use a smaller mining slice or a custom ANN or blockwise workflow

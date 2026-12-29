@@ -1613,14 +1613,29 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     sliding_window=sliding_window,
                 )
             else:
-                mtp_attn_mask = build_causal_padding_mask(
-                    attention_mask,
-                    seq_len=seq_len,
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
-                    batch_size=batch_size,
-                    sliding_window=sliding_window,
-                )
+                _normalize_thd_packing_metadata(attn_kwargs)
+                packed_seq_lens = None
+                if attn_kwargs.get("qkv_format") == "thd":
+                    packed_seq_lens = attn_kwargs.get("seq_lens_padded")
+                    if packed_seq_lens is None:
+                        packed_seq_lens = attn_kwargs.get("seq_lens")
+                if packed_seq_lens is not None:
+                    mtp_attn_mask = build_packed_causal_padding_mask(
+                        packed_seq_lens,
+                        seq_len=seq_len,
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                        sliding_window=sliding_window,
+                    )
+                else:
+                    mtp_attn_mask = build_causal_padding_mask(
+                        attention_mask,
+                        seq_len=seq_len,
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                        batch_size=batch_size,
+                        sliding_window=sliding_window,
+                    )
             mtp_kwargs = {
                 "hidden_states": mtp_hc_hidden,
                 "position_ids": position_ids,

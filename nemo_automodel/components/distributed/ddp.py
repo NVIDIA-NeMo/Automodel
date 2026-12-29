@@ -107,20 +107,18 @@ def parallelize_ddp(
             )
             apply_submodule_checkpointing(layers, has_kv_sharing)
 
-    ddp_kwargs = {
-        "device_ids": [device] if device.type == "cuda" else None,
-        "broadcast_buffers": config.broadcast_buffers,
-        "find_unused_parameters": config.find_unused_parameters,
-        "static_graph": config.static_graph,
-        "gradient_as_bucket_view": config.gradient_as_bucket_view,
-    }
-    if config.bucket_cap_mb is not None:
-        ddp_kwargs["bucket_cap_mb"] = config.bucket_cap_mb
-
     model = model.to(device)
     if reapply_trainability is not None:
         reapply_trainability(model)
-    return DDP(model, **ddp_kwargs)
+    return DDP(
+        model,
+        device_ids=[device] if device.type == "cuda" else None,
+        broadcast_buffers=config.broadcast_buffers,
+        bucket_cap_mb=config.bucket_cap_mb,
+        find_unused_parameters=config.find_unused_parameters,
+        gradient_as_bucket_view=config.gradient_as_bucket_view,
+        static_graph=config.static_graph,
+    )
 
 
 class DDPManager:
@@ -139,7 +137,7 @@ class DDPManager:
 
     """
 
-    def __init__(self, config: DDPConfig):
+    def __init__(self, config: DDPConfig) -> None:
         warnings.warn(
             "DDPManager is deprecated and will be removed in 0.8; pass DDPConfig through the "
             "config-driven infrastructure and use ModelParallelizer for model-owned behavior.",
@@ -149,10 +147,10 @@ class DDPManager:
         self.config = config
         self._setup_distributed()
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> object:
         return getattr(self.config, name)
 
-    def _setup_distributed(self):
+    def _setup_distributed(self) -> None:
         """
         Initialize device configuration for DDP.
 

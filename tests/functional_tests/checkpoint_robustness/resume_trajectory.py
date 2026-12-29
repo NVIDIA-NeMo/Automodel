@@ -881,7 +881,11 @@ def _checkpoint_state_snapshot(trainer: object, *, state_is_being_saved: bool) -
     step_scheduler = trainer.step_scheduler
     if state_is_being_saved:
         scheduler_state = step_scheduler.state_dict()
-        scheduler_position = {"step": int(scheduler_state["step"]), "epoch": int(scheduler_state["epoch"])}
+        # Compare the position load_state_dict restores, including exhausted loaders.
+        scheduler_position = {
+            "step": int(scheduler_state["step"]),
+            "epoch": int(scheduler_state.get("resume_epoch", scheduler_state["epoch"])),
+        }
     else:
         scheduler_position = {"step": int(step_scheduler.step), "epoch": int(step_scheduler.epoch)}
 
