@@ -39,7 +39,7 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding,
 from nemo_automodel.components.models.gpt_oss.state_dict_adapter import GPTOSSStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -47,12 +47,20 @@ logger = logging.getLogger(__name__)
 
 
 class Block(nn.Module):
-    def __init__(self, layer_idx: int, config: GptOssConfig, moe_config: MoEConfig, backend: BackendConfig):
+    def __init__(
+        self,
+        layer_idx: int,
+        config: GptOssConfig,
+        moe_config: MoEConfig,
+        backend: BackendConfig,
+        *,
+        hf_reference_selected_softmax: bool = False,
+    ):
         super().__init__()
         self.self_attn = GptOssAttention(
             config, backend, use_sliding_attention=config.layer_types[layer_idx] == "sliding_attention"
         )
-        self.mlp = MoE(moe_config, backend)
+        self.mlp = MoE(moe_config, backend, selected_softmax_in_input_dtype=hf_reference_selected_softmax)
         dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
@@ -99,6 +107,7 @@ class GptOssModel(nn.Module):
         *,
         moe_config: MoEConfig | None = None,
         moe_overrides: dict | None = None,
+        hf_reference_selected_softmax: bool = False,
     ):
         super().__init__()
         self.backend = backend
@@ -141,7 +150,13 @@ class GptOssModel(nn.Module):
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=model_dtype)
         self.layers = torch.nn.ModuleDict()
         for layer_id in range(config.num_hidden_layers):
-            self.layers[str(layer_id)] = Block(layer_id, config, self.moe_config, backend)
+            self.layers[str(layer_id)] = Block(
+                layer_id,
+                config,
+                self.moe_config,
+                backend,
+                hf_reference_selected_softmax=hf_reference_selected_softmax,
+            )
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -319,13 +334,13 @@ class GptOssForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = backend or BackendConfig(attn="flex")
-        self.model = GptOssModel(config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides)
-        if hf_reference_selected_softmax:
-            # Match the HF GPT-OSS router without overriding explicit precision settings.
-            for layer in self.model.layers.values():
-                gate = layer.mlp.gate
-                if isinstance(gate, Gate) and gate.gate_precision is None and not gate.router_weights_fp32:
-                    gate.selected_softmax_in_input_dtype = True
+        self.model = GptOssModel(
+            config,
+            backend=self.backend,
+            moe_config=moe_config,
+            moe_overrides=moe_overrides,
+            hf_reference_selected_softmax=hf_reference_selected_softmax,
+        )
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=model_dtype, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:

@@ -884,12 +884,14 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig):
+    def __init__(self, config: MoEConfig, backend: BackendConfig, *, selected_softmax_in_input_dtype: bool = False):
         """
         Initializes the MoE module.
 
         Args:
-            args (MoEArgs): Model arguments containing MoE parameters.
+            config: Expert and router settings.
+            backend: Execution and precision settings.
+            selected_softmax_in_input_dtype: Use the logits dtype for selected scores unless precision is explicit.
         """
         super().__init__()
         self.backend = backend
@@ -908,6 +910,8 @@ class MoE(nn.Module):
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
             self.gate = Gate(config, gate_precision=backend.gate_precision)
+            if selected_softmax_in_input_dtype and backend.gate_precision is None and not config.router_weights_fp32:
+                self.gate.selected_softmax_in_input_dtype = True
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         if backend.dispatcher == "mok":
             world_size = get_world_size_safe()

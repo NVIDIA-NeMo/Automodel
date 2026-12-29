@@ -380,6 +380,16 @@ def test_selected_softmax_precision(backend_config, reference, precision, fp32_o
 
 
 @pytest.mark.cpu_only
+def test_selected_softmax_fake_gate(backend_config):
+    from nemo_automodel.components.moe.layers import FakeBalancedGate
+
+    backend_config.fake_balanced_gate = True
+    gates = _gpt_oss_gates(backend_config, hf_reference_selected_softmax=True)
+    assert len(gates) == 24
+    assert all(type(gate) is FakeBalancedGate for gate in gates)
+
+
+@pytest.mark.cpu_only
 def test_selected_softmax_backward(backend_config):
     """Match HF's BF16 pullback even when both scoring paths dispatch identical weights."""
     # openai/gpt-oss-20b@6cee5e81, HellaSwag train[4], layer 22, token 7.
