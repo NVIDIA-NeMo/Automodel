@@ -325,6 +325,9 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive layers of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-layer activation checkpointing.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` layers are never checkpointed.
+        gdp_workspace_tokens: Local packed training only. Soft token limit for each GDP call's workspace. Splits the
+            stream at physical document boundaries, using ``cu_seqlens_padded`` when present, and runs an oversized
+            document intact. Zero keeps the whole-pack path.
         fsdp_root_layers: Layers (``"14-37"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run with a ``loop_schedule``:
             ranks may draw different loop counts, and per-layer units would then issue mismatched collectives.
@@ -361,6 +364,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         loop_schedule: LoopSchedule | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        gdp_workspace_tokens: int = 0,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -369,7 +373,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For an invalid ``config`` (checked again here, since overrides can follow its own checks),
-                negative ``checkpoint_group_size`` / ``checkpoint_free_layers`` or unparsable ``fsdp_root_layers``.
+                invalid checkpoint group sizes or GDP workspace size, or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         config.validate_layer_type()
@@ -382,6 +386,9 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if backend is not None
             else BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
         )
+        if type(gdp_workspace_tokens) is not int or gdp_workspace_tokens < 0:
+            raise ValueError("gdp_workspace_tokens must be a nonnegative integer")
+        self.gdp_workspace_tokens = gdp_workspace_tokens
         self.loop_schedule = loop_schedule
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.model = Dory2Model(
@@ -566,7 +573,15 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if cp is not None:
                 stream = _Stream(cp.conv.cu_seqlens.to(torch.int32), 0, cp=cp, fp8_recipe=fp8_recipe)
             else:
-                stream = _thd_stream(kwargs.get("cu_seqlens"), kwargs.get("max_seqlen"), flat.shape[0], fp8_recipe)
+                workspace_tokens = self.gdp_workspace_tokens if self.training else 0
+                offsets = kwargs.get("cu_seqlens")
+                max_seqlen = kwargs.get("max_seqlen")
+                padded_offsets = kwargs.get("cu_seqlens_padded") if workspace_tokens else None
+                if offsets is not None and padded_offsets is not None:
+                    offsets, max_seqlen = padded_offsets, None
+                stream = _thd_stream(
+                    offsets, max_seqlen, flat.shape[0], fp8_recipe, gdp_workspace_tokens=workspace_tokens
+                )
             hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states))
             hidden = hidden.view(*inputs_embeds.shape[:-1], -1)
             if all_hidden is not None:

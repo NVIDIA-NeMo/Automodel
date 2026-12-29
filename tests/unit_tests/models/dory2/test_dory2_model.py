@@ -32,6 +32,7 @@ from nemo_automodel.components.models.dory2 import gdp
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.components.models.dory2.layers import Dory2LoopConditioning, ZeroInitLinear
 from nemo_automodel.components.models.dory2.model import Dory2ForCausalLM, LoopSchedule
+from nemo_automodel.components.models.dory2.streams import _gdp_partitions
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # CUDA-only tests (fla kernels, Transformer Engine, torch.compile): skipped on the CPU runners.
@@ -286,7 +287,7 @@ def test_packed_input_requires_cu_seqlens():
 @pytest.mark.parametrize("use_inputs_embeds", [False, True])
 def test_cached_generation_matches_full_recompute(use_inputs_embeds):
     """Greedy generation with the per-loop attention and GDP caches equals recomputing the whole prefix."""
-    model = conditioned_model().eval()
+    model = conditioned_model(gdp_workspace_tokens=5).eval()
     documents, _, _ = _documents([5, 9], 64)
     prompt = torch.zeros(2, 9, dtype=torch.long)
     mask = torch.zeros_like(prompt)
@@ -392,6 +393,91 @@ def test_grouped_activation_checkpointing_gives_identical_gradients(group_size, 
     expected, actual = gradients(0, 0), gradients(group_size, free_layers)
     for name, grad in expected.items():
         assert torch.equal(actual[name], grad), name
+
+
+@pytest.mark.parametrize(
+    "device_type,checkpoint_group_size",
+    [
+        pytest.param("cpu", 0, marks=pytest.mark.cpu_only),
+        pytest.param("cpu", 2, marks=pytest.mark.cpu_only),
+        pytest.param("cuda", 2, marks=requires_cuda),
+    ],
+)
+def test_packed_gdp_workspace_preserves_documents_outputs_and_gradients(
+    device_type, checkpoint_group_size, monkeypatch
+):
+    if device_type == "cuda":
+        pytest.importorskip("fla")
+    dtype = torch.float32 if device_type == "cpu" else torch.bfloat16
+    backend = reference_backend(gated_delta_product="torch" if device_type == "cpu" else "fla")
+    reference = conditioned_model(backend=backend).to(device=device_type, dtype=dtype)
+    model = conditioned_model(backend=backend, checkpoint_group_size=checkpoint_group_size, gdp_workspace_tokens=8).to(
+        device=device_type, dtype=dtype
+    )
+    model.load_state_dict(reference.state_dict())
+    _, ids, _ = _documents([3, 4, 13, 2, 2], model.config.vocab_size)
+    ids = ids.to(device_type)
+    offsets = torch.tensor([[0, 3, 7, 20, 22, -1000]], device=device_type, dtype=torch.int32)
+    residual = torch.randn(1, 24, model.config.hidden_size, device=device_type, dtype=dtype)
+    recurrence = gdp.gated_delta_product
+    calls = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        calls.append((query.shape[0], cu_seqlens))
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        inputs = residual.clone().requires_grad_()
+        output = model(inputs_embeds=model.model.embed_tokens(ids) + inputs, qkv_format="thd", cu_seqlens=offsets)
+    assert calls and len(calls) % 3 == 0
+    for index, (tokens, actual) in enumerate(calls):
+        lengths, expected = ((7, [0, 3, 7]), (13, [0, 13]), (4, [0, 2, 4]))[index % 3]
+        assert tokens == lengths
+        torch.testing.assert_close(actual, offsets.new_tensor(expected))
+    ref_inputs = residual.clone().requires_grad_()
+    expected = reference(
+        inputs_embeds=reference.model.embed_tokens(ids) + ref_inputs, qkv_format="thd", cu_seqlens=offsets
+    )
+    tolerance = dict(atol=2e-6, rtol=2e-5) if device_type == "cpu" else dict(atol=4e-3, rtol=3e-2)
+    torch.testing.assert_close(output.logits, expected.logits, **tolerance)
+    output.logits.float().square().mean().backward()
+    expected.logits.float().square().mean().backward()
+    tolerance = dict(atol=2e-6, rtol=2e-5) if device_type == "cpu" else dict(atol=3e-4, rtol=5e-2)
+    torch.testing.assert_close(inputs.grad, ref_inputs.grad, **tolerance)
+    reference_parameters = dict(reference.named_parameters())
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference_parameters[name].grad, **tolerance, msg=name)
+
+
+@pytest.mark.cpu_only
+def test_packed_gdp_workspace_skips_empty_partitions() -> None:
+    offsets = torch.tensor([0, 0, 13, 13, 15, 15], dtype=torch.int32)
+    parts = _gdp_partitions(offsets, limit=8)
+    assert [(part.tokens, part.cu_seqlens.tolist()) for part in parts] == [(13, [0, 0, 13, 13]), (2, [0, 2, 2])]
+    assert _gdp_partitions(offsets[:4], limit=8) == ()
+    assert _gdp_partitions(offsets[:2], limit=8) == ()
+
+
+@pytest.mark.cpu_only
+def test_packed_gdp_workspace_uses_physical_padded_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = conditioned_model(gdp_workspace_tokens=6)
+    reference = conditioned_model()
+    _, ids, physical = _documents([4, 4, 4], 64)
+    logical = torch.tensor([[0, 1, 3, 5, -1000]], dtype=torch.int32)
+    recurrence = gdp.gated_delta_product
+    seen = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        seen.append(cu_seqlens.tolist())
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        out = model(ids, qkv_format="thd", cu_seqlens=logical, cu_seqlens_padded=physical, max_seqlen=2)
+    assert seen and all(boundaries == [0, 4] for boundaries in seen)
+    expected = reference(ids, qkv_format="thd", cu_seqlens=physical)
+    torch.testing.assert_close(out.logits, expected.logits, atol=2e-6, rtol=2e-5)
 
 
 def test_checkpoint_group_size_rejects_trainer_activation_checkpointing():

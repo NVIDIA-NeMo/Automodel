@@ -83,6 +83,42 @@ class _Generation:
     key_mask: torch.Tensor | None = None
 
 
+@dataclass(frozen=True)
+class _GDPPartition:
+    """A contiguous group of complete documents and its local sequence boundaries."""
+
+    tokens: int
+    cu_seqlens: torch.Tensor
+
+
+def _gdp_partitions(cu_seqlens: torch.Tensor, limit: int) -> tuple[_GDPPartition, ...]:
+    """Group adjacent documents under a soft per-call token limit.
+
+    Args:
+        cu_seqlens: Int32 physical token boundaries on the flattened stream's device, starting at zero.
+        limit: Desired maximum number of physical stream positions per call. Oversized documents remain intact.
+
+    Returns:
+        Ordered disjoint partitions, with boundaries rebased to zero on the original dtype and device.
+        An empty tuple means one call over the original stream is sufficient.
+    """
+    boundaries = cu_seqlens.tolist()
+    partitions = []
+    first = 0
+    for end in range(2, len(boundaries)):
+        split_token = boundaries[end - 1]
+        start_token = boundaries[first]
+        # Empty sequences can repeat offsets. Only cut when both sides contain rows.
+        if start_token < split_token < boundaries[end] and boundaries[end] - start_token > limit:
+            partitions.append(_GDPPartition(split_token - start_token, cu_seqlens[first:end] - start_token))
+            first = end - 1
+    if not partitions:
+        return ()
+    start_token = boundaries[first]
+    partitions.append(_GDPPartition(boundaries[-1] - start_token, cu_seqlens[first:] - start_token))
+    return tuple(partitions)
+
+
 @dataclass
 class _Stream:
     """Layout of the flat token stream of one forward, shared by every layer.
@@ -94,6 +130,7 @@ class _Stream:
         cp: fla contexts under context parallelism, else None.
         generation: Cache state when generating, else None.
         fp8_recipe: Transformer Engine FP8 recipe of the forward, replayed by activation-checkpoint recomputation.
+        gdp_partitions: Optional document partitions for local packed training.
     """
 
     cu_seqlens: torch.Tensor
@@ -101,6 +138,7 @@ class _Stream:
     cp: _ContextParallel | None = None
     generation: _Generation | None = None
     fp8_recipe: Recipe | None = None
+    gdp_partitions: tuple[_GDPPartition, ...] = ()
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -220,6 +258,8 @@ def _thd_stream(
     max_seqlen: int | torch.Tensor | None,
     tokens: int,
     fp8_recipe: Recipe | None,
+    *,
+    gdp_workspace_tokens: int = 0,
 ) -> _Stream:
     """Layout of a packed THD batch.
 
@@ -228,6 +268,7 @@ def _thd_stream(
         max_seqlen: The longest sequence (int or one-element tensor), or None to compute it.
         tokens: Number of tokens.
         fp8_recipe: FP8 recipe of the forward.
+        gdp_workspace_tokens: Soft token limit per GDP call, or zero for the whole pack.
 
     Returns:
         The stream layout.
@@ -245,7 +286,8 @@ def _thd_stream(
         # The collater pads the stream after the last document: that padding forms its own sequence.
         cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([tokens])])
         max_seqlen = max(int(max_seqlen), tokens - int(cu_seqlens[-2]))
-    return _Stream(cu_seqlens, int(max_seqlen), fp8_recipe=fp8_recipe)
+    partitions = _gdp_partitions(cu_seqlens, gdp_workspace_tokens) if 0 < gdp_workspace_tokens < tokens else ()
+    return _Stream(cu_seqlens, int(max_seqlen), fp8_recipe=fp8_recipe, gdp_partitions=partitions)
 
 
 def _document_ids(
