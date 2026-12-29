@@ -31,6 +31,7 @@ from __future__ import annotations
 import sys
 from types import SimpleNamespace
 
+import pytest
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -73,6 +74,12 @@ class _StubLanguageModel(nn.Module):
         return SimpleNamespace(logits=kwargs.get("inputs_embeds"), hidden_states=None)
 
 
+class _StubSoundEncoder(nn.Module):
+    @staticmethod
+    def _get_subsampling_output_length(lengths: torch.Tensor) -> torch.Tensor:
+        return (lengths + 7) // 8
+
+
 def _make_omni_stub(*, with_sound_encoder: bool = True):
     """Construct a NemotronOmniForConditionalGeneration with only the attrs the
     CP path touches. Vision/video/sound encoders are stubs producing constants."""
@@ -105,7 +112,7 @@ def _make_omni_stub(*, with_sound_encoder: bool = True):
     self.extract_feature_dynamic = _extract_feature_dynamic
     self.extract_video_feature = _extract_video_feature
     self.extract_sound_feature = _extract_sound_feature
-    self.sound_encoder = nn.Identity() if with_sound_encoder else None
+    self.sound_encoder = _StubSoundEncoder() if with_sound_encoder else None
     return self
 
 
@@ -260,6 +267,75 @@ def test_forward_sound_scatter_at_sound_token():
     assert torch.allclose(out[0, 2], torch.full((HIDDEN,), 3.0))
     expected_pos1 = (torch.tensor([2.0]) + 1.0) / 100.0
     assert torch.allclose(out[0, 1], expected_pos1.expand(HIDDEN))
+
+
+@pytest.fixture
+def omni_with_sound(monkeypatch: pytest.MonkeyPatch) -> NemotronOmniForConditionalGeneration:
+    """Build the real sound path with tiny dimensions and no checkpoint."""
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.nemotron_omni import model as omni
+
+    llm = _StubLanguageModel()
+    llm.model = SimpleNamespace(moe_config=None)
+    monkeypatch.setattr(omni, "NemotronV3ForCausalLM", lambda *args, **kwargs: llm)
+    monkeypatch.setattr(omni.AutoModel, "from_config", lambda *args, **kwargs: nn.Identity())
+    config = SimpleNamespace(
+        llm_config=SimpleNamespace(hidden_size=8, num_hidden_layers=1, vocab_size=16, torch_dtype="float32"),
+        vision_config=SimpleNamespace(layer_norm_eps=1e-6),
+        vit_hidden_size=4,
+        projector_hidden_size=12,
+        sound_config=SimpleNamespace(
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            subsampling_conv_channels=4,
+            projection_hidden_size=12,
+        ),
+    )
+    return NemotronOmniForConditionalGeneration(
+        config, backend=BackendConfig(enable_hf_state_dict_adapter=False, rms_norm="torch")
+    )
+
+
+def test_parakeet_input_scaling(omni_with_sound: NemotronOmniForConditionalGeneration) -> None:
+    assert omni_with_sound.sound_encoder.input_scale == 1
+
+
+def test_sound_projection_norm_backend(omni_with_sound: NemotronOmniForConditionalGeneration) -> None:
+    assert isinstance(omni_with_sound.sound_projection.norm, nn.RMSNorm)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_sound_scatter_ignores_padding_per_clip(reverse: bool) -> None:
+    """Eight and sixteen valid frames yield one and two slots despite a shared padded width."""
+    model = _make_omni_stub()
+    ids = torch.tensor([[27, 1], [27, 27]])
+    features = torch.tensor([[2.0, 99.0, 99.0], [3.0, 4.0, 99.0]])
+    lengths = torch.tensor([8, 16])
+    if reverse:
+        ids, features, lengths = ids.flip(0), features.flip(0), lengths.flip(0)
+    features.requires_grad_()
+    model.extract_sound_feature = lambda f, mask: f.unsqueeze(-1).expand(-1, -1, HIDDEN)
+    out = _forward_embeds(
+        model, input_ids=ids, sound_features=features, sound_attention_mask=torch.arange(17) < lengths[:, None]
+    )
+    expected = [3.0, 4.0, 2.0] if reverse else [2.0, 3.0, 4.0]
+    assert out[..., 0][ids == 27].tolist() == expected
+    out.sum().backward()
+    assert torch.equal(features.grad, (features.detach() != 99).float() * HIDDEN)
+
+
+@pytest.mark.parametrize("ids", [[[1, 2]], [[27, 2]], [[27, 27, 27]], [[27, 27], [1, 2]]])
+def test_sound_scatter_rejects_mismatched_counts(ids: list[list[int]]) -> None:
+    """Reject missing, short, excess and cross-row placeholders."""
+    model = _make_omni_stub()
+    with pytest.raises(ValueError, match="sound placeholders|Sound placeholder"):
+        _forward_embeds(
+            model,
+            input_ids=torch.tensor(ids),
+            sound_features=torch.zeros(2, 4, 16),
+            sound_attention_mask=torch.ones(2, 4),
+        )
 
 
 def test_forward_sound_skipped_when_no_sound_encoder():
