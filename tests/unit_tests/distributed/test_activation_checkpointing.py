@@ -343,6 +343,18 @@ def test_submodule_checkpointing_wraps_linear_attn_mixer():
     assert ac.unwrap_checkpoint_wrapper(block.linear_attn) is inner
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_submodule_checkpointing_mixer_only(shared: bool) -> None:
+    layer = nn.Module()
+    layer.mixer = nn.Linear(_D, _D)
+    keys = list(layer.state_dict())
+    ac.apply_submodule_checkpointing([layer], has_kv_sharing=shared, context_fn=None)
+    assert isinstance(layer.mixer, CheckpointWrapper) == (not shared)
+    assert list(layer.state_dict()) == keys
+    layer.mixer(torch.ones(1, _D)).sum().backward()
+    assert ac.unwrap_checkpoint_wrapper(layer.mixer).weight.grad is not None
+
+
 def test_submodule_checkpointing_preserves_canonical_state_dict_keys_for_property_aliases():
     class Mixer(nn.Module):
         def __init__(self):

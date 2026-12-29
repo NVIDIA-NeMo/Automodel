@@ -1154,6 +1154,34 @@ class TestModelMappingKeyErrorFallback:
         cls._model_mapping = model_mapping_dict
         return cls
 
+    @pytest.mark.parametrize("force_hf", [True, False])
+    def test_remote_class_keeps_its_forward(self, force_hf: bool) -> None:
+        """A built-in implementation with the same name may expect different image inputs."""
+
+        class FakeConfig:
+            name_or_path = "test-model"
+            architectures = ["OmniForGeneration"]
+
+        remote = type("OmniForGeneration", (torch.nn.Module,), {"__module__": "transformers_modules.local.omni"})
+        builtin = type("OmniForGeneration", (torch.nn.Module,), {})
+        config = FakeConfig()
+        cls = self._make_cls({FakeConfig: builtin})
+        cls._from_config_parent_class.return_value = remote()
+        with (
+            patch("nemo_automodel._transformers.model_init.get_hf_config", return_value=config),
+            patch("nemo_automodel._transformers.model_init.ModelRegistry.has_custom_model", return_value=False),
+        ):
+            _, model = _init_model(
+                cls,
+                config,
+                attn_implementation="eager",
+                torch_dtype="auto",
+                quantization_config=None,
+                force_hf=force_hf,
+            )
+        assert isinstance(model, remote)
+        assert isinstance(model, HFCheckpointingMixin)
+
     def test_force_hf_known_config_type(self):
         """force_hf path: _model_mapping lookup succeeds, class gets wrapped with mixin."""
 
