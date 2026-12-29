@@ -14,6 +14,7 @@
 
 import importlib
 import io
+import re
 import sys
 import types
 from unittest.mock import MagicMock
@@ -612,6 +613,162 @@ def test_nemotron_omni_collate_text_only_pads_and_shifts(collate_mod: types.Modu
     # No multimodal kwargs were produced for an all-text batch.
     for k in ("pixel_values", "pixel_values_videos", "sound_features", "image_flags"):
         assert k not in batch
+
+
+class _OmniAudioProcessor(DummyNemotronOmniProcessor):
+    """Minimal ChatML tokenizer. Each ordinary word is one token."""
+
+    ids = {
+        "<so_start>": 28,
+        "<so_embedding>": 27,
+        "<so_end>": 29,
+        "</img>": 20,
+        "<image>": 9,
+        "<|im_start|>": 10,
+        "<|im_end|>": 11,
+        "\n": 1010,
+        "user": 1,
+        "assistant": 2,
+    }
+
+    def convert_tokens_to_ids(self, token: str | list[str]) -> int | list[int]:
+        return self.ids[token] if isinstance(token, str) else [self.ids[t] for t in token]
+
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        return [self.ids.get(t, 3) for t in re.findall(r"<[^>]+>|\w+|\n", text)]
+
+    def apply_chat_template(self, text_conversation: list[dict[str, str]], *, tokenize: bool = False) -> str:
+        return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in text_conversation)
+
+    def __call__(self, *, text: str, return_tensors: None, **kwargs) -> dict[str, torch.Tensor]:
+        ids = self.encode(text.replace("<image>", "<image></img>"), add_special_tokens=False)
+        return {"input_ids": torch.tensor(ids), "attention_mask": torch.ones(len(ids), dtype=torch.long)}
+
+
+@pytest.fixture
+def omni_waves(collate_mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[np.ndarray]:
+    """Keep audio tests offline. Model a final padded mel frame and record the wave seen by Parakeet."""
+    waves: list[np.ndarray] = []
+
+    def extract(wave: np.ndarray, **kwargs) -> dict[str, torch.Tensor]:
+        waves.append(wave)
+        n = len(wave) // 160
+        return {"input_features": torch.ones(1, n + 1, 128), "attention_mask": torch.tensor([[1] * n + [0]])}
+
+    def resample(wave: np.ndarray, *, orig_sr: int, target_sr: int) -> np.ndarray:
+        assert (orig_sr, target_sr) == (8000, 16000)
+        assert wave.ndim == 1 and np.all(wave == 2)
+        return wave.repeat(2)
+
+    stereo = np.tile([1, 3], (8000, 1))
+    librosa = types.SimpleNamespace(resample=resample, load=lambda *args, **kwargs: (stereo, 8000))
+    monkeypatch.setattr(collate_mod, "safe_import", lambda *args, **kwargs: (True, librosa))
+    monkeypatch.setattr(collate_mod, "_omni_sound_extractor", lambda: extract, raising=False)
+    return waves
+
+
+@pytest.mark.parametrize("form", ["path", "tensor", "array"])
+def test_omni_audio_downmix_before_resampling(
+    collate_mod: types.ModuleType, omni_waves: list[np.ndarray], form: str
+) -> None:
+    stereo = torch.tensor([[1.0, 3.0]]).repeat(8000, 1)
+    sources = {
+        "path": {"audio_path": "clip.wav"},
+        "tensor": {"audio": (stereo, 8000)},
+        "array": {"audio": {"array": stereo.numpy(), "sampling_rate": 8000}},
+    }
+    sample = {"conversation": CONVERSATION, **sources[form]}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert len(omni_waves) == 1 and np.array_equal(omni_waves[0], np.full(16000, 2.0))
+    assert batch["input_ids"].eq(27).sum() == 13
+
+
+def test_omni_audio_cap_valid_frames_and_padding(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """3001 physical frames, only 3000 valid. The boundary frame must not add a 376th token."""
+    sample = {"conversation": CONVERSATION, "audio": np.ones(31 * 16000)}
+    fn = collate_mod.nemotron_omni_collate_fn
+    batch = fn([sample, {**sample, "max_audio_duration": 2}], _OmniAudioProcessor())
+    assert [len(w) for w in omni_waves] == [480000, 32000]
+    assert batch["input_ids"].eq(27).sum(1).tolist() == [375, 25]
+    assert batch["sound_attention_mask"].sum(1).tolist() == [3000, 200]
+    assert batch["sound_features"].shape == (2, 3001, 128)
+    assert not batch["sound_features"][1, 201:].any()
+    short = fn([sample], _OmniAudioProcessor(), max_audio_duration=10)
+    assert short["input_ids"].eq(27).sum() == 125
+
+
+@pytest.mark.parametrize("placement", ["marker", "inline", "unmarked"])
+def test_omni_audio_later_user_turn(
+    collate_mod: types.ModuleType, omni_waves: list[np.ndarray], placement: str
+) -> None:
+    wave = torch.ones(1280)
+    content = [{"type": "text", "text": "Question"}]
+    sample = {"conversation": [*CONVERSATION, {"role": "user", "content": content}, CONVERSATION[1]]}
+    if placement == "inline":
+        content.insert(0, {"type": "audio", "audio": wave})
+    else:
+        sample["audio"] = wave
+        if placement == "marker":
+            content.insert(0, {"type": "text", "text": "<|audio_1|>"})
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert batch["input_ids"][0, 12:20].tolist() == [10, 1, 1010, 28, 27, 29, 1010, 3]
+    assert batch["labels"][0, 8:11].tolist() == [3, 11, 1010]
+
+
+def test_omni_audio_after_last_visual(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    image = {"type": "image", "image": PILImage.new("RGB", (2, 2))}
+    user = {"role": "user", "content": [image, image, {"type": "text", "text": "Question"}]}
+    sample = {"conversation": [user, CONVERSATION[1]], "audio": np.ones(1280)}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert batch["input_ids"][0, 3:13].tolist() == [9, 20, 1010, 9, 20, 28, 27, 29, 1010, 3]
+
+
+@pytest.mark.parametrize(
+    "marker", ["<so_embedding>", "<|audio_1|>", "<|audio_1|> A <|audio_1|>", "<so_start><|audio_1|>"]
+)
+def test_omni_audio_invalid_markers(collate_mod: types.ModuleType, omni_waves: list[np.ndarray], marker: str) -> None:
+    sample = {"conversation": [{"role": "user", "content": marker}, CONVERSATION[1]]}
+    if marker != "<|audio_1|>":
+        sample["audio"] = np.ones(1280)
+    with pytest.raises(ValueError, match="sound placeholder|Audio placeholder|contiguous"):
+        collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+
+
+def test_omni_audio_truncated_reply(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """Keep the partial block and shifted sound targets. The model rejects the vector count mismatch."""
+    reply = {"role": "assistant", "content": "Hello <|audio_1|>"}
+    sample = {"conversation": [CONVERSATION[0], reply], "audio": np.ones(16000)}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor(), max_length=15)
+    assert batch["input_ids"][0, 9:].tolist() == [3, 28, 27, 27, 27]
+    assert batch["labels"][0, 8:].tolist() == [3, 28, 27, 27, 27, 27]
+
+
+def test_omni_audio_rejects_lost_answer(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    sample = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    with pytest.raises(ValueError, match="removes every supervised"):
+        collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor(), max_length=10)
+
+
+def test_omni_audio_rejects_dropped_marker(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """Even a template that drops a turn must not silently discard its audio."""
+    sample = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    processor = _OmniAudioProcessor()
+    processor.apply_chat_template = MagicMock(return_value="Question")
+    with pytest.raises(ValueError, match="no sound placeholder"):
+        collate_mod.nemotron_omni_collate_fn([sample], processor)
+
+
+def test_omni_audio_mixed_rows_match_singles(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    audio = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    text = {"conversation": CONVERSATION}
+    fn = collate_mod.nemotron_omni_collate_fn
+    for rows in ([audio, text], [text, audio]):
+        batch = fn(rows, _OmniAudioProcessor(), max_length=40)
+        assert batch["sound_features"].shape == (1, 101, 128)
+        for i, row in enumerate(rows):
+            single = fn([row], _OmniAudioProcessor(), max_length=40)
+            for key in ("input_ids", "attention_mask", "labels"):
+                assert torch.equal(batch[key][i], single[key][0])
 
 
 class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):

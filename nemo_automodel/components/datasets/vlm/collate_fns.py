@@ -15,8 +15,21 @@ import io
 import logging
 import random
 from collections.abc import Callable
-from functools import partial
-from typing import TYPE_CHECKING, Any, Dict, List, Protocol, Sequence, Tuple, cast, runtime_checkable
+from functools import cache, partial
+from pathlib import Path
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    NotRequired,
+    Protocol,
+    Sequence,
+    Tuple,
+    TypedDict,
+    cast,
+    runtime_checkable,
+)
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -1996,8 +2009,22 @@ def packed_sequence_thd_vlm_collater(
     return result
 
 
+_OmniWaveform = np.ndarray | torch.Tensor
+_AUDIO_MARKER = "<|audio_1|>"
+
+
+class _OmniAudioArray(TypedDict):
+    array: _OmniWaveform
+    sampling_rate: NotRequired[int]
+
+
+_OmniAudio = str | Path | _OmniWaveform | tuple[_OmniWaveform, int] | _OmniAudioArray
+
+
 class _OmniSample(ConversationSample, total=False):
-    audio: np.ndarray | tuple[np.ndarray, int]
+    audio: _OmniAudio
+    audio_path: str | Path
+    max_audio_duration: float
 
 
 class _OmniImageProcessor(Protocol):
@@ -2021,7 +2048,6 @@ class _OmniProcessor(Protocol):
     image_end_token: str
     video_token: str
     video_temporal_patch_dim: int
-    _sound_feature_extractor: "ParakeetFeatureExtractor"
 
     def __call__(self, **kwargs: _OmniInput) -> BatchFeature: ...
 
@@ -2082,11 +2108,81 @@ def _omni_temporal_images(images: list[PILImage.Image], processor: _OmniProcesso
     return pixels, processor.image_start_token + processor.image_token * tokens + processor.image_end_token
 
 
+@cache
+def _omni_sound_extractor() -> "ParakeetFeatureExtractor":
+    from transformers import ParakeetFeatureExtractor
+
+    return ParakeetFeatureExtractor(sampling_rate=16000, feature_size=128)
+
+
+def _omni_audio_features(audio: _OmniAudio, duration: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Downmix and resample before clipping. Normalize each clip independently of batch padding."""
+    available, librosa = safe_import("librosa")
+    if not available:
+        raise ImportError("Install librosa to process Nemotron Omni audio.")
+    rate = 16000
+    if isinstance(audio, (str, Path)):
+        audio, rate = librosa.load(str(audio), sr=None, mono=True)
+    elif isinstance(audio, dict):
+        audio, rate = audio["array"], int(audio.get("sampling_rate", rate))
+    elif isinstance(audio, tuple):
+        audio, rate = audio
+    if isinstance(audio, torch.Tensor):
+        audio = audio.detach().cpu().numpy()
+    wave = np.asarray(audio, dtype=np.float32)
+    if wave.ndim > 1:
+        wave = wave.mean(axis=-1)
+    if rate != 16000:
+        wave = librosa.resample(wave, orig_sr=rate, target_sr=16000)
+    features = _omni_sound_extractor()(
+        wave[: int(duration * 16000)], sampling_rate=16000, return_attention_mask=True, return_tensors="pt"
+    )
+    mel = features["input_features"][0]
+    mask = features["attention_mask"][0]
+    if not mask.any() or not torch.equal(mask, torch.arange(len(mel)) < mask.sum()):
+        raise ValueError("Parakeet must return a nonempty prefix of valid mel frames.")
+    return mel, mask.long()
+
+
+def _omni_sound_tokens(ids: torch.Tensor, mask: torch.Tensor, tokenizer: PreTrainedTokenizerBase) -> torch.Tensor:
+    """Expand one contiguous sound block, or insert it after the last visual in an AVQA row."""
+    start, sound, end, image_end = tokenizer.convert_tokens_to_ids(
+        ["<so_start>", "<so_embedding>", "<so_end>", "</img>"]
+    )
+    positions = torch.where(ids == sound)[0]
+    if positions.numel():
+        left, right = int(positions[0]), int(positions[-1]) + 1
+        if right - left != positions.numel():
+            raise ValueError("Only one contiguous audio placeholder block is supported per sample.")
+        has_start = left > 0 and ids[left - 1] == start
+        has_end = right < len(ids) and ids[right] == end
+        if has_start != has_end:
+            raise ValueError("Audio placeholders require both <so_start> and <so_end> delimiters or neither.")
+        if has_start:
+            left -= 1
+            right += 1
+    else:
+        ends = torch.where(ids == image_end)[0]
+        if not ends.numel():
+            raise ValueError("Audio waveform has no sound placeholder in the rendered prompt.")
+        left = right = int(ends[-1]) + 1
+
+    outside = torch.cat((ids[:left], ids[right:]))
+    if ((outside == start) | (outside == end)).any():
+        raise ValueError("Audio placeholders require a single balanced pair of delimiters.")
+
+    # Three stride-two subsampling layers. The padded boundary frame is never a token.
+    count = (int(mask.sum()) + 7) // 8
+    block = ids.new_tensor([start, *([sound] * count), end])
+    return torch.cat((ids[:left], block, ids[right:]))
+
+
 def nemotron_omni_collate_fn(
     examples: Sequence[_OmniSample],
     processor: _OmniProcessor,
     max_length: int | None = None,
     max_video_frames: int | None = None,
+    max_audio_duration: float = 30.0,
 ) -> dict[str, torch.Tensor | list[torch.Tensor]]:
     """Collate Omni conversations with processor-sized videos and row-local image sizing.
 
@@ -2095,6 +2191,9 @@ def nemotron_omni_collate_fn(
         processor: Omni multimodal processor.
         max_length: Padded sequence length before shifting the labels.
         max_video_frames: Optional cap on frames sampled from a file at one frame per second.
+        max_audio_duration: Seconds of audio retained after resampling to 16 kHz. A row may override it
+            with the same key. Supply one clip as audio_path, audio, or an audio content part. Use
+            <|audio_1|> to position a separately supplied clip.
 
     Returns:
         Shifted input IDs, labels and attention mask of shape [batch, sequence]. Images
@@ -2108,31 +2207,14 @@ def nemotron_omni_collate_fn(
     image_token = processor.image_token
     video_token = processor.video_token
 
-    sample_audio: Dict[int, np.ndarray] = {}
-    target_sr = getattr(processor, "audio_sampling_rate", 16000)
-    for idx, example in enumerate(examples):
-        audio = example.get("audio")
-        if audio is None:
-            continue
-        if isinstance(audio, tuple) and len(audio) == 2:
-            waveform, sr = audio
-            waveform = np.asarray(waveform, dtype=np.float32)
-            if sr != target_sr:
-                n_out = int(round(len(waveform) * target_sr / sr))
-                waveform = np.interp(
-                    np.linspace(0, len(waveform), n_out, endpoint=False),
-                    np.arange(len(waveform)),
-                    waveform,
-                ).astype(np.float32)
-        else:
-            waveform = np.asarray(audio, dtype=np.float32)
-        sample_audio[idx] = waveform
-
+    sample_audio: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     all_images: list[list[PILImage.Image]] = []
     all_videos: list[tuple[list[PILImage.Image], VideoMetadata] | None] = []
     texts: List[str] = []
 
-    for conversation in conversations:
+    for i, conversation in enumerate(conversations):
+        example = examples[i]
+        audio = example.get("audio_path") or example.get("audio")
         conv_images: list[PILImage.Image] = []
         conv_video: tuple[list[PILImage.Image], VideoMetadata] | None = None
         text_conversation = []
@@ -2173,6 +2255,10 @@ def nemotron_omni_collate_fn(
                         else:
                             raise ValueError(f"Unsupported video type: {type(vid)}")
                         text_parts.append(video_token)
+                    elif t == "audio":
+                        text_parts.append(_AUDIO_MARKER)
+                        if audio is None:
+                            audio = cast(_OmniAudio | None, item.get("audio", item.get("path")))
                     elif t == "text":
                         text_parts.append(item.get("text", ""))
                 # Separate parts as in Bridge, preserving any newlines already in the source.
@@ -2181,18 +2267,32 @@ def nemotron_omni_collate_fn(
                         text_parts[j - 1] += "\n"
                 text_conversation.append({**message, "content": "".join(text_parts)})
             else:
-                text_conversation.append(message)
+                text_conversation.append(dict(message))
 
         all_images.append(conv_images)
         all_videos.append(conv_video)
+        contents = [turn.get("content") or "" for turn in text_conversation]
+        if any("<so_embedding>" in content for content in contents):
+            raise ValueError("Reserved sound placeholder '<so_embedding>' in text. Use <|audio_1|> with audio.")
+        marked = any(_AUDIO_MARKER in content for content in contents)
+        if audio is not None:
+            if not marked and not conv_images and conv_video is None:
+                # Without visuals, keep unmarked sound in the last user turn, outside the ChatML header.
+                user = next((turn for turn in reversed(text_conversation) if turn["role"] == "user"), None)
+                if user is None:
+                    raise ValueError("Unmarked audio requires a user turn.")
+                content = user.get("content") or ""
+                user["content"] = _AUDIO_MARKER + ("" if content.startswith("\n") else "\n") + content
+            sample_audio[i] = _omni_audio_features(audio, example.get("max_audio_duration", max_audio_duration))
+        elif marked or any("<so_start>" in content or "<so_end>" in content for content in contents):
+            raise ValueError("Audio placeholder requires a waveform.")
         text = tokenizer.apply_chat_template(text_conversation, tokenize=False)
-        texts.append(cast(str, text))
+        texts.append(cast(str, text).replace(_AUDIO_MARKER, "<so_embedding>"))
 
     all_input_ids: List[torch.Tensor] = []
     all_attention_masks: List[torch.Tensor] = []
     sample_pixel_values: dict[int, _OmniPixels] = {}
     sample_pixel_values_videos: dict[int, _OmniPixels] = {}
-    sample_sound_clips: dict[int, np.ndarray | torch.Tensor | list[np.ndarray]] = {}
 
     def _row_tensor(value: torch.Tensor | list[int] | list[list[int]]) -> torch.Tensor:
         """The single sequence as a 1-D long tensor, whether the processor returned it
@@ -2224,8 +2324,6 @@ def nemotron_omni_collate_fn(
             frames, metadata = video
             kwargs["videos"] = frames
             kwargs["videos_kwargs"] = {"video_metadata": metadata}
-        if i in sample_audio:
-            kwargs["audio"] = [sample_audio[i]]
 
         # A single sample can carry several images of different native resolutions (e.g. a
         # multi-turn agent trajectory of differently sized screenshots). With
@@ -2235,8 +2333,13 @@ def nemotron_omni_collate_fn(
         # we tensorise input_ids / attention_mask ourselves and keep the per-image tensors
         # as a list, which _flatten_pv and the model's extract_feature already handle.
         batch_i = processor(**kwargs, return_tensors=None)
-        all_input_ids.append(_row_tensor(batch_i["input_ids"]))
-        all_attention_masks.append(_row_tensor(batch_i["attention_mask"]))
+        ids = _row_tensor(batch_i["input_ids"])
+        if i in sample_audio:
+            ids = _omni_sound_tokens(ids, sample_audio[i][1], tokenizer)
+            all_attention_masks.append(torch.ones_like(ids))
+        else:
+            all_attention_masks.append(_row_tensor(batch_i["attention_mask"]))
+        all_input_ids.append(ids)
 
         if batch_i.get("pixel_values") is not None:
             sample_pixel_values[i] = _pixel_tensors(batch_i["pixel_values"])
@@ -2245,8 +2348,6 @@ def nemotron_omni_collate_fn(
             frame_pixels = list(_pixel_tensors(batch_i["pixel_values_videos"]))
             padding = -len(frame_pixels) % processor.video_temporal_patch_dim
             sample_pixel_values_videos[i] = frame_pixels + frame_pixels[-1:] * padding
-        if batch_i.get("sound_clips") is not None:
-            sample_sound_clips[i] = batch_i["sound_clips"]
 
     pad_token_id = getattr(tokenizer, "pad_token_id", None) or 0
     seq_lengths = [ids.shape[0] for ids in all_input_ids]
@@ -2267,11 +2368,12 @@ def nemotron_omni_collate_fn(
         if i in sample_pixel_values or i in sample_pixel_values_videos:
             row.masked_fill_(input_ids == image_token_id, -100)
         labels[i, :seq_len] = row[:target_len]
-        if seq_len > target_len and i in sample_pixel_values_videos:
-            # Bridge rejects truncation that would leave a video with no training signal.
+        if seq_len > target_len and (i in sample_pixel_values_videos or i in sample_audio):
+            # Bridge rejects truncation that would leave audio or video with no training signal.
             if (row[1:] != -100).any() and not (labels[i, 1:] != -100).any():
+                modality = "audio" if i in sample_audio else "video"
                 raise ValueError(
-                    f"Truncating video sample {i} from {seq_len} to {target_len} tokens removes every supervised "
+                    f"Truncating {modality} sample {i} from {seq_len} to {target_len} tokens removes every supervised "
                     "token. Increase max_length or filter overlength samples."
                 )
         # The final position is dropped by the label shift below, so any image
@@ -2347,38 +2449,17 @@ def nemotron_omni_collate_fn(
         else:
             result["pixel_values_videos"] = [t.to(torch.bfloat16) for t in flat_video_frames]
 
-    if sample_sound_clips:
-        all_waves_np: List[np.ndarray] = []
-        for i in range(len(padded_input_ids)):
-            clips = sample_sound_clips.get(i)
-            if clips is None:
-                continue
-            wave = clips[0] if isinstance(clips, list) else clips
-            if isinstance(wave, torch.Tensor):
-                wave = wave.cpu().numpy()
-            wave = np.asarray(wave, dtype=np.float32).squeeze()
-            all_waves_np.append(wave)
-        if all_waves_np:
-            fe = getattr(processor, "_sound_feature_extractor", None)
-            if fe is None:
-                from transformers import ParakeetFeatureExtractor
-
-                fe = ParakeetFeatureExtractor(sampling_rate=target_sr, feature_size=128)
-                try:
-                    processor._sound_feature_extractor = fe
-                except Exception:
-                    pass
-            audio_inputs = fe(all_waves_np, sampling_rate=target_sr, return_tensors="pt")
-            result["sound_features"] = audio_inputs["input_features"].to(torch.float32)
-            if "attention_mask" in audio_inputs:
-                result["sound_attention_mask"] = audio_inputs["attention_mask"].to(torch.long)
-
     result["labels"] = labels[:, 1:]
 
     input_shape = result["input_ids"].shape
     for key, value in list(result.items()):
         if isinstance(value, torch.Tensor) and value.shape == input_shape:
             result[key] = value[:, :-1]
+
+    if sample_audio:
+        features, masks = zip(*sample_audio.values())
+        result["sound_features"] = torch.nn.utils.rnn.pad_sequence(features, batch_first=True)
+        result["sound_attention_mask"] = torch.nn.utils.rnn.pad_sequence(masks, batch_first=True)
 
     return result
 
