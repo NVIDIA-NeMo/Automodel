@@ -23,8 +23,12 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate
+from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
+from nemo_automodel.components.loss.kd_loss import KDLoss
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.deepseek_v3.model import DeepseekV3ForCausalLM
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.recipes.llm import kd as llm_kd
@@ -291,3 +295,74 @@ def test_llm_kd_step_passes_the_students_drawn_loop_count(single_rank_gloo):
     assert model.draws == [(1, 0, 1)]  # once per step: the recipe's step, one rank
     assert [call.kwargs["num_loops"] for call in recipe._forward_backward_step.call_args_list] == [2, 2]
     assert metrics.metrics["num_loops"] == 2.0
+
+
+def _make_deepseek_v3() -> DeepseekV3ForCausalLM:
+    """Build a one-layer DeepSeek-V3 in float32 on CPU, with four routed experts and two active per token."""
+    config = DeepseekV3Config(
+        vocab_size=32,
+        hidden_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        n_routed_experts=4,
+        n_shared_experts=0,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        norm_topk_prob=False,
+        max_position_embeddings=32,
+        q_lora_rank=32,
+        kv_lora_rank=16,
+        qk_head_dim=16,
+        qk_nope_head_dim=12,
+        qk_rope_head_dim=4,
+        v_head_dim=16,
+        first_k_dense_replace=0,
+        rope_parameters={"rope_theta": 10000.0, "rope_type": "default"},
+        torch_dtype="float32",
+    )
+    backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        rope_fusion=False,
+        experts="torch_mm",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+    )
+    model = DeepseekV3ForCausalLM(config, backend=backend)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    return model
+
+
+def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
+    """Each non-PP KD step moves the student's gate correction bias toward the experts it used least."""
+    torch.manual_seed(0)
+    student = _make_deepseek_v3().train()
+    gate = student.model.layers["0"].mlp.gate
+    routed_experts = []
+    gate.register_forward_hook(lambda _module, _args, output: routed_experts.append(output[1]))
+
+    recipe = _make_recipe(student, None, None)
+    recipe.teacher_model = _make_deepseek_v3().eval()
+    recipe._offload_teacher_model = False
+    recipe.te_quantization = None
+    recipe.distributed_config = None
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.kd_loss_fn = KDLoss()
+    recipe._get_dp_group = lambda include_cp=False: None
+
+    bias_before = gate.e_score_correction_bias.clone()
+    tokens = torch.randint(1, 32, (2, 8))
+    recipe._run_train_optim_step([{"input_ids": tokens, "labels": tokens}], max_grad_norm=None)
+
+    (expert_ids,) = routed_experts
+    load = torch.bincount(expert_ids.flatten(), minlength=4).float()
+    assert load.min() < load.max()
+    torch.testing.assert_close(
+        gate.e_score_correction_bias, bias_before + gate.bias_update_factor * torch.sign(load.mean() - load)
+    )
