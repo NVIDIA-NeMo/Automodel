@@ -627,13 +627,21 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 class DoryAttention(nn.Module):
     """GQA attention with RoPE, nGPT q/k normalization, sigmoid output gate and fnGPT output norm."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: DoryConfig,
+        layer_idx: int,
+        backend: BackendConfig | None = None,
+        *,
+        fuse_packed_rotary_norm: bool = False,
+    ) -> None:
         """Create the projections and nGPT scales of one attention block (full head counts; see the TP plan).
 
         Args:
             config: The model configuration.
             layer_idx: Physical block index; selects sliding-window or full attention from ``config.layer_types``.
             backend: Kernel selection (``backend.attn``, ``backend.linear``); ``None`` uses SDPA and torch linears.
+            fuse_packed_rotary_norm: Enable fused rotary and normalization for eligible packed training inputs.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -664,6 +672,7 @@ class DoryAttention(nn.Module):
         # from training on positions >= sliding_window.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
         self.attn_impl = backend.attn if backend is not None else "sdpa"
+        self.fuse_packed_rotary_norm = fuse_packed_rotary_norm
         # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank) and the
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
@@ -689,6 +698,45 @@ class DoryAttention(nn.Module):
         """
         rows = [(p.weight, 1) for p in (self.q_proj, self.k_proj, self.v_proj, self.g_proj)]
         return rows + [(self.o_proj.weight, 0)]
+
+    def _can_fuse_packed_rotary_norm(
+        self, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale: torch.Tensor
+    ) -> bool:
+        """Check the qualified local Hopper BF16 attention layout and rotary tables."""
+        if (
+            not self.training
+            or self.cp_size != 1
+            or self.tp_group is not None
+            or torch.compiler.is_compiling()
+            or not ngpt_kernels.HAVE_TRITON
+            or torch.version.cuda is None
+            or not q.is_cuda
+            or q.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or q.ndim != 3
+            or q.shape[0] == 0
+            or q.shape[1:] != (16, 256)
+            or k.shape != (q.shape[0], 4, 256)
+            or q.stride(-1) != 1
+            or k.stride(-1) != 1
+        ):
+            return False
+        if (
+            scale.shape != q.shape[1:]
+            or scale.dtype not in (torch.bfloat16, torch.float32)
+            or not scale.is_contiguous()
+            or cos.shape != (q.shape[0], 1, q.shape[-1])
+            or sin.shape != cos.shape
+            or any(
+                table.dtype != torch.float32 or not table.is_contiguous() or table.requires_grad for table in (cos, sin)
+            )
+            or any(t.device != q.device for t in (k, cos, sin, scale))
+        ):
+            return False
+        recipe = _fp8_recipe()
+        return torch.cuda.get_device_capability(q.device) == (9, 0) and (
+            recipe is None or not (recipe.fp8_dpa or recipe.fp8_mha)
+        )
 
     # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
     @torch.compiler.disable
@@ -886,17 +934,28 @@ class DoryAttention(nn.Module):
         v = v.reshape(*lead, self.num_kv_heads, self.head_dim)
 
         use_te = self.te_attn is not None and past_key_values is None and (is_thd or attention_mask is None)
-        if use_te:
-            # TE fused RoPE, as in the reference implementation (positions restart per packed sequence).
-            q, k = self._te_rope(q, k, position_embeddings[2], is_thd, kwargs, position_embeddings[3])
-        else:
-            cos, sin = position_embeddings[:2]
-            q = _apply_rope(q, cos, sin)
-            k = _apply_rope(k, cos, sin)
-        # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
+        cos, sin = position_embeddings[:2]
         sqk = (_local(self.sqk) * self.sqk_factor).view(self.num_heads, self.head_dim)
-        q = ngpt_kernels.scaled_l2norm(q, sqk, NGPT_EPS)
-        k = justnorm(k)
+        if (
+            self.fuse_packed_rotary_norm
+            and use_te
+            and is_thd
+            and self._can_fuse_packed_rotary_norm(q, k, cos, sin, sqk)
+        ):
+            from nemo_automodel.components.models.dory.packed_rotary_norm import packed_rotary_norm
+
+            q = packed_rotary_norm(q, cos, sin, sqk, NGPT_EPS)
+            k = packed_rotary_norm(k, cos, sin, None, NGPT_EPS)
+        else:
+            if use_te:
+                # TE fused RoPE, as in the reference implementation (positions restart per packed sequence).
+                q, k = self._te_rope(q, k, position_embeddings[2], is_thd, kwargs, position_embeddings[3])
+            else:
+                q = _apply_rope(q, cos, sin)
+                k = _apply_rope(k, cos, sin)
+            # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
+            q = ngpt_kernels.scaled_l2norm(q, sqk, NGPT_EPS)
+            k = justnorm(k)
 
         if past_key_values is not None:
             k, v = past_key_values.update(k.transpose(1, 2), v.transpose(1, 2), cache_layer_idx)
@@ -1004,13 +1063,21 @@ class DoryMLP(nn.Module):
 class DoryBlock(nn.Module):
     """One physical block: a single mixer followed by the nGPT SLERP residual update."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: DoryConfig,
+        layer_idx: int,
+        backend: BackendConfig | None = None,
+        *,
+        fuse_packed_rotary_norm: bool = False,
+    ) -> None:
         """Create the block's mixer (from ``config.layer_types[layer_idx]``) and its SLERP step ``alpha``.
 
         Args:
             config: The model configuration.
             layer_idx: Physical block index.
             backend: Kernel selection, passed to the mixer.
+            fuse_packed_rotary_norm: Forwarded to attention blocks.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -1020,7 +1087,7 @@ class DoryBlock(nn.Module):
         std = config.initializer_range
         self.mixer: DoryAttention | DoryMLP
         if self.is_attention:
-            self.mixer = DoryAttention(config, layer_idx, backend)
+            self.mixer = DoryAttention(config, layer_idx, backend, fuse_packed_rotary_norm=fuse_packed_rotary_norm)
             self.attn_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
         else:
             self.mixer = DoryMLP(config, backend)
@@ -1139,6 +1206,7 @@ class DoryBackbone(nn.Module):
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        fuse_packed_rotary_norm: bool = False,
     ) -> None:
         """Create the embedding, the blocks and the RoPE module.
 
@@ -1148,6 +1216,7 @@ class DoryBackbone(nn.Module):
             truncation_depth: See :class:`DoryForCausalLM`.
             checkpoint_group_size: See :class:`DoryForCausalLM`.
             checkpoint_free_layers: See :class:`DoryForCausalLM`.
+            fuse_packed_rotary_norm: See :class:`DoryForCausalLM`.
         """
         super().__init__()
         self.config = config
@@ -1155,7 +1224,12 @@ class DoryBackbone(nn.Module):
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
         self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([DoryBlock(config, i, backend) for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList(
+            [
+                DoryBlock(config, i, backend, fuse_packed_rotary_norm=fuse_packed_rotary_norm)
+                for i in range(config.num_hidden_layers)
+            ]
+        )
         self.rotary_emb = DoryRotaryEmbedding(config)
 
     def _run_segment(
@@ -1608,6 +1682,8 @@ class DoryForCausalLM(
         max_pinned_checkpoint_bytes: Per-forward limit for storing grouped checkpoint inputs in pinned CPU memory.
             Zero keeps the inputs on the accelerator. Returned hidden states can still hold device storage.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
+        fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
+            training on the Transformer Engine attention path. Other layouts use the standard operators.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
             rank) with a ``loop_schedule``: ranks may draw different loop counts, and FSDP2 parallelization raises
@@ -1645,6 +1721,7 @@ class DoryForCausalLM(
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         max_pinned_checkpoint_bytes: int = 0,
+        fuse_packed_rotary_norm: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1676,6 +1753,7 @@ class DoryForCausalLM(
             truncation_depth=truncation_depth,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            fuse_packed_rotary_norm=fuse_packed_rotary_norm,
         )
         self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)
         self.post_init()

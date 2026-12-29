@@ -4,6 +4,7 @@
 
 import copy
 from itertools import accumulate
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,14 +15,14 @@ from nemo_automodel.components.models.dory import DoryConfig, DoryForCausalLM
 from nemo_automodel.components.models.dory._fixed_output_layout import _build_output_groups
 
 
-def _config(*, attention: bool = False) -> DoryConfig:
+def _config(*, attention: bool = False, hopper_geometry: bool = False) -> DoryConfig:
     return DoryConfig(
         vocab_size=32,
-        hidden_size=64 if attention else 16,
-        intermediate_size=128 if attention else 32,
-        num_attention_heads=2 if attention else 1,
-        num_key_value_heads=1,
-        head_dim=32 if attention else 16,
+        hidden_size=512 if hopper_geometry else (64 if attention else 16),
+        intermediate_size=1024 if hopper_geometry else (128 if attention else 32),
+        num_attention_heads=16 if hopper_geometry else (2 if attention else 1),
+        num_key_value_heads=4 if hopper_geometry else 1,
+        head_dim=256 if hopper_geometry else (32 if attention else 16),
         num_hidden_layers=6,
         n_input_layers=2,
         n_recurrent_layers=2,
@@ -117,20 +118,39 @@ def test_fixed_output_matches_whole_pack(lengths, split, allow_split, padded):
 
 
 @pytest.mark.run_only_on("GPU")
-@pytest.mark.parametrize("compiled", [False, True])
-def test_fixed_output_matches_packed_bf16_attention(compiled):
+@pytest.mark.parametrize(
+    ("compiled", "fused"),
+    [
+        pytest.param(False, False, id="eager"),
+        pytest.param(True, False, id="compiled"),
+        pytest.param(False, True, id="fused-hopper"),
+    ],
+)
+def test_fixed_output_matches_packed_bf16_attention(compiled, fused, monkeypatch):
     pytest.importorskip("transformer_engine.pytorch")
     torch.manual_seed(15)
     device = torch.device("cuda")
+    if fused and torch.cuda.get_device_capability(device) != (9, 0):
+        pytest.skip("The fused dispatch requires Hopper")
+
+    if fused:
+        pytest.importorskip("triton")
+    config = _config(attention=True, hopper_geometry=fused)
+    backend = BackendConfig(attn="te", linear="torch")
     model = DoryForCausalLM(
-        _config(attention=True), BackendConfig(attn="te", linear="torch"), checkpoint_group_size=2
+        config,
+        backend,
+        checkpoint_group_size=2,
+        max_pinned_checkpoint_bytes=64 * config.hidden_size * 2 if fused else 0,
+        fuse_packed_rotary_norm=fused,
     ).to(device=device, dtype=torch.bfloat16)
-    reference = copy.deepcopy(model)
+    reference = DoryForCausalLM(config, backend, checkpoint_group_size=2).to(device=device, dtype=torch.bfloat16)
+    reference.load_state_dict(model.state_dict())
     if compiled:
         # The trainer keeps the phase orchestration eager and can compile its output block.
         model.backbone.layers[-1].compile(fullgraph=True)
     batch = _packed((8, 12, 4, 8, 16, 16), device)
-    inputs = torch.randn(64, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+    inputs = torch.randn(64, config.hidden_size, device=device, dtype=torch.bfloat16, requires_grad=True)
     expected_inputs = inputs.detach().clone().requires_grad_()
     targets = torch.arange(64, device=device) % model.config.vocab_size
     targets[48:] = -100
@@ -144,16 +164,33 @@ def test_fixed_output_matches_packed_bf16_attention(compiled):
     ][-1]
     expected_loss = loss(reference, expected, targets)
     (expected_loss * scale).backward()
+    fused_launch = None
+    if fused:
+        from nemo_automodel.components.models.dory import packed_rotary_norm as rotary
+
+        fused_launch = Mock(wraps=rotary.packed_rotary_norm)
+        monkeypatch.setattr(rotary, "packed_rotary_norm", fused_launch)
+
     step = model.fixed_output_step(group_rows=16)
     with step:
         prefix = model(inputs_embeds=inputs, compute_logits=False, fixed_output_step=step, **batch)[
             "fixed_output_prefix"
         ]
+        if fused_launch is not None:
+            assert fused_launch.call_args_list
+            assert all(call.args[0].shape[0] == 64 for call in fused_launch.call_args_list)
+            fused_launch.reset_mock()
         actual = step.backward_tails(
             prefix, targets=targets, scale=scale, loss_sum=lambda hidden, labels: loss(model, hidden, labels)
         )
+    if fused_launch is not None:
+        assert [call.args[0].shape[0] for call in fused_launch.call_args_list] == [16] * 8
+        fused_launch.reset_mock()
     with step.outer_backward():
         actual.prefix_loss.backward()
+    if fused_launch is not None:
+        assert fused_launch.call_args_list
+        assert all(call.args[0].shape[0] == 64 for call in fused_launch.call_args_list)
     torch.testing.assert_close(actual.local_loss_sum, expected_loss, atol=0.04, rtol=4e-3)
     torch.testing.assert_close(inputs.grad, expected_inputs.grad, atol=2e-4, rtol=3e-2)
     for (name, param), expected_param in zip(model.named_parameters(), reference.parameters(), strict=True):
