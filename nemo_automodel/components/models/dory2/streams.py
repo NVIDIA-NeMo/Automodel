@@ -86,7 +86,13 @@ class _Generation:
 
 @dataclass(frozen=True)
 class _GDPPartition:
-    """A contiguous group of complete documents and its local sequence boundaries."""
+    """A contiguous group of complete documents.
+
+    Attributes:
+        tokens: Number of physical token positions in this partition.
+        cu_seqlens: Fresh int32 boundaries of shape [documents + 1] on the stream device, from zero to
+            ``tokens``. The partition owns the rebased offsets.
+    """
 
     tokens: int
     cu_seqlens: torch.Tensor
@@ -98,7 +104,8 @@ def _gdp_partitions(
     """Group adjacent documents under a soft per-call token limit.
 
     Args:
-        cu_seqlens: Int32 physical token boundaries on the flattened stream's device, starting at zero.
+        cu_seqlens: Int32 physical token boundaries of shape [documents + 1] on the flattened stream's
+            device, from zero to the total number of tokens.
         limit: Desired maximum number of physical stream positions per call. Oversized documents remain intact.
         host_offsets: Optional host copy of the same boundaries, in stream order.
 
@@ -162,7 +169,11 @@ class _Stream:
 
     @cached_property
     def fla_conv_cu_seqlens(self) -> torch.Tensor:
-        """Contiguous int64 boundaries shared by the split FLA convolutions of this stream."""
+        """Contiguous int64 copy of the boundaries, of shape [sequences + 1] on the stream device.
+
+        The split FLA convolutions share this tensor across layers and checkpoint replay. Keep the
+        stream boundaries fixed throughout both.
+        """
         return self.cu_seqlens.long().contiguous()
 
 
@@ -348,13 +359,23 @@ def _document_ids(
     return attention_mask[:, -new_tokens:].long()
 
 
-def _rows_stream(document_ids: torch.Tensor, generation: _Generation | None, fp8_recipe: Recipe | None) -> _Stream:
+def _rows_stream(
+    document_ids: torch.Tensor,
+    generation: _Generation | None,
+    fp8_recipe: Recipe | None,
+    *,
+    gdp_workspace_tokens: int = 0,
+) -> _Stream:
     """Layout of the valid tokens of a [rows, sequence] batch, one sequence per document of every row.
 
     Args:
-        document_ids: Int64 tensor of shape [rows, sequence] (0 = padding).
+        document_ids: Int64 tensor of shape [rows, sequence] on the token device (0 = padding).
+            Positive document IDs are local to each row. Boundaries occur where valid IDs change
+            within a row, or between rows. This input is read-only.
         generation: Cache state when generating (then one sequence per row).
         fp8_recipe: FP8 recipe of the forward.
+        gdp_workspace_tokens: Soft token limit per GDP call when rows contain multiple documents.
+            Use zero to keep the whole stream.
 
     Returns:
         The stream layout over the valid tokens, row after row.
@@ -364,16 +385,33 @@ def _rows_stream(document_ids: torch.Tensor, generation: _Generation | None, fp8
     row_of = torch.arange(document_ids.shape[0], device=document_ids.device).unsqueeze(1).expand_as(document_ids)
     flat_rows = row_of[valid]
     starts = torch.ones_like(flat_ids, dtype=torch.bool)
+    packed = None
     if flat_ids.numel() > 1:
-        starts[1:] = (flat_ids[1:] != flat_ids[:-1]) | (flat_rows[1:] != flat_rows[:-1])
+        new_doc = flat_ids[1:] != flat_ids[:-1]
+        new_row = flat_rows[1:] != flat_rows[:-1]
+        starts[1:] = new_doc | new_row
+        if generation is None and 0 < gdp_workspace_tokens < flat_ids.numel():
+            packed = (new_doc & ~new_row).any()
     boundaries = torch.nonzero(starts).flatten().to(torch.int32)
     total = torch.tensor([flat_ids.numel()], dtype=torch.int32, device=document_ids.device)
     cu_seqlens = torch.cat([boundaries, total])
     lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-    max_seqlen = int(lengths.max()) if lengths.numel() else 0
     if generation is not None and lengths.numel() != generation.rows:
         raise ValueError("Dory2 generation takes one sequence per row (left padding, no document ids)")
-    return _Stream(cu_seqlens, max_seqlen, generation=generation, fp8_recipe=fp8_recipe)
+    if packed is None:
+        max_seqlen = int(lengths.max()) if lengths.numel() else 0
+        workspace_tokens = 0
+    else:
+        # Transfer the packed flag with the maximum length already required on the host.
+        max_seqlen, is_packed = torch.stack((lengths.max(), packed)).tolist()
+        workspace_tokens = gdp_workspace_tokens if is_packed else 0
+    return _Stream(
+        cu_seqlens,
+        max_seqlen,
+        generation=generation,
+        fp8_recipe=fp8_recipe,
+        gdp_workspace_tokens=workspace_tokens,
+    )
 
 
 def _scatter_rows(flat: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:

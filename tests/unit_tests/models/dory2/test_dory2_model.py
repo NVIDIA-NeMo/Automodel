@@ -33,7 +33,7 @@ from nemo_automodel.components.models.dory2 import gdp
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.components.models.dory2.layers import Dory2LoopConditioning, ZeroInitLinear
 from nemo_automodel.components.models.dory2.model import Dory2ForCausalLM, LoopSchedule
-from nemo_automodel.components.models.dory2.streams import _gdp_partitions
+from nemo_automodel.components.models.dory2.streams import _gdp_partitions, _rows_stream
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # CUDA-only tests (fla kernels, Transformer Engine, torch.compile): skipped on the CPU runners.
@@ -449,6 +449,87 @@ def test_packed_gdp_workspace_preserves_documents_outputs_and_gradients(
     reference_parameters = dict(reference.named_parameters())
     for name, param in model.named_parameters():
         torch.testing.assert_close(param.grad, reference_parameters[name].grad, **tolerance, msg=name)
+
+
+@pytest.mark.parametrize(
+    "device_type,mask_field",
+    [
+        pytest.param("cpu", "_packed_seq_ids", marks=pytest.mark.cpu_only, id="native-cpu"),
+        pytest.param("cpu", "attention_mask", marks=pytest.mark.cpu_only, id="mask-cpu"),
+        pytest.param("cuda", "_packed_seq_ids", marks=requires_cuda, id="native-cuda"),
+    ],
+)
+def test_row_packed_gdp_workspace_matches_whole_pack_with_checkpoint_replay(
+    device_type: str, mask_field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the actual GDP call bounds during forward and checkpoint replay."""
+    if device_type == "cuda":
+        pytest.importorskip("fla")
+    dtype = torch.float32 if device_type == "cpu" else torch.bfloat16
+    backend = reference_backend(gated_delta_product="torch" if device_type == "cpu" else "fla")
+    reference = conditioned_model(backend=backend).to(device_type, dtype)
+    model = conditioned_model(backend=backend, checkpoint_group_size=2, gdp_workspace_tokens=7).to(device_type, dtype)
+    model.load_state_dict(reference.state_dict())
+    # ID 3 occurs on both sides of a row boundary. Empty rows make the number of documents equal to the number of rows.
+    document_ids = torch.tensor(
+        [[0, 7, 7, 7, 3, 3, 3, 3], [0] * 8, [3, 3, 3, 3, 3, 9, 9, 0], [0] * 8],
+        device=device_type,
+    )
+    inputs = torch.randint(model.config.vocab_size, document_ids.shape, device=device_type)
+    labels = inputs.masked_fill(document_ids == 0, -100)
+    labels[0, [1, 4]] = -100
+    labels[2, 5] = -100
+    metadata = {mask_field: document_ids}
+    recurrence = gdp.gated_delta_product
+    calls = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        calls.append((query.shape[0], cu_seqlens.tolist()))
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        output = model(inputs, labels=labels, **metadata)
+        forward_calls = len(calls)
+        assert calls == [(7, [0, 3, 7]), (7, [0, 5, 7])] * 5
+        output.loss.backward()
+        assert len(calls) > forward_calls
+        assert all(call in [(7, [0, 3, 7]), (7, [0, 5, 7])] for call in calls[forward_calls:])
+
+        calls.clear()
+        with torch.no_grad():
+            model.eval()(inputs, **metadata)
+        assert calls == [(14, [0, 3, 7, 12, 14])] * 5
+
+    expected = reference(inputs, labels=labels, **metadata)
+    expected.loss.backward()
+    output_tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=4e-3, rtol=3e-2)
+    grad_tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=3e-4, rtol=5e-2)
+    torch.testing.assert_close(output.logits, expected.logits, **output_tolerance)
+    torch.testing.assert_close(output.loss, expected.loss, **output_tolerance)
+    assert not output.logits[document_ids == 0].any()
+    reference_parameters = dict(reference.named_parameters())
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference_parameters[name].grad, **grad_tolerance, msg=name)
+
+
+@pytest.mark.parametrize(
+    "document_ids,limit,boundaries",
+    [
+        ([[5, 5, 5, 0]], 2, [0, 3]),
+        ([[7, 7, 0], [22, 22, 22], [0, 0, 0]], 2, [0, 2, 5]),
+        ([[0, 1, 1], [1, 1, 0]], 2, [0, 2, 4]),
+        ([[7, 7, 13], [0, 0, 22]], 4, [0, 2, 3, 4]),
+    ],
+)
+@pytest.mark.cpu_only
+def test_row_gdp_workspace_keeps_whole_stream_without_a_qualifying_pack(
+    document_ids: list[list[int]], limit: int, boundaries: list[int]
+) -> None:
+    stream = _rows_stream(torch.tensor(document_ids), None, None, gdp_workspace_tokens=limit)
+    assert stream.cu_seqlens.tolist() == boundaries
+    assert stream.gdp_workspace_tokens == 0
+    assert stream.gdp_partitions == ()
 
 
 @pytest.mark.cpu_only
