@@ -340,6 +340,53 @@ def test_ngpt_scaled_and_slerp_kernels_match_torch_fallback():
 
 
 @requires_cuda
+def test_ngpt_slerp_grouped_gradient_matches_dense_reference():
+    if not ngpt_kernels.HAVE_TRITON:
+        pytest.skip("requires Triton")
+    torch.manual_seed(0)
+    a, b = (torch.randn(3, 1367, 65, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2))
+    alpha = torch.randn(65, device="cuda") * 0.02
+    alpha[::17] = 0
+    alpha.requires_grad_()
+    dy = torch.randn_like(a)
+    alpha_scale = -2.5
+    # With eps=0, accidental contributions from the masked final rows produce NaNs.
+    y = ngpt_kernels.slerp_l2norm(a, b, alpha, alpha_scale, eps=0.0)
+    grads = torch.autograd.grad(y, (a, b, alpha), dy, retain_graph=True)
+    repeated_grads = torch.autograd.grad(y, (a, b, alpha), dy)
+    for grad, repeated in zip(grads, repeated_grads):
+        torch.testing.assert_close(grad, repeated, atol=0, rtol=0)
+
+    ar, br, alpha_ref = (x.detach().double().requires_grad_() for x in (a, b, alpha))
+    ya, yb = (torch.nn.functional.normalize(x, dim=-1) for x in (ar, br))
+    yr = torch.nn.functional.normalize(ya + (alpha_ref * alpha_scale).abs() * (yb - ya), dim=-1)
+    da_ref, db_ref, dalpha_ref = torch.autograd.grad(yr, (ar, br, alpha_ref), dy.double())
+    torch.testing.assert_close(grads[0].double(), da_ref, atol=1e-5, rtol=6e-3)
+    torch.testing.assert_close(grads[1].double(), db_ref, atol=1e-5, rtol=6e-3)
+    torch.testing.assert_close(grads[2].double(), dalpha_ref, atol=2e-5, rtol=2e-5)
+
+
+@requires_cuda
+def test_ngpt_slerp_wide_grouped_activation_gradients_match_dense_reference():
+    if not ngpt_kernels.HAVE_TRITON:
+        pytest.skip("requires Triton")
+    torch.manual_seed(0)
+    a, b = (torch.randn(4097, 2560, device="cuda", dtype=torch.bfloat16, requires_grad=True) for _ in range(2))
+    alpha = (torch.randn(2560, device="cuda") * 0.02).requires_grad_()
+    dy = torch.randn_like(a)
+    ga, gb, _ = torch.autograd.grad(ngpt_kernels.slerp_l2norm(a, b, alpha, 2.5), (a, b, alpha), dy)
+
+    # Activation rows are independent. Include a group boundary and the incomplete final group.
+    rows = [0, 3, 4, 2048, 4095, 4096]
+    ar, br = (x.detach()[rows].double().requires_grad_() for x in (a, b))
+    ya, yb = (_ref_l2(x) for x in (ar, br))
+    yr = _ref_l2(ya + (alpha.detach().double() * 2.5).abs() * (yb - ya))
+    gar, gbr = torch.autograd.grad(yr, (ar, br), dy[rows].double())
+    torch.testing.assert_close(ga[rows].double(), gar, atol=1e-5, rtol=6e-3)
+    torch.testing.assert_close(gb[rows].double(), gbr, atol=1e-5, rtol=6e-3)
+
+
+@requires_cuda
 def test_dory_thd_packing_matches_per_sequence_bshd():
     pytest.importorskip("transformer_engine")
     torch.manual_seed(0)
@@ -786,7 +833,8 @@ def test_ngpt_kernels_under_torch_compile_match_eager_bitwise(name):
     torch.manual_seed(0)
     fn, make = _ngpt_compile_cases()[name]
     compiled = torch.compile(fn, dynamic=True, fullgraph=True)  # custom ops: no graph break, dynamic row count
-    for n in (37, 300):
+    row_counts = (37, 300, 4101) if name == "slerp_l2norm" else (37, 300)
+    for n in row_counts:
         args = make(n)
         eager_args = [a.detach().clone().requires_grad_() for a in args]
         compiled_args = [a.detach().clone().requires_grad_() for a in args]
