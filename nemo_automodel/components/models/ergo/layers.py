@@ -13,7 +13,8 @@ https://github.com/sgl-project/sglang/tree/d87fc00dc1bcc9593d9221ca3283ce597e580
 branch precision, routing weights stay FP32, and residual coefficients follow
 its piecewise formula. On CUDA, the residual product is rounded before the branch's
 fused multiply/add, as in SGLang's residual kernel. Training uses native AutoModel attention and experts;
-serving kernels and parallel-reduction order can still differ.
+serving kernels and parallel-reduction order can still differ. The rotary
+rounding follows python/sglang/kernels/ops/layernorm/fused_rmsnorm.py at the same revision.
 """
 
 from __future__ import annotations
@@ -563,7 +564,7 @@ class ErgoAttention(nn.Module):
             )
 
     def _rotate(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Rotate adjacent pairs with separately rounded FP32 products, as in Hugging Face.
+        """Rotate adjacent pairs with the rounding policy used by the branch kernels.
 
         Args:
             x: Queries or keys [batch, sequence, heads, channels] or
@@ -574,15 +575,22 @@ class ErgoAttention(nn.Module):
             Rotated queries or keys with the input shape, dtype and device.
         """
         frequencies = self.rotary_frequencies(positions)
+        fuse = _use_kernels(self.config.elementwise_backend != "torch", x)
         if self.backend.rope == "triton":
             # The shared kernel takes [batch, sequence, heads, channels]; packed THD tokens form one batch.
             if x.ndim == 3:
-                return apply_complex_rope(x.unsqueeze(0), frequencies.unsqueeze(0), fuse_multiply_add=False).squeeze(0)
-            return apply_complex_rope(x, frequencies, fuse_multiply_add=False)
+                return apply_complex_rope(x.unsqueeze(0), frequencies.unsqueeze(0), fuse_multiply_add=fuse).squeeze(0)
+            return apply_complex_rope(x, frequencies, fuse_multiply_add=fuse)
         even, odd = x.float().unflatten(-1, (-1, 2)).unbind(-1)
         cos, sin = frequencies.real.unsqueeze(-2), frequencies.imag.unsqueeze(-2)
-        real = even * cos - odd * sin
-        imag = odd * cos + even * sin
+        # SGLang rounds the sine product first, then fuses the cosine product
+        # with the sum on CUDA. Keep the FP32 round before the branch cast.
+        if fuse:
+            real = torch.addcmul(-(odd * sin), even, cos)
+            imag = torch.addcmul(even * sin, odd, cos)
+        else:
+            real = even * cos - odd * sin
+            imag = odd * cos + even * sin
         return torch.stack((real, imag), dim=-1).flatten(-2).to(x.dtype)
 
     def forward(
@@ -688,9 +696,10 @@ class ErgoBlock(nn.Module):
         self._compile_expert_norm = backend.compile_norm and layer_id >= config.num_dense_blocks
         self.compute_dtype = dtype
         fused = config.elementwise_backend == "fused"
+        fuse_residual = config.elementwise_backend != "torch"
         self.attention_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.attention = ErgoAttention(config, layer_id, backend, dtype, rotary_frequencies=rotary_frequencies)
-        self.post_attention_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fused)
+        self.post_attention_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fuse_residual)
         self.post_attention_residual = ErgoResidual(config.hidden_size)
         self.ffn_norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.feed_forward = (
@@ -698,7 +707,7 @@ class ErgoBlock(nn.Module):
             if layer_id < config.num_dense_blocks
             else ErgoMoE(config, config.build_moe_config(dtype), backend)
         )
-        self.post_ffn_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fused)
+        self.post_ffn_norm = ErgoBranchRMSNorm(config.hidden_size, config.rms_norm_eps, fused=fuse_residual)
         self.post_ffn_residual = ErgoResidual(config.hidden_size)
 
     def nemo_checkpoint_context_fn(

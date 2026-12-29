@@ -6,8 +6,16 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.ergo import kernels
 from nemo_automodel.components.models.ergo.config import ErgoConfig
-from nemo_automodel.components.models.ergo.layers import ErgoBlend, ErgoBranchRMSNorm, ErgoGate, ErgoResidual
+from nemo_automodel.components.models.ergo.layers import (
+    ErgoAttention,
+    ErgoBlend,
+    ErgoBranchRMSNorm,
+    ErgoGate,
+    ErgoResidual,
+)
 from nemo_automodel.components.models.ergo.rope import ErgoRotaryFrequencies
 
 
@@ -147,3 +155,41 @@ def test_rope_uses_cuda_fp32_trigonometry() -> None:
     angles = torch.einsum("i,j->ij", positions[0].float(), inverse)
     torch.testing.assert_close(actual[0].real, angles.cos(), rtol=0, atol=0)
     torch.testing.assert_close(actual[0].imag, angles.sin(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize(
+    "device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA FMA"))]
+)
+def test_rotation_forward_and_gradient(packed: bool, device: str) -> None:
+    """Check the FP32 contraction against FP64 emulation and the rotation's analytical transpose."""
+    torch.manual_seed(21)
+    config = ErgoConfig(
+        hidden_size=16, head_dim=4, num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64
+    )
+    backend = BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
+    attention = ErgoAttention(config, 0, backend, torch.float32).to(device)
+    positions = torch.arange(48, device=device).expand(2, -1)
+    if packed:
+        positions = positions.flatten()
+    values = torch.randn(*positions.shape, 4, 4, device=device, requires_grad=True)
+    actual = attention._rotate(values, positions)
+    frequencies = attention.rotary_frequencies(positions).unsqueeze(-2)
+    cos, sin = frequencies.real.double(), frequencies.imag.double()
+    x, y = values.detach().double().unflatten(-1, (-1, 2)).unbind(-1)
+    real = x * cos - (y * sin).float().double()
+    imag = y * cos + (x * sin).float().double()
+    expected = torch.stack((real, imag), dim=-1).flatten(-2).float()
+    separate = torch.stack(
+        ((x * cos).float() - (y * sin).float(), (y * cos).float() + (x * sin).float()), dim=-1
+    ).flatten(-2)
+    fused = device == "cuda" and kernels.HAVE_TRITON
+    torch.testing.assert_close(actual, expected if fused else separate, rtol=0, atol=0)
+    if fused:
+        assert not torch.equal(actual[..., ::2], separate[..., ::2])
+        assert not torch.equal(actual[..., 1::2], separate[..., 1::2])
+    upstream = torch.randn_like(actual)
+    actual.backward(upstream)
+    u, v = upstream.double().unflatten(-1, (-1, 2)).unbind(-1)
+    gradient = torch.stack((u * cos + v * sin, v * cos - u * sin), dim=-1).flatten(-2)
+    torch.testing.assert_close(values.grad, gradient.float(), rtol=1e-6, atol=3e-7)
