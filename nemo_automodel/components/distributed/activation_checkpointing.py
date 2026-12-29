@@ -31,7 +31,6 @@ import os
 import weakref
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
 from threading import Lock
 from types import ModuleType
 from typing import List
@@ -70,11 +69,6 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 _TORCH_PROFILER_SAC_IGNORE_MIN_VERSION = (2, 13)
-
-
-@dataclass(frozen=True)
-class _PinnedInput:
-    storage: tuple[torch.device, torch.Tensor]
 
 
 class CheckpointInputOffload:
@@ -137,26 +131,47 @@ class CheckpointInputOffload:
 
         cpu = torch.autograd.graph.save_on_cpu(pin_memory=True)
 
-        def pack(tensor: torch.Tensor) -> torch.Tensor | _PinnedInput:
+        def pack(tensor: torch.Tensor) -> tuple[torch.device | None, torch.Tensor]:
+            """Store one checkpoint input using the shared pinned-memory budget.
+
+            Args:
+                tensor: Local checkpoint input, usually a packed [tokens, hidden] activation.
+
+            Returns:
+                Original device and a same-shape, same-dtype pinned CPU copy, or None and
+                a detached tensor on the original device when the input stays there.
+            """
             # Only save ordinary contiguous activations. The copy preserves their layout.
             if type(tensor) is not torch.Tensor or not tensor.is_cuda or not tensor.is_contiguous():
-                return tensor.detach()
+                return None, tensor.detach()
             size = tensor.nbytes
             with self._lock:
-                if size == 0 or self._live_bytes + size > self._max_bytes:
-                    return tensor.detach()
-                self._live_bytes += size
+                fits = 0 < size <= self._max_bytes - self._live_bytes
+                if fits:
+                    self._live_bytes += size
+            # Tensor operations may collect an older saved input and run its budget finalizer.
+            if not fits:
+                return None, tensor.detach()
             try:
                 with torch.device("cpu"):
-                    saved = _PinnedInput(cpu.pack_hook(tensor))
-                weakref.finalize(saved, self._release, size)
+                    saved: tuple[torch.device, torch.Tensor] = cpu.pack_hook(tensor)
+                weakref.finalize(saved[1], self._release, size)
             except BaseException:
                 self._release(size)
                 raise
             return saved
 
-        def unpack(saved: torch.Tensor | _PinnedInput) -> torch.Tensor:
-            return cpu.unpack_hook(saved.storage) if isinstance(saved, _PinnedInput) else saved
+        def unpack(saved: tuple[torch.device | None, torch.Tensor]) -> torch.Tensor:
+            """Restore a saved input to its original device.
+
+            Args:
+                saved: The device marker and saved tensor, typically with shape [tokens, hidden].
+
+            Returns:
+                A tensor with the original input's device, shape, and dtype.
+            """
+            device, value = saved
+            return value if device is None else cpu.unpack_hook((device, value))
 
         return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
