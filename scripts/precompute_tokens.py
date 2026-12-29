@@ -37,6 +37,7 @@ import os
 import re
 import tempfile
 import time
+from collections import Counter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -184,6 +185,35 @@ def _process_one_dataset(ds_name, file_path, output_path, columns, tags, pool, c
 # ---------------------------------------------------------------------------
 
 
+def _plan_output_paths(sources: dict[str, str], output_dir: str) -> dict[str, str]:
+    """Choose one output file per dataset.
+
+    A file keeps its name unless several datasets use that name, such as ``train.jsonl`` in different
+    folders. Then the dataset name goes in front: ``charts_train.jsonl``.
+
+    Args:
+        sources: Input file of every dataset in the meta file.
+        output_dir: Folder for the output files.
+
+    Returns:
+        Output file of every dataset in ``sources``.
+
+    Raises:
+        ValueError: If two datasets would still be written to the same file.
+    """
+    names = {ds_name: os.path.basename(source) for ds_name, source in sources.items()}
+    counts = Counter(names.values())
+    paths: dict[str, str] = {}
+    for ds_name, name in names.items():
+        if counts[name] > 1:
+            name = f"{ds_name.replace(os.sep, '_')}_{name}"
+        path = os.path.join(output_dir, name)
+        if path in paths.values():
+            raise ValueError(f"Two datasets would be written to {path}. Rename one of them in the meta file.")
+        paths[ds_name] = path
+    return paths
+
+
 def main():
     """Precompute text token counts for datasets listed in a meta file."""
 
@@ -192,7 +222,12 @@ def main():
     parser = argparse.ArgumentParser(description="Pre-compute text token counts for meta dataset")
     parser.add_argument("--meta", required=True, help="Path to meta JSON file")
     parser.add_argument("--processor", required=True, help="Processor/tokenizer path")
-    parser.add_argument("--output-dir", default=None, help="Output directory for modified JSONL files")
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Output directory for modified JSONL files and a new meta JSON. Files that share a name get the "
+        "dataset name as a prefix",
+    )
     parser.add_argument("--inplace", action="store_true", help="Modify JSONL files in place")
     parser.add_argument("--workers", type=int, default=8, help="Number of parallel workers per dataset")
     parser.add_argument("--chunk-size", type=int, default=2000, help="Lines per worker chunk")
@@ -214,8 +249,15 @@ def main():
     else:
         selected = meta
 
-    if args.output_dir:
-        os.makedirs(args.output_dir, exist_ok=True)
+    # Absolute paths, because the loader resolves a relative file_name against the folder of the meta file
+    # it reads. That is the output folder for the new meta file, not meta_dir or the working directory.
+    sources = {
+        ds_name: os.path.join(meta_dir, cfg["file_name"]) for ds_name, cfg in meta.items() if cfg.get("file_name")
+    }
+    output_dir = os.path.abspath(args.output_dir) if args.output_dir else None
+    output_paths = sources if args.inplace else _plan_output_paths(sources, output_dir)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
 
     # Build task list
     tasks = []
@@ -231,12 +273,7 @@ def main():
         columns = cfg.get("columns", {})
         tags = cfg.get("tags", {})
 
-        if args.inplace:
-            output_path = file_name
-        else:
-            output_path = os.path.join(args.output_dir, os.path.basename(file_name))
-
-        tasks.append((ds_name, file_name, output_path, columns, tags))
+        tasks.append((ds_name, file_name, output_paths[ds_name], columns, tags))
 
     logger.info("Processing %d datasets sequentially, %d workers each", len(tasks), args.workers)
     logger.info("Initializing worker pool (loading tokenizer in each worker) ...")
@@ -267,12 +304,19 @@ def main():
             results.append(result)
 
     # Write updated meta JSON
-    if args.output_dir:
+    if output_dir:
+        new_meta_path = os.path.join(output_dir, os.path.basename(args.meta))
+        earlier_meta = {}
+        if os.path.exists(new_meta_path):
+            with open(new_meta_path) as f:
+                earlier_meta = json.load(f)
+        processed = {ds_name for ds_name, *_ in tasks}
         new_meta = dict(meta)
-        for ds_name, file_name, output_path, _, _ in tasks:
-            new_meta[ds_name] = dict(meta[ds_name])
-            new_meta[ds_name]["file_name"] = output_path
-        new_meta_path = os.path.join(args.output_dir, os.path.basename(args.meta))
+        for ds_name, source in sources.items():
+            output_path = output_paths[ds_name]
+            # A dataset left out of this run keeps the output of an earlier run into the same folder.
+            done = ds_name in processed or earlier_meta.get(ds_name, {}).get("file_name") == output_path
+            new_meta[ds_name] = {**meta[ds_name], "file_name": output_path if done else source}
         with open(new_meta_path, "w") as f:
             json.dump(new_meta, f, indent=2, ensure_ascii=False)
         logger.info("Wrote updated meta JSON: %s", new_meta_path)
