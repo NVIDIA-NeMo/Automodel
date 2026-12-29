@@ -14,6 +14,8 @@ from nemo_automodel.components.distributed.pipelining.functional import generate
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig, GlmLoopVisionConfig
 from nemo_automodel.components.models.glm_loop.model import GlmLoopForConditionalGeneration
+from nemo_automodel.components.moe.parallelizer import apply_ac
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 pytestmark = pytest.mark.cpu_only
 
@@ -80,22 +82,29 @@ def model() -> GlmLoopForConditionalGeneration:
     return _make_model()
 
 
-def test_loop_blocks_record_one_route_per_cycle():
-    # Router replay keeps one selection per run of a layer: both sparse layers sit in the recurrent block, so
-    # each gate records a leading visit dimension of loop_cycles (2).
-    from nemo_automodel.components.moe.router_replay import RouterReplay
-
-    RouterReplay.clear_registry()
-    replay_model = _make_model(moe_overrides={"enable_routing_replay": True})
+@pytest.mark.parametrize("moe_only", [False, True], ids=["whole", "moe"])
+def test_loop_blocks_record_one_route_per_cycle(clean_router_replay_registry: None, moe_only: bool) -> None:
+    model = _make_model(moe_overrides={"enable_routing_replay": True})
     ids = torch.arange(1, 13)[None]
     with RouterReplay.record():
-        replay_model(ids)
-    handles = RouterReplay.instances()
-    assert len(handles) == 2
-    for handle in handles:
-        recorded = handle.recorded_indices
-        assert recorded is not None and tuple(recorded.shape) == (2, ids.shape[1], 2)
-    RouterReplay.clear_registry()
+        model(ids)
+    routes = RouterReplay.collect()
+    # Each of the two recurrent gates records [cycles, tokens, experts_per_token].
+    assert [route.shape for route in routes] == [(2, 12, 2), (2, 12, 2)]
+    # Give the second visit distinct valid experts even when the tiny model routes both visits identically.
+    for route in routes:
+        route[1] = (route[0] + 1) % model.config.text_config.n_routed_experts
+
+    used: list[torch.Tensor] = []
+    for layer in model.model.layers.values():
+        if layer.is_moe:
+            layer.mlp.gate.register_forward_hook(lambda module, args, output: used.append(output[1]))
+    apply_ac(model, ignore_router=True, moe_only=moe_only, activation_checkpointing_scope="language")
+    with RouterReplay.replay(routes):
+        model(ids.flip(1)).logits.sum().backward()
+    expected = [route[cycle] for cycle in range(2) for route in routes]
+    for observed, recorded in zip(used, expected + expected[::-1], strict=True):
+        torch.testing.assert_close(observed, recorded)
 
 
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):

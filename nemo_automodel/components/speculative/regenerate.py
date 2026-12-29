@@ -338,7 +338,8 @@ async def _regenerate_one(
     msg = await _chat_completion(session, url, payload, timeout_s=timeout_s, max_retries=max_retries)
     resp_msg: dict[str, Any] = {"role": "assistant", "content": msg.get("content", "")}
     if gen_cfg.reasoning == "save":
-        reasoning_content = msg.get("reasoning_content")
+        # SGLang returns ``reasoning_content``; vLLM renamed the field to ``reasoning``.
+        reasoning_content = msg.get("reasoning_content") or msg.get("reasoning")
         if reasoning_content:
             resp_msg["reasoning_content"] = reasoning_content
     return [*prompt, resp_msg]
@@ -537,7 +538,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="none",
         help=(
             "Reasoning mode: 'none' for standard models (default), "
-            "'save' to store reasoning_content from the response, "
+            "'save' to store the response's reasoning as reasoning_content, "
             "or 'disable' to suppress thinking via the top-level chat_template_kwargs request field."
         ),
     )

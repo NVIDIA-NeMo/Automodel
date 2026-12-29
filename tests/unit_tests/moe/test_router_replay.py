@@ -17,16 +17,21 @@
 import pytest
 import torch
 
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.kimi_k25_vl.model import KimiK25VLConfig, KimiK25VLForConditionalGeneration
+from nemo_automodel.components.models.kimivl.model import KimiVLConfig, KimiVLForConditionalGeneration
+from nemo_automodel.components.moe.config import MoEConfig, routing_replay_enabled
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.moe.router_replay import (
     RouterReplay,
     RouterReplayMode,
+    replay_and_gather,
     replay_selection,
 )
 
-# Every score_func branch in Gate.forward selects experts with its own top-k call;
-# routing replay must override the selection identically in all of them.
+pytestmark = pytest.mark.usefixtures("clean_router_replay_registry")
+
+# All scoring rules must replay the same way, including softmax after selection.
 SCORE_FUNCS = [
     "softmax",
     "softmax_with_bias",
@@ -34,14 +39,6 @@ SCORE_FUNCS = [
     "sigmoid_with_bias",
     "sigmoid",
 ]
-
-
-@pytest.fixture(autouse=True)
-def _clean_registry():
-    """Isolate the process-global RouterReplay registry across tests."""
-    RouterReplay.clear_registry()
-    yield
-    RouterReplay.clear_registry()
 
 
 def make_config(score_func="softmax", enable_routing_replay=True, **overrides):
@@ -93,6 +90,16 @@ def test_config_default_off():
     assert RouterReplay.instances() == []
 
 
+def test_fixed_router_overrides_only_accept_the_replay_switch() -> None:
+    assert not routing_replay_enabled(None)
+    assert not routing_replay_enabled({"enable_routing_replay": False})
+    assert routing_replay_enabled({"enable_routing_replay": True})
+    with pytest.raises(ValueError, match="boolean"):
+        routing_replay_enabled({"enable_routing_replay": "false"})
+    with pytest.raises(ValueError, match="score_func"):
+        routing_replay_enabled({"score_func": "sigmoid"})
+
+
 def test_enabled_gate_registers_once():
     gate = make_gate()
     assert isinstance(gate.router_replay, RouterReplay)
@@ -102,6 +109,38 @@ def test_enabled_gate_registers_once():
 def test_replay_selection_passthrough_when_disabled():
     idx = torch.tensor([[0, 1], [2, 3]])
     assert replay_selection(None, idx) is idx
+
+
+def test_replay_reuses_topk_values_only_for_the_native_selection() -> None:
+    handle = RouterReplay()
+    scores = torch.tensor([[0.1, 0.4, 0.2, 0.3]], requires_grad=True)
+    values, indices = scores.topk(2)
+    with RouterReplay.record():
+        weights, selected = replay_and_gather(handle, scores, indices, topk_values=values)
+    assert weights is values and selected is indices
+    target = torch.tensor([[0, 2]], dtype=torch.int32)
+    with RouterReplay.replay([target]):
+        weights, selected = replay_and_gather(handle, scores, indices, topk_values=values)
+        weights.sum().backward()
+    torch.testing.assert_close(selected, target.to(indices))
+    torch.testing.assert_close(weights, torch.tensor([[0.1, 0.2]]))
+    torch.testing.assert_close(scores.grad, torch.tensor([[1.0, 0.0, 1.0, 0.0]]))
+
+
+def test_compact_replay_ids_drive_load_tracking() -> None:
+    gate = make_gate()
+    gate._track_load_balance = True
+    targets = torch.tensor([[1, 3], [1, 2]], dtype=torch.int16)
+    with RouterReplay.replay([targets]):
+        _, indices, _ = run(gate, torch.randn(2, 16))
+    torch.testing.assert_close(indices, targets.long())
+    torch.testing.assert_close(gate._last_expert_load, torch.tensor([0, 2, 1, 1, 0, 0, 0, 0]))
+
+
+def test_replay_rejects_fractional_ids() -> None:
+    gate = make_gate()
+    with RouterReplay.replay([torch.tensor([[1.5, 2.0]])]), pytest.raises(TypeError, match="integers"):
+        run(gate, torch.randn(1, 16))
 
 
 # --------------------------------------------------------------------------- #
@@ -226,9 +265,10 @@ def test_replay_recomputes_weights_from_live_scores():
     torch.testing.assert_close(w_replay, expected)
 
 
-def test_replay_keeps_gradient_to_router():
+@pytest.mark.parametrize("softmax_before_topk", [False, True])
+def test_replay_keeps_gradient_to_router(softmax_before_topk: bool) -> None:
     torch.manual_seed(2)
-    gate = make_gate("softmax")
+    gate = make_gate("softmax", softmax_before_topk=softmax_before_topk)
 
     x_rollout = torch.randn(4, 16)
     x_train = torch.randn(4, 16)
@@ -238,10 +278,17 @@ def test_replay_keeps_gradient_to_router():
 
     with RouterReplay.replay(captured):
         w_replay, _, _ = run(gate, x_train)
-    w_replay.sum().backward()
-
-    assert gate.weight.grad is not None
-    assert torch.any(gate.weight.grad != 0)
+    logits = x_train @ gate.weight.T
+    if softmax_before_topk:
+        expected = logits.softmax(-1).gather(1, captured[0])
+    else:
+        expected = logits.gather(1, captured[0]).softmax(-1)
+    torch.testing.assert_close(w_replay, expected)
+    # Summing both probabilities after softmax gives a constant.
+    (grad,) = torch.autograd.grad(w_replay[:, 0].sum(), gate.weight)
+    (reference,) = torch.autograd.grad(expected[:, 0].sum(), gate.weight)
+    assert torch.any(reference != 0)
+    torch.testing.assert_close(grad, reference)
 
 
 # --------------------------------------------------------------------------- #
@@ -417,3 +464,19 @@ def test_gemma4_gate_replay_keeps_gradient():
     w_replay.sum().backward()
     assert gate.proj.weight.grad is not None
     assert torch.any(gate.proj.weight.grad != 0)
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "model_cls"),
+    [(KimiVLConfig, KimiVLForConditionalGeneration), (KimiK25VLConfig, KimiK25VLForConditionalGeneration)],
+)
+def test_routing_replay_reaches_deepseek_backbone(config_cls, model_cls) -> None:
+    """Both Kimi vision wrappers must pass the R3 switch to DeepSeek V3."""
+    config = config_cls(
+        text_config={"num_hidden_layers": 1, "first_k_dense_replace": 0}, vision_config={"num_hidden_layers": 1}
+    )
+    backend = BackendConfig(linear="torch", attn="sdpa", rms_norm="torch", experts="torch", dispatcher="torch")
+    with torch.device("meta"):
+        model = model_cls.from_config(config, backend=backend, moe_overrides={"enable_routing_replay": True})
+    gate = model.model.language_model.model.layers["0"].mlp.gate
+    assert RouterReplay.instances() == [gate.router_replay]

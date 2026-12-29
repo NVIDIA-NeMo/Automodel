@@ -70,7 +70,7 @@ from nemo_automodel.components.models.nemotron_shortcut.vision import (
     Nemotron4VisionTower,
     image_feature_index,
 )
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides, routing_replay_enabled
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -248,6 +248,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         config: Nemotron4Config,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
         build_vision_tower: bool = False,
         mtp_loss_scaling_factor: float = 0.1,
@@ -258,6 +259,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         return cls(
             config,
             backend,
+            moe_overrides=moe_overrides,
             logits_dtype=logits_dtype,
             build_vision_tower=build_vision_tower,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,
@@ -270,6 +272,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         config: Nemotron4Config,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
         build_vision_tower: bool = False,
         mtp_loss_scaling_factor: float = 0.1,
@@ -281,6 +284,7 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         Args:
             config: Checkpoint configuration.
             backend: Kernel choices of the layers; the defaults when None.
+            moe_overrides: Optional enable_routing_replay switch for backbone layers.
             logits_dtype: Dtype of the logits; None keeps the compute dtype.
             build_vision_tower: Build and load the checkpoint's vision tower and projector, for image inputs.
                 Every forward then runs the tower, on one blank image when its tokens hold no image, so that
@@ -312,6 +316,8 @@ class Nemotron4ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDP
         self.backend = backend
         dtype = dtype_from_str(config.dtype, torch.bfloat16)
         self.moe_config = text_config.build_moe_config(dtype)
+        if routing_replay_enabled(moe_overrides):
+            self.moe_config = replace(self.moe_config, enable_routing_replay=True)
         self.model = Nemotron4Model(config, self.moe_config, backend, dtype, build_vision_tower)
         self.lm_head = LMHead(text_config.hidden_size, text_config.vocab_size, dtype=dtype, logits_dtype=logits_dtype)
         # One symbol per depth: attention followed by the MoE is one layer of the prediction head.

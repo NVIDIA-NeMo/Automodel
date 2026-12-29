@@ -646,6 +646,8 @@ class DeltaLakeIterator:
         else:
             # Build query - table_path is catalog.schema.table format
             query = f"SELECT {col_select} FROM {self.table_path}"
+            if self.version is not None:
+                query += f" VERSION AS OF {int(self.version)}"
 
         logger.info(f"Connecting to Databricks SQL: {server_hostname}")
 

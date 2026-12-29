@@ -41,7 +41,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -70,7 +70,7 @@ from nemo_automodel.components.models.common.utils import (
     cast_model_to_dtype,
 )
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
-from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate, replace_moe_gate
+from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4VisionGate
 from nemo_automodel.components.models.deepseek_v41.attention import (
     DeepseekV41Attention,
     DeepseekV41AttentionState,
@@ -109,13 +109,28 @@ from nemo_automodel.components.models.deepseek_v41.vision import (
     DeepseekV41VisionAligner,
     DeepseekV41VisionTransformer,
 )
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.shared.utils import dtype_from_str
 
 if TYPE_CHECKING:
     from nemo_automodel.components.speculative.dfly2.common import DFly2TargetFeatures
+
+
+class DeepseekV41MoE(MoE):
+    """V4.1 backbone and draft MoE with modality-aware score routing."""
+
+    def __init__(self, config: DeepseekV41TextConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
+        gate = None
+        if not backend.fake_balanced_gate:
+            gate = DeepseekV4VisionGate(
+                DeepseekV4Config(vocab_size=config.vocab_size),
+                moe_config,
+                gate_precision=torch.float32,
+                hash_routing=False,
+            )
+        super().__init__(moe_config, backend, gate=gate)
 
 
 class DeepseekV41Block(nn.Module):
@@ -133,21 +148,7 @@ class DeepseekV41Block(nn.Module):
         super().__init__()
         dtype = dtype_from_str(config.dtype, torch.bfloat16)
         self.attn = DeepseekV41Attention(config, layer_idx, backend)
-        self.ffn = MoE(moe_config, backend)
-        # V4.1 uses exactly V4's modality-aware score routing with hash routing
-        # disabled. The shared MoE keeps ownership of gate, experts and dispatch.
-        # As in DeepSeek-V4, BackendConfig.fake_balanced_gate keeps the
-        # FakeBalancedGate that MoE built (benchmark forced balance).
-        if not backend.fake_balanced_gate:
-            replace_moe_gate(
-                self.ffn,
-                DeepseekV4VisionGate(
-                    DeepseekV4Config(vocab_size=config.vocab_size),
-                    moe_config,
-                    gate_precision=torch.float32,
-                    hash_routing=False,
-                ),
-            )
+        self.ffn = DeepseekV41MoE(config, moe_config, backend)
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.attn.wq_a.weight.device)
             if backend.rms_norm == "te"
@@ -629,11 +630,14 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         tokenizer: PreTrainedTokenizerFast | None = None,
         revision: str | None = None,
         engram_process_group: dist.ProcessGroup | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
     ) -> None:
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         self.cp_mesh: DeviceMesh | None = None
@@ -675,6 +679,8 @@ class DeepseekV41ForCausalLM(DeepseekV41PipelineMixin, HFCheckpointingMixin, Pre
             swiglu_limit=text.swiglu_limit,
             dtype=dtype,
         )
+        if moe_overrides:
+            moe_config = replace(moe_config, **moe_overrides)
         self.model = DeepseekV41Model(
             config, self.backend, moe_config, tokenizer=tokenizer, engram_process_group=engram_process_group
         )

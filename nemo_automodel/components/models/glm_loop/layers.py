@@ -377,9 +377,8 @@ class GlmLoopBlock(Block):
             prev_topk_indices: Prior selection in the layout of GlmLoopMLA.forward.
             loop_prefix_kv: First-cycle global compressed KV in the layout of GlmLoopMLA.forward.
             save_kv: Return the current global compressed KV for another cycle.
-            loop_visit: Zero-based run index of this block in the forward pass (the loop cycle for a loop
-                block). Stored on the gate's ``router_replay`` inside this call so whole-block activation
-                checkpointing repeats the assignment on backward recomputation.
+            loop_visit: Zero-based loop cycle passed into the MoE so its backward recomputation
+                uses the selection recorded for that cycle.
             **metadata: Packed/CP metadata described by GlmLoopMLA.forward.
 
         Returns:
@@ -398,7 +397,6 @@ class GlmLoopBlock(Block):
             **metadata,
         )
         x = x + out
-        replay = getattr(getattr(self.mlp, "gate", None), "router_replay", None)
-        if replay is not None:
-            replay.visit = loop_visit
-        return x + self._mlp(self.post_attention_layernorm(x), padding_mask), topk, kv
+        normalized = self.post_attention_layernorm(x)
+        mlp = self.mlp(normalized, padding_mask, visit=loop_visit) if self.is_moe else self.mlp(normalized)
+        return x + mlp, topk, kv
