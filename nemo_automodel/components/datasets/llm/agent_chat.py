@@ -306,7 +306,8 @@ def _convert_messages(
                                 "function": {"name": name, "arguments": arguments},
                             }
                         )
-                    msg["tool_calls"] = tool_calls
+                    if tool_calls:  # chat templates may test `'tool_calls' in message`
+                        msg["tool_calls"] = tool_calls
             out.append(msg)
             i += 1
 

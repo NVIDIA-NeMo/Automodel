@@ -587,6 +587,31 @@ def test_cp_aware_packing_multiple_sequences():
         assert length % 4 == 0
 
 
+@pytest.mark.parametrize("long_first", [False, True])
+@pytest.mark.parametrize(
+    ("size", "alignment", "short", "long"),
+    [
+        (10, {"cp_size": 2}, 4, 9),  # 9 fits in 10, but pads to 12
+        (35, {"cp_size": 3, "pad_to_multiple_of": 5}, 30, 31),  # 31 fits in 35, but pads to 60
+    ],
+)
+def test_sample_longer_than_pack_after_alignment(size, alignment, short, long, long_first):
+    """A sample that exceeds the pack only once aligned is dropped or rejected, never split across packs."""
+    lengths = [long, short] if long_first else [short, long]
+    rows = [list(range(1, n + 1)) for n in lengths]
+    ds = Dataset.from_dict({"input_ids": rows, "labels": rows})
+
+    packed_ds = pack_dataset(ds, split="train", packed_sequence_size=size, **alignment)
+
+    assert len(packed_ds) == 1
+    assert packed_ds[0]["input_ids"] == list(range(1, short + 1)) + [0] * (size - short)
+    assert packed_ds[0]["seq_lens"] == [short]
+    assert packed_ds[0]["seq_lens_padded"] == [size]
+
+    with pytest.raises(ValueError, match="too long"):
+        pack_dataset(ds, split="train", packed_sequence_size=size, drop_long_samples=False, **alignment)
+
+
 def _materialize_serial(ds):
     """Reference: exactly what the serial packing loop consumes."""
     return [ds[i] for i in range(len(ds))]
