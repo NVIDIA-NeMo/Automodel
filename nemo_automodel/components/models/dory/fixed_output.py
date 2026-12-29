@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
 from types import TracebackType
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
@@ -15,9 +16,13 @@ from torch.distributed.fsdp import FSDPModule
 from ._fixed_output_layout import _build_output_groups, _OutputGroup
 
 
+class _OutputLossContext(Protocol):
+    hidden: tuple[torch.Size, torch.device, torch.dtype] | None
+
+
 class _OutputLossEdge(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, loss: torch.Tensor, hidden: torch.Tensor, needs_zero: bool) -> torch.Tensor:
+    def forward(ctx: _OutputLossContext, loss: torch.Tensor, hidden: torch.Tensor, needs_zero: bool) -> torch.Tensor:
         """Keep the same loss graph entry point on all output ranks.
 
         Args:
@@ -34,7 +39,7 @@ class _OutputLossEdge(torch.autograd.Function):
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, multiplier: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None, None]:
+    def backward(ctx: _OutputLossContext, multiplier: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None, None]:
         """Preserve the loss gradient and supply a zero only for an empty group.
 
         Args:
@@ -51,9 +56,18 @@ class _OutputLossEdge(torch.autograd.Function):
         return multiplier, torch.zeros(shape, device=device, dtype=dtype), None
 
 
+class _PrefixAdjointContext(Protocol):
+    @property
+    def saved_tensors(self) -> tuple[torch.Tensor]: ...
+
+    def save_for_backward(self, grad: torch.Tensor, /) -> None: ...
+
+
 class _PrefixAdjoint(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, prefix: torch.Tensor, grad: torch.Tensor, loss: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx: _PrefixAdjointContext, prefix: torch.Tensor, grad: torch.Tensor, loss: torch.Tensor
+    ) -> torch.Tensor:
         """Return the measured scalar loss with a custom prefix gradient.
 
         Args:
@@ -70,7 +84,7 @@ class _PrefixAdjoint(torch.autograd.Function):
 
     @staticmethod
     @torch.autograd.function.once_differentiable
-    def backward(ctx, multiplier: torch.Tensor) -> tuple[torch.Tensor, None, None]:
+    def backward(ctx: _PrefixAdjointContext, multiplier: torch.Tensor) -> tuple[torch.Tensor, None, None]:
         """Return the already-normalized adjoint to the prefix.
 
         Args:
@@ -125,6 +139,7 @@ class DoryFixedOutputStep:
         output_units: tuple[FSDPModule, ...],
         run_output: Callable[[torch.Tensor, torch.Tensor, _OutputGroup], torch.Tensor],
         *,
+        fsdp_root: FSDPModule | None,
         allow_split: bool,
         group_rows: int,
         group_count: int,
@@ -132,7 +147,8 @@ class DoryFixedOutputStep:
         """Construct one model-owned session.
 
         Args:
-            root: FSDP unit owning the recurrent blocks.
+            root: Model that owns the session's forward.
+            fsdp_root: Root FSDP unit validated by the factory, or None for a single-device model.
             output_units: The separately sharded output blocks and LM head.
             run_output: Output layer callable from group states ``[rows, hidden]``
                 and packed attention metadata to hidden states of the same shape.
@@ -143,6 +159,7 @@ class DoryFixedOutputStep:
         if group_rows < 1 or group_count < 2:
             raise ValueError("Dory fixed output needs positive group rows and at least two groups")
         self._root = root
+        self._fsdp_root = fsdp_root
         self._output_units = output_units
         self._run_output = run_output
         self._allow_split = allow_split
@@ -164,6 +181,20 @@ class DoryFixedOutputStep:
         *,
         eligible: bool,
     ) -> bool:
+        """Choose a fixed-group schedule for local packed inputs.
+
+        Args:
+            rows: Local BF16 or FP32 activations of shape [tokens, hidden].
+            positions: Integer document positions of shape [tokens] on the row device.
+                The session borrows this tensor through the last output-group backward.
+            offsets: Int32 packed document boundaries of shape [documents + 1] on the row device.
+            padded_offsets: Optional boundaries with the same shape, dtype and device as offsets.
+                Fixed groups require the two boundary arrays to agree when both are supplied.
+            eligible: Whether the model's precision and attention path allow a split.
+
+        Returns:
+            Whether the fixed schedule is viable. FSDP ranks vote collectively.
+        """
         groups = None
         if (
             self._allow_split
@@ -179,7 +210,7 @@ class DoryFixedOutputStep:
             boundaries = tuple(offsets.tolist())
             if boundaries and boundaries[-1] == rows.shape[0]:
                 groups = _build_output_groups(boundaries, self._group_rows, self._group_count)
-        if isinstance(self._root, FSDPModule):
+        if self._fsdp_root is not None:
             # Every shard and replica must take the same sequence of output backwards.
             vote = torch.tensor(
                 [int(groups is not None), self._group_rows, -self._group_rows, self._group_count, -self._group_count],
@@ -200,10 +231,10 @@ class DoryFixedOutputStep:
         self._state = _State.TAILS_READY if split else _State.FULL_READY
 
     def _set_flags(self, final: bool) -> None:
-        if isinstance(self._root, FSDPModule):
-            self._root.set_is_last_backward(final)
-            self._root.set_requires_gradient_sync(final)
-            self._root.set_reshard_after_backward(final)
+        if self._fsdp_root is not None:
+            self._fsdp_root.set_is_last_backward(final)
+            self._fsdp_root.set_requires_gradient_sync(final)
+            self._fsdp_root.set_reshard_after_backward(final)
 
     def __enter__(self) -> "DoryFixedOutputStep":
         if self._state != _State.NEW:

@@ -139,7 +139,15 @@ class _CheckpointInputs:
     remaining_bytes: int
 
     def store(self, hidden: torch.Tensor) -> AbstractContextManager[None]:
-        """Pin checkpoint inputs that fit the remaining per-forward byte budget."""
+        """Select storage for one local checkpoint input within the remaining budget.
+
+        Args:
+            hidden: Packed [tokens, hidden] or batched [batch, sequence, hidden] activations.
+
+        Returns:
+            A context that saves eligible CUDA inputs in pinned CPU memory and restores them
+            to their original device and dtype for replay. Other inputs stay on their device.
+        """
         if not hidden.is_cuda or not self.remaining_bytes or hidden.nbytes > self.remaining_bytes:
             return nullcontext()
         self.remaining_bytes -= hidden.nbytes
@@ -1246,9 +1254,13 @@ class DoryBackbone(nn.Module):
                 storage = checkpoint_inputs.store(h) if checkpoint_inputs is not None else nullcontext()
                 with storage:
                     if delayed:
+                        # TE's saved weight layout depends on whether the input needs a gradient. A
+                        # temporary leaf keeps the layout stable in replay for a frozen input while
+                        # preserving the same checkpoint schedule on every rank.
+                        boundary = h if h.requires_grad else h.detach().requires_grad_()
                         # TE restores its live metadata at the end of every replayed module.
                         with set_checkpoint_early_stop(False):
-                            h = checkpoint(run_group, h, group, use_reentrant=False, context_fn=replay_contexts)
+                            h = checkpoint(run_group, boundary, group, use_reentrant=False, context_fn=replay_contexts)
                     else:
                         h = checkpoint(run_group, h, group, use_reentrant=False)
             if all_hidden is not None:
@@ -1689,7 +1701,9 @@ class DoryForCausalLM(
         first = self.config.n_input_layers + self.config.n_recurrent_layers
         output_units = ()
         weight = self.backbone.embeddings.weight
-        if isinstance(self, FSDPModule):
+        # FSDP2 changes the module type in place. Capture the validated wrapper at the factory boundary.
+        fsdp_root = self if isinstance(self, FSDPModule) else None
+        if fsdp_root is not None:
             if (
                 not isinstance(weight, DTensor)
                 or sorted(weight.device_mesh.mesh.flatten().tolist()) != list(range(dist.get_world_size()))
@@ -1719,6 +1733,7 @@ class DoryForCausalLM(
             self,
             output_units,
             self.backbone._run_output_group,
+            fsdp_root=fsdp_root,
             allow_split=allow_split and self.backend.te_fp8 is None and self.backend.te_nvfp4 is None,
             group_rows=group_rows,
             group_count=group_count,

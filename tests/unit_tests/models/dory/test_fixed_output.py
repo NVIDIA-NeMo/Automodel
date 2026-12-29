@@ -162,7 +162,8 @@ def test_fixed_output_matches_packed_bf16_attention(compiled):
 
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.parametrize("offload", [False, True])
-def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, monkeypatch):
+@pytest.mark.parametrize("frozen_embeddings", [False, True], ids=["trainable", "frozen"])
+def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, frozen_embeddings, monkeypatch):
     te = pytest.importorskip("transformer_engine.pytorch")
     from transformer_engine.common.recipe import DelayedScaling
     from transformer_engine.pytorch.quantization import FP8GlobalStateManager
@@ -199,11 +200,13 @@ def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, 
     monkeypatch.setattr(torch.autograd.graph, "save_on_cpu", TrackPinnedInputs)
 
     def build(groups, budget=0):
-        return (
+        model = (
             DoryForCausalLM(config, backend, checkpoint_group_size=groups, max_pinned_checkpoint_bytes=budget)
             .cuda()
             .bfloat16()
         )
+        model.backbone.embeddings.weight.requires_grad_(not frozen_embeddings)
+        return model
 
     def histories(model):
         return {
@@ -252,6 +255,8 @@ def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, 
         torch.testing.assert_close(actual[:2], expected[:2], atol=5e-4, rtol=3e-3)
         torch.testing.assert_close(actual[2], expected[2], atol=0, rtol=0)
         assert pinned_inputs == ([limit] if offload else [])
+        if frozen_embeddings:
+            assert candidate.backbone.embeddings.weight.grad is None
     finally:
         FP8GlobalStateManager.reset()
 
