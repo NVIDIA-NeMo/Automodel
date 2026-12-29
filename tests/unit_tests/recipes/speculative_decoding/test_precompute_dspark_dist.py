@@ -23,10 +23,12 @@ writes a cache the DSpark reader loads back -- all without CUDA or a process gro
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 from torch.utils.data import DataLoader, Dataset
 from transformers import Qwen3Config
 
@@ -36,6 +38,7 @@ from nemo_automodel.components.datasets.llm.dspark_cache import (
     CachedDSparkDataset,
     read_manifest,
     read_target_weight_modules,
+    tokenizer_chat_template_sha256,
 )
 from nemo_automodel.components.speculative.dspark.target_utils import (
     DEEPSEEK_V4_MODEL_TYPE,
@@ -158,6 +161,49 @@ def test_build_manifest_schema():
     assert manifest["mask_generation_prompt"] is False
     assert manifest["chat_template_sha256"] == "0" * 64
     assert manifest["chat_template_kwargs"] == {}
+
+
+@pytest.mark.cpu_only
+def test_v4_flash_example_cache_matches_training() -> None:
+    """The offline example must produce a manifest accepted by draft training."""
+    from nemo_automodel.recipes.speculative_decoding.train_dspark import _validate_cached_dspark_manifest
+
+    examples = Path(__file__).resolve().parents[4] / "examples/speculative/dspark"
+    precompute = yaml.safe_load((examples / "deepseek_v4_flash_dspark_precompute.yaml").read_text())["recipe_args"]
+    training = yaml.safe_load((examples / "deepseek_v4_flash_dspark.yaml").read_text())["recipe_args"]
+    target_config = SimpleNamespace(vocab_size=32, hidden_size=8, num_hidden_layers=43)
+    precompute_layers = tdb.resolve_dspark_target_layer_ids(precompute, 43)
+    training_layers = tdb.resolve_dspark_target_layer_ids(training, 43)
+    manifest = pdd.build_cache_manifest(
+        target_model=precompute["target_model_name_or_path"],
+        target_model_type=DEEPSEEK_V4_MODEL_TYPE,
+        target_text_config=target_config,
+        seq_length=precompute["seq_length"],
+        dtype=precompute["cache_dtype"],
+        num_samples=256,
+        shard_size=precompute["cache_shard_size"],
+        target_layer_ids=precompute_layers,
+        train_data_path=training["train_data_path"],
+        train_split=precompute["train_split"],
+        shuffle_seed=precompute["shuffle_seed"],
+        mask_reasoning_content=precompute.get("mask_reasoning_content", False),
+        chat_template_sha256=tokenizer_chat_template_sha256(SimpleNamespace(chat_template=precompute["chat_template"])),
+        mask_generation_prompt=precompute.get("mask_generation_prompt", False),
+        chat_template_kwargs=precompute.get("chat_template_kwargs"),
+    )
+    _validate_cached_dspark_manifest(
+        precompute["cache_output_dir"],
+        manifest,
+        target_config,
+        training_layers,
+        target_model=training["target_model_name_or_path"],
+        target_model_type=DEEPSEEK_V4_MODEL_TYPE,
+        seq_length=training["seq_length"],
+        compute_dtype=torch.bfloat16,
+        chat_template_sha256=tokenizer_chat_template_sha256(SimpleNamespace(chat_template=training["chat_template"])),
+        chat_template_kwargs=training.get("chat_template_kwargs"),
+    )
+    assert precompute_layers == training_layers == [39, 40, 41]
 
 
 def test_ensure_output_dir_compatible_absent_manifest_is_noop(tmp_path):
