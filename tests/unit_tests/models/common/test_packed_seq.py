@@ -19,6 +19,7 @@ from nemo_automodel.components.models.common.packed_seq import (
     PackedSeqParams,
     indexed_mask_to_4d_block_causal,
     packed_seq_params_from_doc_ids,
+    restrict_4d_mask_to_sliding_window,
     to_flash_attention_kwargs,
 )
 
@@ -344,3 +345,32 @@ def test_neat_packed_collater_block_causal_emits_exact_4d_mask() -> None:
     collated = neat_packed_collater(batch, packing=contract)
 
     assert torch.equal(collated["attention_mask"], expected_mask), "collater block_causal mask must match reference"
+
+
+@pytest.mark.parametrize("cached", [0, 2])
+def test_sliding_window_restriction_matches_per_document_window(cached: int) -> None:
+    """The window applies inside each document, for masks of shape [batch, 1, query, key]."""
+    ids = torch.tensor([[1, 1, 1, 1, 1, 2, 2, 2, 2, 0], [1, 1, 2, 2, 2, 2, 2, 2, 0, 0]])
+    allowed = indexed_mask_to_4d_block_causal(ids)[:, :, cached:]
+    original = allowed.clone()
+    distance = torch.arange(10)[cached:, None] - torch.arange(10)
+
+    windowed = restrict_4d_mask_to_sliding_window(allowed, 3)
+    additive = torch.zeros(allowed.shape).masked_fill(~allowed, torch.finfo(torch.float32).min)
+    windowed_additive = restrict_4d_mask_to_sliding_window(additive, 3)
+
+    assert torch.equal(windowed, original & (distance < 3))
+    assert torch.equal(allowed, original)
+    assert torch.equal(windowed_additive == 0, windowed)
+    assert (windowed_additive[~windowed] == torch.finfo(torch.float32).min).all()
+
+
+def test_sliding_window_restriction_blocks_later_tokens_and_reads_integer_masks() -> None:
+    """A full mask of shape [1, 1, 6, 6] becomes the causal window for every mask type."""
+    distance = torch.arange(6)[:, None] - torch.arange(6)
+    expected = ((distance >= 0) & (distance < 3))[None, None]
+    ones = torch.ones(1, 1, 6, 6)
+
+    assert torch.equal(restrict_4d_mask_to_sliding_window(ones.bool(), 3), expected)
+    assert torch.equal(restrict_4d_mask_to_sliding_window(ones.long(), 3), expected)
+    assert torch.equal(restrict_4d_mask_to_sliding_window(ones - 1, 3) == 0, expected)

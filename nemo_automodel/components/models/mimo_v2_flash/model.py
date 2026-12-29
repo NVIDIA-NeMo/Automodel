@@ -35,6 +35,7 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -100,28 +101,6 @@ def _derive_padding_mask(attention_mask: torch.Tensor) -> torch.Tensor:
             return diagonal.logical_not()
         return diagonal != 0
     return attention_mask.bool().logical_not()
-
-
-def _intersect_with_sliding_window(
-    attention_mask: torch.Tensor,
-    *,
-    sliding_window: int,
-    dtype: torch.dtype,
-) -> torch.Tensor:
-    """Apply causal sliding-window bounds to an existing 4D document mask."""
-    mask = _convert_bool_4d_mask_to_additive(attention_mask, dtype)
-    if not mask.dtype.is_floating_point:
-        mask = _convert_bool_4d_mask_to_additive(mask.bool(), dtype)
-    query_len, key_len = mask.shape[-2:]
-    query_positions = torch.arange(key_len - query_len, key_len, device=mask.device)
-    key_positions = torch.arange(key_len, device=mask.device)
-    outside_window = (key_positions[None, :] > query_positions[:, None]) | (
-        (query_positions[:, None] - key_positions[None, :]) >= sliding_window
-    )
-    return mask.masked_fill(
-        outside_window.unsqueeze(0).unsqueeze(0),
-        torch.finfo(dtype).min,
-    )
 
 
 def _replace_modal_embeddings(
@@ -810,15 +789,10 @@ class MiMoV2FlashModel(nn.Module):
                 sliding_window=None,
             )
             sliding_window = getattr(self.config, "sliding_window", None) if self.has_sliding_layers else None
-            sliding = (
-                _intersect_with_sliding_window(
-                    full,
-                    sliding_window=int(sliding_window),
-                    dtype=inputs_embeds.dtype,
-                )
-                if sliding_window is not None
-                else full
-            )
+            sliding = full
+            if sliding_window is not None:
+                sliding = restrict_4d_mask_to_sliding_window(full, int(sliding_window))
+                sliding = _convert_bool_4d_mask_to_additive(sliding, inputs_embeds.dtype)
             return {"full_attention": full, "sliding_attention": sliding}
 
         # Released MiMo configs leave _attn_implementation unset. The custom

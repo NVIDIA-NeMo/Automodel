@@ -40,6 +40,7 @@ __all__ = [
     "PackedSeqParams",
     "indexed_mask_to_4d_block_causal",
     "packed_seq_params_from_doc_ids",
+    "restrict_4d_mask_to_sliding_window",
     "to_flash_attention_kwargs",
 ]
 
@@ -171,6 +172,32 @@ def _extract_disjoint_positive_runs(attention_mask: torch.Tensor) -> list[tuple[
         end = starts_list[idx + 1] if (idx + 1 < num_runs and rows_list[idx + 1] == row) else sequence_length
         spans.append((row, start, end))
     return spans
+
+
+def restrict_4d_mask_to_sliding_window(attention_mask: torch.Tensor, sliding_window: int) -> torch.Tensor:
+    """Limit a 4D mask to the tokens a causal sliding-window layer may see.
+
+    Transformers' ``create_sliding_window_causal_mask`` returns a supplied 4D mask
+    unchanged, so a block-causal document mask reaches sliding-window layers without
+    their window. Distances inside one document do not depend on its place in the pack.
+
+    Args:
+        attention_mask: Tensor of shape [batch, heads_or_one, query, key], boolean or integer
+            with nonzero where attention is allowed, or additive with zero where it is allowed.
+            Queries are the last ``query`` key positions. Input is not mutated.
+        sliding_window: Number of most recent tokens visible to a query, itself included.
+
+    Returns:
+        New mask of the same shape that also blocks later keys and keys ``sliding_window``
+        or more tokens before the query. Additive masks keep their dtype, others are boolean.
+    """
+    query_length, key_length = attention_mask.shape[-2:]
+    keys = torch.arange(key_length, device=attention_mask.device)
+    queries = keys[key_length - query_length :, None]
+    outside_window = (keys > queries) | (keys <= queries - sliding_window)
+    if attention_mask.is_floating_point():
+        return attention_mask.masked_fill(outside_window, torch.finfo(attention_mask.dtype).min)
+    return attention_mask.bool().masked_fill(outside_window, False)
 
 
 def indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:

@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
 from nemo_automodel.components.models.mimo_v25.config import MiMoV2Config
 from nemo_automodel.components.models.mimo_v25.model import MiMoV2ForCausalLM
 from nemo_automodel.components.moe.parallelizer import _get_model_moe_config
@@ -121,3 +122,52 @@ def test_pipeline_stages_match_unsplit_forward_and_gradients(single_torch_thread
             assert param.grad is not None, name
             assert torch.isfinite(param.grad).all(), name
             torch.testing.assert_close(param.grad, reference_params[name].grad, rtol=1e-5, atol=1e-6)
+
+
+def test_packed_documents_keep_their_sliding_window(single_torch_thread: None) -> None:
+    """A packed document must give the same logits as the document alone.
+
+    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
+    """
+    config = MiMoV2Config(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        moe_intermediate_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        v_head_dim=4,
+        swa_num_attention_heads=4,
+        swa_num_key_value_heads=2,
+        swa_head_dim=8,
+        swa_v_head_dim=4,
+        hybrid_layer_pattern=[0, 1],
+        moe_layer_freq=[0, 0],
+        n_routed_experts=4,
+        num_experts_per_tok=2,
+        sliding_window=4,
+        torch_dtype="float32",
+    )
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", enable_hf_state_dict_adapter=False)
+    torch.manual_seed(0)
+    model = MiMoV2ForCausalLM.from_config(config, backend=backend).eval()
+    # Both documents are longer than the sliding window.
+    documents = [torch.arange(1, 10), torch.arange(10, 17)]
+    document_ids = torch.cat([torch.full_like(doc, index) for index, doc in enumerate(documents, 1)])[None]
+
+    def logits(**inputs: torch.Tensor) -> torch.Tensor:
+        """Return logits of shape [sequence, vocabulary] for one row."""
+        output = model(**inputs)
+        return (output if isinstance(output, torch.Tensor) else output.logits)[0]
+
+    with torch.no_grad():
+        packed = logits(
+            input_ids=torch.cat(documents)[None],
+            attention_mask=indexed_mask_to_4d_block_causal(document_ids),
+            position_ids=torch.cat([torch.arange(len(doc)) for doc in documents])[None],
+        )
+        alone = torch.cat([logits(input_ids=doc[None]) for doc in documents])
+
+    torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)

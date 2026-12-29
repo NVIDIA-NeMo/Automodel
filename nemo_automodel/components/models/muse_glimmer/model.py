@@ -49,6 +49,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
 from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.packed_seq import restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -690,6 +691,8 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
             }
             causal_mask = create_causal_mask(**mask_kwargs)
             sliding_mask = create_sliding_window_causal_mask(**mask_kwargs)
+            if attention_mask is not None and attention_mask.ndim == 4:
+                sliding_mask = restrict_4d_mask_to_sliding_window(sliding_mask, self.config.sliding_window)
 
         all_hidden_states = () if output_hidden_states else None
         for layer_idx, layer in enumerate(self.layers):

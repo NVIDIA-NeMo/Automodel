@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
 from nemo_automodel.components.models.laguna.config import LagunaConfig
 from nemo_automodel.components.models.laguna.model import LagunaForCausalLM
 from nemo_automodel.components.moe.layers import MoE
@@ -105,6 +106,31 @@ def test_laguna_forward_tiny_config_with_moe_layer(monkeypatch):
         output = model(input_ids=input_ids, attention_mask=attention_mask)
 
     assert output.logits.shape == (1, 4, 32)
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+def test_laguna_packed_documents_keep_their_sliding_window(attn_implementation: str) -> None:
+    """A packed document must give the same logits as the document alone.
+
+    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
+    """
+    config = _dense_tiny_config()
+    config._attn_implementation = attn_implementation
+    torch.manual_seed(0)
+    model = LagunaForCausalLM(config, backend=_backend()).float().eval()
+    # Both documents are longer than the sliding window of 4.
+    documents = [torch.arange(1, 10), torch.arange(10, 17)]
+    document_ids = torch.cat([torch.full_like(doc, index) for index, doc in enumerate(documents, 1)])[None]
+
+    with torch.no_grad():
+        packed = model(
+            input_ids=torch.cat(documents)[None],
+            attention_mask=indexed_mask_to_4d_block_causal(document_ids),
+            position_ids=torch.cat([torch.arange(len(doc)) for doc in documents])[None],
+        ).logits[0]
+        alone = torch.cat([model(input_ids=doc[None]).logits[0] for doc in documents])
+
+    torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)
 
 
 def test_laguna_initialize_weights_cpu_path(monkeypatch):

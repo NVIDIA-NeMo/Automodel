@@ -34,6 +34,7 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -502,6 +503,9 @@ class MiMoV2Model(nn.Module):
             position_ids=position_ids,
         )
         pad_mask = attention_mask if isinstance(attention_mask, torch.Tensor) else None
+        sliding = create_sliding_window_causal_mask(**mask_kwargs) if self.has_sliding_layers else None
+        if sliding is not None and pad_mask is not None and pad_mask.ndim == 4:
+            sliding = restrict_4d_mask_to_sliding_window(sliding, self.config.sliding_window)
         return {
             "full_attention": _ensure_additive_mask(
                 create_causal_mask(**mask_kwargs),
@@ -513,7 +517,7 @@ class MiMoV2Model(nn.Module):
                 sliding_window=None,
             ),
             "sliding_attention": _ensure_additive_mask(
-                create_sliding_window_causal_mask(**mask_kwargs) if self.has_sliding_layers else None,
+                sliding,
                 batch_size=batch_size,
                 seq_len=seq_len,
                 dtype=dtype,
