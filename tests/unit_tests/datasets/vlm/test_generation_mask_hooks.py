@@ -102,6 +102,18 @@ def test_prefix_collate_truncation_slices_mask_with_tokens():
     assert batch["labels"].tolist() == [[-100, -100, -100, -100, 30]]
 
 
+def test_prefix_collate_truncation_drops_left_padding_before_the_answer():
+    # Gemma tokenizers pad on the left; the second row has no padding to give up.
+    processor = _GenerationProcessor(
+        [[PAD, PAD, PAD, 10, 20, 21, 30, 31], [10, 11, 12, 13, 20, 21, 30, 31]],
+        [[0, 0, 0, 0, 0, 0, 1, 1], [0, 0, 0, 0, 0, 0, 1, 1]],
+    )
+    batch = gemma4_prefix_collate_fn(_examples(2), processor, max_length=8)
+    assert batch["input_ids"].tolist() == [[PAD, 10, 20, 21, 40, 41, 30], [10, 11, 12, 13, 20, 21, 40]]
+    assert batch["attention_mask"].tolist() == [[0] + [1] * 6, [1] * 7]
+    assert batch["labels"].tolist() == [[-100] * 5 + [30, 31], [-100] * 7]
+
+
 def test_prefix_collate_zero_fills_mask_for_rows_with_fewer_markers():
     processor = _GenerationProcessor(
         [[10, 20, 21, 30, 31, PAD, PAD], [10, 20, 21, 30, 20, 21, 31]],
