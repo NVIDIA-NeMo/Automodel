@@ -16,6 +16,7 @@
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -151,6 +152,36 @@ def test_load_lora_weights_filters_hf_metadata_before_constructing_config(tmp_pa
     assert transformer.proj.dropout_p == 0.1
     torch.testing.assert_close(transformer.proj.lora_A.weight, expected_a)
     torch.testing.assert_close(transformer.proj.lora_B.weight, expected_b)
+
+
+@pytest.mark.parametrize("lora_scale", [0.0, 0.5, 2.0, None])
+def test_load_lora_weights_applies_configured_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lora_scale: float | None
+) -> None:
+    """``model.lora_scale`` multiplies the adapter output on top of its own ``lora_alpha / r``."""
+    from safetensors.torch import load_file, save_file
+
+    (tmp_path / "adapter_config.json").write_text(json.dumps({"r": 2, "lora_alpha": 4, "target_modules": ["proj"]}))
+    lora_a, lora_b = torch.randn(2, 4), torch.randn(3, 2)
+    save_file(
+        {
+            "base_model.model.proj.lora_A.weight": lora_a,
+            "base_model.model.proj.lora_B.weight": lora_b,
+        },
+        tmp_path / "adapter_model.safetensors",
+    )
+    monkeypatch.setattr("safetensors.torch.load_file", lambda path, device: load_file(path, device="cpu"))
+    transformer = torch.nn.Module()
+    transformer.proj = torch.nn.Linear(4, 3, bias=False)
+    x = torch.randn(5, 4)
+    base_output = transformer.proj(x).detach()
+    scale = 1.0 if lora_scale is None else lora_scale
+    pipe = SimpleNamespace(transformer=transformer)
+    cfg = SimpleNamespace(model=SimpleNamespace(lora_weights=str(tmp_path), lora_scale=lora_scale))
+
+    gen.load_lora_weights_into_pipeline(pipe, cfg)
+
+    torch.testing.assert_close(transformer.proj(x), base_output + scale * 2 * x @ (lora_b @ lora_a).T)
 
 
 class _Transformer:

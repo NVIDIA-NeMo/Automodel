@@ -417,7 +417,8 @@ def load_lora_weights_into_pipeline(pipe, cfg):
 
     Args:
         pipe: The diffusion pipeline with a `.transformer` attribute.
-        cfg: Config node with optional `model.lora_weights`, `model.lora_adapter_name`.
+        cfg: Config node with optional `model.lora_weights`, `model.lora_adapter_name` and
+            `model.lora_scale`, which multiplies the adapter's own `lora_alpha / r`.
     """
     lora_weights = getattr(cfg.model, "lora_weights", None)
     if not lora_weights:
@@ -428,7 +429,7 @@ def load_lora_weights_into_pipeline(pipe, cfg):
 
     from safetensors.torch import load_file
 
-    from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linear_modules
+    from nemo_automodel.components._peft.lora import LinearLoRA, PeftConfig, apply_lora_to_linear_modules
 
     lora_path = Path(lora_weights)
     if not lora_path.exists():
@@ -459,6 +460,13 @@ def load_lora_weights_into_pipeline(pipe, cfg):
             "LoRA checkpoint did not load cleanly. "
             f"missing_lora_keys={missing_lora_keys[:10]}, unexpected_lora_keys={unexpected_lora_keys[:10]}"
         )
+
+    # The pipelines' ``attention_kwargs={"scale": ...}`` only reaches PEFT tuner layers, so scale these directly.
+    lora_scale = getattr(cfg.model, "lora_scale", None)
+    if lora_scale is not None:
+        for module in pipe.transformer.modules():
+            if isinstance(module, LinearLoRA):
+                module.scale *= lora_scale
     logger.info("Loaded LoRA adapter from %s (%d modules, %d tensors)", lora_path, num_lora_modules, len(state_dict))
 
 
@@ -793,18 +801,6 @@ def run_inference(pipe, cfg, is_rank0):
             raise ValueError(
                 f"{type(pipe).__name__} does not accept image inputs, but inference.input_images is configured"
             )
-
-    # LoRA scale: passed as attention_kwargs (newer diffusers) or
-    # cross_attention_kwargs (older diffusers) so the transformer forward()
-    # applies the correct contribution weight.
-    lora_weights = getattr(cfg.model, "lora_weights", None)
-    if lora_weights:
-        lora_scale = getattr(cfg.model, "lora_scale", 1.0)
-        call_sig = inspect.signature(pipe.__call__)
-        if "attention_kwargs" in call_sig.parameters:
-            pipe_kwargs["attention_kwargs"] = {"scale": lora_scale}
-        elif "cross_attention_kwargs" in call_sig.parameters:
-            pipe_kwargs["cross_attention_kwargs"] = {"scale": lora_scale}
 
     seed = getattr(cfg, "seed", 42)
     torch.manual_seed(seed)
