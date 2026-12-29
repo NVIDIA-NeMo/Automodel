@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import queue
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -20,7 +24,8 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components.datasets.llm.nanogpt_dataset import _load_bos_index, load_bin_shard
-from tools.nanogpt_data_processor import BinaryDataWriter, _get_tokenizer, tokenize_chunk
+from tools import nanogpt_data_processor
+from tools.nanogpt_data_processor import BinaryDataWriter, _get_tokenizer, make_parser, tokenize_chunk
 
 BOS = 7
 
@@ -105,3 +110,53 @@ def test_write_rejects_shards_past_the_int32_token_range(tmp_path):
     with pytest.raises(ValueError, match="int32 range"):
         writer.write([BOS, 1])
     del writer
+
+
+class _RecordingExecutor:
+    """Runs each task at once and records the most results that ever waited to be written."""
+
+    def __init__(self) -> None:
+        self.waiting = 0
+        self.max_waiting = 0
+
+    def __call__(self, max_workers: int) -> "_RecordingExecutor":
+        return self
+
+    def __enter__(self) -> "_RecordingExecutor":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+    def submit(self, fn: Callable[..., list[list[int]]], *args: object) -> Mock:
+        self.waiting += 1
+        self.max_waiting = max(self.max_waiting, self.waiting)
+
+        def result() -> list[list[int]]:
+            self.waiting -= 1
+            return fn(*args)
+
+        return Mock(done=lambda: True, result=result)
+
+
+@pytest.mark.parametrize(("prefetch", "max_waiting"), [(1, 2), (3, 6), (100, 20)])
+def test_main_holds_at_most_prefetch_chunks_per_worker(
+    local_tokenizer: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefetch: int, max_waiting: int
+) -> None:
+    """The dataset reader is ahead of the workers, so every chunk is already in the queue."""
+    data_queue = Mock(wraps=queue.Queue(), close=Mock(), join_thread=Mock())
+    for _ in range(20):
+        data_queue.put([{"text": "a b"}])
+    data_queue.put(None)
+    reader = Mock(**{"is_alive.return_value": False})
+    executor = _RecordingExecutor()
+    monkeypatch.setattr(
+        nanogpt_data_processor, "mp", SimpleNamespace(Queue=lambda maxsize: data_queue, Process=lambda **kwargs: reader)
+    )
+    monkeypatch.setattr(nanogpt_data_processor.concurrent.futures, "ProcessPoolExecutor", executor)
+    options = ["--tokenizer", str(local_tokenizer), "--output-dir", str(tmp_path / "out"), "--max-tokens", "1000"]
+
+    nanogpt_data_processor.main(make_parser().parse_args([*options, "--num-workers", "2", "--prefetch", str(prefetch)]))
+
+    assert load_bin_shard(tmp_path / "out_max_tokens_1K" / "dataset.bin").tolist() == [1, 2, 3] * 20
+    assert executor.max_waiting == max_waiting
