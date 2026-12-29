@@ -595,6 +595,32 @@ def _allows_ordinary_causal_attention(document_ids: torch.Tensor) -> bool:
     return not bool((allowed & ((document_ids != document_ids[:, :1]) | (~allowed).cumsum(dim=-1).gt(0))).any())
 
 
+def _to_eager_attention_mask(
+    attention_mask: torch.Tensor | dict[str, torch.Tensor | None] | None, dtype: torch.dtype
+) -> torch.Tensor | dict[str, torch.Tensor | None] | None:
+    """Convert boolean 4D masks to the additive form eager attention requires.
+
+    Eager attention adds the mask to its scores, so a boolean mask raises the
+    allowed scores by one and blocks nothing.
+
+    Args:
+        attention_mask: Tensor of shape [batch, 1, sequence, sequence], True where
+            attention is allowed; a mapping from layer type to such tensors; or any
+            other mask, such as a padding mask of shape [batch, sequence].
+        dtype: Floating point dtype of the additive masks.
+
+    Returns:
+        The same structure with each boolean 4D mask replaced by a new tensor of
+        the same shape, zero where attention is allowed and the dtype minimum
+        elsewhere. Other masks are returned unchanged.
+    """
+    if isinstance(attention_mask, dict):
+        return {layer_type: _to_eager_attention_mask(mask, dtype) for layer_type, mask in attention_mask.items()}
+    if attention_mask is None or attention_mask.dtype != torch.bool or attention_mask.ndim != 4:
+        return attention_mask
+    return torch.zeros_like(attention_mask, dtype=dtype).masked_fill(~attention_mask, torch.finfo(dtype).min)
+
+
 def _prepare_packed_attention_at_model_entry(
     module: torch.nn.Module,
     args: tuple[Any, ...],
@@ -624,7 +650,8 @@ def _prepare_packed_attention_at_model_entry(
         and integer maxima; SDPA/eager adds masks [batch, 1, sequence, sequence]
         on that device, or a boolean [batch, sequence] mask for ordinary causal
         attention. Existing masks, public Flash metadata and THD inputs pass
-        through. No input tensor is mutated.
+        through, except that boolean masks [batch, 1, sequence, sequence] become
+        additive for eager attention. No input tensor is mutated.
     """
     flash_kwargs = kwargs.get("_packed_flash_kwargs")
     if flash_kwargs is not None:
@@ -632,24 +659,18 @@ def _prepare_packed_attention_at_model_entry(
         kwargs.update(flash_kwargs)
         return args, kwargs
     document_ids = kwargs.get("_packed_seq_ids")
-    if document_ids is None or kwargs.get("qkv_format") == "thd":
+    attention_mask = kwargs.get("attention_mask")
+    if (document_ids is None and attention_mask is None) or kwargs.get("qkv_format") == "thd":
         return None
-    if kwargs.get("attention_mask") is not None or any(kwargs.get(key) is not None for key in FLASH_VARLEN_KWARGS):
+    if any(kwargs.get(key) is not None for key in FLASH_VARLEN_KWARGS):
         return None
-    if not isinstance(document_ids, torch.Tensor) or document_ids.ndim != 2:
-        raise ValueError("_packed_seq_ids must be a tensor of shape [batch, sequence]")
+    if attention_mask is not None and attn_implementation != "eager":
+        return None
     # Runtime token/hidden-state inputs determine the device even on PP stages
     # whose embedding or output modules have been removed.
     inputs = (*args, *(kwargs.get(key) for key in ("input_ids", "inputs_embeds", "hidden_states")))
     input_tensor = next((value for value in inputs if isinstance(value, torch.Tensor)), None)
-    parameter = next(module.parameters(), None)
-    device = (
-        input_tensor.device
-        if input_tensor is not None
-        else parameter.device
-        if parameter is not None
-        else document_ids.device
-    )
+    parameter = next((value for value in module.parameters() if value.is_floating_point()), None)
     dtype = (
         input_tensor.dtype
         if input_tensor is not None and input_tensor.is_floating_point()
@@ -658,6 +679,19 @@ def _prepare_packed_attention_at_model_entry(
         else torch.float32
     )
     updated = dict(kwargs)
+    if attention_mask is not None:
+        # Collators emit boolean masks because the model dtype is known only here.
+        updated["attention_mask"] = _to_eager_attention_mask(attention_mask, dtype)
+        return args, updated
+    if not isinstance(document_ids, torch.Tensor) or document_ids.ndim != 2:
+        raise ValueError("_packed_seq_ids must be a tensor of shape [batch, sequence]")
+    device = (
+        input_tensor.device
+        if input_tensor is not None
+        else parameter.device
+        if parameter is not None
+        else document_ids.device
+    )
     updated["_packed_seq_ids"] = document_ids.to(device=device, non_blocking=True)
     if packed_mask_type == "flash_varlen":
         if document_ids.device.type != "cpu":
@@ -687,9 +721,7 @@ def _prepare_packed_attention_at_model_entry(
         else:
             allowed = indexed_mask_to_4d_block_causal(document_ids.to(device=device, non_blocking=True))
             updated["attention_mask"] = (
-                torch.zeros_like(allowed, dtype=dtype).masked_fill(~allowed, torch.finfo(dtype).min)
-                if attn_implementation == "eager"
-                else allowed
+                _to_eager_attention_mask(allowed, dtype) if attn_implementation == "eager" else allowed
             )
     else:
         raise ValueError(f"Unsupported compact attention contract: {packed_mask_type}")
