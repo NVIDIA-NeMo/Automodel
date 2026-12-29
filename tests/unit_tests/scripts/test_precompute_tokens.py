@@ -207,6 +207,32 @@ def test_runs_for_different_datasets_add_up_in_one_output_dir(run_main, tmp_path
     assert _answers_and_token_counts(out / "meta.json") == [("a bar chart", 4), ("north", 2), ("total", 2)]
 
 
+def test_earlier_output_is_not_reused_for_another_source(run_main, tmp_path):
+    """A dataset whose source moved to another folder is loaded from there, not from the output of the old source."""
+    out = tmp_path / "out"
+    run_main("--output-dir", str(out), "--datasets", "maps")
+    assert _answers_and_token_counts(out / "meta.json")[1] == ("north", 2)
+
+    rows = (tmp_path / "data" / "maps" / "maps.jsonl").read_text()
+    (tmp_path / "data" / "v2").mkdir()
+    (tmp_path / "data" / "v2" / "maps.jsonl").write_text(rows.replace("north", "south"))
+    meta = json.loads((tmp_path / "data" / "meta.json").read_text())
+    meta["maps"]["file_name"] = "v2/maps.jsonl"
+    (tmp_path / "data" / "meta.json").write_text(json.dumps(meta))
+
+    run_main("--output-dir", str(out), "--datasets", "receipts")
+    assert _answers_and_token_counts(out / "meta.json") == [("a bar chart", None), ("south", None), ("total", 2)]
+
+
+def test_deleted_earlier_output_is_not_reused(run_main, tmp_path):
+    out = tmp_path / "out"
+    run_main("--output-dir", str(out), "--datasets", "maps")
+    (out / "maps.jsonl").unlink()
+
+    run_main("--output-dir", str(out), "--datasets", "receipts")
+    assert _answers_and_token_counts(out / "meta.json") == [("a bar chart", None), ("north", None), ("total", 2)]
+
+
 def test_output_dir_refuses_to_write_two_datasets_to_one_file(run_main, tmp_path):
     meta = {"a/b": {"file_name": "charts/train.jsonl"}, "a_b": {"file_name": "receipts/train.jsonl"}}
     (tmp_path / "data" / "meta.json").write_text(json.dumps(meta))

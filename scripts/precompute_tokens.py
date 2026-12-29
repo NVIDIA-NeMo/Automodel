@@ -313,10 +313,13 @@ def main():
         processed = {ds_name for ds_name, *_ in tasks}
         new_meta = dict(meta)
         for ds_name, source in sources.items():
-            output_path = output_paths[ds_name]
-            # A dataset left out of this run keeps the output of an earlier run into the same folder.
-            done = ds_name in processed or earlier_meta.get(ds_name, {}).get("file_name") == output_path
-            new_meta[ds_name] = {**meta[ds_name], "file_name": output_path if done else source}
+            written = {"file_name": output_paths[ds_name], "precomputed_from": source}
+            # A dataset left out of this run keeps the output of an earlier run, but only if that run read the
+            # same source file. Otherwise the output holds rows of another source.
+            earlier = earlier_meta.get(ds_name, {})
+            reusable = os.path.exists(written["file_name"]) and all(earlier.get(k) == v for k, v in written.items())
+            entry = written if ds_name in processed or reusable else {"file_name": source}
+            new_meta[ds_name] = {**meta[ds_name], **entry}
         with open(new_meta_path, "w") as f:
             json.dump(new_meta, f, indent=2, ensure_ascii=False)
         logger.info("Wrote updated meta JSON: %s", new_meta_path)
