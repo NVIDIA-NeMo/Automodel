@@ -54,6 +54,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     contiguous_local_indices,
 )
+from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
 from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
@@ -683,7 +684,11 @@ class Qwen3_8_FlashNextModel(nn.Module):
                 f"Qwen3.8-Flash-Next image grids have one frame; got image_grid_thw={image_grid_thw.tolist()}"
             )
         inputs_embeds = self.language_model.embed_tokens(input_ids)
-        image_embeds = self.visual(pixel_values.type(self.visual.dtype), grid_thw=image_grid_thw).pooler_output
+        # Frame sharding gathers merged features in the original image order, so the
+        # same global feature indices work with either replicated or sharded encoding.
+        image_embeds = maybe_distribute_visual(
+            self.visual, pixel_values.type(self.visual.dtype), image_grid_thw
+        ).pooler_output
         image_embeds = image_embeds.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
         if image_feature_index is None:
             image_feature_index = qwen3_8_flash_next_image_feature_index(
@@ -868,6 +873,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_pp: bool = True
         supports_ep: bool = True
         supports_mtp_cp: bool = True
+        supports_cp_vision_frame_sharding: bool = True
 
     @classmethod
     def from_config(

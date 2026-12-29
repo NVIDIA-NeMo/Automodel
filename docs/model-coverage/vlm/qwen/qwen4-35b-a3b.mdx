@@ -77,6 +77,8 @@ recipe header lists the environment variables it needs.
 
 ### Image-Text Fine-Tuning
 
+The following results cover the unpacked 4,096-token recipes.
+
 | Area | Validated Configuration |
 |---|---|
 | FSDP2 | 39 decoder blocks use whole-layer activation checkpointing; the Engram owner-collective block remains eager; QSA indexers are frozen |
@@ -139,6 +141,7 @@ measurement of learned routing.
 | Recipe | Description |
 |---|---|
 | [qwen4_35b_a3b_medpix_4k_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep16.yaml) | Full-parameter SFT on MedPix-VQA with a frozen vision tower and 4,096-token samples; 2 nodes, 16 GPUs, EP16 |
+| [qwen4_35b_a3b_medpix_packed128k_cp16_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_packed128k_cp16_ep16.yaml) | MedPix-VQA SFT with a frozen vision tower and 131,072-token packs. CP16 and EP16 share the same 16 GPUs across two nodes. |
 | [qwen4_35b_a3b_medpix_4k_ep4_lora.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_8_flash_next/qwen4_35b_a3b_medpix_4k_ep4_lora.yaml) | LoRA on the QSA attention projections and the routed experts with 4,096-token samples; 4 GPUs, EP4 |
 | [qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_tulu3_packed128k_cp16_ep16.yaml) | Full-parameter SFT on Tulu-3 with 131,072-token packed sequences; 2 nodes, 16 GPUs, EP16 and CP16 |
 | [qwen4_35b_a3b_hellaswag_ep8_mtp.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen4_35b_a3b_hellaswag_ep8_mtp.yaml) | Full-parameter SFT on HellaSwag with the multi-token prediction head trained next to the decoder; 8 GPUs, EP8 |
@@ -152,9 +155,13 @@ measurement of learned routing.
 - Image inputs are supported for padded `[batch, sequence]` batches and for
   packed rows (`packed_sequence.pack_size` in a VLM recipe): every document of
   a pack keeps the rotary positions it has alone, and its image features and
-  attention stay inside the document. Video inputs, and image inputs combined
-  with context parallelism or pipeline parallelism, are rejected with an
-  error.
+  attention stay inside the document. Video inputs and pipeline parallelism
+  with images are unsupported.
+- The 128K image recipe sets `distributed.multimodal.vision.frame_sharding.enabled`
+  to `true`. Context parallel ranks split the images for vision encoding, gather
+  the features in pack order, and select the features for their local tokens.
+  For packs below both the token and frame thresholds, each rank encodes all
+  images locally.
 - Full-parameter SFT keeps weights, gradients, and optimizer state for 55.5B
   trainable parameters: about 65 GiB per GPU on 8 GPUs and 32 GiB on 16. The
   full-parameter recipes therefore use two nodes.
