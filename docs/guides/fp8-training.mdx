@@ -139,6 +139,7 @@ automodel --nproc-per-node=8 examples/llm_finetune/llama3_1/llama3_1_8b_hellaswa
 
 FP8 requires specific conditions to be effective:
 - Linear layers are converted only when their input and output feature dimensions are divisible by 16; incompatible linear layers are skipped by the module filter
+- `nn.Linear` subclasses that override `forward` (for example a grouped projection or an LM head with its own logits dtype) are skipped too, because `Float8Linear` only runs a plain linear; quack's `Linear` from `backend.linear: quack` still converts
 - Use compatible hardware (H100+)
 - Train with `torch.compile`
 

@@ -14,6 +14,7 @@
 
 import io
 import logging
+import os
 from typing import Iterable
 
 import torch
@@ -189,7 +190,7 @@ def _preload_media(example, processor=None, preserve_video_metadata=False):
             if media_type == "image":
                 img = item.get("image")
                 if isinstance(img, str):
-                    if "::" in img:
+                    if "::" in img and not os.path.isfile(img):  # a file or folder name can contain "::" too
                         item["image"] = _resolve_lmdb_image(img)
                     else:
                         item["image"] = Image.open(img).convert("RGB")

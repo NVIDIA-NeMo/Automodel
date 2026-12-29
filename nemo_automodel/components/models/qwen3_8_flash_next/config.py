@@ -16,9 +16,28 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
 
 from transformers.configuration_utils import PretrainedConfig
+
+
+class Qwen3_8_FlashNextMTPBlockConfig(TypedDict, total=False):
+    """The ``mtp`` block of a Qwen3.8-Flash-Next text configuration.
+
+    Attributes:
+        hybrid: Released value ``True``.
+        layer_types: Mixer type of every MTP layer; released value ``["full_attention"]``.
+        mtp_use_hidden_state_from_layer: Decoder layer whose state feeds the MTP head; ``None`` selects the
+            HyperConnection streams after the last decoder layer.
+        num_hidden_layers: Number of MTP layers.
+        rope_theta: Rotary base of the MTP attention.
+    """
+
+    hybrid: bool
+    layer_types: list[str]
+    mtp_use_hidden_state_from_layer: int | None
+    num_hidden_layers: int
+    rope_theta: float
 
 
 class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
@@ -90,12 +109,13 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         qsa_indexer_query_chunk_size: int | None = None,
         qsa_reuse_routes_on_recompute: bool = True,
         # Multi-token prediction.
-        mtp: dict[str, Any] | None = None,
+        mtp: Qwen3_8_FlashNextMTPBlockConfig | None = None,
         mtp_num_hidden_layers: int = 1,
         mtp_use_dedicated_embeddings: bool = False,
         pad_token_id: int | None = None,
         bos_token_id: int = 248044,
         eos_token_id: int = 248044,
+        ple_embedding_dtype: str | None = None,
         **kwargs: Any,
     ) -> None:
         if hc_count <= 1:
@@ -122,6 +142,10 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         # The rotary always interleaves the three position axes and reads mrope_section.
         if rope_parameters.get("mrope_interleaved", True) is not True:
             raise ValueError("Qwen3.8-Flash-Next supports only mrope_interleaved: true.")
+        if rope_parameters.get("rope_type", "default") != "default":
+            raise ValueError(
+                f"Qwen3.8-Flash-Next supports only rope_type: default, got {rope_parameters['rope_type']!r}."
+            )
         if "mrope_section" in rope_parameters:
             mrope_section = list(rope_parameters["mrope_section"])
             # The rotary reads the factor from rope_parameters only.
@@ -145,6 +169,12 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             ple_layer_ids = []
         else:
             ple_layer_ids = list(ple_layer_ids)
+        # The checkpoint stores the PLE table either as BF16 shards (absent or
+        # "bfloat16") or as FP8 shards plus one global BF16 ``weight_scale``.
+        if ple_embedding_dtype not in (None, "bfloat16", "float8_e4m3fn"):
+            raise ValueError(
+                f"ple_embedding_dtype must be None, 'bfloat16' or 'float8_e4m3fn', got {ple_embedding_dtype!r}"
+            )
 
         if mlp_only_layers is None:
             mlp_only_layers = []
@@ -152,15 +182,15 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
             mlp_only_layers = list(mlp_only_layers)
 
         if mtp is None:
-            mtp = {
-                "hybrid": True,
-                "layer_types": ["full_attention"] * mtp_num_hidden_layers,
-                "mtp_use_hidden_state_from_layer": None,
-                "num_hidden_layers": mtp_num_hidden_layers,
-                "rope_theta": rope_theta,
-            }
+            mtp = Qwen3_8_FlashNextMTPBlockConfig(
+                hybrid=True,
+                layer_types=["full_attention"] * mtp_num_hidden_layers,
+                mtp_use_hidden_state_from_layer=None,
+                num_hidden_layers=mtp_num_hidden_layers,
+                rope_theta=rope_theta,
+            )
         else:
-            mtp = dict(mtp)
+            mtp = Qwen3_8_FlashNextMTPBlockConfig(**mtp)
 
         # Match the SGLang reference ordering: initialize the generic config
         # before assigning Qwen3.8-Flash-Next's custom RoPE and hybrid-layer fields.
@@ -225,6 +255,7 @@ class Qwen3_8_FlashNextTextConfig(PretrainedConfig):
         self.ngram_vocab_size_base = ngram_vocab_size_base
         self.make_ngram_vocab_size_divisible_by = make_ngram_vocab_size_divisible_by
         self.split_ngram_parts = split_ngram_parts
+        self.ple_embedding_dtype = ple_embedding_dtype
 
         self.indexer_budget = indexer_budget
         self.indexer_compress_ratio = indexer_compress_ratio

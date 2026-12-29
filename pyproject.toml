@@ -74,6 +74,8 @@ classifiers = [
 dependencies = [
     "zephon>=0.2.1",
     "datasets>=4.0.0",
+    "fsspec>=2026.6.0",
+    "meteorjson[orjson]",
     "megatron-fsdp==0.5.0",
     "mistral-common[audio,hf-hub,sentencepiece]>=1.13.0",
     "ninja",
@@ -206,7 +208,7 @@ mlflow-full = [
     # Use when you need the MLflow server or UI.
     "mlflow>=3.18.0",
 ]
-wandb = ["wandb>=0.31.3"]
+wandb = ["wandb>=0.32.0"]
 trackio = ["trackio[gpu]>=0.40.0"]  # [gpu] adds nvidia-ml-py for automatic GPU metrics
 # SwanLab mirrors the W&B run, so it needs the wandb extra as well.
 # Lower bound: swanlab<0.10.2 imports wandb.sdk.internal.datastore, which wandb>=0.30 removed.
@@ -278,7 +280,7 @@ test = [
     "sentence-transformers>=5.6.0",
     # Real-SDK check of the SwanLab mirror (tests/unit_tests/loggers/test_swanlab_logger.py).
     "swanlab>=0.10.2,<0.11",
-    "wandb>=0.31.3",
+    "wandb>=0.32.0",
 ]
 dev = [
     "cut-cross-entropy",
@@ -342,7 +344,7 @@ constraint-dependencies = [
     "soupsieve>=4.0", # Address CVE-2026-126190 and the earlier Soup Sieve advisories
     "sqlparse>=0.6.0", # Security floor requested by AUT-2465
     "urllib3>=2.8.0", # Address CVE GHSA-gm62-xv2j-4w53
-    "wandb>=0.31.3", # Security floor requested by AUT-4358
+    "wandb>=0.32.0", # Security floor requested by AUT-4358
     "wheel>=0.46.2", # Address CVE GHSA-8rrh-rw8j-w5fx
     "fonttools>=4.60.2", # Address CVE-2025-66034
     "mlflow>=3.18.0", # Security floor requested by AUT-2465
@@ -387,6 +389,8 @@ override-dependencies = [
     "thrift>=0.25.0",
     # torchx (via nemo-run) caps urllib3<1.27; override to keep the CVE pin
     "urllib3>=2.8.0",
+    # Exclude orjson from uv installation; meteorjson[orjson] provides the orjson shim.
+    "orjson; sys_platform == 'never'",
 ]
 prerelease = "allow"
 

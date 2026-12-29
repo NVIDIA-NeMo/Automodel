@@ -205,10 +205,10 @@ def test_convert_messages_generates_missing_openai_tool_call_id():
     assert out[1]["tool_call_id"] == "call_trace_0"
 
 
-def test_convert_messages_accepts_empty_openai_tool_calls():
+def test_convert_messages_drops_empty_openai_tool_calls():
     out = agent_chat._convert_messages([{"role": "assistant", "content": "done", "tool_calls": []}])
 
-    assert out == [{"role": "assistant", "content": "done", "tool_calls": []}]
+    assert out == [{"role": "assistant", "content": "done"}]
 
 
 @pytest.mark.parametrize(

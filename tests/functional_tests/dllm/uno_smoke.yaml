@@ -5,7 +5,7 @@
 # A short 3-stage block-size curriculum (2 -> 4 -> 8) exercises the stage switches within 6 steps.
 # Reuses the SCDD smoke model and chat fixture: the point is to prove the Uno wiring, not to converge.
 #
-# Launched by L2_DLLM_Uno_Smoke.sh.
+# Launched by L2_DLLM_Uno_Smoke.sh; the Uno-Plus smoke reuses it with its own overrides.
 
 recipe: DiffusionLMSFTRecipe
 

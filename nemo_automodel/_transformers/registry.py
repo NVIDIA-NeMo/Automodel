@@ -116,6 +116,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.glm_moe_dsa.model", "GlmMoeDsaForCausalLM"),
         ),
         (
+            "GlmLoopForConditionalGeneration",
+            ("nemo_automodel.components.models.glm_loop.model", "GlmLoopForConditionalGeneration"),
+        ),
+        (
             "Glm5NextForConditionalGeneration",
             (
                 "nemo_automodel.components.models.glm5_next.model",
@@ -349,6 +353,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.qwen3.model", "Qwen3ForCausalLM"),
         ),
         (
+            "Y2kSwaForCausalLM",
+            ("nemo_automodel.components.models.relic_y2k.model", "Y2kSwaForCausalLM"),
+        ),
+        (
             "Qwen2_5OmniModel",
             (
                 "nemo_automodel.components.models.qwen2_5_omni.model",
@@ -463,6 +471,12 @@ MODEL_ARCH_MAPPING = OrderedDict(
         ),
         ("PraxisPolicy", ("nemo_automodel.components.models.praxis.model", "PraxisPolicy")),
         ("DoryForCausalLM", ("nemo_automodel.components.models.dory.model", "DoryForCausalLM")),
+        ("Dory2ForCausalLM", ("nemo_automodel.components.models.dory2.model", "Dory2ForCausalLM")),
+        (
+            "Nemotron4ForConditionalGeneration",
+            ("nemo_automodel.components.models.nemotron_shortcut.model", "Nemotron4ForConditionalGeneration"),
+        ),
+        ("NemoChonkForCausalLM", ("nemo_automodel.components.models.nemochonk.model", "NemoChonkForCausalLM")),
     ]
 )
 
@@ -472,6 +486,9 @@ MODEL_ARCH_MAPPING = OrderedDict(
 # AutoConfig.from_pretrained can resolve them without trust_remote_code.
 _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ergo": ("nemo_automodel.components.models.ergo.config", "ErgoConfig"),
+    "nemotron4": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4Config"),
+    "nemotron4_text": ("nemo_automodel.components.models.nemotron_shortcut.config", "Nemotron4TextConfig"),
+    "nemochonk": ("nemo_automodel.components.models.nemochonk.config", "NemoChonkConfig"),
     "d1_omni": ("nemo_automodel.components.models.d1.config", "D1OmniConfig"),
     "step5": ("nemo_automodel.components.models.step5.configuration", "Step5Config"),
     "step5_vl": ("nemo_automodel.components.models.step5.configuration", "Step5VLConfig"),
@@ -483,6 +500,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     # Transformers 5.24+ also ships a "dory" config, which pairs the blocks into decoder layers; ours keeps the
     # released block layout that DoryForCausalLM is built from.
     "dory": ("nemo_automodel.components.models.dory.config", "DoryConfig"),
+    "dory2": ("nemo_automodel.components.models.dory2.config", "Dory2Config"),
     "deepseek_v4": ("nemo_automodel.components.models.deepseek_v4.config", "DeepseekV4Config"),
     "deepseek_v41": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41Config"),
     "deepseek_v41_text": ("nemo_automodel.components.models.deepseek_v41.config", "DeepseekV41TextConfig"),
@@ -490,6 +508,8 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "ernie5_5_moe": ("nemo_automodel.components.models.ernie5_5.config", "Ernie5_5Config"),
     "flint": ("nemo_automodel.components.models.flint.config", "FlintConfig"),
     "glm_moe_dsa": ("nemo_automodel.components.models.glm_moe_dsa.config", "GlmMoeDsaConfig"),
+    "glm_loop": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopConfig"),
+    "glm_loop_text": ("nemo_automodel.components.models.glm_loop.config", "GlmLoopTextConfig"),
     "glm5_next": ("nemo_automodel.components.models.glm5_next.config", "Glm5NextConfig"),
     "hy_v3": ("nemo_automodel.components.models.hy_v3.config", "HYV3Config"),
     "hy_v4_flash": ("nemo_automodel.components.models.hy_v4_flash.config", "HYV4FlashConfig"),
@@ -555,6 +575,12 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "step3p5": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7TextConfig"),
     "step3p5v": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p5VConfig"),
     "step3p7": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7Config"),
+}
+
+# File of a release that ships no config.json → function ``(path of that file) -> config.json text``. The
+# function belongs to the model that owns the layout and rejects a file of that name from another model.
+_RELEASE_CONFIG_BUILDERS: dict[str, tuple[str, str]] = {
+    "params.json": ("nemo_automodel.components.models.nemochonk.config", "config_json_from_release"),
 }
 
 # Checkpoint model_type to local image/text processor implementation.

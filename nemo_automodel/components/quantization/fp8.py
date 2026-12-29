@@ -14,7 +14,7 @@ from typing import Literal, Protocol, TypedDict, overload
 import torch
 import torch.nn as nn
 
-from nemo_automodel.shared.import_utils import MISSING_TORCHAO_MSG
+from nemo_automodel.shared.import_utils import MISSING_TORCHAO_MSG, safe_import_from
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,8 @@ class FP8Config:
     """
     List of fully qualified names of modules to skip applying float8 training to.
     nn.Linear modules with any dim size not divisible by 16 are always skipped due to hardware requirements.
+    nn.Linear subclasses whose ``forward`` is not a plain linear are always skipped too, since Float8Linear only
+    runs a plain linear; quack's ``Linear`` (``backend.linear: quack``) still converts.
     Example: ["attention.wq", "attention.wk", "attention.wv", "lm_head"]
     """
 
@@ -147,6 +149,30 @@ def _has_cuda_capability(major: int, minor: int) -> bool:
     return capability >= (major, minor)
 
 
+def _runs_plain_linear(module: nn.Linear) -> bool:
+    """Whether ``module``'s forward is the plain projection ``F.linear(input, weight, bias)``.
+
+    torchao rebuilds a converted layer as a ``Float8Linear`` from its weight and bias only, and
+    ``Float8Linear.forward`` is that projection. ``nn.Linear.forward`` and quack's ``Linear`` (what
+    ``backend.linear: quack`` installs, the same projection on quack's GEMM) are safe to swap. Any other
+    subclass that overrides ``forward`` (a grouped projection, a head with its own dtype or scale, a LoRA
+    adapter) would lose that computation and its extra state.
+
+    Args:
+        module: Linear layer to check.
+
+    Returns:
+        True if converting ``module`` to ``Float8Linear`` keeps what its forward computes.
+    """
+    forward = type(module).forward
+    if forward is nn.Linear.forward:
+        return True
+    # torchao's filter only receives the module, so its class's forward is the signal. quack is imported here,
+    # not at module import, because it loads the CuTe DSL.
+    has_quack, quack_linear = safe_import_from("quack.linear", "Linear")
+    return has_quack and forward is quack_linear.forward
+
+
 def _module_filter_fn(module: nn.Module, name: str, filter_fqns: list[str] | None = None) -> bool:
     """
     Filter function to exclude certain modules from FP8 conversion.
@@ -169,6 +195,11 @@ def _module_filter_fn(module: nn.Module, name: str, filter_fqns: list[str] | Non
 
     # Always skip non-linear layers
     if not isinstance(module, nn.Linear):
+        return False
+
+    # Skip subclasses whose forward Float8Linear cannot reproduce
+    if not _runs_plain_linear(module):
+        logger.info(f"Skipping fp8 for layer {name}: {type(module).__name__} overrides nn.Linear.forward")
         return False
 
     # Skip layers with dimensions not divisible by 16

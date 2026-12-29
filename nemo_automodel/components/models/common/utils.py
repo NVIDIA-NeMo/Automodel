@@ -680,12 +680,18 @@ class BackendConfig:
             For Qwen3.8-Flash-Next, "flex" selects FlexAttention sparse GQA on
             CUDA BF16, "fa4" selects FlashAttention 4 sparse GQA (SM90 or SM100-family BF16), and "cudnn"
             selects cuDNN Frontend indexed QSA on SM100/SM103 with compression ratio four
-            and CP=1, preserving the existing indexer. CPU execution retains the PyTorch
+            and CP=1. "triton" reads selected token IDs directly on SM90+ (BF16, head dimension 256,
+            up to 16 query heads per KV head), including local queries over global K/V with CP.
+            Its backward uses non-deterministic FP32 atomic adds. CPU execution retains the PyTorch
             numerical oracle. For Kimi K3, "fa4" runs MLA through FlashAttention 4 (varlen,
             with and without context parallelism). "fa4" requires the optional
             flash_attn.cute package; models without an FA4 path reject it.
             For Mistral Large 4, "fa4" runs document-causal varlen attention whenever every
             document fits the DSA top-k budget, and falls back to masked SDPA for longer documents.
+        gated_delta_product: Kernel of the gated delta product recurrence (Nemotron Shortcut and Dory2 GDP mixers).
+            "torch" is the FP32 token loop, the numerical reference and the only choice on CPU or in FP32; "fla"
+            selects flash-linear-attention's chunked Triton kernel and "cudnn" the cuDNN Frontend kernel, both for
+            BF16 CUDA tensors. Dory2 supports "torch" and "fla"; its context parallelism needs "fla".
         sparse_attn: Sparse-attention backend. "generic" preserves each model's
             existing sparse mask plus ``attn`` path; "msa" selects the optional
             SM100 MSA kernels a model provides for its sparse layers only.
@@ -787,8 +793,8 @@ class BackendConfig:
             mixing chain is compiled as well. Compiled numerics are allclose to eager but
             not bitwise-identical.
         compile_norm: torch.compile the fp32 RMSNorm chain of models that opt in
-            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2 and
-            Mistral Large 4), fusing cast/pow/mean/rsqrt/mul into one kernel.
+            (currently Kimi K3, DeepSeek V4.1, GLM-5.3-Flash decoder/final norms, Inkling 2,
+            Mistral Large 4 and the Dory2 GDP output norm), fusing cast/pow/mean/rsqrt/mul into one kernel.
             Inkling 2 compiles its other FP32 chains with it as well (depth mixture, message
             controllers, short convolutions, clipping and the expert activation).
             Same lazy once-per-process pattern as ``compile_situ``; numerics are
@@ -824,6 +830,7 @@ class BackendConfig:
     """
 
     attn: AttentionBackend = "te" if HAVE_TE and torch.cuda.is_available() else "sdpa"
+    gated_delta_product: Literal["torch", "fla", "cudnn"] = "torch"
     sparse_attn: Literal["generic", "msa"] = "generic"
     linear: Literal["torch", "te", "quack"] = "te" if HAVE_TE and torch.cuda.is_available() else "torch"
     rms_norm: Literal["torch", "torch_fp32", "te", "quack"] = "torch_fp32"
@@ -931,6 +938,10 @@ class BackendConfig:
                 "metadata would go stale and corrupt expert dispatch."
             )
 
+        if self.gated_delta_product not in ("torch", "fla", "cudnn"):
+            raise ValueError(
+                f"Unsupported gated_delta_product={self.gated_delta_product!r}; expected 'torch', 'fla' or 'cudnn'."
+            )
         if self.sparse_attn not in ("generic", "msa"):
             raise ValueError(f"Unsupported sparse_attn={self.sparse_attn!r}; expected 'generic' or 'msa'.")
         if self.cp_query_layout not in ("contiguous", "head_tail"):

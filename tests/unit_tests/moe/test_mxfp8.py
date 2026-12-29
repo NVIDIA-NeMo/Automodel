@@ -68,11 +68,29 @@ class TestMxfp8GroupedMMOrNone:
         monkeypatch.setattr(mxfp8, "_MXFP8_FALLBACK_WARNED", False)
         assert mxfp8._mxfp8_grouped_mm_or_none() is None
 
+    def test_sm120_capability_returns_none(self, monkeypatch):
+        """SM120 (e.g. RTX 6000D / RTX PRO 6000) lacks torchao SM100 kernels -> None."""
+        sentinel = object()
+        monkeypatch.setattr(mxfp8.torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(mxfp8.torch.cuda, "get_device_capability", lambda: (12, 0))
+        monkeypatch.setattr(mxfp8, "_resolve_mxfp8_grouped_mm", lambda: sentinel)
+        monkeypatch.setattr(mxfp8, "_MXFP8_FALLBACK_WARNED", False)
+        assert mxfp8._mxfp8_grouped_mm_or_none() is None
+
     def test_sm100_with_resolver_returns_fn(self, monkeypatch):
         """SM100 + a resolvable callable -> the gate returns it (and announces once)."""
         sentinel = object()
         monkeypatch.setattr(mxfp8.torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(mxfp8.torch.cuda, "get_device_capability", lambda: (10, 0))
+        monkeypatch.setattr(mxfp8, "_resolve_mxfp8_grouped_mm", lambda: sentinel)
+        monkeypatch.setattr(mxfp8, "_MXFP8_ACTIVE_ANNOUNCED", False)
+        assert mxfp8._mxfp8_grouped_mm_or_none() is sentinel
+
+    def test_sm103_with_resolver_returns_fn(self, monkeypatch):
+        """SM103 (B300/GB300) + a resolvable callable -> gate returns it."""
+        sentinel = object()
+        monkeypatch.setattr(mxfp8.torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(mxfp8.torch.cuda, "get_device_capability", lambda: (10, 3))
         monkeypatch.setattr(mxfp8, "_resolve_mxfp8_grouped_mm", lambda: sentinel)
         monkeypatch.setattr(mxfp8, "_MXFP8_ACTIVE_ANNOUNCED", False)
         assert mxfp8._mxfp8_grouped_mm_or_none() is sentinel

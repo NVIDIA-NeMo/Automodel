@@ -169,6 +169,7 @@ class NemotronV3Model(nn.Module):
                 moe_inter_dim=_global_or_first("moe_intermediate_size", "moe_inter_dim"),  # For routed experts
                 norm_topk_prob=config.norm_topk_prob,
                 router_bias=False,
+                router_weights_fp32=True,
                 expert_bias=config.mlp_bias,
                 expert_activation="relu2",  # NemotronV3 uses ReLU² activation
                 dtype=config.torch_dtype,
@@ -1256,6 +1257,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         )
         kv_len = past_key_values.get_seq_length() + query_len
         causal_mask = self._make_causal_mask(query_len, kv_len, batch_size, self.dtype, self.device)
+        if attention_mask is not None and attention_mask.dim() == 2:
+            # Mask the padded keys in the prefill and in every decode step.
+            causal_mask.masked_fill_(attention_mask[:, None, None, -kv_len:] == 0, float("-inf"))
 
         model_inputs["causal_mask_mapping"] = {"full_attention": causal_mask}
         model_inputs["past_key_values"] = past_key_values

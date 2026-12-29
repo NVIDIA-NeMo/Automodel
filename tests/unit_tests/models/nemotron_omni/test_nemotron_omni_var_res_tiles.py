@@ -17,6 +17,7 @@ mocked so these tests stay CPU-only and don't need RADIO weights.
 
 import re
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import torch
@@ -24,6 +25,7 @@ import torch.nn as nn
 from PIL import Image
 
 from nemo_automodel.components.datasets.vlm import collate_fns
+from nemo_automodel.components.datasets.vlm.conversation import MediaValue
 from nemo_automodel.components.models.nemotron_omni.model import (
     NemotronOmniForConditionalGeneration,
     VisionProjector,
@@ -429,11 +431,11 @@ def test_forward_mixed_image_video_scatters_in_placeholder_order():
     torch.testing.assert_close(final[~text_mask].flatten().float(), expected_img)
 
 
-def test_collate_batch_of_mixed_image_video_sample_feeds_forward(monkeypatch):
+def test_collate_batch_of_mixed_image_video_sample_feeds_forward() -> None:
     """nemotron_omni_collate_fn's batch for an [image, video, image] sample goes straight into
     forward(): image and video features fill the img_context slots in placeholder order."""
     img, txt = 18, 5
-    model = _make_model_stub(img_token_id=img, hidden=64)
+    model = _make_model_stub(img_token_id=img, hidden=64, patch_size=128)
 
     vid_marker = 99.0
     n_video_tokens = 2 * _num_tokens(8, 8)  # two frame groups on a (4, 4) patch grid
@@ -447,50 +449,56 @@ def test_collate_batch_of_mixed_image_video_sample_feeds_forward(monkeypatch):
 
         image_token, video_token, pad_token_id = "<image>", "<video>", 0
 
-        def __init__(self):
+        image_start_token, image_end_token = "<img>", "</img>"
+        video_temporal_patch_dim = 2
+        image_processor = SimpleNamespace(
+            patch_size=128, downsample_ratio=0.5, norm_mean=[0.5] * 3, norm_std=[0.25] * 3
+        )
+
+        def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+            return {"<|im_start|>assistant\n": [10, 3, 4], "<|im_end|>\n": [11, 4]}[text]
+
+        def __init__(self) -> None:
             self.tokenizer = self
 
-        def convert_tokens_to_ids(self, token):
+        def convert_tokens_to_ids(self, token: str) -> int:
             return img
 
-        def apply_chat_template(self, conversation, tokenize=False):
+        def apply_chat_template(self, conversation: list[dict[str, str]], tokenize: bool = False) -> str:
             return "".join(message["content"] for message in conversation)
 
-        def __call__(self, *, text, return_tensors, images=(), videos=None):
-            images_left = iter(images)
+        def __call__(
+            self, *, text: str, return_tensors: None, videos: list[Image.Image], **kwargs
+        ) -> dict[str, torch.Tensor]:
             ids = [txt]
-            for part in re.split(r"(<image>|<video>)", text):
-                if part == self.image_token:
-                    image = next(images_left)
-                    ids += [img] * _num_tokens(image.height, image.width)
-                elif part == self.video_token:
-                    ids += [img] * n_video_tokens
+            for part in re.findall(r"<image>|<video>", text):
+                ids.extend([img] * (n_video_tokens if part == self.video_token else 1))
             ids += [txt, txt]
-            out = {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
-            if images:
-                out["pixel_values"] = [torch.zeros(3, image.height, image.width) for image in images]
-            if videos is not None:
-                out["pixel_values_videos"] = torch.zeros(len(videos), 3, 8, 8)
-            return out
+            return {
+                "input_ids": torch.tensor([ids]),
+                "attention_mask": torch.ones(1, len(ids)),
+                "pixel_values_videos": torch.zeros(len(videos), 3, 8, 8),
+            }
 
-    monkeypatch.setattr(collate_fns, "build_labels", lambda ids, conv, p: torch.zeros_like(ids))
-    content = [
+    content: list[dict[str, MediaValue]] = [
         {"type": "image", "image": Image.new("RGB", (8, 8))},
         {"type": "video", "video": [Image.new("RGB", (8, 8))] * 4},
         {"type": "image", "image": Image.new("RGB", (8, 16))},  # 8 wide, 16 tall
         {"type": "text", "text": "what changed?"},
     ]
-    example = {"conversation": [{"role": "user", "content": content}, {"role": "assistant", "content": "ok"}]}
-    batch = collate_fns.nemotron_omni_collate_fn([example], Processor())
+    example: collate_fns._OmniSample = {
+        "conversation": [{"role": "user", "content": content}, {"role": "assistant", "content": "ok"}]
+    }
+    batch = collate_fns.nemotron_omni_collate_fn([example], cast(collate_fns._OmniProcessor, Processor()))
 
     model(input_ids=batch["input_ids"], pixel_values=batch["pixel_values"], image_flags=batch["image_flags"])
 
     final = model.language_model.captured_inputs_embeds
     expected_img = torch.cat(
         [
-            torch.full((_num_tokens(8, 8) * 64,), _marker(8, 8)),
+            torch.full((4 * 64,), _marker(512, 512)),
             torch.full((n_video_tokens * 64,), vid_marker),
-            torch.full((_num_tokens(16, 8) * 64,), _marker(16, 8)),
+            torch.full((4 * 64,), _marker(512, 512)),
         ]
     )
     torch.testing.assert_close(final[batch["input_ids"] == img].flatten().float(), expected_img)

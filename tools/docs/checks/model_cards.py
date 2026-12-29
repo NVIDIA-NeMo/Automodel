@@ -24,7 +24,7 @@ from tools.docs.build.coverage_tables import (
     _iter_pretrained_model_ids,
     _read_documented_recipe,
 )
-from tools.docs.cards import _model_card_aliases, _model_card_paths
+from tools.docs.cards import _model_card_aliases, _model_card_paths, family_checkpoints
 
 
 def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
@@ -40,8 +40,9 @@ def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
         if not isinstance(recipe, dict):
             raise ValueError(f"{match[1]}: recipe must be a YAML mapping")
         recipe_ids.update(_iter_pretrained_model_ids(recipe.get("model", {})))
-    metadata = yaml.safe_load(document.split("---", 2)[1])
+    metadata = yaml.safe_load(document[4:].partition("\n---\n")[0])
     title = metadata["title"]
+    family_ids = family_checkpoints(card)
     checkpoint_source = metadata.get("checkpoint_source")
     if checkpoint_source is not None:
         if checkpoint_source != "local" or metadata.get("ngc_checkpoint") is not None:
@@ -58,7 +59,12 @@ def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
         ]:
             raise ValueError(f"{card}: local checkpoint slug must end with its publisher and model name")
         return
-    if recipe_ids:
+    if family_ids:
+        if not recipe_ids.issubset(family_ids):
+            raise ValueError(
+                f"{card}: linked recipe checkpoints must belong to the declared family: {sorted(recipe_ids - family_ids)}"
+            )
+    elif recipe_ids:
         names = {model_id.split("/", 1)[1] for model_id in recipe_ids}
         if title not in names:
             raise ValueError(f"{card}: title {title!r} must match a linked recipe model ID: {sorted(recipe_ids)}")
@@ -76,6 +82,8 @@ def _validate_model_card_recipe_identity(repo_root: Path, card: Path) -> None:
         raise ValueError(
             f"{card}: add an explicit frontmatter slug for checkpoint {title!r}; keep the existing MDX filename"
         )
+    if family_ids:
+        return
     matching_ids = {model_id for model_id in recipe_ids if model_id.split("/", 1)[1] == title}
     if not any((f"https://huggingface.co/{model_id}" in document for model_id in matching_ids)):
         raise ValueError(f"{card}: link the exact Hugging Face checkpoint from the recipe")

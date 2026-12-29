@@ -146,6 +146,7 @@ class Block(nn.Module):
                 activation_limit=swiglu_limit if swiglu_limit else moe_config.activation_limit,
                 dtype=moe_config.dtype,
                 softmax_before_topk=moe_config.softmax_before_topk,
+                router_weights_fp32=moe_config.router_weights_fp32,
                 force_e_score_correction_bias=moe_config.force_e_score_correction_bias,
             )
             self.moe = MoE(layer_moe_config, backend)
@@ -275,6 +276,7 @@ class Step3p5Model(nn.Module):
             expert_activation="swiglu",
             dtype=get_dtype(getattr(config, "torch_dtype", "bfloat16"), torch.bfloat16),
             force_e_score_correction_bias=use_router_bias,
+            router_weights_fp32=getattr(config, "need_fp32_gate", False),
         )
         if moe_overrides:
             moe_defaults.update(moe_overrides)
