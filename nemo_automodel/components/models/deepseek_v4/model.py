@@ -1599,6 +1599,7 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 position_ids = torch.arange(seq_len, device=hidden_states.device).unsqueeze(0).expand(batch_size, -1)
             sliding_window = int(getattr(self.config, "sliding_window", 0) or 0) or None
             cp_group = attn_kwargs.get("_dsv4_cp_group")
+            packed_seq_lens = None
             if dsv4_cp_enabled(cp_group):
                 cp_padding_mask = padding_mask
                 if cp_padding_mask is None and attention_mask is not None and attention_mask.dim() == 2:
@@ -1614,7 +1615,6 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 )
             else:
                 _normalize_thd_packing_metadata(attn_kwargs)
-                packed_seq_lens = None
                 if attn_kwargs.get("qkv_format") == "thd":
                     packed_seq_lens = attn_kwargs.get("seq_lens_padded")
                     if packed_seq_lens is None:
@@ -1642,6 +1642,12 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 "attention_mask": mtp_attn_mask,
                 "padding_mask": padding_mask,
             }
+            if packed_seq_lens is not None:
+                mtp_kwargs["packed_seq_ids"] = build_packed_seq_ids(
+                    packed_seq_lens,
+                    seq_len=seq_len,
+                    device=hidden_states.device,
+                )
             if cp_group is not None:
                 mtp_kwargs["_dsv4_cp_group"] = cp_group
             if mtp_embed_inputs:

@@ -18,8 +18,11 @@ import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.cudnn_sparse_attention import is_cudnn_sparse_attention_available
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
+from nemo_automodel.components.models.deepseek_v4.kernels._tilelang import HAS_TILELANG
 from nemo_automodel.components.models.deepseek_v4.model import DeepseekV4ForCausalLM
+from nemo_automodel.components.models.deepseek_v4.optimized_kernels import is_dsv4_kernel_available
 
 pytestmark = [
     pytest.mark.timeout(120),
@@ -29,7 +32,25 @@ pytestmark = [
 BOUNDS = [0, 7, 15, 24]
 
 
-def _make_model() -> tuple[DeepseekV4ForCausalLM, DeepseekV4Config]:
+def _can_run_tilelang_sparse_attn() -> bool:
+    return (
+        HAS_TILELANG
+        and is_dsv4_kernel_available("sparse_attn")
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() >= (8, 9)
+    )
+
+
+def _can_run_cudnn_sparse_attn() -> bool:
+    return (
+        torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 9
+        and is_cudnn_sparse_attention_available()
+    )
+
+
+def _make_model(attn: str = "sdpa") -> tuple[DeepseekV4ForCausalLM, DeepseekV4Config]:
+    sparse = attn in ("tilelang", "cudnn")
     cfg = DeepseekV4Config(
         vocab_size=256,
         hidden_size=64,
@@ -37,8 +58,8 @@ def _make_model() -> tuple[DeepseekV4ForCausalLM, DeepseekV4Config]:
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=1,
-        head_dim=16,
-        qk_rope_head_dim=8,
+        head_dim=512 if sparse else 16,
+        qk_rope_head_dim=64 if sparse else 8,
         q_lora_rank=32,
         o_lora_rank=32,
         o_groups=2,
@@ -58,11 +79,11 @@ def _make_model() -> tuple[DeepseekV4ForCausalLM, DeepseekV4Config]:
         sliding_window=16,
         num_nextn_predict_layers=2,
         rms_norm_eps=1e-6,
-        torch_dtype="float32",
+        torch_dtype="bfloat16" if sparse else "float32",
     )
     torch.manual_seed(0)
     backend = BackendConfig(
-        attn="sdpa",
+        attn=attn,
         linear="torch",
         rms_norm="torch",
         rope_fusion=False,
@@ -70,8 +91,12 @@ def _make_model() -> tuple[DeepseekV4ForCausalLM, DeepseekV4Config]:
         dispatcher="torch",
         experts="torch_mm",
     )
-    model = DeepseekV4ForCausalLM(cfg, backend=backend).float()
-    model.initialize_weights(buffer_device=torch.device("cpu"))
+    model = DeepseekV4ForCausalLM(cfg, backend=backend)
+    if sparse:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+    else:
+        model = model.float()
+        model.initialize_weights(buffer_device=torch.device("cpu"))
     return model.cuda().train(), cfg
 
 
@@ -117,8 +142,34 @@ def test_packed_mtp_later_documents_ignore_first_document(cu_seqlens):
         torch.testing.assert_close(h[:, BOUNDS[1] :], h_p[:, BOUNDS[1] :], rtol=0, atol=0)
 
 
-def test_packed_mtp_matches_per_document_forward_away_from_boundaries():
-    model, cfg = _make_model()
+@pytest.mark.parametrize(
+    "attn",
+    [
+        "sdpa",
+        pytest.param(
+            "tilelang",
+            marks=[
+                pytest.mark.timeout(300),
+                pytest.mark.skipif(
+                    not _can_run_tilelang_sparse_attn(),
+                    reason="requires SM89+ CUDA and TileLang sparse attention kernel",
+                ),
+            ],
+        ),
+        pytest.param(
+            "cudnn",
+            marks=[
+                pytest.mark.timeout(300),
+                pytest.mark.skipif(
+                    not _can_run_cudnn_sparse_attn(),
+                    reason="requires SM90+ CUDA and cuDNN Frontend sparse attention",
+                ),
+            ],
+        ),
+    ],
+)
+def test_packed_mtp_matches_per_document_forward_away_from_boundaries(attn: str):
+    model, cfg = _make_model(attn=attn)
     ids = _input_ids(cfg.vocab_size)
     device = ids.device
 
@@ -129,6 +180,7 @@ def test_packed_mtp_matches_per_document_forward_away_from_boundaries():
             out = model(ids[:, s:e], position_ids=torch.arange(e - s, device=device).unsqueeze(0))
             separate.append(list(out.mtp_per_depth_h))
 
+    rtol, atol = (1e-4, 1e-5) if attn == "sdpa" else (5e-2, 5e-2)
     num_depths = len(packed)
     for depth in range(num_depths):
         expected = torch.cat([doc[depth] for doc in separate], dim=1)
@@ -137,7 +189,7 @@ def test_packed_mtp_matches_per_document_forward_away_from_boundaries():
         interior = [
             i for s, e in zip(BOUNDS[:-1], BOUNDS[1:]) for i in range(s, e if e == BOUNDS[-1] else e - num_depths)
         ]
-        torch.testing.assert_close(packed[depth][:, interior], expected[:, interior], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(packed[depth][:, interior], expected[:, interior], rtol=rtol, atol=atol)
 
 
 def test_packed_mtp_gradient_does_not_reach_previous_document():
