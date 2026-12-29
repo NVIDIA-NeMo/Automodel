@@ -22,7 +22,7 @@ configure_diffusion_finetune_recipe() {
             GENERATE_CONFIG="examples/diffusion/generate/configs/generate_wan.yaml"
             MODEL_NAME="Wan-AI/Wan2.1-T2V-14B-Diffusers"
             INFER_NUM_FRAMES=9
-            PREPROCESS_EXTRA_ARGS=""
+            PREPROCESS_EXTRA_ARGS="--target_frames 9"
             ;;
         hunyuan_t2v_flow*)
             MEDIA_TYPE="video"

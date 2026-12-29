@@ -77,7 +77,11 @@ def test_ltx2_recipe_configuration(recipe_name: str) -> None:
 @pytest.mark.parametrize(
     ("recipe_name", "expected_prefix"),
     [
-        ("wan2_1_t2v_flow", "video|wan|examples/diffusion/generate/configs/generate_wan.yaml|"),
+        (
+            "wan2_1_t2v_flow",
+            "video|wan|examples/diffusion/generate/configs/generate_wan.yaml|"
+            "Wan-AI/Wan2.1-T2V-14B-Diffusers|9|--target_frames 9",
+        ),
         ("hunyuan_t2v_flow", "video|hunyuan|examples/diffusion/generate/configs/generate_hunyuan.yaml|"),
         ("flux_t2i_flow", "image|flux|examples/diffusion/generate/configs/generate_flux.yaml|"),
         (
