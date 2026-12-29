@@ -18,7 +18,9 @@ import copy
 
 import pytest
 import torch
+import torch.nn.functional as F
 from PIL import Image
+from torch.utils.checkpoint import checkpoint
 from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
@@ -69,6 +71,31 @@ def test_vision_images_do_not_mix_and_materialization() -> None:
     torch.testing.assert_close(model(changed, grid)[:2], joint[:2], rtol=0, atol=0)
     with pytest.raises(ValueError, match="patch counts"):
         model(patches, torch.tensor([[1, 1, 1]]))
+
+
+def test_vision_attention_never_uses_cudnn(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    attention = F.scaled_dot_product_attention
+
+    def record(*args, **kwargs) -> torch.Tensor:
+        calls.append((torch.backends.cuda.cudnn_sdp_enabled(), torch.backends.cuda.flash_sdp_enabled()))
+        return attention(*args, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", record)
+    config = vision_config()
+    model = Inkling2VisionEncoder(config, 16, dtype=torch.float32)
+    before = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(True)
+    try:
+        patches = torch.randn(2, 2, 40, 40, 3, dtype=torch.bfloat16)
+        output = checkpoint(model, patches, torch.tensor([[1, 1, 2]]), use_reentrant=False)
+        output.square().sum().backward()
+        # The process-wide setting is untouched.
+        assert torch.backends.cuda.cudnn_sdp_enabled()
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(before)
+    # Every layer once in the forward pass and once when the checkpoint is recomputed.
+    assert calls == [(False, True)] * (2 * config.num_hidden_layers)
 
 
 def test_processor_image_geometry_padding_and_alpha() -> None:

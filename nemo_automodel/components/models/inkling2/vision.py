@@ -24,8 +24,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .config import Inkling2VisionConfig
+
+# cuDNN is left out: it allocates GPU memory outside PyTorch's pool for new image shapes, and raises
+# instead of falling back when the pool holds nearly all of the memory.
+_SDPA_BACKENDS = [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
 
 
 class Inkling2VisionEmbeddings(nn.Module):
@@ -102,19 +107,15 @@ class Inkling2VisionAttention(nn.Module):
             rotated.append(
                 torch.stack((even * cos - odd * sin, even * sin + odd * cos), -1).flatten(-2).to(value.dtype)
             )
-        attended = (
-            F.scaled_dot_product_attention(
+        with sdpa_kernel(_SDPA_BACKENDS):
+            attended = F.scaled_dot_product_attention(
                 rotated[0].transpose(0, 1)[None],
                 rotated[1].transpose(0, 1)[None],
                 v.transpose(0, 1)[None],
                 dropout_p=0.0,
                 is_causal=False,
             )
-            .squeeze(0)
-            .transpose(0, 1)
-            .reshape(hidden.shape)
-        )
-        return self.out_proj(attended)
+        return self.out_proj(attended.squeeze(0).transpose(0, 1).reshape(hidden.shape))
 
 
 class Inkling2VisionMLP(nn.Module):
