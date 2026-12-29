@@ -397,7 +397,7 @@ def _thd_logits(model, batch):
     return model(**{key: batch[key] for key in keys}, qkv_format="thd").logits.squeeze(0)
 
 
-def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int) -> None:
+def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int, striped: bool) -> None:
     """One rank of the packed TE-attention parity test under TP or CP (NCCL, bf16).
 
     Args:
@@ -406,6 +406,7 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
         rendezvous: ``init_method`` URL of the process group.
         tp_size: Tensor-parallel size.
         cp_size: Context-parallel size.
+        striped: Use round-robin inputs and outputs with a local sliding window.
 
     Raises:
         AssertionError: If this rank's logits (its context-parallel token shard), the loss or the gradients differ
@@ -414,17 +415,37 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        # Three recurrent loops over a 5-token sliding window and full attention; documents of 24 / 16 / 8 tokens
-        # split into 2 * cp_size chunks each, so windows and causal masks cross the context-parallel shards.
+        # Cut inside the first document for striped CP so both sliding attention
+        # and full attention need remote tokens on every recurrent visit.
         config = tiny_config(n_recurrent_loops=3)
         backend = BackendConfig(attn="te", linear="torch", rope_fusion=False)
-        reference, model = _model_pair(config, backend, "cuda", torch.bfloat16)
+        reference, model = _model_pair(
+            config,
+            backend,
+            "cuda",
+            torch.bfloat16,
+            striped_cp=striped,
+            checkpoint_group_size=2 if striped else 0,
+            fsdp_root_layers="2-5" if striped else None,
+        )
         model, mesh = _parallelize(model, world_size, torch.bfloat16, tp_size=tp_size, cp_size=cp_size)
         cp_mesh = mesh["cp"] if cp_size > 1 else None
-        ids, batch, make_cp_batch_for_te = _packed_batch(config, [24, 16, 8], "cuda")
+        lengths = [28, 12, 8] if striped else [24, 16, 8]
+        ids, batch, make_cp_batch_for_te = _packed_batch(config, lengths, "cuda")
         expected = _thd_logits(reference, make_cp_batch_for_te(None, batch()))
-        local_batch, local_indices = make_cp_batch_for_te(cp_mesh, batch(), return_local_indices=True)
-        logits = _full(_thd_logits(model, local_batch))
+        if striped:
+            local_indices = torch.arange(rank, ids.numel(), cp_size, device="cuda")
+            args = dict(
+                input_ids=ids[local_indices],
+                position_ids=batch()["position_ids"][0, local_indices],
+                cu_seqlens=torch.tensor([0, 28, 40, 48], device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                qkv_format="thd",
+            )
+            logits = model(**args, striped_cp=True).logits.squeeze(0)
+        else:
+            local_batch, local_indices = make_cp_batch_for_te(cp_mesh, batch(), return_local_indices=True)
+            logits = _full(_thd_logits(model, local_batch))
 
         # BF16 Transformer Engine attention on both sides; the parallel run only reorders reductions (ring /
         # all-gather softmax merges, TP all-reduces). Measured: <= 1 BF16 ulp of the |logits| <= 0.5 here and ~1%
@@ -456,13 +477,17 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
 
 @pytest.mark.run_only_on("GPU")
 @requires_two_gpus
-@pytest.mark.parametrize("tp_size,cp_size", [(1, 2), (2, 1)], ids=["cp2", "tp2"])
-def test_packed_te_attention_parallel_matches_single_device(tmp_path: Path, tp_size: int, cp_size: int) -> None:
-    """CP2 (ring full attention + all-gather sliding windows) and TP2 on packed THD sequences with TE attention."""
+@pytest.mark.parametrize(
+    "tp_size,cp_size,striped", [(1, 2, False), (2, 1, False), (1, 2, True)], ids=["cp2", "tp2", "striped"]
+)
+def test_packed_te_attention_parallel_matches_single_device(
+    tmp_path: Path, tp_size: int, cp_size: int, striped: bool
+) -> None:
+    """Check packed TE attention with CP2 (default and striped layouts) and TP2."""
     pytest.importorskip("transformer_engine.pytorch")
     mp.spawn(
         _packed_worker,
-        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size),
+        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size, striped),
         nprocs=2,
         join=True,
     )
@@ -528,6 +553,18 @@ def test_context_parallel_requires_te_attention_and_packed_input():
             layer.mixer.cp_size = 2
     with pytest.raises(ValueError, match="packed"):
         model(input_ids=torch.zeros(1, 8, dtype=torch.long))
+
+
+def test_striped_cp_checks_ownership_and_final_hidden_contract() -> None:
+    """A caller cannot silently send a stripe to a non-striped decoder."""
+    model = DoryForCausalLM(tiny_config(), striped_cp=True)
+    ids = torch.arange(8).unsqueeze(0)
+    with pytest.raises(ValueError, match="striped_cp"):
+        model(input_ids=ids, striped_cp=True)
+    complete = model(input_ids=ids, output_hidden_states=True)
+    final = model(input_ids=ids, output_hidden_states=True, final_hidden_only=True, compute_logits=False)
+    assert len(final["hidden_states"]) == 1
+    torch.testing.assert_close(final["hidden_states"][0], complete.hidden_states[-1])
 
 
 def test_context_parallel_with_packing_is_declared_for_te_attention():
