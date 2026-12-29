@@ -596,9 +596,10 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         ).item()
         total_num_label_tokens = self._dp_allreduce(torch.tensor(total_num_label_tokens, dtype=torch.long)).item()
 
-        val_loss = total_loss / max(total_num_label_tokens, 1e-8)
-        val_ce_loss = total_ce_loss / max(total_num_label_tokens, 1e-8)
-        val_kd_loss = total_kd_loss / max(total_num_label_tokens, 1e-8)
+        denominator = total_num_label_tokens or float("nan")
+        val_loss = total_loss / denominator
+        val_ce_loss = total_ce_loss / denominator
+        val_kd_loss = total_kd_loss / denominator
         return MetricsSample(
             step=self.step_scheduler.step,
             epoch=self.step_scheduler.epoch,
@@ -622,7 +623,7 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
 
-        self.metric_logger_valid.log(log_data)
+        self._log_validation_jsonl(log_data)
 
         if self.kd_ratio >= 1.0:
             logging.info(
