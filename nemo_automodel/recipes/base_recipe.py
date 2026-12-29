@@ -170,6 +170,11 @@ def is_optimizer(object):
     )
 
 
+def _uses_rank_local_checkpoint(obj: object) -> bool:
+    """Save distinct per-rank state (such as RNG or local routing references)."""
+    return isinstance(obj, StatefulRNG) or getattr(obj, "checkpoint_per_rank", False) is True
+
+
 def is_distributed_stateful(object):
     """
     Checks whether object should be saved through distributed checkpointing.
@@ -416,7 +421,7 @@ class BaseRecipe:
                 scheduler = getattr(self, key)
             elif is_tokenizer(getattr(self, key)):
                 tokenizer = getattr(self, key)
-            elif isinstance(getattr(self, key), StatefulRNG):
+            elif _uses_rank_local_checkpoint(getattr(self, key)):
                 self.checkpointer.save_on_global_ranks(getattr(self, key), key, path)
             elif is_dataloader(getattr(self, key)):
                 self.checkpointer.save_on_dp_ranks(getattr(self, key), key, path)
@@ -546,7 +551,7 @@ class BaseRecipe:
                 optimizer = obj
             elif is_lr_scheduler(obj):
                 scheduler = obj
-            elif isinstance(obj, StatefulRNG):
+            elif _uses_rank_local_checkpoint(obj):
                 self.checkpointer.load_on_global_ranks(obj, key, ckpt_dir)
             elif is_dataloader(obj):
                 self.checkpointer.load_on_dp_ranks(obj, key, ckpt_dir)

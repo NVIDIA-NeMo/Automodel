@@ -579,6 +579,19 @@ def test_distributed_stateful_routes_through_distributed_checkpointing(tmp_path)
     assert recipe_inst.checkpointer.distributed_loads == [("distributed_state", ckpt_dir)]
 
 
+def test_routing_reference_uses_global_rank_checkpointing(tmp_path, monkeypatch):
+    from nemo_automodel.components.moe.router_drift_metrics import RoutingReference
+
+    recipe = _ToyRecipe(tmp_path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    recipe._router_reference = RoutingReference()
+    recipe.save_checkpoint(epoch=0, step=10, train_loss=1.0)
+    recipe.load_checkpoint(restore_from="LATEST")
+    expected = [("_router_reference", str(tmp_path / "epoch_0_step_10"))]
+    assert recipe.checkpointer.global_rank_saves == expected
+    assert recipe.checkpointer.global_rank_loads == expected
+
+
 def test_ranked_rng_routes_through_global_rank_checkpointing(tmp_path):
     """BaseRecipe saves and loads ranked RNG state through the global-rank helpers."""
     recipe_inst = _ToyRecipe(tmp_path)

@@ -244,3 +244,36 @@ model and tokenizer path fields defined by that YAML.
 - Hugging Face applies rate limits on downloads. Clone the model repository to your local filesystem beforehand.
 - Ensure your Hugging Face cache (`HF_HOME`) is configured and that the dataset is already cached locally.
 - To enable Weights & Biases logging, set your `WANDB_API_KEY` and configure the `wandb` section in the YAML file.
+
+## Monitor router drift
+
+For LLM fine-tuning with native MoE `Gate` layers, enable either metric under
+`moe_metrics`. Both are off by default. Set tensor and pipeline parallel sizes
+to 1. Use the same data and context parallel layout when resuming.
+
+```yaml
+moe_metrics:
+  enabled: true
+  router_update_ratio: true
+  router_topk_overlap: true
+  router_topk_overlap_interval: 50
+```
+
+- `moe/router_update_ratio` measures the L2 norm of the change in gate weights
+  and biases divided by their pre-update L2 norm. It snapshots local parameter
+  shards once per optimizer step, after gradient accumulation. It measures
+  model-visible parameters at their stored precision.
+- `moe/router_topk_overlap` measures the fraction of initial expert assignments
+  retained for the same valid tokens, ignoring order within each top-k set.
+  For example, retaining six of eight experts gives 0.75. Changes in upstream
+  hidden states can change the result even if the router is frozen.
+
+Overlap adds one evaluation forward before training to capture the reference.
+It repeats the probe after updates at zero-based logging steps 0, 50, 100, and so on
+in this example. It uses the training dataset's first item and the
+loader's collator without advancing the sampler. Use a deterministic map-style
+dataset. The measurement describes routing on that single example.
+Each rank checkpoints its initial expert IDs and a fingerprint of the token IDs.
+Keep these files with the checkpoint. Changing the probe tokens or padding
+invalidates the comparison. Choose a remote logging interval that divides the
+probe interval if you want every measurement in your experiment tracker.
