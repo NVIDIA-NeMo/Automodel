@@ -105,7 +105,8 @@ class CometLogger:
 
         Args:
             metrics: Metric name to value. A tensor may have any shape ``[...]``; one with several
-                elements is logged as its mean. Values that are not numbers or tensors are skipped.
+                elements must have a floating-point dtype and is logged as its mean. Values that are
+                not numbers or tensors are skipped.
             step: Step number for the metrics (optional)
         """
         if not dist.get_rank() == 0 or self.experiment is None:
