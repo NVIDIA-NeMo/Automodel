@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from packaging.version import Version
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -771,6 +772,8 @@ def test_te_attention_linears_and_fp8_run_the_released_path():
     model.train()
     model.model.checkpoint_group_size = 3
     with te.fp8_autocast(enabled=True, fp8_recipe=DelayedScaling()):
+        with pytest.raises(ValueError, match="does not support FP8 autocast"):
+            model(packed, qkv_format="thd", cu_seqlens=cu_seqlens, document_num_loops=(1, 2))
         loss = model(packed, qkv_format="thd", cu_seqlens=cu_seqlens, labels=packed).loss
     loss.backward()
     assert torch.isfinite(loss)
@@ -810,3 +813,253 @@ print("ok")
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=dict(os.environ))
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr[-2000:]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("checkpoint_group_size", [0, 2])
+def test_document_depths_match_independent_full_gradient_forwards(checkpoint_group_size):
+    """Compare ordered logits and every gradient against independent document forwards."""
+    model = conditioned_model(checkpoint_group_size=checkpoint_group_size)
+    reference = copy.deepcopy(model)
+    reference.model.checkpoint_group_size = 0
+    lengths, depths = (5, 3, 4, 2), (2, 1, 4, 2)
+    offsets = torch.tensor([[0, 5, 8, 12, 14, -1000]], dtype=torch.int32)
+    generator = torch.Generator().manual_seed(3)
+    inputs = torch.randn(1, 16, model.config.hidden_size, generator=generator).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    recurrent_calls = []
+    hook = model.model.layers[model.config.n_input_layers].register_forward_pre_hook(
+        lambda _layer, args: recurrent_calls.append((args[0].shape[0], torch.is_grad_enabled()))
+    )
+
+    mixed = model(
+        inputs_embeds=inputs,
+        qkv_format="thd",
+        cu_seqlens=offsets,
+        document_num_loops=depths,
+        num_loops=1,
+        output_hidden_states=True,
+    )
+    hook.remove()
+    assert recurrent_calls == [(16, True), (11, True), (4, True), (4, True)]
+    separate = torch.cat(
+        [
+            reference(inputs_embeds=document, num_loops=depth).logits
+            for document, depth in zip(separate_inputs.split((*lengths, 2), dim=1), (*depths, 1), strict=True)
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(mixed.logits, separate, atol=2e-6, rtol=2e-5)
+    assert len(mixed.hidden_states) == 1
+    torch.testing.assert_close(model.lm_head(mixed.hidden_states[0]), mixed.logits)
+    with torch.no_grad():
+        hidden_only = model(
+            inputs_embeds=inputs,
+            qkv_format="thd",
+            cu_seqlens=offsets,
+            document_num_loops=depths,
+            compute_logits=False,
+            output_hidden_states=True,
+        )
+    assert hidden_only["logits"] is None
+    torch.testing.assert_close(hidden_only["hidden_states"], mixed.hidden_states)
+    loss_weights = torch.randn(mixed.logits.shape, generator=generator)
+    (mixed.logits * loss_weights).sum().backward()
+    (separate * loss_weights).sum().backward()
+    torch.testing.assert_close(inputs.grad, separate_inputs.grad, atol=1e-5, rtol=1e-4)
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        expected = reference_parameters[name].grad
+        if expected is None:
+            assert parameter.grad is None, name
+        else:
+            torch.testing.assert_close(parameter.grad, expected, atol=1e-5, rtol=1e-4, msg=name)
+
+
+@requires_cuda
+def test_document_depths_match_independent_bf16_with_fla_and_te():
+    """Check full recurrence gradients on the optimized BF16 mixer and linear paths."""
+    pytest.importorskip("transformer_engine.pytorch")
+    pytest.importorskip("fla")
+    config = tiny_config(hidden_size=128, intermediate_size=256, num_attention_heads=4, head_dim=32)
+    backend = reference_backend(attn="te", linear="te", gated_delta_product="fla")
+    model = conditioned_model(config, backend, checkpoint_group_size=2).cuda().to(torch.bfloat16)
+    reference = conditioned_model(config, backend).cuda().to(torch.bfloat16)
+    reference.load_state_dict(model.state_dict())
+    documents, packed, offsets = _documents([24, 17, 15, 8], config.vocab_size)
+    depths = (2, 1, 4, 2)
+    actual = model(packed.cuda(), qkv_format="thd", cu_seqlens=offsets.cuda(), document_num_loops=depths).logits
+    expected = torch.cat(
+        [reference(doc[None].cuda(), num_loops=depth).logits for doc, depth in zip(documents, depths, strict=True)],
+        dim=1,
+    )
+    # Different token group sizes change the BF16 kernel and reduction order.
+    torch.testing.assert_close(actual, expected, atol=4e-3, rtol=3e-2)
+    actual.float().square().mean().backward()
+    expected.float().square().mean().backward()
+    expected_parameters = dict(reference.named_parameters())
+    for name, param in model.named_parameters():
+        expected_grad = expected_parameters[name].grad
+        assert param.grad is not None and expected_grad is not None, name
+        error = (param.grad.float() - expected_grad.float()).norm()
+        assert error <= 0.05 * expected_grad.float().norm() + 1e-6, name
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    [pytest.param("cpu", marks=pytest.mark.cpu_only), pytest.param("cuda", marks=requires_cuda)],
+)
+def test_packed_gdp_workspace_and_document_depths_match_padded_checkpoint_replay(device_type: str) -> None:
+    """Keep limits on reordered and shortened streams and compare the source-order gradients."""
+    if device_type == "cuda":
+        pytest.importorskip("transformer_engine.pytorch")
+        pytest.importorskip("fla")
+        config = tiny_config(hidden_size=128, intermediate_size=256, num_attention_heads=4, head_dim=32)
+        backend = reference_backend(attn="te", linear="te", gated_delta_product="fla")
+        dtype = torch.bfloat16
+    else:
+        config, backend, dtype = tiny_config(), reference_backend(), torch.float32
+
+    model = conditioned_model(config, backend, checkpoint_group_size=2, gdp_workspace_tokens=8).to(device_type, dtype)
+    reference = conditioned_model(config, backend).to(device_type, dtype)
+    reference.load_state_dict(model.state_dict())
+    inputs = torch.randn(1, 26, config.hidden_size, device=device_type, dtype=dtype).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    logical = torch.tensor([[0, 5, 9, 17, 20, -1000]], device=device_type, dtype=torch.int32)
+    physical = logical.new_tensor([[0, 6, 11, 20, 24, -1000]])
+    depths = (2, 4, 1, 4)
+    labels = torch.randint(config.vocab_size, (1, 26), device=device_type)
+    # Ignore targets at boundaries, inside each padded document, and throughout the implicit padding tail.
+    labels[:, [0, 5, 6, 10, 11, 19, 20, 23, 24, 25]] = -100
+
+    recurrent_streams, output_streams = [], []
+    recurrent_layer = model.model.layers[config.n_input_layers]
+    output_layer = model.model.layers[config.n_input_layers + config.n_recurrent_layers]
+    with (
+        recurrent_layer.register_forward_pre_hook(lambda _layer, args: recurrent_streams.append(args[1])),
+        output_layer.register_forward_pre_hook(lambda _layer, args: output_streams.append(args[1])),
+    ):
+        output = model(
+            inputs_embeds=inputs,
+            labels=labels,
+            qkv_format="thd",
+            cu_seqlens=logical,
+            cu_seqlens_padded=physical,
+            max_seqlen=8,
+            document_num_loops=depths,
+        )
+
+    assert [tuple(part.tokens for part in stream.gdp_partitions) for stream in recurrent_streams] == [
+        (5, 4, 6, 9, 2),
+        (5, 4, 6),
+        (5, 4),
+        (5, 4),
+    ]
+    assert recurrent_streams[2] is recurrent_streams[3] and output_streams[0] is recurrent_streams[0]
+
+    separate = torch.cat(
+        [
+            reference(inputs_embeds=document, num_loops=depth).logits
+            for document, depth in zip(separate_inputs.split((6, 5, 9, 4, 2), dim=1), (*depths, 1), strict=True)
+        ],
+        dim=1,
+    )
+    separate_loss = F.cross_entropy(separate[:, :-1].float().reshape(-1, config.vocab_size), labels[:, 1:].reshape(-1))
+    tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=4e-3, rtol=3e-2)
+    torch.testing.assert_close(output.logits, separate, **tolerance)
+    torch.testing.assert_close(output.loss, separate_loss, **tolerance)
+    output.loss.backward()
+    separate_loss.backward()
+
+    gradients = [(inputs.grad, separate_inputs.grad, "input")]
+    reference_parameters = dict(reference.named_parameters())
+    gradients.extend((param.grad, reference_parameters[name].grad, name) for name, param in model.named_parameters())
+    for actual, expected, name in gradients:
+        if dtype == torch.float32 or expected is None:
+            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5, msg=name)
+        else:
+            assert actual is not None, name
+            error = (actual.float() - expected.float()).norm()
+            assert error <= 0.05 * expected.float().norm() + 1e-6, name
+
+
+@pytest.mark.cpu_only
+def test_uniform_document_depth_matches_scalar_path():
+    model = conditioned_model()
+    reference = copy.deepcopy(model)
+    _, packed, offsets = _documents([3, 4], model.config.vocab_size)
+    labels = packed.clone()
+    labels[:, 3] = -100  # Do not predict the first token of the second document from the first.
+    kwargs = dict(input_ids=packed, qkv_format="thd", cu_seqlens=offsets, labels=labels)
+    actual = model(**kwargs, document_num_loops=(3, 3))
+    expected = reference(**kwargs, num_loops=3)
+    torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
+    torch.testing.assert_close(actual.loss, expected.loss, rtol=0, atol=0)
+    actual.loss.backward()
+    expected.loss.backward()
+    for real, ref in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(real.grad, ref.grad, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("depths, recurrent_maxima", [((1, 4), [8, 4, 4, 4]), ((4, 4), [8, 8, 8, 8])])
+def test_document_depths_use_physical_thd_boundaries(depths, recurrent_maxima):
+    """Trailing padding inside a pack must not receive the next document's recurrence budget."""
+    model = conditioned_model(checkpoint_group_size=2)
+    reference = copy.deepcopy(model)
+    reference.model.checkpoint_group_size = 0
+    generator = torch.Generator().manual_seed(3)
+    inputs = torch.randn(1, 12, model.config.hidden_size, generator=generator).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    maxima = []
+    recurrent = model.model.layers[model.config.n_input_layers]
+    with recurrent.register_forward_pre_hook(lambda _layer, args: maxima.append(args[1].max_seqlen)):
+        mixed = model(
+            inputs_embeds=inputs,
+            qkv_format="thd",
+            cu_seqlens=torch.tensor([[0, 4, 8, -1000]], dtype=torch.int32),
+            cu_seqlens_padded=torch.tensor([[0, 8, 12, -1000]], dtype=torch.int32),
+            max_seqlen=4,
+            document_num_loops=depths,
+        ).logits
+    real = torch.cat((mixed[:, :4], mixed[:, 8:]), dim=1)
+    separate = torch.cat(
+        (
+            reference(inputs_embeds=separate_inputs[:, :8], num_loops=depths[0]).logits[:, :4],
+            reference(inputs_embeds=separate_inputs[:, 8:], num_loops=depths[1]).logits,
+        ),
+        dim=1,
+    )
+    torch.testing.assert_close(real, separate, atol=2e-6, rtol=2e-5)
+    assert maxima == recurrent_maxima
+    weights = torch.randn(real.shape, generator=generator)
+    (real * weights).sum().backward()
+    (separate * weights).sum().backward()
+    torch.testing.assert_close(inputs.grad, separate_inputs.grad, atol=1e-5, rtol=1e-4)
+    reference_parameters = dict(reference.named_parameters())
+    for name, parameter in model.named_parameters():
+        torch.testing.assert_close(parameter.grad, reference_parameters[name].grad, atol=1e-5, rtol=1e-4, msg=name)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("depths", [(1,), (1, 0), (True, 1)])
+def test_document_depths_validate_count_and_value(depths):
+    model = conditioned_model()
+    _, packed, offsets = _documents([3, 4], model.config.vocab_size)
+    with pytest.raises(ValueError, match="document_num_loops"):
+        model(input_ids=packed, qkv_format="thd", cu_seqlens=offsets, document_num_loops=depths)
+
+
+@pytest.mark.cpu_only
+def test_document_depths_disallow_cached_generation():
+    model = conditioned_model()
+    _, packed, offsets = _documents([3, 4], model.config.vocab_size)
+    packed_args = dict(input_ids=packed, qkv_format="thd", cu_seqlens=offsets, document_num_loops=(2, 1))
+    model.eval()
+    with pytest.raises(ValueError, match="without context parallelism or a KV cache"):
+        model(**packed_args, use_cache=True)
+    with torch.no_grad():
+        prefill = model(input_ids=packed[:, :-2], use_cache=True, num_loops=2)
+        step = model(input_ids=packed[:, -2:], past_key_values=prefill.past_key_values, use_cache=True, num_loops=2)
+        expected = conditioned_model().eval()(input_ids=packed, num_loops=2).logits[:, -2:]
+    torch.testing.assert_close(step.logits, expected, atol=2e-6, rtol=2e-5)

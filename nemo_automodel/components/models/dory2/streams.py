@@ -21,7 +21,7 @@ generation cache, and shards packed batches for context parallelism.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from functools import cached_property
@@ -92,18 +92,21 @@ class _GDPPartition:
     cu_seqlens: torch.Tensor
 
 
-def _gdp_partitions(cu_seqlens: torch.Tensor, limit: int) -> tuple[_GDPPartition, ...]:
+def _gdp_partitions(
+    cu_seqlens: torch.Tensor, limit: int, *, host_offsets: Sequence[int] | None = None
+) -> tuple[_GDPPartition, ...]:
     """Group adjacent documents under a soft per-call token limit.
 
     Args:
         cu_seqlens: Int32 physical token boundaries on the flattened stream's device, starting at zero.
         limit: Desired maximum number of physical stream positions per call. Oversized documents remain intact.
+        host_offsets: Optional host copy of the same boundaries, in stream order.
 
     Returns:
         Ordered disjoint partitions, with boundaries rebased to zero on the original dtype and device.
         An empty tuple means one call over the original stream is sufficient.
     """
-    boundaries = cu_seqlens.tolist()
+    boundaries = cu_seqlens.tolist() if host_offsets is None else host_offsets
     partitions = []
     first = 0
     for end in range(2, len(boundaries)):
@@ -131,7 +134,9 @@ class _Stream:
         cp: fla contexts under context parallelism, else None.
         generation: Cache state when generating, else None.
         fp8_recipe: Transformer Engine FP8 recipe of the forward, replayed by activation-checkpoint recomputation.
-        gdp_partitions: Optional document partitions for local packed training.
+        conditioning_group_sizes: Token counts for contiguous conditioning groups in a mixed-depth pass.
+        padded_tail: Whether THD preparation appended an implicit padding sequence.
+        gdp_workspace_tokens: Soft GDP token limit for this packed stream, or zero for the whole stream.
     """
 
     cu_seqlens: torch.Tensor
@@ -139,7 +144,21 @@ class _Stream:
     cp: _ContextParallel | None = None
     generation: _Generation | None = None
     fp8_recipe: Recipe | None = None
-    gdp_partitions: tuple[_GDPPartition, ...] = ()
+    conditioning_group_sizes: tuple[int, ...] = ()
+    padded_tail: bool = False
+    gdp_workspace_tokens: int = 0
+
+    @cached_property
+    def host_cu_seqlens(self) -> tuple[int, ...]:
+        """Read-only host boundaries shared by the packed layout planners."""
+        return tuple(self.cu_seqlens.tolist())
+
+    @cached_property
+    def gdp_partitions(self) -> tuple[_GDPPartition, ...]:
+        """Complete-document GDP partitions for this stream's physical offsets."""
+        if not self.gdp_workspace_tokens:
+            return ()
+        return _gdp_partitions(self.cu_seqlens, self.gdp_workspace_tokens, host_offsets=self.host_cu_seqlens)
 
     @cached_property
     def fla_conv_cu_seqlens(self) -> torch.Tensor:
@@ -288,12 +307,18 @@ def _thd_stream(
     cu_seqlens = flat[flat != -1000].to(torch.int32).contiguous()
     if max_seqlen is None:
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
-    if int(cu_seqlens[-1]) != tokens:
+    padded_tail = int(cu_seqlens[-1]) != tokens
+    if padded_tail:
         # The collater pads the stream after the last document: that padding forms its own sequence.
         cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([tokens])])
         max_seqlen = max(int(max_seqlen), tokens - int(cu_seqlens[-2]))
-    partitions = _gdp_partitions(cu_seqlens, gdp_workspace_tokens) if 0 < gdp_workspace_tokens < tokens else ()
-    return _Stream(cu_seqlens, int(max_seqlen), fp8_recipe=fp8_recipe, gdp_partitions=partitions)
+    return _Stream(
+        cu_seqlens,
+        int(max_seqlen),
+        fp8_recipe=fp8_recipe,
+        padded_tail=padded_tail,
+        gdp_workspace_tokens=gdp_workspace_tokens if gdp_workspace_tokens < tokens else 0,
+    )
 
 
 def _document_ids(

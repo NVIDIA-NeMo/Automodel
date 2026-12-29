@@ -658,8 +658,8 @@ class Dory2DecoderLayer(nn.Module):
         Args:
             x: Tensor of shape [tokens, hidden].
             stream: Layout of the token stream.
-            cond: Conditioning vector of shape [cond_dim] of the running loop (output block: the output row); None
-                in the input block. The layer's own heads turn it into its modulation, inside this forward, where
+            cond: Conditioning vector [cond_dim], or one row per conditioning group [groups, cond_dim].
+                None in the input block. The layer's own heads turn it into its modulation, inside this forward, where
                 FSDP has gathered them.
             slot: Cache slot; ``layer_idx`` if None.
 
@@ -678,6 +678,18 @@ class Dory2DecoderLayer(nn.Module):
         hidden = self.norm(x)
         gate = None
         if cond is not None and self.loop_conditioning is not None:
+            if cond.ndim == 2:
+                # Every group has its own loop budget, while the mixer still
+                # processes the whole stream with block-diagonal boundaries.
+                sizes = stream.conditioning_group_sizes
+                inputs, gates = zip(
+                    *(
+                        self.loop_conditioning.modulate(part, c)
+                        for part, c in zip(hidden.split(sizes), cond, strict=True)
+                    )
+                )
+                mixed = self.mixer(torch.cat(inputs), stream, slot)
+                return x + torch.cat([part * gate for part, gate in zip(mixed.split(sizes), gates, strict=True)])
             hidden, gate = self.loop_conditioning.modulate(hidden, cond)
         hidden = self.mixer(hidden, stream, slot)
         if gate is not None:
