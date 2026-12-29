@@ -142,7 +142,9 @@ dataset:
 
 With `use_hf_chat_template: true`, the tokenizer must provide a chat template.
 The template defines conversation formatting and special tokens. For plain prompt
-and completion formatting, set `use_hf_chat_template` to `false`.
+and completion formatting, set `use_hf_chat_template` to `false`. Each complete answer
+from `column_mapping` then ends with EOS, even if your tokenizer does not add it.
+Set `special_tokens` to choose another policy.
 `answer_only_loss_mask` defaults to `true`. Set it to `false` to supervise all
 tokens. Tokenization and loss masking use
 Zephon's built-in `tokenize_chat()`. The example recipes use `best_fit` to pack

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
 
     from nemo_automodel.components.datasets.zephon.config import ZephonPretokenizedTextDatasetConfig
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -84,6 +87,27 @@ def resolve_token_ids(tokenizer: PreTrainedTokenizerBase, *, pad_token_id: int |
     raise ValueError("No padding ID is available; set dataset.zephon.packing.pad_token_id to an existing vocabulary ID")
 
 
+def missing_eos_token(tokenizer: PreTrainedTokenizerBase) -> str | None:
+    """Return the EOS text that plain instructions need, or None when the tokenizer already adds EOS.
+
+    Most tokenizers (Llama 3, Qwen, GPT-2) add no EOS to plain text, so the last
+    supervised token would be the last answer token and the model would never
+    learn to stop. A tokenizer that splits its EOS text into ordinary tokens
+    also gives None, because the model would learn to write out that text.
+    """
+    eos = tokenizer.eos_token_id
+    if eos is None or tokenizer("a")["input_ids"][-1:] == [eos]:
+        return None
+    if tokenizer(f"a{tokenizer.eos_token}")["input_ids"][-1:] != [eos]:
+        logger.warning(
+            "The tokenizer splits its EOS text %r, so plain answers get no EOS and the model does not learn to stop. "
+            "Set dataset.special_tokens to 'eos' to add EOS by ID.",
+            tokenizer.eos_token,
+        )
+        return None
+    return tokenizer.eos_token
+
+
 def validate_insertion_token_ids(
     tokenizer: PreTrainedTokenizerBase, *, bos_token_id: int | None, eos_token_id: int | None
 ) -> None:
@@ -97,13 +121,19 @@ def validate_insertion_token_ids(
 
 
 def normalize_instruction_chat(
-    payload: Mapping[str, Any], *, column_mapping: Mapping[str, str], use_hf_chat_template: bool
+    payload: Mapping[str, Any],
+    *,
+    column_mapping: Mapping[str, str],
+    use_hf_chat_template: bool,
+    eos_token: str | None = None,
 ) -> dict[str, list[dict[str, str]]]:
     """Normalize instruction columns into messages for Zephon's SFT tokenizer.
 
     Chat inputs retain the native system/user/assistant order. Plain
     prompt-completion inputs retain native prompt whitespace and carry the
-    complete prompt in one user message. No tokenization or masking occurs here.
+    complete prompt in one user message. ``eos_token`` ends a plain answer that
+    does not already end with it; as part of the answer it is supervised, and
+    truncation removes it first. No tokenization or masking occurs here.
     """
     # Raw-text and pretokenized workers do not need instruction formatting.
     from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
@@ -118,6 +148,8 @@ def normalize_instruction_chat(
         messages = instruction_messages(mapped)
     else:
         prompt, answer = instruction_prompt_completion(mapped)
+        if eos_token is not None and not answer.endswith(eos_token):
+            answer += eos_token
         messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
     return {"messages": messages}
 

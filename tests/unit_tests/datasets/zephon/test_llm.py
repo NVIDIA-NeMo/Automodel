@@ -20,12 +20,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components.datasets.zephon.config import (
     ZephonPretokenizedTextDatasetConfig,
 )
 from nemo_automodel.components.datasets.zephon.llm import (
     measure_pretokenized_document,
+    missing_eos_token,
     normalize_instruction_chat,
     normalize_pretokenized_document,
     resolve_token_ids,
@@ -118,6 +120,28 @@ def test_pad_override_and_eos_collision(tokenizer):
 def test_padding_id_requires_an_integer(tokenizer, pad_id):
     with pytest.raises(ValueError, match="existing tokenizer vocabulary ID"):
         resolve_token_ids(tokenizer, pad_token_id=pad_id)
+
+
+@pytest.mark.parametrize("answer", ["yes", "yes[EOS]"])
+def test_plain_instruction_answer_ends_with_one_eos(answer: str) -> None:
+    messages = normalize_instruction_chat(
+        {"q": "why", "a": answer},
+        column_mapping={"question": "q", "answer": "a"},
+        use_hf_chat_template=False,
+        eos_token="[EOS]",
+    )["messages"]
+    assert [message["content"] for message in messages] == ["why ", "yes[EOS]"]
+
+
+def test_eos_text_that_the_tokenizer_splits_is_not_added(
+    tokenizer: PreTrainedTokenizerFast, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The model would learn to write out the text "[EOS]" instead of stopping."""
+    assert missing_eos_token(tokenizer) == "[EOS]"
+    assert not caplog.records
+    tokenizer.split_special_tokens = True
+    assert missing_eos_token(tokenizer) is None
+    assert "Set dataset.special_tokens to 'eos'" in caplog.text
 
 
 def test_pretokenized_validation_preserves_vocabulary_holes_and_signed_range():
