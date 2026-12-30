@@ -768,6 +768,15 @@ class DoryAttention(nn.Module):
     def _core_attention_te(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
     ) -> torch.Tensor:
+        """Apply packed full-attention replay, using the input and output layouts of :meth:`_call_te`."""
+        cache = kwargs.get("attention_replay")
+        if cache is not None and self.layer_idx in cache:
+            return cache[self.layer_idx](q, k, v, lambda: self._call_te(q, k, v, is_thd, kwargs))
+        return self._call_te(q, k, v, is_thd, kwargs)
+
+    def _call_te(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
+    ) -> torch.Tensor:
         """Causal (optionally sliding-window) attention with Transformer Engine.
 
         Args:
@@ -789,25 +798,20 @@ class DoryAttention(nn.Module):
             max_seqlen = kwargs.get("max_seqlen")
             if max_seqlen is None:
                 max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
-
-            def attend() -> torch.Tensor:
-                return self.te_attn(
-                    q,
-                    k,
-                    v,
-                    qkv_format="thd",
-                    attn_mask_type="padding_causal",
-                    cu_seqlens_q=cu_seqlens,
-                    cu_seqlens_kv=cu_seqlens,
-                    cu_seqlens_q_padded=cu_padded,
-                    cu_seqlens_kv_padded=cu_padded,
-                    max_seqlen_q=max_seqlen,
-                    max_seqlen_kv=max_seqlen,
-                    window_size=window_size,
-                )
-
-            replay = kwargs.get("attention_replay", {}).get(self.layer_idx)
-            out = attend() if replay is None else replay(q, k, v, attend)
+            out = self.te_attn(
+                q,
+                k,
+                v,
+                qkv_format="thd",
+                attn_mask_type="padding_causal",
+                cu_seqlens_q=cu_seqlens,
+                cu_seqlens_kv=cu_seqlens,
+                cu_seqlens_q_padded=cu_padded,
+                cu_seqlens_kv_padded=cu_padded,
+                max_seqlen_q=max_seqlen,
+                max_seqlen_kv=max_seqlen,
+                window_size=window_size,
+            )
         else:
             out = self.te_attn(q, k, v, qkv_format="bshd", attn_mask_type="causal", window_size=window_size)
         return out.reshape(*q.shape[:-2], -1)
