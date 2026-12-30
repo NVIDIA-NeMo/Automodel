@@ -94,7 +94,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 )
 from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
-from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    indexed_mask_to_4d_block_causal,
+)
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -477,14 +480,6 @@ class Gemma4MoEDecoderLayer(nn.Module):
         return x
 
 
-def _convert_bool_4d_mask_to_additive(attention_mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Convert a 4D bool allowed-mask to HF additive format (0.0 allowed, -inf masked)."""
-    if attention_mask.ndim != 4 or attention_mask.dtype != torch.bool:
-        return attention_mask
-    additive = torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device)
-    return additive.masked_fill(~attention_mask, torch.finfo(dtype).min)
-
-
 def _derive_padding_mask(attention_mask: torch.Tensor) -> torch.Tensor:
     """Derive 2D padding mask (True = pad) from 1D, 2D, or 4D attention mask."""
     if attention_mask.ndim == 2:
@@ -686,9 +681,8 @@ def _build_packed_gemma4_causal_mask_mapping(
     sliding_mask = sliding_mask.view(batch_size, 1, seq_len, seq_len)
 
     if as_additive:
-        min_dtype = torch.finfo(dtype).min
-        full_mask = torch.where(full_mask, torch.zeros((), dtype=dtype, device=device), min_dtype)
-        sliding_mask = torch.where(sliding_mask, torch.zeros((), dtype=dtype, device=device), min_dtype)
+        full_mask = convert_bool_4d_mask_to_additive(full_mask, dtype)
+        sliding_mask = convert_bool_4d_mask_to_additive(sliding_mask, dtype)
 
     return {
         "full_attention": full_mask,
@@ -804,7 +798,7 @@ class Gemma4MoETextModelBackend(nn.Module):
             padding_mask = _derive_padding_mask(attention_mask)
 
         if attention_mask is not None:
-            attention_mask = _convert_bool_4d_mask_to_additive(attention_mask, inputs_embeds.dtype)
+            attention_mask = convert_bool_4d_mask_to_additive(attention_mask, inputs_embeds.dtype)
 
         hidden_states = inputs_embeds
 
