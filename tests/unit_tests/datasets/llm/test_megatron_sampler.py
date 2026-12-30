@@ -15,6 +15,7 @@
 import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_automodel.components.datasets.llm.megatron.sampler import (
     MegatronPretrainingRandomSampler,
@@ -90,3 +91,39 @@ def test_random_sampler_drops_incomplete_first_microbatch() -> None:
     )
     assert len(sampler) == 0
     assert next(iter(sampler), None) is None
+
+
+@pytest.mark.parametrize("size,cut,workers", [(25, 4, 0), (25, 6, 0), (21, 3, 0), (25, 4, 1), (21, 3, 1)])
+def test_cyclic_resume_preserves_epoch_shuffle(size: int, cut: int, workers: int) -> None:
+    """Restore mid-epoch, at a complete boundary, or during a partial final update."""
+
+    def build():
+        config = MegatronSamplerConfig(micro_batch_size=2, global_batch_size=8, dataloader_type="cyclic")
+        sampler = config.build(dataset_len=size, rank=1, world_size=2)
+        loader = StatefulDataLoader(range(size), batch_sampler=sampler, collate_fn=list, num_workers=workers)
+        scheduler = StepScheduler(8, 2, 2, loader, num_epochs=3, preemption_signal=None)
+        return loader, scheduler
+
+    def updates(scheduler):
+        for epoch in scheduler.epochs:
+            scheduler.set_epoch(epoch)
+            for group in scheduler:
+                yield epoch, group
+
+    loader, scheduler = build()
+    stream = updates(scheduler)
+    for _ in range(cut):
+        next(stream)
+
+    loader_state, scheduler_state = loader.state_dict(), scheduler.state_dict()
+    expected = list(stream)
+    restored, resumed = build()
+    restored.load_state_dict(loader_state)
+    resumed.load_state_dict(scheduler_state)
+    if workers:
+        # An immediate re-save can start prefetching before the next set_epoch.
+        from tqdm import tqdm
+
+        resumed.dataloader = tqdm(restored, disable=True)
+        restored.state_dict()
+    assert list(updates(resumed)) == expected
