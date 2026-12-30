@@ -203,24 +203,6 @@ def apply_deepseek_v4_image_visibility(
     return attention_mask.masked_fill(visible.unsqueeze(1), 0.0)
 
 
-def replace_moe_gate(moe: nn.Module, gate: nn.Module) -> None:
-    """Install ``gate`` as ``moe.gate`` and unregister the replaced gate's routing-replay handle.
-
-    ``MoE`` builds a generic ``Gate`` that registers a ``RouterReplay`` handle when routing replay is
-    enabled. Without unregistering it, the swapped-out gate would leave an extra handle that never
-    records, so ``RouterReplay.collect()`` raises and the per-layer replay tensors no longer line up
-    with the MoE layers.
-
-    Args:
-        moe: MoE module whose ``gate`` is replaced.
-        gate: Replacement gate; it registers its own handle when routing replay is enabled.
-    """
-    replaced = getattr(moe.gate, "router_replay", None)
-    if replaced is not None and replaced in RouterReplay.instances():
-        RouterReplay.instances().remove(replaced)
-    moe.gate = gate
-
-
 class DeepseekV4Block(nn.Module):
     """Single transformer block for DeepSeek V4.
 
@@ -252,17 +234,14 @@ class DeepseekV4Block(nn.Module):
         self.is_hash_routing_layer = layer_idx < int(getattr(config, "num_hash_layers", 0) or 0)
         self.is_vision_routing = int(getattr(config, "vision_n_layers", 0) or 0) > 0
         if self.is_vision_routing and not backend.fake_balanced_gate:
-            replace_moe_gate(
-                self.mlp,
-                DeepseekV4VisionGate(
-                    config,
-                    moe_config,
-                    gate_precision=backend.gate_precision,
-                    hash_routing=self.is_hash_routing_layer,
-                ),
+            self.mlp.gate = DeepseekV4VisionGate(
+                config,
+                moe_config,
+                gate_precision=backend.gate_precision,
+                hash_routing=self.is_hash_routing_layer,
             )
         elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
-            replace_moe_gate(self.mlp, DeepseekV4HashGate(config, moe_config))
+            self.mlp.gate = DeepseekV4HashGate(config, moe_config)
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )

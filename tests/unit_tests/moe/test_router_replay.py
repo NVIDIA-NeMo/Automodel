@@ -14,6 +14,8 @@
 
 """Unit tests for Rollout Routing Replay (R3)."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -276,14 +278,13 @@ def test_multilayer_distribute_and_collect():
 
 
 def test_collect_before_record_raises():
-    make_gate()
+    _gate = make_gate()
     with pytest.raises(RuntimeError, match="no recorded selection"):
         RouterReplay.collect()
 
 
 def test_set_replay_indices_length_mismatch_raises():
-    make_gate()
-    make_gate()
+    _gates = [make_gate(), make_gate()]
     with pytest.raises(ValueError, match="replay tensors"):
         RouterReplay.set_replay_indices([torch.zeros(4, 2, dtype=torch.long)])
 
@@ -327,10 +328,52 @@ def test_context_managers_clear_state_on_exit():
     assert gate.router_replay.mode is None
 
 
+def test_registry_releases_discarded_handles_in_layer_order():
+    first, middle, last = make_gate(), make_gate(), make_gate()
+    assert RouterReplay.instances() == [first.router_replay, middle.router_replay, last.router_replay]
+    del middle
+    new = make_gate()
+    assert RouterReplay.instances() == [first.router_replay, last.router_replay, new.router_replay]
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_pipeline_split_registers_only_local_gates(monkeypatch, rank):
+    from nemo_automodel.components.distributed.pipelining import functional
+
+    mesh = Mock(spec=torch.distributed.device_mesh.DeviceMesh)
+    mesh.size.return_value = 2
+    mesh.get_local_rank.return_value = rank
+    monkeypatch.setattr(functional, "PipelineStage", Mock(spec=functional.PipelineStage))
+    model = torch.nn.Module()
+    model.layers = torch.nn.ModuleList([make_gate(), torch.nn.Identity(), make_gate(), torch.nn.Identity()])
+    _, parts = functional.split_model_into_stages(
+        model,
+        mesh,
+        "pp",
+        "Interleaved1F1B",
+        torch.device("cpu"),
+        module_names_per_stage=[[f"layers.{i}"] for i in range(4)],
+        patch_inner_model=False,
+        patch_causal_lm_model=False,
+    )
+    gates = [m for part in parts for m in part.modules() if isinstance(m, Gate)]
+    assert len(gates) == (2 if rank == 0 else 0)
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+    del model
+
+    x = torch.randn(4, 16)
+    with RouterReplay.record():
+        live = [run(gate, x)[1] for gate in gates]
+    captured = RouterReplay.collect()
+    torch.testing.assert_close(captured, live)
+    targets = [(indices + 1) % 8 for indices in captured]
+    with RouterReplay.replay(targets):
+        torch.testing.assert_close([run(gate, x)[1] for gate in gates], targets)
+
+
 def test_clear_registry_unregisters():
-    make_gate()
-    make_gate()
-    assert len(RouterReplay.instances()) == 2
+    gates = [make_gate(), make_gate()]
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
     RouterReplay.clear_registry()
     assert RouterReplay.instances() == []
 
@@ -374,6 +417,17 @@ def _make_gemma4_gate(enable_routing_replay=True):
     with torch.no_grad():
         gate.proj.weight.normal_(0.0, 1.0)
     return gate
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gemma4_moe_registers_only_the_installed_gate(enabled):
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.gemma4_moe.model import Gemma4MoE
+
+    backend = BackendConfig(dispatcher="torch", experts="torch_mm")
+    moe = Gemma4MoE(make_config(enable_routing_replay=enabled), backend, _gemma4_text_config())
+    assert (moe.gate.router_replay is not None) == enabled
+    assert RouterReplay.instances() == ([moe.gate.router_replay] if enabled else [])
 
 
 def test_gemma4_gate_disabled_has_no_handle():

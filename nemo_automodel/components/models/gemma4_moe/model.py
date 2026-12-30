@@ -312,11 +312,6 @@ class Gemma4MoE(MoE):
     def __init__(self, moe_config: MoEConfig, backend: BackendConfig, text_config: Gemma4TextConfig):
         super().__init__(moe_config, backend)
         # Replace the gate created by MoE.__init__ with Gemma4-specific gate.
-        # The shared Gate that MoE.__init__ built registered a RouterReplay handle
-        # when replay is enabled; drop it before the swap so it does not linger as a
-        # dangling, never-driven instance in the global registry.
-        if getattr(self.gate, "router_replay", None) is not None:
-            RouterReplay.instances().remove(self.gate.router_replay)
         self.gate = Gemma4Gate(text_config, enable_routing_replay=moe_config.enable_routing_replay)
 
     def forward(self, x, padding_mask=None, cp_mesh=None, *, gate_input=None):

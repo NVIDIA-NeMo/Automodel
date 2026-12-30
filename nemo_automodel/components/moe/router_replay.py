@@ -45,9 +45,9 @@ Usage::
         loss = model(batch)
         loss.backward()
 
-Each :class:`Gate` constructed with routing replay enabled owns one
-:class:`RouterReplay` instance and registers it in a process-global list at
-construction time. The global order is the construction order, which matches the
+Each replay-enabled gate owns one :class:`RouterReplay` handle. The process-global
+registry holds weak references so replacing a gate releases its entry once the
+last strong reference to the handle is gone. Construction order matches the
 layer order, so ``collect()`` and ``replay()`` line the per-layer tensors up by
 position. This assumes single-threaded model construction (the norm for recipe
 training); call :meth:`RouterReplay.clear_registry` before building a second
@@ -61,6 +61,7 @@ dimension, ``[visits, num_tokens, topk]``: one selection per run.
 from contextlib import contextmanager
 from enum import Enum
 from typing import Iterator, List
+from weakref import WeakValueDictionary
 
 import torch
 
@@ -77,13 +78,13 @@ class RouterReplayMode(Enum):
 class RouterReplay:
     """Per-gate handle that records or replays a single MoE layer's top-k selection.
 
-    Instances register themselves in a process-global list on construction. The
+    Instances register themselves in a process-global weak registry on construction. The
     static helpers drive every registered instance at once so a caller toggles
     record/replay for the whole model with a single call (or the ``record`` /
     ``replay`` context managers).
     """
 
-    _registry: List["RouterReplay"] = []
+    _registry: WeakValueDictionary[int, "RouterReplay"] = WeakValueDictionary()
 
     def __init__(self) -> None:
         """Create a handle and register it in construction (i.e. layer) order."""
@@ -92,7 +93,7 @@ class RouterReplay:
         self.target_indices: torch.Tensor | None = None
         # Which run of the layer comes next; a model that runs a layer several times per forward sets it.
         self.visit = 0
-        RouterReplay._registry.append(self)
+        RouterReplay._registry[id(self)] = self
 
     @property
     def recorded_indices(self) -> torch.Tensor | None:
@@ -154,15 +155,37 @@ class RouterReplay:
 
     # -- global control over every registered instance ---------------------
 
+    @classmethod
+    def rebind_pipeline_stages(cls, model: torch.nn.Module, stages: list[torch.nn.Module]) -> None:
+        """Transfer replay registration from the full model to this rank's retained stage gates.
+
+        Pipeline splitting deep-copies the model without calling handle constructors.
+        Only the local gates should participate, even while the original model is alive.
+        """
+        if not cls._registry:
+            return
+
+        def handles(module: torch.nn.Module) -> Iterator["RouterReplay"]:
+            for child in module.modules():
+                handle = getattr(child, "router_replay", None)
+                if isinstance(handle, cls):
+                    yield handle
+
+        for handle in handles(model):
+            cls._registry.pop(id(handle), None)
+        for stage in stages:
+            for handle in handles(stage):
+                cls._registry[id(handle)] = handle
+
     @staticmethod
     def instances() -> List["RouterReplay"]:
-        """Return the registered instances in construction (layer) order."""
-        return RouterReplay._registry
+        """Return a snapshot of live handles in construction (layer) order."""
+        return list(RouterReplay._registry.values())
 
     @staticmethod
     def set_mode(mode: RouterReplayMode | None) -> None:
         """Set the mode on every registered instance (``None`` disables replay)."""
-        for inst in RouterReplay._registry:
+        for inst in RouterReplay.instances():
             inst.mode = mode
 
     @staticmethod
@@ -178,7 +201,7 @@ class RouterReplay:
             ValueError: If the number of tensors does not match the number of
                 registered instances.
         """
-        instances = RouterReplay._registry
+        instances = RouterReplay.instances()
         if len(all_layers_indices) != len(instances):
             raise ValueError(
                 f"Got {len(all_layers_indices)} replay tensors but there are {len(instances)} "
@@ -196,7 +219,7 @@ class RouterReplay:
                 pass was not run under :meth:`record`).
         """
         collected: List[torch.Tensor] = []
-        for layer_idx, inst in enumerate(RouterReplay._registry):
+        for layer_idx, inst in enumerate(RouterReplay.instances()):
             if inst.recorded_indices is None:
                 raise RuntimeError(
                     f"RouterReplay instance for layer {layer_idx} has no recorded selection; "
@@ -208,7 +231,7 @@ class RouterReplay:
     @staticmethod
     def clear_indices() -> None:
         """Drop recorded and target selections on every registered instance."""
-        for inst in RouterReplay._registry:
+        for inst in RouterReplay.instances():
             inst.clear()
 
     @staticmethod
@@ -222,7 +245,7 @@ class RouterReplay:
     @contextmanager
     def record(cls) -> Iterator[None]:
         """Record the top-k selection of every gate for the duration of the block."""
-        for inst in cls._registry:
+        for inst in cls.instances():
             inst._recorded_visits.clear()
         cls.set_mode(RouterReplayMode.RECORD)
         try:
@@ -252,7 +275,7 @@ class RouterReplay:
             yield
         finally:
             cls.set_mode(None)
-            for inst in cls._registry:
+            for inst in cls.instances():
                 inst.target_indices = None
 
 
