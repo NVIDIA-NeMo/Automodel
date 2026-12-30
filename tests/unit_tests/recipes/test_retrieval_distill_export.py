@@ -40,7 +40,8 @@ def test_exported_student_reloads_with_the_trained_embeddings(
     )
     LlamaModel(config).save_pretrained(source)
     student = BiEncoderModel.build(str(source), pooling="avg", l2_normalize=False, attn_implementation="eager")
-    model = RetrieverStudentWithProjection(student.float(), teacher_hidden_size=8).eval()
+    # The constructor puts the projection on the current GPU when there is one.
+    model = RetrieverStudentWithProjection(student.float(), teacher_hidden_size=8).cpu().eval()
 
     def save_weights(self: TrainBiEncoderRecipe, epoch: int, step: int, *args: object, **kwargs: object) -> None:
         consolidated = tmp_path / "ckpt" / f"epoch_{epoch}_step_{step}" / "model" / "consolidated"
