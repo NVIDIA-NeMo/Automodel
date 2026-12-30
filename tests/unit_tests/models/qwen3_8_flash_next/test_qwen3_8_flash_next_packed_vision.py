@@ -464,6 +464,7 @@ def test_vlm_loader_packs_contiguous_documents_for_both_cp_formats(monkeypatch: 
             cp_size=4,
             get_rope_index=rope,
             packing_contract=contract,
+            thd_padding=contract.thd_padding,
         ).dataloader
         assert len(loader.dataset) == 1
         row = loader.dataset[0]

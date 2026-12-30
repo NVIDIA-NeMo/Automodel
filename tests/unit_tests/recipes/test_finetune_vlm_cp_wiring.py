@@ -594,6 +594,22 @@ def test_setup_always_stages_pp_media_under_pp(
     assert contract.return_document_ids is False
 
 
+def test_setup_passes_thd_padding_to_train_and_validation(monkeypatch):
+    """Both loaders must see the same sharder independently of the training format."""
+    from nemo_automodel.components.models.common.packing import PackingCapabilities
+    from nemo_automodel.components.models.qwen3_8_flash_next.cp import qwen_thd_padding
+    from nemo_automodel.recipes._typed_config import RecipeConfig
+
+    calls = []
+    _patch_pp_setup_minimals(monkeypatch, cp_size=2, stage0=_StageWithoutCPPrepare(), dataloader_calls=calls)
+    packing = PackingCapabilities("block_causal", thd_padding=qwen_thd_padding)
+    monkeypatch.setattr(FinetuneRecipeForVLM, "_packing_contract", property(lambda self: packing))
+    monkeypatch.setattr(RecipeConfig, "vlm_validation_dataloader", property(lambda self: self.vlm_dataloader))
+    FinetuneRecipeForVLM(_minimal_pp_setup_cfg()).setup()
+
+    assert [call["thd_padding"] for call in calls] == [qwen_thd_padding, qwen_thd_padding]
+
+
 # -----------------------------------------------------------------------------
 # val-side wiring (the bug-fix territory)
 # -----------------------------------------------------------------------------

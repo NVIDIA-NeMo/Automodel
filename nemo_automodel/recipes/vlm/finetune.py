@@ -427,9 +427,7 @@ def build_dataloader(
     )
 
     packing_contract = (
-        get_packing_capabilities(get_model_attn_implementation(model), model=model)
-        if model is not None
-        else DEFAULT_PACKED_SEQUENCE_CONTRACT
+        get_packing_capabilities(get_model_attn_implementation(model), model=model) if model is not None else None
     )
     if config.is_packed and config.output_format == "batched":
         if model is None:
@@ -447,7 +445,8 @@ def build_dataloader(
             batch_size=local_batch_size,
             dataset_build_context=FirstRankPerNode(),
             get_rope_index=get_rope_index,
-            packing_contract=packing_contract,
+            packing_contract=packing_contract if packing_contract is not None else DEFAULT_PACKED_SEQUENCE_CONTRACT,
+            thd_padding=packing_contract.thd_padding if packing_contract is not None else None,
             pp_n_microbatches=pp_n_microbatches,
             cp_size=cp_size,
         )
@@ -721,6 +720,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 dataset_build_context=dataset_build_context,
                 get_rope_index=get_rope_index,
                 packing_contract=packing_contract,
+                thd_padding=packing_contract.thd_padding,
                 ignore_index=_get_loss_ignore_index(self.loss_fn),
                 pp_n_microbatches=pp_n_microbatches,
                 cp_size=self.mesh_context.cp_size,
@@ -742,6 +742,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                     dataset_build_context=validation_build_context,
                     get_rope_index=get_rope_index,
                     packing_contract=packing_contract,
+                    thd_padding=packing_contract.thd_padding,
                     cp_size=self.mesh_context.cp_size,
                 )
             self.val_dataloader = validation_build.dataloader

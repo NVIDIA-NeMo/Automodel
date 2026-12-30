@@ -367,7 +367,6 @@ class TestMiMoV2FlashModel:
 # ---------------------------------------------------------------------------
 class TestMiMoV2FlashForCausalLM:
     def test_te_cp_keeps_document_head_tail_partition(self, tiny_config, backend_config):
-        from nemo_automodel.components.datasets.packing import PackingMultiples
         from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
         from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
 
@@ -376,13 +375,12 @@ class TestMiMoV2FlashForCausalLM:
         ids = torch.arange(6)
         sample = {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)}
         packing = get_packing_capabilities_for_models([model])
-        document_multiple, pack_multiple = packing.thd_padding_multiples(4)
-        assert (document_multiple, pack_multiple) == (8, 8)
+        assert packing.thd_padding is None
         packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
             dataset=[sample, sample],
             ds_raw=[{"_text_tokens": 6, "conversation": []}] * 2,
             padding_idx=0,
-            padding=PackingMultiples(document_multiple, pack_multiple),
+            cp_size=4,
         )
         assert packed[0]["seq_lens"] == [5, 5]
         assert packed[0]["seq_lens_padded"] == [8, 8]

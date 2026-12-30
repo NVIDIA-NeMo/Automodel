@@ -24,6 +24,8 @@ functional test.
 from __future__ import annotations
 
 import copy
+import dataclasses
+import json
 from pathlib import Path
 
 import pytest
@@ -99,7 +101,6 @@ def _build_model() -> Qwen3_8_FlashNextForConditionalGeneration:
             experts="torch",
             dispatcher="torch",
             gate_precision="float32",
-            cp_query_layout="head_tail",  # GLM setting. QSA still splits the row contiguously.
             enable_hf_state_dict_adapter=False,
         ),
     )
@@ -110,11 +111,11 @@ def _build_model() -> Qwen3_8_FlashNextForConditionalGeneration:
 def test_packed_mrope_cp_capability_on_attached_model() -> None:
     model = attach_capabilities_and_validate(_build_model(), None)
     assert model.supports.supports_packed_mrope_cp
+    assert json.loads(json.dumps(dataclasses.asdict(query_capabilities(model))))["supports_packed_mrope_cp"]
     wrapped = torch.nn.Module()
     wrapped.module = model
     packing = get_packing_capabilities_for_models([wrapped])
-    assert packing.cp_query_layout == "contiguous"
-    assert packing.thd_padding_multiples(4) == (1, 1)
+    assert packing.thd_padding(4) == (1, 1)
     assert query_capabilities(model) == ModelCapabilities(
         supports_cp=True,
         supports_pp=True,
@@ -122,7 +123,7 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
         supports_mtp_cp=True,
         supports_cp_vision_frame_sharding=True,
         supports_packed_mrope_cp=True,
-        thd_cp_split="pad_and_split_pack",
+        provides_thd_padding=True,
     )
 
 

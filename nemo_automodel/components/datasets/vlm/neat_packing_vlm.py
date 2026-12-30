@@ -43,7 +43,6 @@ import torch.utils.data
 from datasets import Dataset as HfDataset
 from PIL import Image
 
-from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, PackingMultiples
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
@@ -791,7 +790,8 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
-        padding: PackingMultiples | None = None,
+        pad_each_document_to_multiple_of: int | None = None,
+        pad_pack_to_multiple_of: int = 1,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -802,20 +802,20 @@ class NeatPackConfig:
                 ``len(dataset)`` when ``None``.
             get_rope_index: Optional ``model.get_rope_index`` callable for mRoPE support.
             processor: Optional HuggingFace processor for accurate media token estimation.
-            cp_size: Runtime CP size for direct callers that omit padding.
-            padding: Document and pack multiples. Direct THD calls default to TE alignment.
+            cp_size: Used for legacy THD calls without explicit multiples.
+            pad_each_document_to_multiple_of: Align each document before binning. One keeps documents adjacent.
+            pad_pack_to_multiple_of: Reserve room to align the completed pack at its tail.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-        legacy_te = padding is None and self.packing_format == "thd"
-        if padding is None:
-            padding = (
-                PackingMultiples(*DEFAULT_PACKED_SEQUENCE_CONTRACT.thd_padding_multiples(cp_size))
-                if legacy_te
-                else PackingMultiples()
-            )
-        document_multiple = padding.pad_each_document_to_multiple_of
-        pack_multiple = padding.pad_pack_to_multiple_of
+        document_multiple = 1 if pad_each_document_to_multiple_of is None else pad_each_document_to_multiple_of
+        pack_multiple = pad_pack_to_multiple_of
+        legacy_te = pad_each_document_to_multiple_of is None and pack_multiple == 1 and self.packing_format == "thd"
+        if legacy_te and cp_size > 1:
+            # TE takes a head and a tail slice from every document on each rank.
+            document_multiple = pack_multiple = 2 * cp_size
+        if document_multiple < 1 or pack_multiple < 1:
+            raise ValueError("Padding multiples must be positive.")
         if document_multiple > 1 and get_rope_index is not None:
             raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
         if self.collate_max_length is not None and self.collate_max_length % pack_multiple:
@@ -824,7 +824,7 @@ class NeatPackConfig:
                 f"VLM THD collate_max_length must be divisible by {divisor}, got {self.collate_max_length}."
             )
         pack_size = self.pack_size
-        if padding.needs_pack_padding:
+        if document_multiple % pack_multiple:
             # Reserve the tail before binning so rounding up cannot exceed the budget.
             if self.collate_max_length is None:
                 pack_size -= pack_size % pack_multiple

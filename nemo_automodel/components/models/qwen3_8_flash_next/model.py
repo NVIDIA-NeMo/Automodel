@@ -41,7 +41,7 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Literal
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -86,6 +86,7 @@ from .cp import (
     Qwen3_8_FlashNextCPContext,
     packed_boundaries_from_document_ids,
     packed_boundaries_from_seq_lens,
+    qwen_thd_padding,
     shard_batch_for_qwen3_8_flash_next_cp,
 )
 from .engram import (
@@ -157,7 +158,6 @@ def _qwen3_8_flash_next_backend(backend: BackendConfig | None = None) -> Backend
     """Return a typed backend with the model's unfused rotary path."""
     resolved = copy.copy(backend) if backend is not None else BackendConfig()
     resolved.rope_fusion = False
-    resolved.cp_query_layout = "contiguous"  # QSA always slices consecutive tokens.
     return resolved
 
 
@@ -879,7 +879,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
         supports_packed_mrope_cp: bool = True
-        thd_cp_split: Literal["pad_and_split_pack"] = "pad_and_split_pack"  # QSA aligns to its compression ratio.
+        provides_thd_padding: bool = True
+
+    thd_padding = staticmethod(qwen_thd_padding)
 
     @classmethod
     def from_config(

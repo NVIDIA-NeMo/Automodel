@@ -54,6 +54,13 @@ QUERY_LAYOUTS: tuple[QueryLayout, ...] = ("contiguous", "head_tail")
 GatherOrder = tuple[torch.Tensor, torch.Tensor]
 
 
+def glm_thd_padding(layout: QueryLayout, cp_size: int) -> tuple[int, int]:
+    """Keep documents adjacent and align only the packed row to the query slices."""
+    if layout not in QUERY_LAYOUTS:
+        raise ValueError(f"Unknown GLM DSA CP query layout {layout!r}; expected one of {QUERY_LAYOUTS}")
+    return 1, 2 * cp_size if layout == "head_tail" else cp_size
+
+
 def layout_indices_for_rank(
     layout: QueryLayout, rank: int, cp_size: int, total_tokens: int, device: torch.device
 ) -> torch.Tensor:

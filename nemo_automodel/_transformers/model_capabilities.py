@@ -30,7 +30,7 @@ returns the canonical :class:`ModelCapabilities` defined here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, Union
+from typing import TYPE_CHECKING, Union
 
 import torch.nn as nn
 
@@ -61,7 +61,7 @@ class ModelCapabilities:
             context-parallel ranks.
         supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
             and boundaries for contiguous packed documents with no padding between them.
-        thd_cp_split: What the CP implementation splits and whether it first pads the pack.
+        provides_thd_padding: The model supplies its CP sharder's THD padding requirements.
     """
 
     supports_tp: bool = False
@@ -73,7 +73,7 @@ class ModelCapabilities:
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
     supports_packed_mrope_cp: bool = False
-    thd_cp_split: Literal["split_each_document", "split_pack", "pad_and_split_pack"] = "split_each_document"
+    provides_thd_padding: bool = False
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -94,7 +94,7 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
         supports_packed_mrope_cp=native.supports_packed_mrope_cp,
-        thd_cp_split=native.thd_cp_split,
+        provides_thd_padding=native.provides_thd_padding,
     )
 
 

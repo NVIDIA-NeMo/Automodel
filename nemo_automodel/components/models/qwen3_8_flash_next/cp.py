@@ -210,6 +210,11 @@ def _pad_right(tensor: torch.Tensor, length: int, value: int | bool) -> torch.Te
     return torch.cat((tensor, padding), dim=1)
 
 
+def qwen_thd_padding(_cp_size: int) -> tuple[int, int]:
+    """Leave packs intact. QSA pads each rank to its compression ratio during sharding."""
+    return 1, 1
+
+
 def shard_batch_for_qwen3_8_flash_next_cp(
     cp_mesh: DeviceMesh,
     tp_mesh: DeviceMesh | None,

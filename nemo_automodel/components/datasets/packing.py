@@ -27,23 +27,6 @@ BatchOutputFormat = Literal["batched", "thd"]
 PackedMaskType = Literal["block_causal", "document_ids", "flash_varlen"]
 
 
-@dataclass(frozen=True)
-class PackingMultiples:
-    """Token alignment for each document and for the completed pack. One means no extra padding."""
-
-    pad_each_document_to_multiple_of: int = 1
-    pad_pack_to_multiple_of: int = 1
-
-    def __post_init__(self) -> None:
-        if self.pad_each_document_to_multiple_of < 1 or self.pad_pack_to_multiple_of < 1:
-            raise ValueError("Padding multiples must be positive.")
-
-    @property
-    def needs_pack_padding(self) -> bool:
-        """Whether aligned documents can still leave an unaligned pack."""
-        return self.pad_each_document_to_multiple_of % self.pad_pack_to_multiple_of != 0
-
-
 class PackedSequenceContract(Protocol):
     """Model-derived requests passed to every loader, independently of format.
 
@@ -101,10 +84,6 @@ class PackedSequenceContract(Protocol):
         """
         ...
 
-    def thd_padding_multiples(self, cp_size: int) -> tuple[int, int]:
-        """Return document and pack length multiples, in that order."""
-        ...
-
     @property
     def max_sequence_length(self) -> int | None:
         """Decoder input-token limit, or None when the model does not declare one."""
@@ -122,11 +101,6 @@ class _DefaultPackedSequenceContract:
     # Model-independent defaults serve unpacked/THD and compact streaming paths.
     # Native mask collation requires the model-derived runtime contract.
     prepare_attention_inputs: Callable[[torch.Tensor], dict[str, torch.Tensor | int]] | None = None
-
-    def thd_padding_multiples(self, cp_size: int) -> tuple[int, int]:
-        """Preserve TE's per-document head/tail split for callers without a model."""
-        multiple = 2 * cp_size if cp_size > 1 else 1
-        return multiple, multiple
 
 
 DEFAULT_PACKED_SEQUENCE_CONTRACT: Final[PackedSequenceContract] = _DefaultPackedSequenceContract()

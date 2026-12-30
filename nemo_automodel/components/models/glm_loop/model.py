@@ -17,7 +17,7 @@ from contextlib import AbstractContextManager
 from copy import copy
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, NamedTuple, TypedDict, Unpack
+from typing import NamedTuple, TypedDict, Unpack
 
 import torch
 from torch import nn
@@ -33,6 +33,7 @@ from nemo_automodel.components.models.glm_loop.config import GlmLoopConfig, GlmL
 from nemo_automodel.components.models.glm_loop.flops import model_flops
 from nemo_automodel.components.models.glm_loop.layers import GlmLoopBlock
 from nemo_automodel.components.models.glm_loop.state_dict_adapter import GlmLoopStateDictAdapter
+from nemo_automodel.components.models.glm_moe_dsa.cp import glm_thd_padding
 from nemo_automodel.components.models.glm_moe_dsa.model import (
     GlmDsaBlockKwargs,
     GlmDsaPackedInputs,
@@ -268,7 +269,12 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         """Shard whole images within the same CP group as the text queries."""
 
         supports_cp_vision_frame_sharding: bool = True
-        thd_cp_split: Literal["split_pack"] = "split_pack"
+        provides_thd_padding: bool = True
+
+    @property
+    def thd_padding(self) -> Callable[[int], tuple[int, int]]:
+        """Bind the CP layout without passing the model to dataloader workers."""
+        return partial(glm_thd_padding, self.backend.cp_query_layout)
 
     flops_formula = staticmethod(model_flops)
     decoder_cls = GlmLoopTextModel
