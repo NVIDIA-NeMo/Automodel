@@ -94,6 +94,8 @@ class _Stream:
         cp: fla contexts under context parallelism, else None.
         generation: Cache state when generating, else None.
         fp8_recipe: Transformer Engine FP8 recipe of the forward, replayed by activation-checkpoint recomputation.
+        conditioning_group_sizes: Token counts for contiguous conditioning groups in a mixed-depth pass.
+        padded_tail: Whether THD preparation appended an implicit padding sequence.
     """
 
     cu_seqlens: torch.Tensor
@@ -101,6 +103,8 @@ class _Stream:
     cp: _ContextParallel | None = None
     generation: _Generation | None = None
     fp8_recipe: Recipe | None = None
+    conditioning_group_sizes: tuple[int, ...] = ()
+    padded_tail: bool = False
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -201,7 +205,7 @@ def _current_context_parallel(config: Dory2Config) -> _ContextParallel | None:
         return None
     available, build_cp_context = safe_import_from("fla.ops.cp", "build_cp_context")
     if not available:
-        raise ImportError("Dory2 context parallelism requires flash-linear-attention >= 0.5 (fla.ops.cp)")
+        raise ImportError("Dory2 context parallelism requires fla.ops.cp from nemo-automodel[fla]")
     m = config.linear_num_householder
     conv = build_cp_context(
         state.packed_cu_seqlens,
@@ -241,11 +245,12 @@ def _thd_stream(
     cu_seqlens = flat[flat != -1000].to(torch.int32).contiguous()
     if max_seqlen is None:
         max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max())
-    if int(cu_seqlens[-1]) != tokens:
+    padded_tail = int(cu_seqlens[-1]) != tokens
+    if padded_tail:
         # The collater pads the stream after the last document: that padding forms its own sequence.
         cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([tokens])])
         max_seqlen = max(int(max_seqlen), tokens - int(cu_seqlens[-2]))
-    return _Stream(cu_seqlens, int(max_seqlen), fp8_recipe=fp8_recipe)
+    return _Stream(cu_seqlens, int(max_seqlen), fp8_recipe=fp8_recipe, padded_tail=padded_tail)
 
 
 def _document_ids(

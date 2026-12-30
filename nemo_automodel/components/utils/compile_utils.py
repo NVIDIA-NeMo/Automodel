@@ -38,7 +38,7 @@ class _CompileKwargs(TypedDict, total=False):
     """``torch.compile`` keyword arguments other than ``options``."""
 
     fullgraph: bool
-    dynamic: bool
+    dynamic: bool | None
     mode: str
     backend: str
 
@@ -50,7 +50,7 @@ class CompileConfig:
     enabled: bool = False
     mode: str = "default"
     fullgraph: bool = False
-    dynamic: bool = False
+    dynamic: bool | None = None
     backend: str | None = None
     options: Mapping[str, CompileOptionValue] | _ConfigNodeOptions = field(default_factory=dict)
     dynamo_cache_size_limit: int = 256
@@ -60,7 +60,7 @@ class CompileConfig:
         enabled: bool = False,
         mode: str = "default",
         fullgraph: bool = False,
-        dynamic: bool = False,
+        dynamic: bool | None = None,
         backend: str | None = None,
         options: Mapping[str, CompileOptionValue] | _ConfigNodeOptions | None = None,
         dynamo_cache_size_limit: int = 256,
@@ -330,7 +330,7 @@ def create_compile_config_from_dict(config_dict: Dict[str, Any]) -> CompileConfi
         enabled=config_dict.get("enabled", False),
         mode=config_dict.get("mode", "default"),
         fullgraph=config_dict.get("fullgraph", False),
-        dynamic=config_dict.get("dynamic", False),
+        dynamic=config_dict.get("dynamic", None),
         backend=config_dict.get("backend", None),
         options=config_dict.get("options", {}),
         dynamo_cache_size_limit=config_dict.get("dynamo_cache_size_limit", 256),
