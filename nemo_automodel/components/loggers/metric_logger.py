@@ -135,8 +135,10 @@ class MetricLogger:
         if len(lines) == 0:
             return
         self._fp.write("\n".join(lines) + "\n")
+        # Python sizes the file object's own buffer from the filesystem's block size, which is
+        # 4 MiB on Lustre: thousands of records would stay in memory until close().
+        self._fp.flush()
         if self._fsync_on_write:
-            self._fp.flush()
             os.fsync(self._fp.fileno())
 
     def _drain(self) -> None:

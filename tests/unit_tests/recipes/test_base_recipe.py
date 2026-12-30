@@ -37,6 +37,7 @@ from nemo_automodel.components.checkpoint.utils import (
     resolve_restore_from_to_checkpoint_dir,
 )
 from nemo_automodel.components.config.loader import ConfigNode
+from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricsSample
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.training.rng import StatefulRNG
@@ -601,6 +602,47 @@ def test_save_checkpoint_optionally_waits_for_async_staging(tmp_path, wait_for_s
     recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
 
     assert recipe_inst.checkpointer.staging_waits == int(wait_for_staging)
+
+
+@pytest.mark.parametrize("per_dataset", [False, True])
+def test_metrics_are_on_disk_before_the_checkpoint_is_saved(tmp_path, monkeypatch, per_dataset):
+    """A run that resumes from a checkpoint must not miss metrics of the steps before it."""
+    recipe_inst = _ToyRecipe(tmp_path / "checkpoints")
+    train_log, val_log = tmp_path / "training.jsonl", tmp_path / "validation.jsonl"
+    recipe_inst.metric_logger_train = MetricLogger(str(train_log))
+    val_logger = MetricLogger(str(val_log))
+    recipe_inst.metric_logger_valid = {"default": val_logger} if per_dataset else val_logger
+    recipe_inst.metric_logger_train.log(MetricsSample(step=0, epoch=0, metrics={"loss": 1.0}))
+    val_logger.log(MetricsSample(step=0, epoch=0, metrics={"val_loss": 2.0}))
+    assert train_log.read_text() == val_log.read_text() == ""
+
+    on_disk = []
+    original_save_optimizer = recipe_inst.checkpointer.save_optimizer
+
+    def record_then_save(*args, **kwargs):
+        on_disk.extend(json.loads(log.read_text())["step"] for log in (train_log, val_log))
+        return original_save_optimizer(*args, **kwargs)
+
+    monkeypatch.setattr(recipe_inst.checkpointer, "save_optimizer", record_then_save)
+    recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert on_disk == [0, 0]
+
+
+def test_checkpoint_is_saved_when_metrics_cannot_be_written(tmp_path, monkeypatch, caplog):
+    """Only rank 0 writes metrics, so an error there must not stop it from joining the save."""
+    recipe_inst = _ToyRecipe(tmp_path)
+    recipe_inst.metric_logger_train = MetricLogger(str(tmp_path / "training.jsonl"))
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(recipe_inst.metric_logger_train, "flush", fail)
+    with caplog.at_level(logging.WARNING):
+        recipe_inst.save_checkpoint(epoch=0, step=0, train_loss=1.0)
+
+    assert "disk full" in caplog.text
+    assert not is_checkpoint_incomplete(tmp_path / "epoch_0_step_0")
 
 
 def test_save_checkpoint_skips_optimizer_when_disabled(tmp_path):

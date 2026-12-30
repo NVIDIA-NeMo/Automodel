@@ -213,3 +213,21 @@ def test_flush_on_an_empty_buffer_is_a_no_op(tmp_path):
         assert logfile.read_text() == ""
     finally:
         logger.close()
+
+
+def test_full_buffer_reaches_the_file_before_close(tmp_path, monkeypatch):
+    """A full record buffer is readable right away, even when the file object has a large buffer (as on Lustre)."""
+    monkeypatch.setattr(
+        metric_logger_mod,
+        "open",
+        lambda path, mode, encoding: open(path, mode, buffering=4 * 1024 * 1024, encoding=encoding),
+        raising=False,
+    )
+    logfile = tmp_path / "metrics.jsonl"
+    logger = MetricLogger(str(logfile), buffer_size=2)
+
+    logger.log(metric_logger_mod.MetricsSample(step=0, epoch=0, metrics={"loss": 1.0}))
+    assert _read_jsonl(logfile) == []
+    logger.log(metric_logger_mod.MetricsSample(step=1, epoch=0, metrics={"loss": 0.5}))
+    assert [row["step"] for row in _read_jsonl(logfile)] == [0, 1]
+    logger.close()

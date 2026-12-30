@@ -332,6 +332,23 @@ class BaseRecipe:
             return nullcontext()
         return torch.autocast(device_type=self.dist_env.device.type, dtype=autocast_dtype)
 
+    def _flush_metric_loggers(self) -> None:
+        """Write buffered JSONL metrics to disk.
+
+        Called before a checkpoint is saved. A run that crashes later resumes after that checkpoint and
+        does not repeat the steps before it, so metrics still in memory would be missing for good.
+        """
+        for name in ("metric_logger_train", "metric_logger_valid"):
+            metric_loggers = getattr(self, name, None)
+            for metric_logger in metric_loggers.values() if isinstance(metric_loggers, dict) else [metric_loggers]:
+                if metric_logger is None:
+                    continue
+                try:
+                    metric_logger.flush()
+                except OSError as e:
+                    # Only rank 0 writes metrics; raising here would leave the other ranks waiting in the save.
+                    logger.warning("Could not write buffered metrics to disk: %s", e)
+
     def save_checkpoint(
         self,
         epoch: int,
@@ -354,6 +371,8 @@ class BaseRecipe:
         """
         if not self.checkpointer.config.enabled:
             return
+
+        self._flush_metric_loggers()
 
         # Wait for any in-flight checkpoint (async case) to complete
         self.checkpointer.async_wait()
