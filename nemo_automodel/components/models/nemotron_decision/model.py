@@ -35,6 +35,7 @@ from transformers.modeling_outputs import BaseModelOutput, MaskedLMOutput
 from transformers.models.ministral3.configuration_ministral3 import Ministral3Config
 
 from nemo_automodel.components.models.common.lm_head import LMHead
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport
 from nemo_automodel.components.models.ministral_bidirectional.model import Ministral3BidirectionalModel
 
@@ -139,9 +140,7 @@ class NemotronForDecision(PreTrainedModel):
             and self.config._attn_implementation == "eager"
         ):
             dtype = self.encoder.embed_tokens.weight.dtype if inputs_embeds is None else inputs_embeds.dtype
-            attention_mask = torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device).masked_fill(
-                ~attention_mask, torch.finfo(dtype).min
-            )
+            attention_mask = convert_bool_4d_mask_to_additive(attention_mask, dtype)
         hidden = self.encoder(
             input_ids=input_ids,
             attention_mask=attention_mask,

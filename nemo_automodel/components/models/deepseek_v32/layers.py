@@ -73,6 +73,7 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.deepseek_v3.rope_utils import (
     apply_rotary_emb,
     apply_rotary_emb_half_split,
@@ -177,7 +178,7 @@ class DeepseekV32Indexer(nn.Module):
             q_resid: Q lora residual from MLA [B, S, q_lora_rank] or [T, q_lora_rank]
             freqs_cis: Complex RoPE tensor [B, S, rope_head_dim / 2] or packed
                 [T, rope_head_dim / 2].
-            attention_mask: Optional additive tensor [B, 1, S, S] for BSHD,
+            attention_mask: Optional boolean keep-mask or additive tensor [B, 1, S, S] for BSHD,
                 or [T, T] or [1, 1, T, T] for packed THD.
             **attn_kwargs: Additional attention kwargs (cu_seqlens, etc.)
 
@@ -264,7 +265,7 @@ class DeepseekV32Indexer(nn.Module):
         # Apply attention mask if provided
         if attention_mask is not None:
             if qkv_format == "bshd":
-                scores = scores + attention_mask.squeeze(1)
+                scores = scores + convert_bool_4d_mask_to_additive(attention_mask, scores.dtype).squeeze(1)
             else:
                 if attention_mask.dim() == 4:
                     scores = scores + attention_mask.squeeze(0).squeeze(0)

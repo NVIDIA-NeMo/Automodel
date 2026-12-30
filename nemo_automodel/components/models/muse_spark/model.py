@@ -44,7 +44,7 @@ from nemo_automodel.components.models.muse_spark.layers import (
 )
 from nemo_automodel.components.models.muse_spark.state_dict_adapter import MuseSparkStateDictAdapter
 from nemo_automodel.components.models.muse_spark.vision import MuseSparkVisionModel
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.import_utils import safe_import
 
@@ -132,12 +132,16 @@ class MuseSparkTextModel(nn.Module):
         config: MuseSpark1xOmniConfig,
         backend: BackendConfig,
         moe_config: MoEConfig | None = None,
+        *,
+        moe_overrides: MoEOverrides | None = None,
     ) -> None:
         super().__init__()
         self.config = config
         self.backend = backend
-        self.moe_config = moe_config or build_muse_spark_moe_config(config, next_dtype(config))
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         dtype = next_dtype(config)
+        self.moe_config = moe_config or build_muse_spark_moe_config(config, dtype, moe_overrides)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
         self.embed_norm = (
             MuseSparkRMSNorm(
@@ -311,12 +315,15 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
         **kwargs: Any,
     ) -> "MuseSpark1xOmniForCausalLM":
         """Construct the native model from a resolved checkpoint config."""
         del kwargs
-        return cls(config, moe_config=moe_config, backend=backend, logits_dtype=logits_dtype)
+        return cls(
+            config, moe_config=moe_config, backend=backend, moe_overrides=moe_overrides, logits_dtype=logits_dtype
+        )
 
     def __init__(
         self,
@@ -324,13 +331,14 @@ class MuseSpark1xOmniForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.config = config
         self.backend = backend or BackendConfig()
-        self.model = MuseSparkTextModel(config, self.backend, moe_config)
+        self.model = MuseSparkTextModel(config, self.backend, moe_config, moe_overrides=moe_overrides)
         dtype = next_dtype(config)
         self.vision_model = MuseSparkVisionModel(config)
         self.vision_projection = initialize_linear_module(

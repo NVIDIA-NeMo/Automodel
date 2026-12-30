@@ -23,6 +23,7 @@ import torch
 from nemo_automodel.components.models.beam.layers import BeamGate, BeamMoE
 from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_moe_config
 from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 
@@ -131,6 +132,19 @@ class TestBeamGateTop1:
         w_core, i_core, _ = gate(x, mask, None)
         assert torch.equal(w_eager, w_core) and torch.equal(i_eager, i_core)
         assert torch.allclose(w_core, torch.full_like(w_core, cfg.routed_scaling_factor))
+
+
+@pytest.mark.cpu_only
+def test_beam_records_one_selection_per_sparse_layer(
+    beam_config, backend_config, clean_router_replay_registry: None
+) -> None:
+    model = BeamForCausalLM(beam_config, backend=backend_config, moe_overrides={"enable_routing_replay": True})
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+    gates = [layer.mlp.gate for layer in model.model.layers.values() if isinstance(layer.mlp, BeamMoE)]
+    assert gates and RouterReplay.instances() == [gate.router_replay for gate in gates]
+    with torch.no_grad(), RouterReplay.record():
+        model(torch.arange(8).view(1, -1))
+    assert len(RouterReplay.collect()) == len(gates)
 
 
 class TestBeamMoEInstallation:
