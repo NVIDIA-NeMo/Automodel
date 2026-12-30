@@ -29,6 +29,48 @@ from torch.utils.checkpoint import CheckpointError, CheckpointPolicy, checkpoint
 from nemo_automodel.components.distributed import activation_checkpointing as ac
 
 
+def test_checkpoint_input_offload_releases_older_input_during_fallback(monkeypatch):
+    """A budget fallback can release another saved input while detaching its tensor."""
+    tensor = torch.arange(8, dtype=torch.float32)
+    other = tensor + 1
+    offload = ac.CheckpointInputOffload(tensor.nbytes)
+    # Run the real budget hooks and finalizer on CPU, substituting only the CUDA stream and copy.
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    cpu_hooks = torch.autograd.graph.saved_tensors_hooks(
+        lambda value: (value.device, value.detach().clone()),
+        lambda pair: pair[1],
+    )
+    monkeypatch.setattr(torch.autograd.graph, "save_on_cpu", lambda **_: cpu_hooks)
+    hooks = offload.save(tensor)
+    older = [hooks.pack_hook(tensor)]
+    assert offload.live_bytes == tensor.nbytes
+    torch.testing.assert_close(hooks.unpack_hook(older[0]), tensor, rtol=0, atol=0)
+
+    detach = torch.Tensor.detach
+
+    def detach_and_release(value: torch.Tensor) -> torch.Tensor:
+        """Release the older saved input while detaching a one-dimensional fallback tensor.
+
+        Args:
+            value: Fallback checkpoint input of shape [tokens].
+
+        Returns:
+            Detached tensor of shape [tokens] sharing the fallback input's storage.
+        """
+        # A regression fails here immediately instead of deadlocking the test process.
+        assert not offload._lock.locked()
+        older.clear()
+        assert offload.live_bytes == 0
+        return detach(value)
+
+    monkeypatch.setattr(torch.Tensor, "detach", detach_and_release)
+    fallback = hooks.unpack_hook(hooks.pack_hook(other))
+    assert fallback.data_ptr() == other.data_ptr()
+    assert offload.live_bytes == 0
+
+
 def test_unwrap_checkpoint_wrapper_returns_input_module_when_unwrapped():
     module = nn.Linear(2, 2)
 
