@@ -25,6 +25,7 @@ from nemo_automodel.components.datasets.vlm.collate_fns import (
     default_collate_fn,
 )
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packing import configure_packing_for_models
 from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport
 from nemo_automodel.components.models.inkling.configuration import InklingConfig
 from nemo_automodel.components.models.inkling.layers import InklingDenseMLP, InklingMoE
@@ -253,6 +254,26 @@ def test_sdpa_matches_eager_for_batched_inputs():
 
     assert sdpa_model.model.language_model.layers[0].self_attn.attention_backend == "sdpa"
     torch.testing.assert_close(sdpa_logits, eager_logits, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+def test_prepared_keep_mask_preserves_causality_with_position_bias(attn_implementation: str) -> None:
+    torch.manual_seed(7)
+    cfg = build_tiny_config()
+    cfg.text_config._attn_implementation = attn_implementation
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", experts="torch", dispatcher="torch")
+    model = InklingForConditionalGeneration.from_config(cfg, backend=backend).float().eval()
+    model.initialize_weights(buffer_device=torch.device("cpu"))
+    contract = configure_packing_for_models([model])
+    doc_ids = torch.tensor([[1, 1, 2, 2]])
+    mask = contract.prepare_attention_inputs(doc_ids)["attention_mask"]
+    input_ids = torch.randint(0, cfg.text_config.vocab_size, doc_ids.shape)
+    changed = input_ids.clone()
+    changed[:, 2:] = (changed[:, 2:] + 1) % cfg.text_config.vocab_size
+    with torch.no_grad():
+        before = model(input_ids=input_ids, attention_mask=mask, use_cache=False).logits
+        after = model(input_ids=changed, attention_mask=mask, use_cache=False).logits
+    torch.testing.assert_close(before[:, :2], after[:, :2])
 
 
 def test_sdpa_casts_fp32_short_convolution_outputs_to_query_dtype(monkeypatch):

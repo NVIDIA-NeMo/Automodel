@@ -425,8 +425,8 @@ def _gdp_fla(
 _KERNELS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor | None]]] = {"torch": _gdp_loop, "fla": _gdp_fla}
 
 
-# Oldest flash-linear-attention release checked with Dory2's grouped keys (the version pinned in pyproject.toml).
-_FLA_MIN_VERSION = Version("0.5.2")
+# Match the FLA extra. FLA 0.5.2 can overflow 32-bit offsets in Dory2's expanded GDP sequence.
+_FLA_MIN_VERSION = Version("0.6.2")
 
 
 def _fla_version() -> Version | None:
@@ -449,13 +449,13 @@ def _fla_gated_delta_rule() -> ChunkGatedDeltaRule:
         ``fla.ops.gated_delta_rule.chunk_gated_delta_rule``.
 
     Raises:
-        ImportError: If flash-linear-attention is missing or older than 0.5.2.
+        ImportError: If flash-linear-attention is missing or older than 0.6.2.
     """
     version = _fla_version()
     available, fn = safe_import_from("fla.ops.gated_delta_rule", "chunk_gated_delta_rule")
     if not available or version is None or version < _FLA_MIN_VERSION:
         raise ImportError(
-            f"gated_delta_product='fla' requires flash-linear-attention >= {_FLA_MIN_VERSION} (grouped-key chunked "
+            f"gated_delta_product='fla' requires flash-linear-attention >= {_FLA_MIN_VERSION} (long-context grouped-key "
             f"gated delta rule), found {version or 'none'}; install nemo-automodel[fla]"
         )
     _prefer_fla_triton_backward()
@@ -492,14 +492,17 @@ def _fla_causal_conv1d() -> CausalConv1d:
     """fla's packed causal convolution.
 
     Returns:
-        ``fla.modules.convolution.causal_conv1d``.
+        ``fla.modules.causal_conv1d.causal_conv1d``.
 
     Raises:
         ImportError: If flash-linear-attention is missing.
     """
-    available, fn = safe_import_from("fla.modules.convolution", "causal_conv1d")
+    available, fn = safe_import_from("fla.modules.causal_conv1d", "causal_conv1d")
     if not available:
-        raise ImportError("gated_delta_product='fla' requires flash-linear-attention; install nemo-automodel[fla]")
+        raise ImportError(
+            f"gated_delta_product='fla' requires flash-linear-attention >= {_FLA_MIN_VERSION} for causal_conv1d. "
+            "Install nemo-automodel[fla]."
+        )
     return fn
 
 

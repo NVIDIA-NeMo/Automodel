@@ -93,6 +93,9 @@ python -m tools.diffusion.preprocessing_multiprocess video \
   --resolution_preset 512p
 ```
 
+Captions are cached with 512 text slots, the length Wan was trained with. Older caches have 226 slots. Run the
+preprocessing again for these, and do not mix both lengths in one dataset, because a batch cannot contain both.
+
 ### Video Preprocessing (HunyuanVideo)
 
 ```bash
