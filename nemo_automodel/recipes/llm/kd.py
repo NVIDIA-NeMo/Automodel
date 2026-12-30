@@ -362,6 +362,22 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         # Let the parent class build *everything* for the student first.
         super().setup()
 
+        if (
+            not self.pp_enabled
+            and self.dist_env.rank == self.kd_distributed_setups.student_ranks[0]
+            and self.mesh_context.ep_size == 1
+            and self._get_dp_group_size(include_cp=True) > 1
+        ):
+            student = self.model_parts[0]
+            if hasattr(student, "update_moe_gate_bias") and any(
+                isinstance(module, Gate) and module.bias_update_factor > 0 for module in student.modules()
+            ):
+                logger.warning(
+                    "Without expert parallelism (EP=1), each student rank updates its MoE gate correction bias "
+                    "from local expert counts. Biases may diverge across data or context parallel ranks. "
+                    "We recommend enabling expert parallelism for multi-GPU MoE distillation."
+                )
+
         self._offload_teacher_model = self.cfg.get("offload_teacher_model", False)
         if getattr(self, "separate_meshes", False):
             if self._offload_teacher_model:
@@ -909,11 +925,7 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             opt.zero_grad()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
-            dp_group = self._get_dp_group(include_cp=True)
             for mp in self.model_parts:
-                for module in mp.modules():
-                    if isinstance(module, Gate):
-                        module.expert_load_group = dp_group
                 mp.update_moe_gate_bias()
 
         if self.lr_scheduler is not None:

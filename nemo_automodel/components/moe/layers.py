@@ -368,9 +368,6 @@ class Gate(nn.Module):
         # routed to each expert on the current rank, accumulated across gradient
         # accumulation steps.
         self._cumulative_expert_load: torch.Tensor | None = None
-        # Ranks whose loads update_bias() sums when the correction bias is a plain buffer, i.e. without
-        # expert parallelism. A DTensor bias is summed over its own mesh. None keeps the load of this rank.
-        self.expert_load_group: torch.distributed.ProcessGroup | None = None
 
         # Load balance tracking (enabled externally via enable_load_balance_tracking)
         self._track_load_balance: bool = False
@@ -696,10 +693,6 @@ class Gate(nn.Module):
                 placements=[Partial()] * self.e_score_correction_bias.device_mesh.ndim,
             )
             expert_load = expert_load.full_tensor()
-        elif self.expert_load_group is not None:
-            # The load of a single forward shares its memory with the one kept for the load-balance metrics.
-            expert_load = expert_load.clone()
-            torch.distributed.all_reduce(expert_load, group=self.expert_load_group)
         # 2) Compute the bias update by comparing the expert load to the average expert load.
         expert_load = expert_load.float()
         average_expert_load = expert_load.mean()
