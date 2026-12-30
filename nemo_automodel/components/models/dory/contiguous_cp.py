@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packed Dory context parallelism with striped loss ownership and local sliding windows."""
+"""Packed attention on contiguous token blocks with document-local sliding windows."""
 
 from __future__ import annotations
 
@@ -23,48 +23,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from torch import Tensor
-
-
-def _transpose_rows(group: dist.ProcessGroup, x: Tensor, reverse: bool) -> Tensor:
-    """Convert rank::size rows to contiguous blocks or back, preserving all trailing axes."""
-    p, rank, n = group.size(), group.rank(), x.shape[0]
-    if n % p == 0:
-        send = x.unflatten(0, (-1, p)).transpose(0, 1).contiguous() if reverse else x.contiguous()
-        received = torch.empty_like(send)
-        dist.all_to_all_single(received, send, group=group)
-        return (
-            received.view_as(x) if reverse else received.unflatten(0, (p, -1)).transpose(0, 1).contiguous().view_as(x)
-        )
-
-    # A block can start on any stripe. Rank r sends its rows in increasing block order.
-    def count(block: int, stripe: int) -> int:
-        return len(range((stripe - block * n) % p, n, p))
-
-    sends = [count(i, rank) for i in range(p)]
-    receives = [count(rank, i) for i in range(p)]
-    starts = [(i - rank * n) % p for i in range(p)]
-    y = torch.empty_like(x, memory_format=torch.contiguous_format)
-    if reverse:
-        dist.all_to_all_single(y, torch.cat([x[i::p] for i in starts]), sends, receives, group=group)
-    else:
-        tmp = torch.empty_like(y)
-        dist.all_to_all_single(tmp, x.contiguous(), receives, sends, group=group)
-        for start, rows in zip(starts, tmp.split(receives), strict=True):
-            y[start::p].copy_(rows)
-    return y
-
-
-class Repack(torch.autograd.Function):
-    """Change row ownership at the backbone boundary. The inverse permutation is the adjoint."""
-
-    @staticmethod
-    def forward(ctx: Any, group: dist.ProcessGroup, x: Tensor, reverse: bool) -> Tensor:
-        ctx.group, ctx.reverse = group, reverse
-        return _transpose_rows(group, x, reverse)
-
-    @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor, None]:
-        return None, _transpose_rows(ctx.group, grads[0], not ctx.reverse), None
 
 
 def _exchange(group: dist.ProcessGroup, parts: tuple[Tensor, ...], to_heads: bool) -> tuple[Tensor, ...]:

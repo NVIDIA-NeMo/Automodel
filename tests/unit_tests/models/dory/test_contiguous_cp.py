@@ -22,7 +22,9 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from nemo_automodel.components.models.dory.striped_cp import Halo, HeadExchange, Repack, TokenExchange
+from nemo_automodel.components.models.dory.contiguous_cp import Halo, HeadExchange, TokenExchange
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _attention(q: Tensor, k: Tensor, v: Tensor, offsets: Tensor, window: int | None) -> Tensor:
@@ -40,10 +42,11 @@ def _attention(q: Tensor, k: Tensor, v: Tensor, offsets: Tensor, window: int | N
 
 
 def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None) -> None:
-    """Check stripe ownership, projection gradients and an optimizer update against CP1."""
+    """Check contiguous token ownership, projection gradients and an optimizer update against CP1."""
     torch.manual_seed(31)
     p, rank = group.size(), group.rank()
-    rows = slice(rank, None, p)
+    n = boundaries[-1] // p
+    rows = slice(rank * n, (rank + 1) * n)
     offsets = torch.tensor(boundaries, dtype=torch.int32)
     x = torch.randn(boundaries[-1], 7)
     upstream = torch.randn(boundaries[-1], 8, 4)
@@ -57,18 +60,14 @@ def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None
     expected = _attention(*(full @ ref).view(-1, 16, 4).split((8, 4, 4), 1), offsets, window)
     expected.backward(upstream)
 
-    block = Repack.apply(group, local, False)
-    n = block.size(0)
-    torch.testing.assert_close(block, x[rank * n : (rank + 1) * n])
-    q, k, v = (block @ weight).view(-1, 16, 4).split((8, 4, 4), 1)
+    q, k, v = (local @ weight).view(-1, 16, 4).split((8, 4, 4), 1)
     if window is None:
         heads = HeadExchange.apply(group, q, k, v)
         output = TokenExchange.apply(group, _attention(*heads, offsets, None))
     else:
         halo = Halo(group, boundaries, window, torch.device("cpu"))
         output = halo.trim(_attention(*halo.expand(q, k, v), halo.offsets, window).flatten(1)).view_as(q)
-    actual = Repack.apply(group, output, True)
-    actual.backward(upstream[rows])
+    output.backward(upstream[rows])
     assert weight.grad is not None and ref.grad is not None
     assert full.grad is not None and local.grad is not None
     # Each reference pack is replicated on p ranks. Match a global sum of local gradients.
@@ -76,7 +75,7 @@ def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None
     if p < dist.get_world_size():
         dist.all_reduce(ref.grad)
         ref.grad.div_(p)
-    torch.testing.assert_close(actual, expected[rows])
+    torch.testing.assert_close(output, expected[rows])
     torch.testing.assert_close(local.grad, full.grad[rows], atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(weight.grad, ref.grad, atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(weight.grad.norm(), ref.grad.norm())
@@ -91,7 +90,7 @@ def _worker(rank: int, url: str) -> None:
         group = dist.group.WORLD
         assert group is not None
         _check_offsets(group)
-        # Aligned cuts, a window crossing more than one peer, and uneven stripe-to-block splits.
+        # Aligned cuts, a window crossing more than one peer, and cuts inside documents.
         for boundaries in ([0, 8, 16, 24, 32], [0, 2, 29, 32], [0, 8, 24, 40], [0, 10, 16, 32]):
             for window in (None, 3, 12):
                 _compare(group, boundaries, window)
@@ -103,7 +102,7 @@ def _worker(rank: int, url: str) -> None:
         dist.destroy_process_group()
 
 
-def test_striped_cp_matches_unsharded_attention(tmp_path: Path) -> None:
+def test_contiguous_cp_matches_unsharded_attention(tmp_path: Path) -> None:
     """Run on CPU with four ranks, including peers with no local overlaps."""
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
 

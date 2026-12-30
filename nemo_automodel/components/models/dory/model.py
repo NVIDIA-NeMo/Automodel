@@ -70,8 +70,8 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
+from nemo_automodel.components.models.dory.contiguous_cp import Halo, HeadExchange, TokenExchange
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
-from nemo_automodel.components.models.dory.striped_cp import Halo, HeadExchange, Repack, TokenExchange
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from, safe_import_te
@@ -1594,9 +1594,10 @@ class DoryForCausalLM(
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
         fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
             training on the Transformer Engine attention path. Other layouts use the standard operators.
-        striped_cp: Use round-robin token ownership with packed TE context parallelism. Supply
-            ``striped_cp=True`` on each packed forward with CP active and shard the token dimension as
-            ``rank::cp_size``. Full attention exchanges heads and sliding attention exchanges boundary rows.
+        contiguous_cp: Assign each CP rank a contiguous block of the packed TE token stream. Supply
+            ``contiguous_cp=True`` on each packed forward with CP active and shard the token dimension as
+            ``x.chunk(cp_size, dim=0)[rank]`` after padding. Keep global packed offsets. Full attention
+            exchanges heads and sliding attention exchanges boundary rows.
             Leave disabled for the standard TE batch sharder. For grouped activation checkpointing with
             repeated FSDP blocks, include the recurrent layers in ``fsdp_root_layers`` for replay.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
@@ -1636,7 +1637,7 @@ class DoryForCausalLM(
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         fuse_packed_rotary_norm: bool = False,
-        striped_cp: bool = False,
+        contiguous_cp: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1655,8 +1656,8 @@ class DoryForCausalLM(
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
-        self.striped_cp = striped_cp
-        self.striped_cp_group: dist.ProcessGroup | None = None
+        self.contiguous_cp = contiguous_cp
+        self.contiguous_cp_group: dist.ProcessGroup | None = None
         self.loop_schedule = loop_schedule
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
@@ -1836,7 +1837,7 @@ class DoryForCausalLM(
         return_dict: bool | None = None,
         compute_logits: bool = True,
         num_loops: int | None = None,
-        striped_cp: bool = False,
+        contiguous_cp: bool = False,
         final_hidden_only: bool = False,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast:
@@ -1862,7 +1863,7 @@ class DoryForCausalLM(
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
                 draw); ``None`` runs ``config.n_recurrent_loops``.
-            striped_cp: Confirm that the local embedding and position rows belong to this rank's stripe.
+            contiguous_cp: Confirm that the local embedding and position rows belong to this rank's contiguous block.
             final_hidden_only: Return just the final hidden state when requesting hidden states for fused loss.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
@@ -1886,13 +1887,13 @@ class DoryForCausalLM(
                 "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
                 f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
             )
-        group = self.striped_cp_group
+        group = self.contiguous_cp_group
         if group is not None and not is_thd:
-            raise ValueError("Striped context parallelism requires packed THD sequences")
-        if striped_cp != (group is not None):
-            raise ValueError("The batch striped_cp flag must match the active Dory CP layout")
+            raise ValueError("Contiguous context parallelism requires packed THD sequences")
+        if contiguous_cp != (group is not None):
+            raise ValueError("The batch contiguous_cp flag must match the active Dory CP layout")
         if group is not None and labels is not None and compute_logits:
-            raise ValueError("Shift targets before striped CP sharding and compute the loss on local rows")
+            raise ValueError("Shift targets before contiguous CP sharding and compute the loss on local rows")
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
@@ -1914,13 +1915,14 @@ class DoryForCausalLM(
                 packed["max_seqlen"] = int(kwargs["max_seqlen"])
             if group is not None:
                 if "cu_seqlens" not in packed:
-                    raise ValueError("Striped CP requires global cu_seqlens")
+                    raise ValueError("Contiguous CP requires global cu_seqlens")
                 offsets = packed["cu_seqlens"].tolist()
                 if "cu_seqlens_padded" in packed and packed.pop("cu_seqlens_padded").tolist() != offsets:
-                    raise ValueError("Striped CP expects a single cumulative length vector including alignment rows")
+                    raise ValueError("Contiguous CP expects a single cumulative length vector including alignment rows")
                 if (
                     len(offsets) < 2
                     or offsets[0] != 0
+                    or any(a >= b for a, b in zip(offsets, offsets[1:]))
                     or inputs_embeds.ndim != 2
                     or offsets[-1] != inputs_embeds.size(0) * group.size()
                     or positions.numel() != inputs_embeds.size(0)
@@ -1928,8 +1930,6 @@ class DoryForCausalLM(
                     raise ValueError("Packed offsets, local embeddings and positions disagree with the CP size")
                 if "sliding_attention" in self.config.layer_types:
                     packed["cp_halo"] = Halo(group, offsets, self.config.sliding_window, positions.device)
-                inputs_embeds = Repack.apply(group, inputs_embeds, False)
-                positions = Repack.apply(group, positions, False)
             attention_mask = None
         else:
             if use_cache and past_key_values is None:
@@ -1958,10 +1958,6 @@ class DoryForCausalLM(
             output_hidden_states=bool(output_hidden_states) and not final_hidden_only,
             **packed,
         )
-        if group is not None:
-            hidden = Repack.apply(group, hidden, True)
-            if all_hidden is not None:
-                all_hidden = tuple(Repack.apply(group, x, True) for x in all_hidden)
         if output_hidden_states:
             all_hidden = (hidden,) if final_hidden_only else all_hidden + (hidden,)
         logits = self.lm_head(hidden) if compute_logits else None
