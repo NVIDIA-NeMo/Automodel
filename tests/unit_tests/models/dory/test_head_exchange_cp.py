@@ -22,7 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, exchange_heads, exchange_tokens
 
 pytestmark = pytest.mark.cpu_only
 
@@ -62,8 +62,8 @@ def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None
 
     q, k, v = (local @ weight).view(-1, 16, 4).split((8, 4, 4), 1)
     if window is None:
-        heads = HeadExchange.apply(group, q, k, v)
-        output = TokenExchange.apply(group, _attention(*heads, offsets, None))
+        heads = exchange_heads(group, q, k, v)
+        output = exchange_tokens(group, _attention(*heads, offsets, None))
     else:
         halo = Halo(group, boundaries, window, torch.device("cpu"))
         output = halo.trim(_attention(*halo.expand(q, k, v), halo.offsets, window).flatten(1)).view_as(q)

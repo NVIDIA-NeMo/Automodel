@@ -74,7 +74,7 @@ from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory._fixed_output_layout import _OutputGroup
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.fixed_output import DoryFixedOutputStep
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, exchange_heads, exchange_tokens
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -974,9 +974,9 @@ class DoryAttention(nn.Module):
         # KV-cached decoding use SDPA with an explicit mask.
         if self.head_exchange_group is not None:
             if self.window is None:
-                q, k, v = HeadExchange.apply(self.head_exchange_group, q, k, v)
+                q, k, v = exchange_heads(self.head_exchange_group, q, k, v)
                 attended = self._core_attention_te(q, k, v, True, kwargs)
-                out = TokenExchange.apply(self.head_exchange_group, attended.view_as(q))
+                out = exchange_tokens(self.head_exchange_group, attended.view_as(q))
             else:
                 halo = kwargs["cp_halo"]
                 local: PackedSequenceKwargs = {

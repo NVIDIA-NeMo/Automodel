@@ -23,79 +23,47 @@ from typing import Protocol
 import torch
 import torch.distributed as dist
 from torch import Tensor
-
-
-class _ExchangeContext(Protocol):
-    group: dist.ProcessGroup
+from torch.distributed.nn.functional import all_to_all_single
 
 
 class _HaloContext(Protocol):
     halo: Halo
 
 
-def _exchange(group: dist.ProcessGroup, parts: tuple[Tensor, ...], to_heads: bool) -> tuple[Tensor, ...]:
-    """Transpose token and head ownership in one all-to-all.
+def exchange_heads(group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Gather packed tokens and split heads in one differentiable all-to-all.
 
     Args:
-        group: CP ranks in token order. Let P be the group size.
-        parts: One output or a Q/K/V tuple on the same device and of the same dtype.
-            Each tensor is [local_tokens, heads, head_dim] for a forward head exchange
-            or [global_tokens, heads / P, head_dim] for its inverse. Head counts can differ.
-        to_heads: True to gather tokens and shard heads, False for the inverse.
+        group: CP ranks in token order.
+        q: Local queries [tokens, query_heads, head_dim].
+        k: Local keys [tokens, kv_heads, head_dim].
+        v: Local values with the same shape as k.
 
     Returns:
-        New tensors in the opposite layout, in the same order as the inputs.
+        Contiguous Q/K/V with all tokens and one rank's share of each head axis.
     """
     p = group.size()
-    n = parts[0].size(0) if to_heads else parts[0].size(0) // p
-    d = parts[0].size(-1)
-    heads = [x.size(1) // p if to_heads else x.size(1) for x in parts]
-    send = parts[0].new_empty(p, n, sum(heads), d)
-    for src, dst in zip(parts, send.split(heads, dim=2), strict=True):
-        dst.copy_(src.unflatten(1, (p, -1)).transpose(0, 1) if to_heads else src.unflatten(0, (p, n)))
-    received = torch.empty_like(send)
-    dist.all_to_all_single(received, send, group=group)
+    blocks = [x.unflatten(1, (p, -1)).transpose(0, 1) for x in (q, k, v)]
+    send = torch.cat(blocks, dim=2)
+    received = all_to_all_single(torch.empty_like(send), send, group=group)
     del send
-    if to_heads:
-        return tuple(x.contiguous() for x in received.flatten(0, 1).split(heads, dim=1))
-    return tuple(x.transpose(0, 1).contiguous().flatten(1, 2) for x in received.split(heads, dim=2))
+    q, k, v = received.flatten(0, 1).split([x.size(2) for x in blocks], dim=1)
+    return q.contiguous(), k.contiguous(), v.contiguous()
 
 
-class HeadExchange(torch.autograd.Function):
-    """Exchange local Q/K/V rows for global rows of this rank's heads.
+def exchange_tokens(group: dist.ProcessGroup, output: Tensor) -> Tensor:
+    """Return all attention heads to the rank holding their residual and gate.
 
-    Inputs have shape [owned_tokens, heads, head_dim] with all query or KV heads
-    on a common device and dtype. Outputs own new storage of shape
-    [global_tokens, heads / group_size, head_dim]. Backward reverses the exchange.
+    Args:
+        group: CP ranks in token order.
+        output: Attention output [global_tokens, local_heads, head_dim].
+
+    Returns:
+        Contiguous output [local_tokens, all_heads, head_dim].
     """
-
-    @staticmethod
-    def forward(ctx: _ExchangeContext, group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
-        ctx.group = group
-        return _exchange(group, (q, k, v), True)
-
-    @staticmethod
-    def backward(ctx: _ExchangeContext, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
-        q, k, v = _exchange(ctx.group, grads, False)
-        return None, q, k, v
-
-
-class TokenExchange(torch.autograd.Function):
-    """Return all output heads to the rank holding their residual and gate.
-
-    The input is [global_tokens, local_query_heads, head_dim]. The result is a new
-    [owned_tokens, query_heads, head_dim] tensor of the same dtype and device.
-    Backward returns gradients to the head owners.
-    """
-
-    @staticmethod
-    def forward(ctx: _ExchangeContext, group: dist.ProcessGroup, output: Tensor) -> Tensor:
-        ctx.group = group
-        return _exchange(group, (output,), False)[0]
-
-    @staticmethod
-    def backward(ctx: _ExchangeContext, *grads: Tensor) -> tuple[None, Tensor]:
-        return None, _exchange(ctx.group, grads, True)[0]
+    send = output.contiguous().unflatten(0, (group.size(), -1))
+    received = all_to_all_single(torch.empty_like(send), send, group=group)
+    return received.transpose(0, 1).contiguous().flatten(1, 2)
 
 
 @dataclass(frozen=True)
