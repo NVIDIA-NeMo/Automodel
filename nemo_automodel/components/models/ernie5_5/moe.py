@@ -61,6 +61,7 @@ from nemo_automodel.components.models.ernie5_5.mtp_router import Ernie5_5MTPRout
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 
 # The supported pairs of ``BackendConfig.experts`` and ``BackendConfig.dispatcher``.
 _EXPERT_BACKENDS = (("torch", "torch"), ("torch_mm", "hybridep"))
@@ -75,6 +76,7 @@ def route(
     top_k: int,
     *,
     normalize: bool = True,
+    router_replay: RouterReplay | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return selected routing weights and expert IDs.
 
@@ -86,6 +88,7 @@ def route(
         expert_scale: Learnable FP32 per-expert scale of shape [experts].
         top_k: Number of distinct experts selected per token.
         normalize: Normalize selected unbiased scores when top_k exceeds one.
+        router_replay: Optional replay handle for the decoder gate.
 
     Returns:
         FP32 weights and integer expert IDs, each of shape [tokens, top_k].
@@ -109,7 +112,7 @@ def route(
         inputs = hidden.float()
         scores = torch.sigmoid(F.linear(inputs, gate_a)) + torch.sigmoid(F.linear(inputs, gate_b))
         indices = torch.topk(scores + correction, top_k, dim=-1).indices
-        weights = scores.gather(-1, indices)
+        weights, indices = replay_and_gather(router_replay, scores, indices)
         if normalize and top_k > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * expert_scale[indices]
@@ -120,7 +123,7 @@ class Ernie5_5Gate(Gate):
     """ERNIE 5.5 gate using AutoModel's MoE gate interface.
 
     The gate supports one expert group, sigmoid scores with a selection-only correction bias and FP32 routing
-    weights. The auxiliary loss, a gate bias and routing replay are not supported; the constructor raises
+    weights. The auxiliary loss and a gate bias are unsupported. The constructor raises
     ``ValueError`` for such a configuration. Routing uses the local token states of the calling process. Expert
     loads for the correction-bias update are accumulated only in training mode with gradients enabled, so a
     no-grad forward followed by its recomputation with gradients is counted once.
@@ -139,8 +142,7 @@ class Ernie5_5Gate(Gate):
                 buffer.
 
         Raises:
-            ValueError: If ``config`` does not meet these requirements or enables the auxiliary loss, a gate bias
-                or routing replay.
+            ValueError: If ``config`` does not meet these requirements or enables the auxiliary loss or a gate bias.
         """
         if config.gate_dtype != torch.float32:
             raise ValueError("ERNIE 5.5 requires FP32 gate storage")
@@ -150,8 +152,8 @@ class Ernie5_5Gate(Gate):
             raise ValueError("ERNIE 5.5 requires sigmoid scores and selection-only correction bias")
         if not config.router_weights_fp32:
             raise ValueError("ERNIE 5.5 requires FP32 routing weights")
-        if config.aux_loss_coeff != 0 or config.router_bias or config.enable_routing_replay:
-            raise ValueError("Auxiliary loss, gate bias and routing replay are not supported")
+        if config.aux_loss_coeff != 0 or config.router_bias:
+            raise ValueError("Auxiliary loss and gate bias are not supported")
         if not (config.force_e_score_correction_bias or config.gate_bias_update_factor > 0):
             raise ValueError("ERNIE 5.5 requires the selection correction-bias buffer")
         super().__init__(config, gate_precision=torch.float32)
@@ -206,6 +208,7 @@ class Ernie5_5Gate(Gate):
             self.routed_scaling_factor_param,
             self.topk,
             normalize=self.norm_topk_prob,
+            router_replay=self.router_replay if routing_state is None else None,
         )
         if routing_state is not None:
             return weights, indices, None
@@ -393,7 +396,7 @@ class Ernie5_5MoE(MoE):
             raise ValueError("ERNIE MoE requires pre-down routing and bias-free, ungated experts")
         if norm_eps <= 0:
             raise ValueError("norm_eps must be positive")
-        super().__init__(config, backend)
+        super().__init__(config, backend, gate=Ernie5_5Gate(config))
         self.shared_experts = Ernie5_5SharedExpert(self.shared_experts, beta=beta, linear_beta=linear_beta)
         # The shared constructor builds GroupedExpertsDeepEP for the HybridEP dispatcher in a job of several
         # processes and GroupedExperts otherwise. The two classes take the same activation callable under
@@ -407,7 +410,6 @@ class Ernie5_5MoE(MoE):
             self.experts.expert_activation_grouped = activation
         else:
             raise TypeError("Expected unsharded AutoModel GroupedExperts or GroupedExpertsDeepEP")
-        self.gate = Ernie5_5Gate(config)
         self.fc1_latent_proj.to(dtype=torch.float32)
         self.fc2_latent_proj.to(dtype=torch.float32)
         self.fc1_latent_proj = _make_callable_projection(self.fc1_latent_proj)
