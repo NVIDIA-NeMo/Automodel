@@ -23,7 +23,9 @@ from typing import Protocol
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.distributed.nn.functional import all_to_all_single
+from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+from nemo_automodel.components.models.common.utils import wait_for_collective
 
 
 class _HaloContext(Protocol):
@@ -45,7 +47,7 @@ def exchange_heads(group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) ->
     p = group.size()
     blocks = [x.unflatten(1, (p, -1)).transpose(0, 1) for x in (q, k, v)]
     send = torch.cat(blocks, dim=2)
-    received = all_to_all_single(torch.empty_like(send), send, group=group)
+    received = wait_for_collective(all_to_all_single_autograd(send, None, None, group))
     del send
     q, k, v = received.flatten(0, 1).split([x.size(2) for x in blocks], dim=1)
     return q.contiguous(), k.contiguous(), v.contiguous()
@@ -62,7 +64,7 @@ def exchange_tokens(group: dist.ProcessGroup, output: Tensor) -> Tensor:
         Contiguous output [local_tokens, all_heads, head_dim].
     """
     send = output.contiguous().unflatten(0, (group.size(), -1))
-    received = all_to_all_single(torch.empty_like(send), send, group=group)
+    received = wait_for_collective(all_to_all_single_autograd(send, None, None, group))
     return received.transpose(0, 1).contiguous().flatten(1, 2)
 
 
