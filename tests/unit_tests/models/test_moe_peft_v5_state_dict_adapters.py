@@ -345,11 +345,13 @@ def test_nemotron_linear_adapter_export_loads_into_hf(tmp_path: Path, monkeypatc
     torch.testing.assert_close(actual_logits, expected_logits, rtol=1e-5, atol=1e-6)
 
 
-def test_glm_expert_lora_export_changes_hf_logits_like_the_native_model(tmp_path: Path) -> None:
+@pytest.mark.parametrize("moe_rank_scaling", [False, True], ids=["one-rank", "mixed-ranks"])
+def test_glm_expert_lora_export_changes_hf_logits_like_the_native_model(tmp_path: Path, moe_rank_scaling: bool) -> None:
     """A native GLM adapter on routed experts must act the same through HF PEFT.
 
     Transformers v5 has no per-expert modules for GLM. An export that names them in
-    ``target_modules`` loads with warnings only, and the expert update is lost.
+    ``target_modules`` loads with warnings only, and the expert update is lost. With
+    ``moe_rank_scaling`` the experts train at half the rank of the attention projection.
     """
     pytest.importorskip("peft", minversion="0.19.1")
     from peft import LoraConfig, PeftModel
@@ -394,7 +396,13 @@ def test_glm_expert_lora_export_changes_hf_logits_like_the_native_model(tmp_path
     with torch.no_grad():
         base_logits = model(input_ids).logits
     # Attention targets keep PEFT from raising for lack of any match, as in the GLM LoRA recipes.
-    peft_config = PeftConfig(target_modules=["*.self_attn.o_proj", "*.mlp.experts"], dim=2, alpha=4, use_triton=False)
+    peft_config = PeftConfig(
+        target_modules=["*.self_attn.o_proj", "*.mlp.experts"],
+        dim=4,
+        alpha=8,
+        use_triton=False,
+        moe_rank_scaling=moe_rank_scaling,
+    )
     apply_lora_to_linear_modules(model, peft_config)
     with torch.no_grad():
         for name, parameter in model.named_parameters():
