@@ -25,34 +25,103 @@ import torch.distributed as dist
 from torch import Tensor
 
 
-def _exchange(group: dist.ProcessGroup, parts: tuple[Tensor, ...], to_heads: bool) -> tuple[Tensor, ...]:
-    """Transpose contiguous token blocks and GQA head groups, coalescing Q/K/V into one all-to-all."""
+@dataclass(frozen=True)
+class PairedHeads:
+    """One full-attention plan shared across layers and checkpoint replays.
+
+    The group has two consecutive CP groups. A destination owns a contiguous
+    range of query heads for both independent packs. Rows arrive in pack
+    order, including when the two source packs have different token counts.
+    """
+
+    group: dist.ProcessGroup
+    splits: list[int]
+    offsets: Tensor
+    longest: int
+    same_loops: bool
+
+    @classmethod
+    def plan(
+        cls, group: dist.ProcessGroup, offsets: Tensor, boundaries: list[int], loops: int, min_delta: int
+    ) -> PairedHeads | None:
+        """Choose once per pack using the difference in sums of squared document lengths.
+
+        Args:
+            group: Flattened (dp_shard, cp) group, in that order.
+            offsets: Global cumulative lengths for this CP pack, including padding.
+            boundaries: The same offsets already resolved on the host by input validation.
+            loops: Number of recurrent visits for this pack.
+            min_delta: Minimum difference in quadratic work to justify sharing heads.
+        """
+        width = group.size()
+        cp = width // 2
+        lengths = [b - a for a, b in zip(boundaries, boundaries[1:])]
+        work = sum(n * n for n in lengths)
+        summary = offsets.new_tensor([work, len(lengths), boundaries[-1], max(lengths), loops], dtype=torch.long)
+        gathered = summary.new_empty(width, summary.numel())
+        dist.all_gather_into_tensor(gathered.view(-1), summary, group=group)
+        stats = gathered.tolist()
+        a, b = stats[0], stats[cp]
+        if any(row != stats[(i // cp) * cp] for i, row in enumerate(stats)):
+            raise ValueError("CP peers must agree on pack shape, attention work and recurrent loop count")
+        if abs(a[0] - b[0]) < min_delta:
+            return None
+
+        # Only exchange the variable-length boundaries if we will use them.
+        count = max(a[1], b[1]) + 1
+        padded = torch.nn.functional.pad(offsets, (0, count - offsets.numel()))
+        packs = offsets.new_empty(width, count)
+        dist.all_gather_into_tensor(packs.view(-1), padded, group=group)
+        combined = torch.cat((packs[0, : a[1] + 1], packs[cp, 1 : b[1] + 1] + a[2]))
+        return cls(group, [a[2] // cp] * cp + [b[2] // cp] * cp, combined, max(a[3], b[3]), a[4] == b[4])
+
+
+def _exchange(layout: dist.ProcessGroup | PairedHeads, parts: tuple[Tensor, ...], to_heads: bool) -> tuple[Tensor, ...]:
+    """Transpose blocks and head groups with one all-to-all, including unequal paired packs."""
+    group = layout.group if isinstance(layout, PairedHeads) else layout
     p = group.size()
-    n = parts[0].size(0) if to_heads else parts[0].size(0) // p
-    d = parts[0].size(-1)
-    heads = [x.size(1) // p if to_heads else x.size(1) for x in parts]
-    send = parts[0].new_empty(p, n, sum(heads), d)
-    for src, dst in zip(parts, send.split(heads, dim=2), strict=True):
-        dst.copy_(src.unflatten(1, (p, -1)).transpose(0, 1) if to_heads else src.unflatten(0, (p, n)))
-    received = torch.empty_like(send)
-    dist.all_to_all_single(received, send, group=group)
-    del send
+    splits = layout.splits if isinstance(layout, PairedHeads) else None
+    n = parts[0].size(0) if to_heads else (splits[group.rank()] if splits else parts[0].size(0) // p)
+    heads = [max(1, x.size(1) // p) if to_heads else x.size(1) for x in parts]
+    shape = (sum(heads), parts[0].size(-1))
     if to_heads:
-        return tuple(x.contiguous() for x in received.flatten(0, 1).split(heads, dim=1))
-    return tuple(x.transpose(0, 1).contiguous().flatten(1, 2) for x in received.split(heads, dim=2))
+        send = parts[0].new_empty(p, n, *shape)
+        for x, dst in zip(parts, send.split(heads, dim=2), strict=True):
+            if x.size(1) < p:
+                # One KV head per CP rank. Adjacent destinations split the queries for that head.
+                dst.unflatten(0, (p // 2, 2)).copy_(x.transpose(0, 1)[:, None, :, None, :])
+            else:
+                dst.copy_(x.unflatten(1, (p, -1)).transpose(0, 1))
+        received = send.new_empty(sum(splits) if splits else n * p, *shape)
+        dist.all_to_all_single(received, send.flatten(0, 1), output_split_sizes=splits, group=group)
+        del send
+        return tuple(x.contiguous() for x in received.split(heads, dim=1))
+
+    send = parts[0].contiguous() if len(parts) == 1 else torch.cat(parts, dim=1)
+    received = send.new_empty(p * n, *shape)
+    dist.all_to_all_single(received, send, input_split_sizes=splits, group=group)
+    del send
+    unpacked = received.view(p, n, *shape).transpose(0, 1)
+    return tuple(x.contiguous().flatten(1, 2) for x in unpacked.split(heads, dim=2))
 
 
 class HeadExchange(torch.autograd.Function):
     """Give each attention rank a subset of heads at all positions of the global pack."""
 
     @staticmethod
-    def forward(ctx: Any, group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
+    def forward(
+        ctx: Any, group: dist.ProcessGroup | PairedHeads, q: Tensor, k: Tensor, v: Tensor
+    ) -> tuple[Tensor, ...]:
         ctx.group = group
+        ctx.shared_kv = isinstance(group, PairedHeads) and k.size(1) < group.group.size()
         return _exchange(group, (q, k, v), True)
 
     @staticmethod
     def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
         q, k, v = _exchange(ctx.group, grads, False)
+        if ctx.shared_kv:
+            k = k.unflatten(1, (-1, 2)).sum(2)
+            v = v.unflatten(1, (-1, 2)).sum(2)
         return None, q, k, v
 
 
@@ -60,7 +129,7 @@ class TokenExchange(torch.autograd.Function):
     """Return all output heads to the rank holding their residual and gate."""
 
     @staticmethod
-    def forward(ctx: Any, group: dist.ProcessGroup, output: Tensor) -> Tensor:
+    def forward(ctx: Any, group: dist.ProcessGroup | PairedHeads, output: Tensor) -> Tensor:
         ctx.group = group
         return _exchange(group, (output,), False)[0]
 

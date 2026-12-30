@@ -70,7 +70,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, PairedHeads, TokenExchange
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -115,6 +115,7 @@ class PackedSequenceKwargs(TypedDict, total=False):
         cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
         cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
         max_seqlen: Longest (padded) document length.
+        cp_pair: Optional shared full-attention plan for two data shards.
         cp_halo: Overlap plan for sliding attention at document cuts.
     """
 
@@ -123,6 +124,7 @@ class PackedSequenceKwargs(TypedDict, total=False):
     cu_seqlens_padded: torch.Tensor
     max_seqlen: int
     cp_halo: Halo
+    cp_pair: PairedHeads
 
 
 class _BlockInputs(PackedSequenceKwargs, total=False):
@@ -648,6 +650,7 @@ class DoryAttention(nn.Module):
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
         self.cp_size = 1
+        self.paired_te_attn: nn.Module | None = None
         self.head_exchange_group: dist.ProcessGroup | None = None
         self.te_attn = None
         if self.attn_impl == "te":
@@ -658,7 +661,7 @@ class DoryAttention(nn.Module):
         return DotProductAttention(
             num_attention_heads=self.num_heads // partitions,
             kv_channels=self.head_dim,
-            num_gqa_groups=self.num_kv_heads // partitions,
+            num_gqa_groups=max(1, self.num_kv_heads // partitions),
             attn_mask_type="causal",
             softmax_scale=self.softmax_scale,
             attention_dropout=0.0,
@@ -793,7 +796,8 @@ class DoryAttention(nn.Module):
             max_seqlen = kwargs.get("max_seqlen")
             if max_seqlen is None:
                 max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
-            out = self.te_attn(
+            kernel = self.paired_te_attn if "cp_pair" in kwargs else self.te_attn
+            out = kernel(
                 q,
                 k,
                 v,
@@ -941,9 +945,13 @@ class DoryAttention(nn.Module):
         # KV-cached decoding use SDPA with an explicit mask.
         if self.head_exchange_group is not None:
             if self.window is None:
-                q, k, v = HeadExchange.apply(self.head_exchange_group, q, k, v)
+                pair = kwargs.get("cp_pair")
+                layout = pair if pair is not None else self.head_exchange_group
+                if pair is not None:
+                    kwargs = dict(kwargs, cu_seqlens=pair.offsets, max_seqlen=pair.longest)
+                q, k, v = HeadExchange.apply(layout, q, k, v)
                 attended = self._core_attention_te(q, k, v, True, kwargs)
-                out = TokenExchange.apply(self.head_exchange_group, attended.view_as(q))
+                out = TokenExchange.apply(layout, attended.view_as(q))
             else:
                 halo = kwargs["cp_halo"]
                 local: PackedSequenceKwargs = {
@@ -1384,6 +1392,12 @@ class DoryBackbone(nn.Module):
         state = input_h
         truncation = self.truncation_depth if self.training else None
         grad_start = 0 if truncation is None or truncation >= num_loops else num_loops - truncation
+        # A data peer can have fewer recurrent visits, including detached visits.
+        # Keep those collectives within the CP group. Input/output still pair.
+        recurrent_kw = kw
+        if "cp_pair" in kw and not kw["cp_pair"].same_loops:
+            recurrent_kw = kw.copy()
+            del recurrent_kw["cp_pair"]
         for loop_idx in range(num_loops):
             with torch.set_grad_enabled(torch.is_grad_enabled() and loop_idx >= grad_start):
                 h = justnorm(state + input_h)
@@ -1392,7 +1406,7 @@ class DoryBackbone(nn.Module):
                 # Truncated (no-grad) loops record no hidden states: training asks for them only for the final one,
                 # and keeping every block output of an un-checkpointed loop would cost one activation per block.
                 loop_hidden = all_hidden if loop_idx >= grad_start else None
-                h = self._run_segment(recurrent, h, rope, loop_idx * c.num_hidden_layers, loop_hidden, **kw)
+                h = self._run_segment(recurrent, h, rope, loop_idx * c.num_hidden_layers, loop_hidden, **recurrent_kw)
                 state = justnorm(h)
 
         h = self._run_segment(blocks[n_in + n_rec :], state, rope, 0, all_hidden, **kw)
@@ -1600,6 +1614,9 @@ class DoryForCausalLM(
             exchanges heads and sliding attention exchanges boundary rows.
             Leave disabled for the standard TE batch sharder. For grouped activation checkpointing with
             repeated FSDP blocks, include the recurrent layers in ``fsdp_root_layers`` for replay.
+        pair_full_attention_min_delta: With head exchange and two data shards, share full-attention heads
+            when the packs' sums of squared padded document lengths differ by at least this positive threshold.
+            Set according to the cost of communication on the target hardware. Disabled by default.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
             rank) with a ``loop_schedule``: ranks may draw different loop counts, and FSDP2 parallelization raises
@@ -1638,6 +1655,7 @@ class DoryForCausalLM(
         checkpoint_free_layers: int = 0,
         fuse_packed_rotary_norm: bool = False,
         head_exchange_cp: bool = False,
+        pair_full_attention_min_delta: int | None = None,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1656,6 +1674,10 @@ class DoryForCausalLM(
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
+        if pair_full_attention_min_delta is not None and (not head_exchange_cp or pair_full_attention_min_delta <= 0):
+            raise ValueError("pair_full_attention_min_delta requires head_exchange_cp=True and a positive threshold")
+        self.pair_full_attention_min_delta = pair_full_attention_min_delta
+        self.pair_group: dist.ProcessGroup | None = None
         self.head_exchange_cp = head_exchange_cp
         self.head_exchange_group: dist.ProcessGroup | None = None
         self.loop_schedule = loop_schedule
@@ -1930,6 +1952,13 @@ class DoryForCausalLM(
                     raise ValueError("Packed offsets, local embeddings and positions disagree with the CP size")
                 if "sliding_attention" in self.config.layer_types:
                     packed["cp_halo"] = Halo(group, offsets, self.config.sliding_window, positions.device)
+                if self.pair_group is not None and self.pair_full_attention_min_delta is not None and self.training:
+                    loops = self.config.n_recurrent_loops if num_loops is None else num_loops
+                    pair = PairedHeads.plan(
+                        self.pair_group, packed["cu_seqlens"], offsets, loops, self.pair_full_attention_min_delta
+                    )
+                    if pair is not None:
+                        packed["cp_pair"] = pair
             attention_mask = None
         else:
             if use_cache and past_key_values is None:

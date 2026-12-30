@@ -205,6 +205,8 @@ def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh)
                 attention.cp_size = size
                 if attention.window is None:
                     attention.te_attn = attention._make_te_attention(size)
+                    if dory.pair_group is not None:
+                        attention.paired_te_attn = attention._make_te_attention(2 * size)
         return
     cp_ranks = dist.get_process_group_ranks(cp_group)
     cp_stream = torch.cuda.Stream()
@@ -330,6 +332,17 @@ class DoryModelParallelizer(ModelParallelizer):
                 raise ValueError("Dory uses its model-owned tensor-parallel plan; a custom tp_plan is not supported.")
             tp_shard_plan = dory_tensor_parallel_plan(model)
         if "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1:
+            if dory.pair_full_attention_min_delta is not None:
+                cp = device_mesh["cp"].size()
+                pair_mesh = get_flat_mesh(device_mesh, dp_shard_cp_mesh_name)
+                if pair_mesh.size() != 2 * cp:
+                    raise ValueError("Paired full attention requires exactly two data shards per replica")
+                kv = dory.config.num_key_value_heads
+                if dory.config.num_attention_heads % (2 * cp) or (kv != cp and kv % (2 * cp)):
+                    raise ValueError(
+                        "Paired full attention requires even query head splits and one or even KV heads per CP rank"
+                    )
+                dory.pair_group = pair_mesh.get_group()
             _configure_context_parallel_attention(model, device_mesh["cp"])
         return super()._apply(
             model=model,
