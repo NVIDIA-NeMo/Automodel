@@ -68,6 +68,7 @@ class ChunkGatedDeltaRule(Protocol):
         output_final_state: bool,
         use_qk_l2norm_in_kernel: bool,
         cu_seqlens: torch.Tensor | None = None,
+        cu_seqlens_cpu: torch.Tensor | None = None,
         cp_context: FLACPContext | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run the chunked gated delta rule; returns the output and the final state (None unless requested)."""
@@ -120,6 +121,7 @@ def gated_delta_product(
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
     cp_context: FLACPContext | None = None,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Run the GDP recurrence over packed sequences.
 
@@ -136,6 +138,8 @@ def gated_delta_product(
         output_final_state: Also return the state after every sequence's last token.
         cp_context: fla context-parallel context of the virtual sequence (``m`` steps per token); only with
             ``kernel="fla"``. The state then flows across the ranks of its group.
+        cu_seqlens_cpu: Optional int64 CPU tensor of shape [sequences + 1] with the same physical boundaries.
+            For local FLA partitions, use these host offsets to build chunk indices and return a contiguous readout.
 
     Returns:
         The output, a tensor of shape [tokens, value_heads, value_dim] in the dtype of ``value``, and the final
@@ -148,8 +152,9 @@ def gated_delta_product(
         raise ValueError(f"Dory2 gated_delta_product kernel must be one of {sorted(_KERNELS)}, got {kernel!r}")
     if cp_context is not None and kernel != "fla":
         raise ValueError("Dory2 context parallelism runs the GDP recurrence with gated_delta_product='fla'")
+    metadata = {"cu_seqlens_cpu": cu_seqlens_cpu} if kernel == "fla" and cu_seqlens_cpu is not None else {}
     return _KERNELS[kernel](
-        query, key, value, log_decay, beta, cu_seqlens, initial_state, output_final_state, cp_context
+        query, key, value, log_decay, beta, cu_seqlens, initial_state, output_final_state, cp_context, **metadata
     )
 
 
@@ -383,6 +388,8 @@ def _gdp_fla(
     initial_state: torch.Tensor | None,
     output_final_state: bool,
     cp_context: FLACPContext | None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """:func:`gated_delta_product` through fla's chunked gated delta rule (arguments and results as there).
 
@@ -403,9 +410,6 @@ def _gdp_fla(
     virtual_query[:, -1] = query
     virtual_decay = log_decay.new_zeros(tokens, num_householder, value_heads, dtype=torch.float32)
     virtual_decay[:, 0] = log_decay
-    kwargs = (
-        {"cp_context": cp_context} if cp_context is not None else {"cu_seqlens": cu_seqlens.long() * num_householder}
-    )
     output, final = chunk_gated_delta_rule(
         virtual_query.view(1, tokens * num_householder, key_heads, key_dim),
         key.unsqueeze(0).to(dtype),
@@ -416,10 +420,15 @@ def _gdp_fla(
         initial_state=initial_state,
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=True,
-        **kwargs,
+        cu_seqlens=cu_seqlens.long() * num_householder if cp_context is None else None,
+        cu_seqlens_cpu=cu_seqlens_cpu * num_householder if cu_seqlens_cpu is not None and cp_context is None else None,
+        cp_context=cp_context,
     )
-    output = output.view(tokens, num_householder, value_heads, -1)[:, -1]
-    return output.to(value.dtype), final
+    output = output.view(tokens, num_householder, value_heads, -1)[:, -1].to(value.dtype)
+    if cu_seqlens_cpu is not None:
+        # A view would retain the output buffer for every virtual row until the partitions are concatenated.
+        output = output.contiguous()
+    return output, final
 
 
 _KERNELS: dict[str, Callable[..., tuple[torch.Tensor, torch.Tensor | None]]] = {"torch": _gdp_loop, "fla": _gdp_fla}
