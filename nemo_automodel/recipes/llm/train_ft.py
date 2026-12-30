@@ -32,6 +32,7 @@ import pathlib
 import time
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from nemo_automodel.components.training.batch import move_batch_to_device
@@ -237,6 +238,25 @@ def _supports_loss_weights(loss_fn: nn.Module) -> bool:
     # claim otherwise) or raises TypeError on the first microbatch, long after
     # setup could have caught it. Require the parameter by name.
     return any(parameter.name == "loss_weights" for parameter in parameters)
+
+
+def _validate_channel_names(names: tuple[str, ...]) -> None:
+    """Check ordered names once before reducing position-indexed channel counters."""
+    if torch.distributed.is_initialized():
+        vocabularies: list[tuple[str, ...] | None] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(vocabularies, names)
+        if any(other != names for other in vocabularies):
+            raise ValueError("channel_loss requires identical channel names and ordering on every rank")
+
+
+def _supports_per_token_loss_callback(loss_fn: nn.Module) -> bool:
+    """Return whether ``loss_fn`` accepts the ``on_per_token_loss`` observer contract."""
+    call = loss_fn.forward if isinstance(loss_fn, nn.Module) else loss_fn
+    try:
+        parameters = inspect.signature(call).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(parameter.name == "on_per_token_loss" for parameter in parameters)
 
 
 def _get_domain_mixture_blend(dataloader_config: DataloaderConfig) -> tuple[list[str], list[float]]:
@@ -494,6 +514,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # Standard next-token training does not enter a recipe-level autocast context.
     _forward_autocast_dtype: torch.dtype | None = None
     domain_mixture = None
+    channel_loss = None
     # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
     _benchmark_summary: BenchmarkSummary | None = None
     # OSFT: set in setup() when the config has an ``osft:`` section.
@@ -889,6 +910,34 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             )
 
         self.dataloader = materialize_loader(dataloader_config)
+        self.channel_loss = None
+        channel_loss_cfg = self.cfg.channel_loss
+        if channel_loss_cfg is not None:
+            if self.pp_enabled:
+                raise ValueError(
+                    "channel_loss does not currently support pipeline parallelism because the pipeline "
+                    "target contract does not carry per-token channel IDs"
+                )
+            if not _supports_per_token_loss_callback(self.loss_fn):
+                raise ValueError(
+                    f"channel_loss requires a loss function that accepts on_per_token_loss, "
+                    f"got {type(self.loss_fn).__name__}"
+                )
+            reduction = getattr(self.loss_fn, "reduction", None)
+            if reduction != "sum":
+                raise ValueError(f"channel_loss requires a loss function with reduction='sum'; got {reduction!r}")
+            channel_names = getattr(self.dataloader, "channel_names", None) or getattr(
+                getattr(self.dataloader, "dataset", None), "channel_names", None
+            )
+            channel_names = tuple(channel_names or ())
+            _validate_channel_names(channel_names)
+            if not channel_names:
+                raise ValueError(
+                    f"channel_loss requires channel_names from the training dataset (key={channel_loss_cfg.channel_key!r})"
+                )
+            self.channel_loss = channel_loss_cfg.build(channel_names)
+            if self.dist_env.is_main:
+                logger.info("Channel loss enabled for %d channels", len(channel_names))
         packing = dataloader_config.packing
         self.pack_size = packing.packed_sequence_size if packing is not None else None
         self.val_dataloaders = {
@@ -1299,6 +1348,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if key not in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
             }
         batch = move_batch_to_device(batch, self.dist_env.device)
+        tracker = getattr(self, "channel_loss", None) if is_train else None
+        channel_ids = None
+        if tracker is not None:
+            channel_ids = tracker.training_ids(batch)
+        elif getattr(self, "channel_loss", None) is not None:
+            batch.pop("channel_ids", None)
+            batch.pop("channel_id", None)
         model = self.model_parts[0] if hasattr(self, "model_parts") else None
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
         mtp_cp_enabled = not self.pp_enabled and self._get_cp_group_size() > 1 and model.supports.mtp_enabled
@@ -1325,6 +1381,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_chunks=self.pp.pp_batch_size // self.pp.pp_microbatch_size if self.pp_enabled else 1,
         )
         train_ctx, batch = cp_sharder.shard(batch)
+        if channel_ids is not None:
+            channel_ids = cp_sharder.shard_token_tensor(channel_ids, seq_dim=1, fill=0)
         mtp_per_depth_targets = None
         if mtp_cp_inputs is not None:
             batch["mtp_per_depth_input_ids"] = tuple(
@@ -1532,6 +1590,13 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # list below, so it would otherwise keep full-vocab logits
                     # alive past this point.
                     del verifier_logits
+                # Only the main head contributes channel metrics.
+                main_loss_kwargs = loss_distributed_kwargs
+                if tracker is not None and channel_ids is not None:
+                    observer = partial(
+                        tracker.accumulate, channel_ids=channel_ids, labels=labels, ignore_index=ignore_index
+                    )
+                    main_loss_kwargs = {**loss_distributed_kwargs, "on_per_token_loss": observer}
                 local_loss = calculate_loss(
                     self.loss_fn,
                     logits=logits_for_loss,
@@ -1540,7 +1605,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     hidden_states=hidden_states_for_loss,
                     lm_weight=shared_lm_weight,
                     num_label_tokens=num_label_tokens,
-                    **loss_distributed_kwargs,
+                    **main_loss_kwargs,
                 )
                 if is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
                     if mtp_per_depth_targets is not None or mtp_seq_idx is not None:
@@ -1686,6 +1751,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_loops = self._draw_num_loops()
 
         loss_buffer = []
+        if self.channel_loss is not None:
+            self.channel_loss.reset_step(self.dist_env.device)
 
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=self.pp_enabled)
 
@@ -1705,6 +1772,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if i == 0:
                 prepare_after_first_microbatch()
 
+        channel_metrics = {}
+        if self.channel_loss is not None:
+            channel_metrics = self.channel_loss.reduce_and_format_metrics(
+                lambda tensor: self._dp_allreduce(tensor, include_cp=True), expected_tokens=num_label_tokens
+            )
         synchronize_tp_replica_gradients(self.model_parts, self.device_mesh)
         osft_projector = self.osft_projector
         project_before_clip = (
@@ -1808,6 +1880,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
                 metrics[f"domain_mixture/{name}_label_tokens"] = count
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
+        metrics.update(channel_metrics)
 
         return MetricsSample(
             step=self.step_scheduler.step,
@@ -2121,6 +2194,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 log_data.metrics["mfu"],
             )
         )
+        if self.channel_loss is not None:
+            ch_parts = [
+                f"loss_{name} {log_data.metrics[f'loss_{name}']:.4f} (tokens={log_data.metrics.get(f'tokens_{name}', 0)})"
+                if f"loss_{name}" in log_data.metrics
+                else f"tokens_{name} {log_data.metrics.get(f'tokens_{name}', 0)}"
+                for name in self.channel_loss.names
+            ]
+            if ch_parts:
+                logger.info("step %s | channel_loss | %s", log_data.step, " | ".join(ch_parts))
         torch.cuda.reset_peak_memory_stats()
 
 

@@ -840,9 +840,13 @@ def test_chat_dataset_config_positional_layout_is_unchanged():
     assert cfg.skip_invalid_samples is True
     assert cfg.mask_generation_prompt is False
     assert cfg.chat_template_kwargs is None
-    assert [f.name for f in dataclasses.fields(tcd.ChatDatasetConfig)][-2:] == [
+    assert cfg.channel_key is None
+    assert cfg.default_channel == "default"
+    assert [f.name for f in dataclasses.fields(tcd.ChatDatasetConfig)][-4:] == [
         "mask_generation_prompt",
         "chat_template_kwargs",
+        "channel_key",
+        "default_channel",
     ]
 
 

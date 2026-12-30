@@ -61,6 +61,7 @@
 # -------------------------------------------------------------------------------
 
 
+from collections.abc import Callable
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as metadata_version
 from typing import Literal
@@ -167,6 +168,7 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
         num_label_tokens: int | None = None,
         grad_reduce_group: dist.ProcessGroup | None = None,
         loss_weights: torch.Tensor | None = None,
+        on_per_token_loss: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         """Compute fused linear cross entropy matching PyTorch behavior.
 
@@ -183,6 +185,9 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
                 when ``lm_weight`` is a sharded DTensor.
             loss_weights: Optional per-token multipliers matching
                 ``labels.shape``. Only supported with ``reduction="sum"``.
+            on_per_token_loss: Optional observer receiving detached unweighted
+                per-token losses of shape matching ``labels.shape`` before
+                ``loss_weights`` or reduction. Only supported with ``reduction="sum"``.
 
         Returns:
             Scalar loss tensor on the same device as ``hidden_states``. The
@@ -241,6 +246,10 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
         # Both options only apply to the cce kernel.
         cce_opts = {"filter_eps": None, "accum_e_fp32": True} if self.impl == "cce" else {}
 
+        need_per_token = loss_weights is not None or on_per_token_loss is not None
+        if on_per_token_loss is not None and self.reduction != "sum":
+            raise ValueError("on_per_token_loss is only supported when reduction is 'sum'")
+
         # Compute loss with shift=False to match PyTorch behavior
         loss = linear_cross_entropy(
             hidden_states,
@@ -248,13 +257,17 @@ class FusedLinearCrossEntropy(LinearCrossEntropy):
             targets=labels,
             ignore_index=self.ignore_index,
             softcap=softcap,
-            reduction="none" if loss_weights is not None else self.reduction,
+            reduction="none" if need_per_token else self.reduction,
             shift=False,  # Match PyTorch behavior
             impl=self.impl,
             **cce_opts,
         )
+        if on_per_token_loss is not None:
+            on_per_token_loss(loss.detach())
         if loss_weights is not None:
             loss = (loss * loss_weights).sum()
+        elif need_per_token:
+            loss = loss.sum()
         if num_label_tokens is not None:
             if self.reduction != "sum":
                 raise ValueError("num_label_tokens is only supported when reduction is 'sum'")

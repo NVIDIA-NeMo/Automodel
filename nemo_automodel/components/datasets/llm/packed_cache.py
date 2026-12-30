@@ -190,7 +190,7 @@ def packed_dataset_key(
     indices = sorted({round(i * (n - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if n else []
     # Only the fields that packing reads, so metadata that Arrow cannot store does not fail the key.
     rows = [
-        {field: row[field] for field in ("input_ids", "labels", "loss_mask") if field in row}
+        {field: row[field] for field in ("input_ids", "labels", "loss_mask", "channel_id") if field in row}
         for row in (dataset[index] for index in indices)
     ]
     rendered_settings = json.dumps(dict(settings), sort_keys=True)

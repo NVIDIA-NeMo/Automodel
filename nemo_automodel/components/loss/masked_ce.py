@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -45,6 +47,7 @@ class MaskedCrossEntropy(nn.Module):
         mask: torch.Tensor | None = None,
         num_label_tokens: int | None = None,
         loss_weights: torch.Tensor | None = None,
+        on_per_token_loss: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         """
         Compute the masked cross-entropy loss between logits and targets.
@@ -64,6 +67,9 @@ class MaskedCrossEntropy(nn.Module):
                 normalize a sum-reduced loss.
             loss_weights: Optional per-token multipliers with the same shape as
                 ``labels``. Only supported with ``reduction="sum"``.
+            on_per_token_loss: Optional observer receiving detached unweighted
+                per-token losses of shape matching ``labels.shape`` before
+                ``loss_weights`` or reduction. Only supported with ``reduction="sum"``.
 
         Returns:
             torch.Tensor: The computed loss as a scalar tensor.
@@ -100,10 +106,17 @@ class MaskedCrossEntropy(nn.Module):
         if isinstance(labels, DTensor):
             labels = labels.full_tensor()
 
-        reduction = "none" if loss_weights is not None else self.reduction
+        need_per_token = loss_weights is not None or on_per_token_loss is not None
+        if on_per_token_loss is not None and self.reduction != "sum":
+            raise ValueError("on_per_token_loss is only supported when reduction is 'sum'")
+        reduction = "none" if need_per_token else self.reduction
         loss = F.cross_entropy(logits, labels, ignore_index=self.ignore_index, reduction=reduction)
+        if on_per_token_loss is not None:
+            on_per_token_loss(loss.detach().reshape(labels_shape))
         if loss_weights is not None:
             loss = (loss * loss_weights).sum()
+        elif need_per_token:
+            loss = loss.sum()
         if num_label_tokens is not None:
             if self.reduction != "sum":
                 raise ValueError("num_label_tokens is only supported when reduction is 'sum'")

@@ -63,6 +63,7 @@ if TYPE_CHECKING:
     from nemo_automodel.components.loss.mtp import MTPLossConfig
     from nemo_automodel.components.optim.optimizer import OptimizerConfig
     from nemo_automodel.components.training.benchmark_summary import BenchmarkSummaryConfig
+    from nemo_automodel.components.training.channel_loss import ChannelLossConfig
     from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig
     from nemo_automodel.components.training.embedding_row_repair import EmbeddingRowRepairConfig
     from nemo_automodel.components.training.prewarm import PrewarmConfig
@@ -440,7 +441,7 @@ class RecipeConfig:
         dataset_node, dataloader_node = self._dataset_and_dataloader_nodes()
         if dataset_node is None:
             return None
-        return self._resolve_dataloader(dataset_node, dataloader_node)
+        return self._resolve_dataloader(dataset_node, dataloader_node, inject_channel_key=True)
 
     def _dataset_and_dataloader_nodes(
         self,
@@ -471,7 +472,9 @@ class RecipeConfig:
             return make_packing_config(ps.pop("packing_strategy", "thd"), ps)
         return None
 
-    def _resolve_dataloader(self, dataset_node: Any, dataloader_node: Any) -> "DataloaderConfig":
+    def _resolve_dataloader(
+        self, dataset_node: Any, dataloader_node: Any, *, inject_channel_key: bool = False
+    ) -> "DataloaderConfig":
         """Resolve YAML dataset/loader blocks into one typed dataloader config."""
         from torch.utils.data import DataLoader
         from torchdata.stateful_dataloader import StatefulDataLoader
@@ -490,6 +493,15 @@ class RecipeConfig:
         target, dataset_kwargs = _callable_and_kwargs(dataset_node)
         dataset_kwargs.pop("tokenizer", None)
         dataset_config = make_dataset_config(target, dataset_kwargs)
+        if inject_channel_key and (channel_cfg := self.channel_loss) is not None:
+            from nemo_automodel.components.datasets.llm.chat_dataset import ChatDatasetConfig
+
+            if isinstance(dataset_config, ChatDatasetConfig):
+                dataset_config = replace(
+                    dataset_config,
+                    channel_key=dataset_config.channel_key or channel_cfg.channel_key,
+                    default_channel=dataset_kwargs.get("default_channel", channel_cfg.default_channel),
+                )
         # Domain mixtures need real dataset IDs; other benchmark datasets mock unless explicitly configured.
         if (
             self._is_benchmark_run
@@ -920,6 +932,17 @@ class RecipeConfig:
 
         node = self._raw.get("embedding_row_repair", None)
         return EmbeddingRowRepairConfig(**_section_kwargs(node)) if node else None
+
+    @cached_property
+    def channel_loss(self) -> "ChannelLossConfig | None":
+        """Resolve the optional per-channel SFT loss tracking configuration."""
+        from nemo_automodel.components.training.channel_loss import ChannelLossConfig
+
+        node = self._raw.get("channel_loss", None)
+        if node is None:
+            return None
+        cfg = ChannelLossConfig(**_section_kwargs(node))
+        return cfg if cfg.enabled else None
 
     @cached_property
     def domain_mixture(self) -> "DomainMixtureConfig | None":
