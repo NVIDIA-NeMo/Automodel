@@ -2111,7 +2111,7 @@ class DoryForCausalLM(
                     or positions.numel() != inputs_embeds.size(0)
                 ):
                     raise ValueError("Packed offsets, local embeddings and positions disagree with the CP size")
-                if "sliding_attention" in self.config.layer_types:
+                if self.config.sliding_window is not None and "sliding_attention" in self.config.layer_types:
                     packed["cp_halo"] = Halo(group, offsets, self.config.sliding_window, positions.device)
             attention_mask = None
         else:

@@ -113,6 +113,12 @@ def _check_offsets(group: dist.ProcessGroup) -> None:
         return
     short = Halo(group, [0, 8, 16, 24, 32], 1024, torch.device("cpu"))
     assert not short.active and short.longest == 1026 and short.total == 8
+    q = torch.randn(8, 4, 16)
+    k, v = torch.randn(2, 8, 2, 16)
+    expanded = short.expand(q, k, v)
+    assert all(x is y for x, y in zip(expanded, (q, k, v), strict=True))
+    out = q.flatten(1)
+    assert short.trim(out) is out
     halo = Halo(group, [0, 80, 12288], 1024, torch.device("cpu"))
     assert (6144 - halo.prefix - 80) % 320 == 0
     assert 1024 <= halo.prefix < 1024 + 320

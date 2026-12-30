@@ -18,15 +18,34 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
-from typing import Any
+from typing import Protocol
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
 
 
+class _ExchangeContext(Protocol):
+    group: dist.ProcessGroup
+
+
+class _HaloContext(Protocol):
+    halo: Halo
+
+
 def _exchange(group: dist.ProcessGroup, parts: tuple[Tensor, ...], to_heads: bool) -> tuple[Tensor, ...]:
-    """Transpose contiguous token blocks and GQA head groups, coalescing Q/K/V into one all-to-all."""
+    """Transpose token and head ownership in one all-to-all.
+
+    Args:
+        group: CP ranks in token order. Let P be the group size.
+        parts: One output or a Q/K/V tuple on the same device and of the same dtype.
+            Each tensor is [local_tokens, heads, head_dim] for a forward head exchange
+            or [global_tokens, heads / P, head_dim] for its inverse. Head counts can differ.
+        to_heads: True to gather tokens and shard heads, False for the inverse.
+
+    Returns:
+        New tensors in the opposite layout, in the same order as the inputs.
+    """
     p = group.size()
     n = parts[0].size(0) if to_heads else parts[0].size(0) // p
     d = parts[0].size(-1)
@@ -43,29 +62,39 @@ def _exchange(group: dist.ProcessGroup, parts: tuple[Tensor, ...], to_heads: boo
 
 
 class HeadExchange(torch.autograd.Function):
-    """Give each attention rank a subset of heads at all positions of the global pack."""
+    """Exchange local Q/K/V rows for global rows of this rank's heads.
+
+    Inputs have shape [owned_tokens, heads, head_dim] with all query or KV heads
+    on a common device and dtype. Outputs own new storage of shape
+    [global_tokens, heads / group_size, head_dim]. Backward reverses the exchange.
+    """
 
     @staticmethod
-    def forward(ctx: Any, group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
+    def forward(ctx: _ExchangeContext, group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
         ctx.group = group
         return _exchange(group, (q, k, v), True)
 
     @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
+    def backward(ctx: _ExchangeContext, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
         q, k, v = _exchange(ctx.group, grads, False)
         return None, q, k, v
 
 
 class TokenExchange(torch.autograd.Function):
-    """Return all output heads to the rank holding their residual and gate."""
+    """Return all output heads to the rank holding their residual and gate.
+
+    The input is [global_tokens, local_query_heads, head_dim]. The result is a new
+    [owned_tokens, query_heads, head_dim] tensor of the same dtype and device.
+    Backward returns gradients to the head owners.
+    """
 
     @staticmethod
-    def forward(ctx: Any, group: dist.ProcessGroup, output: Tensor) -> Tensor:
+    def forward(ctx: _ExchangeContext, group: dist.ProcessGroup, output: Tensor) -> Tensor:
         ctx.group = group
         return _exchange(group, (output,), False)[0]
 
     @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor]:
+    def backward(ctx: _ExchangeContext, *grads: Tensor) -> tuple[None, Tensor]:
         return None, _exchange(ctx.group, grads, True)[0]
 
 
@@ -88,7 +117,14 @@ class Halo:
     """
 
     def __init__(self, group: dist.ProcessGroup, offsets: list[int], window: int, device: torch.device) -> None:
-        """Plan a local block from global cumulative document lengths including padding."""
+        """Plan a contiguous block of the global pack.
+
+        Args:
+            group: CP ranks in token order, each owning the same number of rows and all heads.
+            offsets: Global cumulative document lengths including padding. Read only during planning.
+            window: Number of preceding keys visible to each query.
+            device: Device of the local projections and the new int32 cumulative lengths.
+        """
         p, rank = group.size(), group.rank()
         if window < 0 or len(offsets) < 2 or offsets[0] != 0 or any(a >= b for a, b in zip(offsets, offsets[1:])):
             raise ValueError("Expected increasing packed document offsets and a nonnegative window")
@@ -131,6 +167,7 @@ class Halo:
                     pos += n
 
     def _pad(self, x: Tensor, *, zeros: bool = False) -> Tensor:
+        """Embed [owned_tokens, ...] in [expanded_tokens, ...], aliasing x if no rows are added."""
         if self.total == self.rows:
             return x
         y = x.new_empty(self.total, *x.shape[1:])
@@ -140,10 +177,22 @@ class Halo:
         return y
 
     def _trim(self, x: Tensor) -> Tensor:
+        """View the [owned_tokens, ...] region of an [expanded_tokens, ...] tensor."""
         return x[self.prefix : self.prefix + self.rows]
 
     def _transfer(self, q: Tensor, k: Tensor | None = None, v: Tensor | None = None) -> tuple[Tensor, ...]:
-        """Overlap local copies with a single exchange of Q/K/V or remote output gradients."""
+        """Exchange boundary rows while copying owned rows.
+
+        Args:
+            q: Local queries as in ``expand``, or [owned_tokens, query_heads * head_dim]
+                output gradients if both K and V are absent.
+            k: Optional local keys, matching the queries in device and dtype.
+            v: Optional local values with the same layout as the keys.
+
+        Returns:
+            The inputs with leading dimension expanded to include document overlap.
+            Tensors with no added rows alias their inputs. Inputs are never modified.
+        """
         backward = k is None
         row = q if k is None else k
         ratio = q.size(1) // row.size(1)
@@ -180,13 +229,32 @@ class Halo:
         return query, *kv
 
     def expand(self, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        """Add document-local overlap to block-local THD projections."""
+        """Add the document-local overlap to the contiguous block owned by this rank.
+
+        Args:
+            q: Queries [owned_tokens, query_heads, head_dim] with all query heads.
+            k: Keys [owned_tokens, kv_heads, head_dim] on the same device and dtype as q.
+            v: Values [owned_tokens, kv_heads, head_dim] on the same device and dtype as q.
+
+        Returns:
+            Q/K/V with the leading axis extended to expanded_tokens. Inputs are read-only.
+            An inactive plan returns the original tensors. Ranks with no local overlap
+            can alias their inputs even when peers exchange rows.
+        """
         if q.size(0) != self.rows or k.size(0) != self.rows or k.shape != v.shape or q.size(1) % k.size(1):
             raise ValueError("Projection shapes disagree with the sliding-window CP plan")
         return _Expand.apply(self, q, k, v) if self.active else (q, k, v)
 
     def trim(self, output: Tensor) -> Tensor:
-        """Keep the owned output rows and request their remote adjoints during backward."""
+        """Keep owned rows and request their remote gradients during backward.
+
+        Args:
+            output: Local attention result [expanded_tokens, query_heads * head_dim].
+
+        Returns:
+            A view of shape [owned_tokens, query_heads * head_dim] sharing storage
+            with output, or output itself for an inactive plan.
+        """
         if output.size(0) != self.total:
             raise ValueError("Unexpected number of rows in sliding attention output")
         return _Trim.apply(self, output) if self.active else output
@@ -194,22 +262,22 @@ class Halo:
 
 class _Expand(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, halo: Halo, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
+    def forward(ctx: _HaloContext, halo: Halo, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, ...]:
         ctx.halo = halo
         return halo._transfer(q, k, v)
 
     @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
+    def backward(ctx: _HaloContext, *grads: Tensor) -> tuple[None, Tensor, Tensor, Tensor]:
         dq, dk, dv = grads
         return None, ctx.halo._trim(dq), ctx.halo._trim(dk), ctx.halo._trim(dv)
 
 
 class _Trim(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, halo: Halo, output: Tensor) -> Tensor:
+    def forward(ctx: _HaloContext, halo: Halo, output: Tensor) -> Tensor:
         ctx.halo = halo
         return halo._trim(output)
 
     @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[None, Tensor]:
+    def backward(ctx: _HaloContext, *grads: Tensor) -> tuple[None, Tensor]:
         return None, ctx.halo._transfer(grads[0])[0]
