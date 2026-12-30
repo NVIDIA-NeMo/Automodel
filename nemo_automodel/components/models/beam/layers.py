@@ -31,6 +31,7 @@ from nemo_automodel.components.attention.utils import (
     preprocess_args_and_kwargs_for_attn,
 )
 from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
+from nemo_automodel.components.models.beam.quantization import nvfp4_expert_layers
 from nemo_automodel.components.models.common import (
     BackendConfig,
     initialize_linear_module,
@@ -39,7 +40,9 @@ from nemo_automodel.components.models.common import (
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.models.step5.cp import gather_halo, gather_sequence
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.experts import UNQUANTIZED_EXPERTS, ExpertClasses
 from nemo_automodel.components.moe.layers import MLP, Gate, MoE
+from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS
 from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -576,8 +579,10 @@ class BeamMoE(MoE):
     fallback can lose it. Unlike HF, default expert routing weights apply before
     the down projection and expert outputs accumulate in FP32."""
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig) -> None:
-        super().__init__(config, backend)
+    def __init__(
+        self, config: MoEConfig, backend: BackendConfig, *, expert_classes: ExpertClasses = UNQUANTIZED_EXPERTS
+    ) -> None:
+        super().__init__(config, backend, expert_classes=expert_classes)
         if not backend.fake_balanced_gate:
             gate = BeamGate(config, gate_precision=backend.gate_precision)
             gate.use_routing_core = self.gate.use_routing_core
@@ -613,7 +618,9 @@ class Block(nn.Module):
                 f"Beam: hidden_act {config.hidden_act!r} is not supported (SwiGLU with SiLU only)"
             )
         if is_moe_layer(config, layer_idx):
-            self.mlp = BeamMoE(moe_config, backend)
+            # The checkpoint's quantization config says which layers store their routed experts as NVFP4.
+            expert_classes = NVFP4_EXPERTS if layer_idx in nvfp4_expert_layers(config) else UNQUANTIZED_EXPERTS
+            self.mlp = BeamMoE(moe_config, backend, expert_classes=expert_classes)
         else:
             self.mlp = BeamMLP(config.hidden_size, config.intermediate_size, backend.linear, dtype=dtype)
 

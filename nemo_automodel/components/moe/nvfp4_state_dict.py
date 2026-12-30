@@ -15,6 +15,8 @@
 """ModelOpt split expert checkpoint mapping for NVFP4-resident grouped experts."""
 
 import re
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
@@ -35,7 +37,40 @@ _NVFP4_PARAM_SUFFIX = {ckpt: param for param, ckpt in _NVFP4_CHECKPOINT_SUFFIX.i
 _NVFP4_PROJECTIONS = {"gate_and_up_projs": ("gate_proj", "up_proj"), "down_projs": ("down_proj",)}
 
 
-class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
+@dataclass(frozen=True)
+class CheckpointTensorSpec:
+    """What one routed-expert tensor must look like in a checkpoint.
+
+    Attributes:
+        dtypes: Accepted stored dtypes.
+        shape: Required shape, or ``None`` when only the element count is fixed.
+        num_values: Required element count when ``shape`` is ``None`` (a scale stored 0-dim or as ``[1]``).
+    """
+
+    dtypes: tuple[torch.dtype, ...]
+    shape: tuple[int, ...] | None = None
+    num_values: int | None = None
+
+
+class ExpertCheckpointLayout(ABC):
+    """State-dict adapter of a model that builds packed NVFP4 experts for the layers its checkpoint quantizes.
+
+    The base-checkpoint load converts dtypes on the way, so unquantized weights read into packed experts
+    could load without an error. The adapter states the packed tensors the model reads, and the checkpoint
+    files are compared with them before the load. Unquantized layers are not listed: codes have half the
+    columns of the unquantized weight, so the load itself refuses them.
+    """
+
+    @abstractmethod
+    def set_expert_storage_format(self, storage_format: str) -> None:
+        """Select the routed-expert storage the checkpoint load emits; ``"nvfp4"`` keeps the tensors packed."""
+
+    @abstractmethod
+    def expected_expert_tensors(self) -> dict[str, CheckpointTensorSpec]:
+        """Return the packed routed-expert tensors the built model reads, by checkpoint tensor name."""
+
+
+class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin, ExpertCheckpointLayout):
     """Load ModelOpt per-expert tensors directly into grouped expert storage."""
 
     expert_storage_format = "bf16"
@@ -51,6 +86,29 @@ class ModelOptNVFP4StateDictMixin(MoESplitExpertsStateDictMixin):
         if storage_format not in ("bf16", "nvfp4"):
             raise ValueError(f"Unsupported expert storage format: {storage_format}")
         self.expert_storage_format = storage_format
+
+    def _modelopt_nvfp4_expert_tensors(self, experts_name: str) -> dict[str, CheckpointTensorSpec]:
+        """Return the ModelOpt NVFP4 tensors of one layer's routed experts.
+
+        Args:
+            experts_name: Checkpoint name of the layer's expert list, such as ``model.layers.3.mlp.experts``.
+
+        Returns:
+            Per expert and projection: ``weight`` (4-bit codes, [out, in / 2]), ``weight_scale`` (E4M3,
+            [out, in / NVFP4_BLOCK_SIZE]) and ``weight_scale_2`` (one FP32 value).
+        """
+        projections = [name for base in _NVFP4_PROJECTIONS for name in self._nvfp4_projections(base)]
+        expected: dict[str, CheckpointTensorSpec] = {}
+        for expert in range(self.moe_config.n_routed_experts):
+            for projection in projections:
+                out_dim, in_dim = self._nvfp4_expert_dims[projection]
+                name = f"{experts_name}.{expert}.{projection}"
+                expected[f"{name}.weight"] = CheckpointTensorSpec((torch.uint8, torch.int8), (out_dim, in_dim // 2))
+                expected[f"{name}.weight_scale"] = CheckpointTensorSpec(
+                    (torch.float8_e4m3fn,), (out_dim, in_dim // NVFP4_BLOCK_SIZE)
+                )
+                expected[f"{name}.weight_scale_2"] = CheckpointTensorSpec((torch.float32,), num_values=1)
+        return expected
 
     @property
     def loads_quantized_checkpoint_in_place(self) -> bool:

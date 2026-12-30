@@ -28,14 +28,11 @@ from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsDeepEPLoRA
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsDeepEPLoRANVFP4
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, NcclEpConfig
 from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP
-from nemo_automodel.components.moe.quantized_experts import (
-    GroupedExpertsDeepEPNVFP4,
-    GroupedExpertsNVFP4,
-    apply_nvfp4_to_moe_experts,
-)
-from nemo_automodel.components.quantization.nvfp4 import dequantize_nvfp4, quantize_nvfp4
+from nemo_automodel.components.moe.quantized_experts import GroupedExpertsDeepEPNVFP4
+from nemo_automodel.components.quantization.nvfp4 import dequantize_nvfp4
+from tests.unit_tests._peft.test_lora_experts_nvfp4_after_down import fill_packed_nvfp4
 
 
 @pytest.fixture
@@ -78,27 +75,35 @@ class MockDeepEPDispatcher:
         return hidden_states
 
 
-def _make_representable_(experts) -> None:
-    """Replace expert weights in-place with their NVFP4 round-trip so storage is exact."""
+def _mirror_packed_into_(packed_module, experts) -> None:
+    """Write random NVFP4 tensors into ``packed_module`` and the weights they decode to into ``experts``.
+
+    The packed tensors are generated directly; the unquantized reference then holds exactly the weights
+    the packed module computes with.
+    """
+    fill_packed_nvfp4(packed_module, torch.Generator().manual_seed(3))
     with torch.no_grad():
         for name in ("gate_and_up_projs", "down_projs"):
             param = getattr(experts, name)
-            w_t = param.data.transpose(-2, -1).contiguous()
-            packed, scales, global_scale = quantize_nvfp4(w_t)
-            param.data.copy_(dequantize_nvfp4(packed, scales, global_scale, param.dtype).transpose(-2, -1))
+            codes, scales, rows = (packed_module.get_parameter(n) for n in packed_module.nvfp4_parameter_names(name))
+            param.copy_(dequantize_nvfp4(codes, scales, rows, param.dtype).transpose(-2, -1))
 
 
-def _make_deepep(moe_config, device, *, representable=False):
+def _make_deepep(moe_config, device):
     """Build a materialized GroupedExpertsDeepEP with single-rank dispatcher state injected."""
     orig = GroupedExpertsDeepEP(moe_config).to(device).to(torch.bfloat16)
     with torch.no_grad():
         orig.init_weights(device)
-    if representable:
-        _make_representable_(orig)
     orig.n_routed_experts = moe_config.n_routed_experts
     orig.ep_size = 1
     orig.ep_rank = 0
     return orig
+
+
+def _make_packed_deepep(moe_config, device, backend: BackendConfig | None = None) -> GroupedExpertsDeepEPNVFP4:
+    """Packed DeepEP experts as a model builds them for an NVFP4 checkpoint: empty storage on ``device``."""
+    with torch.device(device):
+        return GroupedExpertsDeepEPNVFP4(moe_config, backend)
 
 
 def _inject_dispatcher(module, num_tokens, dim, device):
@@ -118,8 +123,7 @@ def _inject_dispatcher(module, num_tokens, dim, device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_frozen_deepep_nvfp4_packs_and_freezes(moe_config, device):
-    orig = _make_deepep(moe_config, device)
-    nv = GroupedExpertsDeepEPNVFP4(orig)
+    nv = _make_packed_deepep(moe_config, device)
 
     assert nv._nvfp4_resident
     assert not hasattr(nv, "gate_and_up_projs")
@@ -131,16 +135,14 @@ def test_frozen_deepep_nvfp4_packs_and_freezes(moe_config, device):
     assert nv.gate_and_up_projs_scales.shape == (4, 2 * moe_config.moe_inter_dim, moe_config.dim // 16)
     assert nv.gate_and_up_projs_global.shape == (4, 2 * moe_config.moe_inter_dim)
     assert nv.gate_and_up_projs_global.dtype == torch.float32
-    # DeepEP dispatcher knobs are carried over.
-    assert nv.dispatcher_backend == orig.dispatcher_backend
+    assert nv.gate_and_up_projs_nvfp4.device == device
     # Fully frozen.
     assert [n for n, p in nv.named_parameters() if p.requires_grad] == []
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_lora_deepep_nvfp4_only_lora_trainable(moe_config, device):
-    orig = _make_deepep(moe_config, device)
-    nv = GroupedExpertsDeepEPLoRANVFP4(orig, lora_dim=8, alpha=16)
+    nv = GroupedExpertsDeepEPLoRANVFP4(_make_packed_deepep(moe_config, device), lora_dim=8, alpha=16)
 
     assert nv._nvfp4_resident
     assert not hasattr(nv, "gate_and_up_projs")
@@ -151,8 +153,7 @@ def test_lora_deepep_nvfp4_only_lora_trainable(moe_config, device):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_patch_moe_module_deepep_nvfp4(moe_config, device):
-    orig = _make_deepep(moe_config, device)
-    patched = patch_moe_module(orig, dim=8, alpha=16, expert_weight_format="nvfp4")
+    patched = patch_moe_module(_make_packed_deepep(moe_config, device), dim=8, alpha=16)
     assert isinstance(patched, GroupedExpertsDeepEPLoRANVFP4)
 
     orig2 = _make_deepep(moe_config, device)
@@ -167,11 +168,9 @@ def test_deepep_nvfp4_native_backends(moe_config: MoEConfig, backend_name: str |
     """Default DeepEP and both native grouped-MM backend names accept packed storage."""
     backend = BackendConfig(experts=backend_name) if backend_name is not None else None
     with torch.device("meta"):
-        original = GroupedExpertsDeepEP(moe_config, backend)
-    if lora:
-        packed = GroupedExpertsDeepEPLoRANVFP4(original, lora_dim=8, alpha=16)
-    else:
-        packed = GroupedExpertsDeepEPNVFP4(original)
+        packed = GroupedExpertsDeepEPNVFP4(moe_config, backend)
+        if lora:
+            packed = GroupedExpertsDeepEPLoRANVFP4(packed, lora_dim=8, alpha=16)
 
     assert packed.gate_and_up_projs_nvfp4.shape == (4, 128, 32)
     assert packed.down_projs_nvfp4.shape == (4, 64, 32)
@@ -182,44 +181,12 @@ def test_deepep_nvfp4_native_backends(moe_config: MoEConfig, backend_name: str |
     assert trainable == ({"lora_gate_and_up_A", "lora_gate_and_up_B", "lora_down_A", "lora_down_B"} if lora else set())
 
 
-def test_passthrough_deepep_registers_packed_params_on_meta(moe_config):
-    with torch.device("meta"):
-        orig = GroupedExpertsDeepEP(moe_config)
-
-    nv = GroupedExpertsDeepEPNVFP4(orig)
-    assert nv._nvfp4_resident
-    assert not hasattr(nv, "gate_and_up_projs")  # never created bf16 storage
-    up_proj_dim = 2 * moe_config.moe_inter_dim  # gated
-    assert tuple(nv.gate_and_up_projs_nvfp4.shape) == (moe_config.n_routed_experts, up_proj_dim, moe_config.dim // 2)
-    assert nv.gate_and_up_projs_nvfp4.is_meta
-    assert nv.gate_and_up_projs_nvfp4.dtype == torch.uint8
-    assert [n for n, p in nv.named_parameters() if p.requires_grad] == []
-
-
-def test_apply_nvfp4_to_moe_experts_handles_deepep(moe_config):
-    import torch.nn as nn
-
-    device = torch.device("cpu")
-
-    class TinyModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.experts = _make_deepep(moe_config, device)
-
-    model = TinyModel()
-    assert apply_nvfp4_to_moe_experts(model) is model
-    assert isinstance(model.experts, GroupedExpertsDeepEPNVFP4)
-    # Not the torch-path class.
-    assert not isinstance(model.experts, GroupedExpertsNVFP4)
-    # Idempotent.
-    converted = model.experts
-    assert apply_nvfp4_to_moe_experts(model) is model
-    assert model.experts is converted
-
-
 @pytest.mark.parametrize("device", ("cpu", "meta"))
-def test_frozen_nvfp4_conversion_preserves_hybridep_settings(moe_config: MoEConfig, device: str) -> None:
-    """Non-LoRA expert conversion retains the configured HybridEP routing and tuning."""
+@pytest.mark.parametrize("lora", (False, True))
+def test_packed_deepep_experts_take_the_dispatcher_settings_of_the_backend(
+    moe_config: MoEConfig, device: str, lora: bool
+) -> None:
+    """Packed experts, and the LoRA module built from them, run the HybridEP / NCCL-EP setup of the backend."""
     backend = BackendConfig(
         experts="torch_mm",
         dispatcher="hybridep",
@@ -232,19 +199,14 @@ def test_frozen_nvfp4_conversion_preserves_hybridep_settings(moe_config: MoEConf
         dispatcher_capacity_factor=1.5,
         dispatcher_equal_token_counts=True,
         dispatcher_recompute_cache="combine",
+        nccl_ep=NcclEpConfig(max_tokens_per_rank=4096),
     )
-    with torch.device(device), torch.no_grad():
-        original = GroupedExpertsDeepEP(moe_config, backend, dispatcher_backend=backend.dispatcher)
-        original.init_weights(torch.device(device))
-    model = torch.nn.Module()
-    model.add_module("experts", original)
-    if device == "meta":
-        model.state_dict_adapter = MagicMock()
+    with torch.device(device):
+        converted = GroupedExpertsDeepEPNVFP4(moe_config, backend, dispatcher_backend=backend.dispatcher)
+        if lora:
+            converted = GroupedExpertsDeepEPLoRANVFP4(converted, lora_dim=8, alpha=16)
 
-    apply_nvfp4_to_moe_experts(model)
-
-    converted = model.experts
-    assert isinstance(converted, GroupedExpertsDeepEPNVFP4)
+    assert converted.nccl_ep == NcclEpConfig(max_tokens_per_rank=4096)
     assert converted.dispatcher_backend == "hybridep"
     assert converted.dispatcher_hybridep_permute_fusion is True
     assert converted.dispatcher_hybridep_compact_routing is True
@@ -257,7 +219,7 @@ def test_frozen_nvfp4_conversion_preserves_hybridep_settings(moe_config: MoEConf
     assert converted.dispatch_rows_never_empty is True
     # a frozen layer next to a LoRA one must present the same cache mode to the shared dispatcher (review of #4395)
     assert converted.dispatcher_recompute_cache == "combine"
-    assert all(not param.requires_grad for param in converted.parameters())
+    assert all(param.requires_grad == name.startswith("lora_") for name, param in converted.named_parameters())
     assert converted.gate_and_up_projs_nvfp4.is_meta == (device == "meta")
 
 
@@ -267,8 +229,9 @@ def test_frozen_nvfp4_conversion_preserves_hybridep_settings(moe_config: MoEConf
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_frozen_deepep_nvfp4_forward_matches_bf16(moe_config, device):
     """Frozen nvfp4 DeepEP forward must match the bf16 DeepEP forward on representable weights."""
-    orig = _make_deepep(moe_config, device, representable=True)
-    nv = GroupedExpertsDeepEPNVFP4(orig)
+    orig = _make_deepep(moe_config, device)
+    nv = _make_packed_deepep(moe_config, device)
+    _mirror_packed_into_(nv, orig)
 
     num_tokens = 8
     permuted_x, tokens_per_expert, permuted_probs = _inject_dispatcher(nv, num_tokens, moe_config.dim, device)
@@ -295,11 +258,11 @@ def test_lora_deepep_nvfp4_forward_matches_bf16(
     moe_config: MoEConfig, device: torch.device, with_callback: bool
 ) -> None:
     """LoRA nvfp4 DeepEP forward must match the bf16 DeepEP LoRA forward with the same adapters."""
-    orig = _make_deepep(moe_config, device, representable=True)
+    orig = _make_deepep(moe_config, device)
 
     ref = GroupedExpertsDeepEPLoRA(orig, lora_dim=8, alpha=16).to(device).to(torch.bfloat16)
-    # Pack on CPU-allocated base params, then move packed storage + adapters to device.
-    nv = GroupedExpertsDeepEPLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    nv = GroupedExpertsDeepEPLoRANVFP4(_make_packed_deepep(moe_config, device), lora_dim=8, alpha=16).to(device)
+    _mirror_packed_into_(nv, orig)
     # Give LoRA non-trivial values (B is zero-init by default) and sync both modules. The
     # DeepEP base allocates fp32 (it relies on a later .to(bf16)); assign the bf16 ref tensor
     # outright so the nvfp4 adapters are bf16 — .to(bf16) on the module would corrupt the
@@ -332,8 +295,7 @@ def test_lora_deepep_nvfp4_forward_matches_bf16(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_lora_deepep_nvfp4_no_routed_tokens(moe_config, device):
     """The all-zero-tokens dummy path must run and keep LoRA gradients flowing."""
-    orig = _make_deepep(moe_config, device)
-    nv = GroupedExpertsDeepEPLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    nv = GroupedExpertsDeepEPLoRANVFP4(_make_packed_deepep(moe_config, device), lora_dim=8, alpha=16).to(device)
     # DeepEP base allocates fp32; make adapters bf16 to match activations (see note above).
     with torch.no_grad():
         for name in ("lora_gate_and_up_A", "lora_gate_and_up_B", "lora_down_A", "lora_down_B"):

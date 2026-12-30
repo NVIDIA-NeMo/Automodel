@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
-
 import pytest
 import torch
 import torch.nn as nn
@@ -21,19 +19,17 @@ import torch.nn as nn
 from nemo_automodel.components._peft.lora import patch_moe_module
 from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components._peft.lora_experts_nvfp4 import GroupedExpertsLoRANVFP4
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
+from nemo_automodel.components.moe.nvfp4_state_dict import ExpertCheckpointLayout
 from nemo_automodel.components.moe.quantized_experts import (
     GroupedExpertsNVFP4,
-    apply_nvfp4_to_moe_experts,
-    validate_nvfp4_checkpoint_config,
+    prepare_nvfp4_expert_load,
+    validate_packed_nvfp4_experts,
 )
-from nemo_automodel.components.quantization.nvfp4 import (
-    NVFP4_BLOCK_SIZE,
-    dequantize_nvfp4,
-    quantize_nvfp4,
-    quantize_nvfp4_modelopt,
-)
+from nemo_automodel.components.quantization.nvfp4 import NVFP4_BLOCK_SIZE, dequantize_nvfp4
+from tests.unit_tests._peft.test_lora_experts_nvfp4_after_down import fill_packed_nvfp4
 
 BASE_NAMES = ("gate_and_up_projs", "down_projs")
 PACKED_NAMES = {
@@ -95,13 +91,27 @@ def _materialized_experts(moe_config, device) -> GroupedExperts:
     return orig
 
 
-def _make_representable_(experts: GroupedExperts) -> None:
-    """Replace expert weights in-place with their NVFP4 round-trip so the packed storage is exact."""
+def _packed_experts(moe_config, device=None) -> GroupedExpertsNVFP4:
+    """Packed frozen experts as a model builds them for an NVFP4 checkpoint: empty storage on ``device``."""
+    backend = BackendConfig(experts="torch_mm", dispatcher="torch")
+    if device is None:
+        return GroupedExpertsNVFP4(moe_config, backend)
+    with torch.device(device):
+        return GroupedExpertsNVFP4(moe_config, backend)
+
+
+def _mirror_packed_into_(packed_module, experts) -> None:
+    """Write random NVFP4 tensors into ``packed_module`` and the weights they decode to into ``experts``.
+
+    The packed tensors are generated directly; the unquantized reference then holds exactly the weights
+    the packed module computes with.
+    """
+    fill_packed_nvfp4(packed_module, torch.Generator().manual_seed(3))
     with torch.no_grad():
-        for name in BASE_NAMES:
+        for name in ("gate_and_up_projs", "down_projs"):
             param = getattr(experts, name)
-            packed, scales, global_scale = quantize_nvfp4(param.data.transpose(-2, -1).contiguous())
-            param.data.copy_(dequantize_nvfp4(packed, scales, global_scale, param.dtype).transpose(-2, -1))
+            codes, scales, rows = (packed_module.get_parameter(n) for n in packed_module.nvfp4_parameter_names(name))
+            param.copy_(dequantize_nvfp4(codes, scales, rows, param.dtype).transpose(-2, -1))
 
 
 def _routing_inputs(moe_config, num_tokens, device, dtype):
@@ -119,8 +129,8 @@ def _routing_inputs(moe_config, num_tokens, device, dtype):
     return x, token_mask, weights, indices
 
 
-def test_nvfp4_module_packs_base_weights(moe_config, device):
-    lora = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, device), lora_dim=8, alpha=16)
+def test_nvfp4_module_holds_empty_packed_storage(moe_config, device):
+    lora = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, device), lora_dim=8, alpha=16)
 
     assert lora._nvfp4_resident
     assert not hasattr(lora, "gate_and_up_projs") and not hasattr(lora, "down_projs")
@@ -134,8 +144,9 @@ def test_nvfp4_module_packs_base_weights(moe_config, device):
     assert lora.gate_and_up_projs_global.shape == (4, 2 * moe_config.moe_inter_dim)
     assert lora.down_projs_nvfp4.shape == (4, moe_config.dim, moe_config.moe_inter_dim // 2)
     assert {n for n, p in lora.named_parameters() if p.requires_grad} == LORA_NAMES
-    # Materialized weights were quantized at construction: no placeholder is left for a checkpoint load.
-    assert not any(p.is_meta for p in lora.parameters())
+    # The storage sits on the device the experts were built on and is empty until a checkpoint load fills it.
+    assert all(p.device == device for p in lora.parameters())
+    assert all(torch.count_nonzero(lora.get_parameter(name).view(torch.uint8)) == 0 for name in PACKED_NAMES)
 
 
 # On CPU, the grouped GEMM accumulates the packed path's transposed weight view in a different order than the
@@ -146,10 +157,10 @@ def test_nvfp4_forward_backward_matches_bf16(moe_config, device):
     if not _grouped_mm_available(device):
         pytest.skip("torch._grouped_mm is not available on this device")
     orig = _materialized_experts(moe_config, device)
-    _make_representable_(orig)
 
     ref = GroupedExpertsLoRA(orig, lora_dim=8, alpha=16).to(device)
-    q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    q = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, device), lora_dim=8, alpha=16).to(device)
+    _mirror_packed_into_(q, orig)
     with torch.no_grad():
         for name in LORA_NAMES:
             getattr(q, name).data.copy_(getattr(ref, name).data)
@@ -171,7 +182,7 @@ def test_nvfp4_forward_backward_matches_bf16(moe_config, device):
 
 def test_nvfp4_no_routed_tokens(moe_config, device):
     """The all-masked dummy path must run and keep LoRA gradients flowing."""
-    q = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, device), lora_dim=8, alpha=16).to(device)
+    q = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, device), lora_dim=8, alpha=16).to(device)
     x, _, weights, indices = _routing_inputs(moe_config, 8, device, torch.bfloat16)
     token_mask = torch.zeros(8, dtype=torch.bool, device=device)
 
@@ -181,28 +192,33 @@ def test_nvfp4_no_routed_tokens(moe_config, device):
     assert x.grad is not None
 
 
-def test_nvfp4_requires_torch_mm_backend(moe_config, device):
-    orig = GroupedExperts(moe_config).to(device)  # default per-expert loop backend
-    with torch.no_grad():
-        orig.init_weights(buffer_device=device)
+def test_nvfp4_requires_torch_mm_backend(moe_config):
     with pytest.raises(NotImplementedError, match="torch_mm"):
-        GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16)
+        GroupedExpertsNVFP4(moe_config)  # no backend: the per-expert loop
+    with pytest.raises(NotImplementedError, match="torch_mm"):
+        GroupedExpertsNVFP4(moe_config, BackendConfig(experts="torch", dispatcher="torch"))
 
 
-def test_patch_moe_module_selects_nvfp4(moe_config, device):
-    orig = _materialized_experts(moe_config, device)
-    patched = patch_moe_module(orig, dim=8, alpha=16, expert_weight_format="nvfp4")
-    assert isinstance(patched, GroupedExpertsLoRANVFP4)
+def test_patch_moe_module_wraps_packed_experts(moe_config, device):
+    """LoRA follows the storage the model built; the recipe key converts nothing."""
+    packed = _packed_experts(moe_config, device)
+    for expert_weight_format in ("unquantized", "nvfp4"):
+        patched = patch_moe_module(packed, dim=8, alpha=16, expert_weight_format=expert_weight_format)
+        assert isinstance(patched, GroupedExpertsLoRANVFP4)
+        assert patched.gate_and_up_projs_nvfp4.data_ptr() == packed.gate_and_up_projs_nvfp4.data_ptr()
+    unquantized = patch_moe_module(
+        _materialized_experts(moe_config, device), dim=8, alpha=16, expert_weight_format="nvfp4"
+    )
+    assert type(unquantized) is GroupedExpertsLoRA
+    with pytest.raises(ValueError, match="cannot wrap experts that hold NVFP4"):
+        patch_moe_module(packed, dim=8, alpha=16, expert_weight_format="mxfp4")
     with pytest.raises(ValueError, match="'nvfp4'"):
-        patch_moe_module(orig, dim=8, alpha=16, expert_weight_format="int8")
+        patch_moe_module(packed, dim=8, alpha=16, expert_weight_format="int8")
 
 
-def test_frozen_passthrough_init_registers_placeholders_on_meta(moe_config):
+def test_frozen_experts_are_built_with_packed_storage_only(moe_config):
     with torch.device("meta"):
-        orig = GroupedExperts(moe_config)
-    orig.use_torch_mm = True
-
-    q = GroupedExpertsNVFP4(orig)
+        q = _packed_experts(moe_config)
 
     assert q._nvfp4_resident
     assert not hasattr(q, "gate_and_up_projs")
@@ -211,15 +227,13 @@ def test_frozen_passthrough_init_registers_placeholders_on_meta(moe_config):
     assert q.down_projs_global.is_meta and q.down_projs_global.dtype == torch.float32
     assert q.gate_and_up_projs_nvfp4.shape == (4, 2 * moe_config.moe_inter_dim, moe_config.dim // 2)
     assert [n for n, p in q.named_parameters() if p.requires_grad] == []
-    # The six packed placeholders are the module's only parameters: the base checkpoint load fills them.
+    # The six packed tensors are the module's only parameters: the base checkpoint load fills them.
     assert {n for n, _ in q.named_parameters()} == PACKED_NAMES
 
 
-def test_lora_passthrough_init_placeholders_with_trainable_adapters(moe_config):
+def test_lora_on_packed_experts_adds_trainable_adapters(moe_config):
     with torch.device("meta"):
-        orig = GroupedExperts(moe_config)
-        orig.use_torch_mm = True
-        q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16)
+        q = GroupedExpertsLoRANVFP4(_packed_experts(moe_config), lora_dim=8, alpha=16)
 
     assert q._nvfp4_resident
     assert not hasattr(q, "gate_and_up_projs")
@@ -228,160 +242,60 @@ def test_lora_passthrough_init_placeholders_with_trainable_adapters(moe_config):
     assert {n for n, p in q.named_parameters() if not p.requires_grad} == PACKED_NAMES
 
 
-def test_apply_nvfp4_to_moe_experts_converts_remaining_frozen_experts(moe_config, device):
-    model = nn.Module()
-    model.lora_experts = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, device), lora_dim=8, alpha=16)
-    model.frozen_experts = _materialized_experts(moe_config, device)
-    model.linear = nn.Linear(4, 4)
+def test_expert_dims_must_fill_whole_blocks(moe_config):
+    moe_config.moe_inter_dim = 72
+    with pytest.raises(ValueError, match="divisible by 16"):
+        _packed_experts(moe_config)
 
-    apply_nvfp4_to_moe_experts(model)
 
-    assert isinstance(model.lora_experts, GroupedExpertsLoRANVFP4)
-    assert isinstance(model.frozen_experts, GroupedExpertsNVFP4)
-    assert isinstance(model.linear, nn.Linear)
-    assert [n for n, p in model.frozen_experts.named_parameters() if p.requires_grad] == []
+class _Adapter(ExpertCheckpointLayout):
+    def __init__(self):
+        self.expert_storage_format = "bf16"
+
+    def set_expert_storage_format(self, storage_format):
+        self.expert_storage_format = storage_format
+
+    def expected_expert_tensors(self):
+        return {}
+
+
+class _TinyModel(nn.Module):
+    def __init__(self, experts, adapter=True):
+        super().__init__()
+        if adapter:
+            self.state_dict_adapter = _Adapter()
+        self.experts = experts
 
 
 @pytest.mark.parametrize("lora", (False, True))
-def test_apply_nvfp4_passthrough_configures_adapter_and_storage(moe_config, lora):
-    """Meta experts become packed placeholders and the model adapter opts into the NVFP4 checkpoint layout."""
-
-    class Adapter:
-        def __init__(self):
-            self.expert_storage_format = "bf16"
-
-        def set_expert_storage_format(self, storage_format):
-            self.expert_storage_format = storage_format
-
-    class TinyModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.state_dict_adapter = Adapter()
-            self.experts = GroupedExperts(moe_config)
-            self.experts.use_torch_mm = True
-
+def test_adapter_reads_the_packed_layout_for_model_built_experts(moe_config, lora):
     with torch.device("meta"):
-        model = TinyModel()
-        if lora:
-            model.experts = patch_moe_module(model.experts, expert_weight_format="nvfp4")
-        original_experts = model.experts
-        result = apply_nvfp4_to_moe_experts(model)
-
-    assert result is model
+        experts = _packed_experts(moe_config)
+        model = _TinyModel(patch_moe_module(experts) if lora else experts)
+        unquantized = _TinyModel(GroupedExperts(moe_config))
+    prepare_nvfp4_expert_load(model)
+    prepare_nvfp4_expert_load(unquantized)
     assert model.state_dict_adapter.expert_storage_format == "nvfp4"
-    assert isinstance(model.experts, GroupedExpertsLoRANVFP4 if lora else GroupedExpertsNVFP4)
-    if lora:
-        assert model.experts is original_experts
-    assert model.experts._nvfp4_resident
-    assert not hasattr(model.experts, "gate_and_up_projs")
-    assert model.experts.gate_and_up_projs_nvfp4.is_meta
+    assert unquantized.state_dict_adapter.expert_storage_format == "bf16"
+    with pytest.raises(NotImplementedError, match="ExpertCheckpointLayout"):
+        prepare_nvfp4_expert_load(_TinyModel(experts, adapter=False))
 
 
-def test_apply_nvfp4_passthrough_requires_adapter_capability(moe_config):
-    class TinyModel(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.experts = GroupedExperts(moe_config)
-            self.experts.use_torch_mm = True
-
+def test_deprecated_recipe_key_only_asserts_that_the_model_built_packed_experts(moe_config, caplog):
+    """``peft.expert_weight_format: nvfp4`` converts nothing: it is refused for an unquantized model."""
+    kwargs = dict(has_peft=True, device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=True)
     with torch.device("meta"):
-        model = TinyModel()
-        with pytest.raises(NotImplementedError, match="set_expert_storage_format"):
-            apply_nvfp4_to_moe_experts(model)
-
-    assert type(model.experts) is GroupedExperts
-
-
-def test_validate_nvfp4_checkpoint_config(tmp_path):
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quantization": {"quant_algo": "NVFP4", "group_size": 32}})
-    )
-    with pytest.raises(ValueError, match="group_size=32"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quantization": {"quant_algo": "FP8", "group_size": 16}})
-    )
-    with pytest.raises(ValueError, match="quant_algo='FP8'"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quantization": {"quant_algo": "NVFP4", "group_size": 16}})
-    )
-    validate_nvfp4_checkpoint_config(str(tmp_path))
-    # Without hf_quant_config.json the transformers-style quantization_config in config.json is consulted.
-    (tmp_path / "hf_quant_config.json").unlink()
-    (tmp_path / "config.json").write_text(
-        json.dumps(
-            {"quantization_config": {"quant_algo": "NVFP4", "config_groups": {"g0": {"weights": {"group_size": 16}}}}}
-        )
-    )
-    validate_nvfp4_checkpoint_config(str(tmp_path))
-    (tmp_path / "config.json").write_text(json.dumps({"quantization_config": {"quant_algo": "MXFP4"}}))
-    with pytest.raises(ValueError, match="quant_algo='MXFP4'"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
-    # A checkpoint without any quantization metadata is accepted (the layout is checked by the adapter).
-    (tmp_path / "config.json").write_text(json.dumps({"model_type": "beam"}))
-    validate_nvfp4_checkpoint_config(str(tmp_path))
-
-
-def _modelopt_expert_tensors(dim: int = 32, inter: int = 16, experts: int = 2) -> dict[str, torch.Tensor]:
-    """A tiny experts-only ModelOpt NVFP4 layout plus one floating-point dense tensor."""
-    tensors = {"model.layers.0.mlp.gate.weight": torch.zeros(experts, dim)}
-    for e in range(experts):
-        for proj, (out_dim, in_dim) in (
-            ("gate_proj", (inter, dim)),
-            ("up_proj", (inter, dim)),
-            ("down_proj", (dim, inter)),
-        ):
-            packed, scales, tensor_scale = quantize_nvfp4_modelopt(torch.randn(out_dim, in_dim))
-            base = f"model.layers.0.mlp.experts.{e}.{proj}"
-            tensors[f"{base}.weight"] = packed
-            tensors[f"{base}.weight_scale"] = scales
-            tensors[f"{base}.weight_scale_2"] = tensor_scale
-            tensors[f"{base}.input_scale"] = torch.tensor(0.01)
-    return tensors
-
-
-def test_validate_nvfp4_checkpoint_config_checks_the_expert_tensor_headers(tmp_path):
-    """The checkpoint load copies with dtype conversion, so a wrongly typed export must be refused up front."""
-    from safetensors.torch import save_file
-
-    (tmp_path / "hf_quant_config.json").write_text(
-        json.dumps({"quantization": {"quant_algo": "NVFP4", "group_size": 16}})
-    )
-    good = _modelopt_expert_tensors()
-    save_file(good, str(tmp_path / "model.safetensors"))
-    validate_nvfp4_checkpoint_config(str(tmp_path))
-    # int8 codes are the signed-byte alternative ModelOpt exports may use.
-    signed = dict(good)
-    signed["model.layers.0.mlp.experts.0.gate_proj.weight"] = good[
-        "model.layers.0.mlp.experts.0.gate_proj.weight"
-    ].view(torch.int8)
-    save_file(signed, str(tmp_path / "model.safetensors"))
-    validate_nvfp4_checkpoint_config(str(tmp_path))
-
-    cases = {
-        "model.layers.0.mlp.experts.1.up_proj.weight_scale": (torch.zeros(16, 2, dtype=torch.float16), "weight_scale"),
-        "model.layers.0.mlp.experts.0.down_proj.weight": (torch.zeros(32, 16, dtype=torch.bfloat16), "expert weight"),
-        "model.layers.0.mlp.experts.0.gate_proj.weight_scale_2": (torch.zeros(2), "scalar"),
-    }
-    for key, (value, message) in cases.items():
-        bad = dict(good)
-        bad[key] = value
-        save_file(bad, str(tmp_path / "model.safetensors"))
-        with pytest.raises(ValueError, match=message):
-            validate_nvfp4_checkpoint_config(str(tmp_path))
-    narrow = dict(good)
-    narrow["model.layers.0.mlp.experts.1.down_proj.weight_scale"] = torch.zeros(32, 2, dtype=torch.float8_e4m3fn)
-    save_file(narrow, str(tmp_path / "model.safetensors"))
-    with pytest.raises(ValueError, match="does not match packed weight shape"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
-    incomplete = {k: v for k, v in good.items() if not k.endswith("experts.1.up_proj.weight_scale_2")}
-    save_file(incomplete, str(tmp_path / "model.safetensors"))
-    with pytest.raises(ValueError, match="missing"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
-    save_file({"model.layers.0.mlp.gate.weight": torch.zeros(2, 32)}, str(tmp_path / "model.safetensors"))
-    with pytest.raises(ValueError, match="no routed-expert"):
-        validate_nvfp4_checkpoint_config(str(tmp_path))
+        packed = _TinyModel(_packed_experts(moe_config))
+        unquantized = _TinyModel(GroupedExperts(moe_config))
+    validate_packed_nvfp4_experts(unquantized, nvfp4_requested=False, **kwargs)
+    with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
+        validate_packed_nvfp4_experts(unquantized, nvfp4_requested=True, **kwargs)
+    with caplog.at_level("WARNING"):
+        validate_packed_nvfp4_experts(packed, nvfp4_requested=False, **kwargs)
+    assert "deprecated" not in caplog.text
+    with caplog.at_level("WARNING"):
+        validate_packed_nvfp4_experts(packed, nvfp4_requested=True, **kwargs)
+    assert "deprecated and has no effect" in caplog.text
 
 
 def test_frozen_dtype_casts_keep_packed_storage(moe_config):
@@ -392,7 +306,7 @@ def test_frozen_dtype_casts_keep_packed_storage(moe_config):
     )
     from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 
-    lora = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16)
+    lora = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16)
     model = nn.Module()
     model.experts = lora
     model.dense = nn.Linear(8, 8).to(torch.float32)  # an ordinary frozen fp32 weight, which the casts do reduce
@@ -429,9 +343,12 @@ def test_cast_model_to_dtype_keeps_packed_storage_without_sharding_preparation(m
     from nemo_automodel.components.moe.quantized_experts import GroupedExpertsMXFP4
 
     with torch.device("meta"):
-        orig = GroupedExperts(moe_config)
-        orig.use_torch_mm = True
-        packed = GroupedExpertsNVFP4(orig) if storage_format == "nvfp4" else GroupedExpertsMXFP4(orig)
+        if storage_format == "nvfp4":
+            packed = _packed_experts(moe_config)
+        else:
+            orig = GroupedExperts(moe_config)
+            orig.use_torch_mm = True
+            packed = GroupedExpertsMXFP4(orig)
         model = nn.Module()
         model.experts = packed
         model.dense = nn.Linear(8, 8).to(torch.float32)
@@ -452,7 +369,7 @@ def test_frozen_storage_cast_skips_packed_modules_without_the_parameter_pin(moe_
     from nemo_automodel.components.models.common.utils import prepare_frozen_parameters_for_sharding
     from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
 
-    lora = GroupedExpertsLoRANVFP4(_materialized_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16)
+    lora = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16)
     for name in ("gate_and_up_projs_global", "gate_and_up_projs_scales", "down_projs_global", "down_projs_scales"):
         lora.register_parameter(name, nn.Parameter(getattr(lora, name).data, requires_grad=False))  # no pin
         assert not hasattr(getattr(lora, name), "_hf_compute_dtype")
@@ -477,10 +394,9 @@ def test_placeholders_built_under_init_empty_weights_keep_their_pins(moe_config)
     from nemo_automodel.components.utils.model_utils import init_empty_weights
 
     with torch.device("meta"):
-        orig = GroupedExperts(moe_config)
-    orig.use_torch_mm = True
+        packed = _packed_experts(moe_config)
     with init_empty_weights():
-        q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16)
+        q = GroupedExpertsLoRANVFP4(packed, lora_dim=8, alpha=16)
 
     assert q.gate_and_up_projs_global.is_meta and q.gate_and_up_projs_global.dtype == torch.float32
     assert q.gate_and_up_projs_global._hf_compute_dtype == torch.float32
@@ -495,9 +411,9 @@ def test_forward_applies_post_expert_output_like_the_reference(moe_config, devic
     if not _grouped_mm_available(device):
         pytest.skip("torch._grouped_mm is not available on this device")
     orig = _materialized_experts(moe_config, device)
-    _make_representable_(orig)
     ref = GroupedExpertsLoRA(orig, lora_dim=8, alpha=16).to(device)
-    q = GroupedExpertsLoRANVFP4(orig, lora_dim=8, alpha=16).to(device)
+    q = GroupedExpertsLoRANVFP4(_packed_experts(moe_config, device), lora_dim=8, alpha=16).to(device)
+    _mirror_packed_into_(q, orig)
     with torch.no_grad():
         for name in LORA_NAMES:
             getattr(q, name).data.copy_(getattr(ref, name).data)
@@ -531,7 +447,7 @@ def test_exports_refuse_packed_experts(moe_config):
     model = nn.Module()
     model.layers = nn.ModuleList([nn.Module()])
     model.layers[0].experts = GroupedExpertsLoRANVFP4(
-        _materialized_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16
+        _packed_experts(moe_config, torch.device("cpu")), lora_dim=8, alpha=16
     )
     with pytest.raises(ValueError, match="Merged PEFT export is not supported for packed-expert storage"):
         _merge_and_get_hf_state_dict(model)

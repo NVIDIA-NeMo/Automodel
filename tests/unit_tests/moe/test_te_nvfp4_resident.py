@@ -25,7 +25,7 @@ from nemo_automodel.components.models.common.utils import BackendConfig  # noqa:
 from nemo_automodel.components.moe.config import MoEConfig  # noqa: E402
 from nemo_automodel.components.moe.experts import GroupedExpertsTE  # noqa: E402
 from nemo_automodel.components.moe.layers import MoE  # noqa: E402
-from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4  # noqa: E402
+from nemo_automodel.components.moe.quantized_experts import NVFP4_EXPERTS, GroupedExpertsTENVFP4  # noqa: E402
 from nemo_automodel.components.quantization.nvfp4 import dequantize_nvfp4, quantize_nvfp4  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
@@ -162,12 +162,15 @@ def _operands(weight: torch.nn.Parameter) -> dict[str, torch.Tensor]:
     return operands
 
 
-def test_backend_option_selects_the_class(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_expert_classes_of_the_layer_select_the_experts_class(monkeypatch: pytest.MonkeyPatch) -> None:
     # MoE falls back to the single-process experts unless the job has several ranks.
     monkeypatch.setattr("nemo_automodel.components.moe.layers.get_world_size_safe", lambda: 2)
 
-    assert isinstance(MoE(_config(), _backend()).experts, GroupedExpertsTENVFP4)
-    assert type(MoE(_config(), _backend(resident=False)).experts) is GroupedExpertsTE
+    # The checkpoint decides, with or without the option that states it.
+    for resident in (True, False):
+        packed = MoE(_config(), _backend(resident=resident), expert_classes=NVFP4_EXPERTS)
+        assert type(packed.experts) is GroupedExpertsTENVFP4
+        assert type(MoE(_config(), _backend(resident=resident)).experts) is GroupedExpertsTE
 
 
 @pytest.mark.parametrize(("dim", "inter"), SHAPES)
@@ -337,7 +340,7 @@ def test_forward_needs_loaded_weights() -> None:
     weights = torch.ones(ROWS, 2, device="cuda", dtype=torch.bfloat16)
     indices = torch.zeros(ROWS, 2, dtype=torch.long, device="cuda")
 
-    with pytest.raises(RuntimeError, match="needs an NVFP4 checkpoint"):
+    with pytest.raises(RuntimeError, match="need an NVFP4 checkpoint"):
         experts(x, token_mask, weights, indices)
 
 

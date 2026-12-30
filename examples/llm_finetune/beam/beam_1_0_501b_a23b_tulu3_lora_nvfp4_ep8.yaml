@@ -13,10 +13,11 @@
 # limitations under the License.
 
 # LoRA fine-tuning of Beam-1.0-501B-A23B on Tulu-3 with the frozen routed experts kept in the NVFP4 format of a
-# ModelOpt-quantized checkpoint (hf_quant_config.json: quant_algo NVFP4, group_size 16) instead of bf16.
-# peft.expert_weight_format: nvfp4 loads the checkpoint's packed fp4-e2m1 expert weights, e4m3 block scales and
-# per-tensor scales straight into packed storage after expert-parallel sharding (about 0.56 bytes per expert
-# parameter instead of 2) and dequantizes them on the fly inside the grouped GEMMs, so no FP4 tensor cores are
+# ModelOpt-quantized checkpoint (quantization_config in config.json: quant_algo NVFP4, group_size 16) instead of
+# bf16. The model reads that block and builds packed storage for the routed experts it lists as quantized; no
+# recipe key selects the format. The base checkpoint load fills the packed fp4-e2m1 expert weights, e4m3 block
+# scales and per-tensor scales after expert-parallel sharding (about 0.56 bytes per expert parameter instead of
+# 2) and the grouped GEMMs dequantize them on the fly, so no FP4 tensor cores are
 # needed and the adapter trains against the same quantized expert weights an NVFP4 inference engine serves (the
 # GEMMs run on bf16-rounded e2m1 * e4m3 * fp32 products). Point pretrained_model_name_or_path at an experts-only
 # NVFP4 export (dense projections, attention, router, norms and embeddings in floating point). On several ranks the
@@ -68,10 +69,6 @@ peft:
   alpha: 64
   dropout: 0.0
   use_triton: false
-  # Frozen routed experts stay in the checkpoint's NVFP4 format: the base checkpoint load fills the packed
-  # codes and scales through the Beam state-dict adapter, next to the dense, attention, router, norm and
-  # embedding weights, and the grouped GEMMs dequantize them on the fly.
-  expert_weight_format: nvfp4
 
 checkpoint:
   enabled: true

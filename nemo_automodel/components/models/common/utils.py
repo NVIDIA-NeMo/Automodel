@@ -450,8 +450,9 @@ class TENvfp4Config(TEQuantizationConfig):
     """Configuration for Transformer Engine NVFP4 quantization.
 
     When present (not None) in BackendConfig, NVFP4 is enabled with TE's ``NVFP4BlockScaling`` recipe
-    (Blackwell GPUs only). Weights stay in the model dtype and are quantized for each GEMM unless
-    ``resident_weights`` is set. The defaults are the recipe's defaults.
+    (Blackwell GPUs only). Weights stay in the model dtype and are quantized for each GEMM; the routed experts
+    of a checkpoint that stores them as NVFP4 are held and trained as NVFP4 tensors. The defaults are the
+    recipe's defaults.
     """
 
     name: ClassVar[str] = "te_nvfp4"
@@ -472,8 +473,10 @@ class TENvfp4Config(TEQuantizationConfig):
     dequantized forward operands. With ``"quantized"``, ``row_scaled_activation`` and ``four_over_six`` on
     activations only work with frozen weights."""
     resident_weights: bool = False
-    """Hold the expert weights as NVFP4 tensors: an NVFP4 checkpoint fills them unchanged and they are saved
-    in the same form. Training them needs Transformer Engine ``FusedAdam`` with ``master_weights=True``."""
+    """State that the checkpoint stores routed experts as NVFP4. The model reads that from the checkpoint and
+    holds those experts as NVFP4 tensors with or without this option: the checkpoint fills them unchanged and
+    they are saved in the same form. Setting it for a model that built no such experts is refused. Training
+    them needs Transformer Engine ``FusedAdam`` with ``master_weights=True``."""
 
     def __post_init__(self) -> None:
         """Normalize ``exclude_fqns`` and reject options that Transformer Engine does not implement."""

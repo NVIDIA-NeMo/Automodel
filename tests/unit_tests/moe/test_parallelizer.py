@@ -1174,7 +1174,7 @@ def test_apply_fsdp_calls_with_ignored_params_and_shard_for_experts(monkeypatch)
 @pytest.fixture
 def packed_lora_fsdp(monkeypatch: pytest.MonkeyPatch) -> tuple[nn.ModuleDict, MagicMock]:
     from nemo_automodel.components._peft.lora import patch_linear_module
-    from nemo_automodel.components.models.nemotron_v3.lightning_quantization import ModelOptLinear
+    from nemo_automodel.components.models.nemotron_v3.quantization import ModelOptLinear
     from nemo_automodel.components.moe import parallelizer
 
     linear = ModelOptLinear(nn.Linear(16, 16, bias=False), "W4A16_NVFP4")

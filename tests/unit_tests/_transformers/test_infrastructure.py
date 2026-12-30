@@ -494,7 +494,7 @@ _INFRA_MODULE = "nemo_automodel._transformers.infrastructure"
 
 
 def _nvfp4_resident_model() -> torch.nn.Module:
-    """A model with ``te_nvfp4.resident_weights`` experts, created without Transformer Engine."""
+    """A model with Transformer Engine NVFP4 experts, created without Transformer Engine."""
     from nemo_automodel.components.moe.quantized_experts import GroupedExpertsTENVFP4
 
     model = _DummyModel()
@@ -580,6 +580,26 @@ def test_nvfp4_resident_experts_need_the_base_checkpoint() -> None:
     validate_nvfp4_resident_experts(_DummyModel(), device_mesh=None, ep_size=1, pp_size=1, loads_base_checkpoint=False)
 
 
+def test_resident_weights_option_is_refused_for_a_model_without_nvfp4_experts() -> None:
+    """The option selects nothing: a model whose checkpoint declares no NVFP4 routed experts built none."""
+    from nemo_automodel.components.models.common.utils import BackendConfig
+    from nemo_automodel.components.moe.layers import MoE
+    from nemo_automodel.components.moe.quantized_experts import validate_nvfp4_resident_experts
+
+    def model(resident: bool) -> torch.nn.Module:
+        layer = object.__new__(MoE)
+        torch.nn.Module.__init__(layer)
+        layer.backend = BackendConfig(experts="te", dispatcher="deepep", te_nvfp4={"resident_weights": resident})
+        model = _DummyModel()
+        model.layer = layer
+        return model
+
+    kwargs = dict(device_mesh=None, ep_size=2, pp_size=1, loads_base_checkpoint=True)
+    validate_nvfp4_resident_experts(model(resident=False), **kwargs)
+    with pytest.raises(ValueError, match="built no Transformer Engine NVFP4 experts"):
+        validate_nvfp4_resident_experts(model(resident=True), **kwargs)
+
+
 @pytest.mark.parametrize(
     ("world_size", "load_base_model", "match"), [(4, True, "ep_size == 1"), (1, False, "load_base_model=True")]
 )
@@ -624,18 +644,26 @@ def test_nvfp4_resident_experts_on_part_of_the_job_pass_the_topology_check() -> 
     with (
         patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=4),
         patch(f"{_INFRA_MODULE}.Checkpointer"),
+        patch(f"{_INFRA_MODULE}._get_hf_safetensors_reference_path", return_value="/cache/snapshot") as resolve,
+        patch(f"{_INFRA_MODULE}.prepare_nvfp4_expert_load") as prepare,
         # The step that follows the topology check.
-        patch(f"{_INFRA_MODULE}.select_nvfp4_expert_storage_format", side_effect=RuntimeError("check passed")),
+        patch(f"{_INFRA_MODULE}.validate_checkpoint_tensors", side_effect=RuntimeError("check passed")) as validate,
     ):
+        model = _nvfp4_resident_model()
         with pytest.raises(RuntimeError, match="check passed"):
             apply_model_infrastructure(
-                model=_nvfp4_resident_model(),
+                model=model,
                 is_meta_device=True,
                 device=torch.device("cpu"),
                 mesh=mesh,
                 load_base_model=True,
                 pretrained_model_name_or_path="test/model",
+                cache_dir="/cache",
             )
+    # The expert tensors are checked in the directory the base load reads: a Hub ID resolves to its snapshot.
+    resolve.assert_called_once_with("/cache", "test/model")
+    prepare.assert_called_once_with(model)
+    validate.assert_called_once_with("/cache/snapshot", prepare.return_value)
 
 
 def _run_apply_model_infrastructure(*, is_meta_device, load_base_model, model_wrapper=None):
@@ -1578,3 +1606,46 @@ def test_instantiate_pipeline_forwards_per_edge_p2p(config_kwargs, expected):
     pipeline = _instantiate_pipeline(PipelineConfig(**config_kwargs), mesh, device=torch.device("cpu"))
 
     assert pipeline.pp_p2p_per_edge is expected
+
+
+def test_nvfp4_key_without_a_base_checkpoint_load_is_refused() -> None:
+    """``peft.expert_weight_format: nvfp4`` on real unquantized weights with ``load_base_model=False``.
+
+    Nothing quantizes unquantized weights to NVFP4, so the experts must not be replaced by empty packed
+    storage that forward would read as zeros.
+    """
+    from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
+
+    from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+    from nemo_automodel.components._peft.lora import PeftConfig
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+    config = Qwen3MoeConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        moe_intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        num_experts=4,
+        num_experts_per_tok=2,
+        use_cache=False,
+    )
+    backend = BackendConfig(
+        linear="torch", attn="sdpa", rms_norm="torch", experts="torch_mm", dispatcher="torch", fake_balanced_gate=False
+    )
+    # The model's constructor names the current CUDA device for its rotary table, also on a CPU-only machine.
+    with patch("torch.cuda.current_device", return_value=0):
+        model = Qwen3MoeForCausalLM(config, backend=backend)
+    with pytest.raises(ValueError, match="the model built no packed NVFP4 experts"):
+        apply_model_infrastructure(
+            model=model,
+            is_meta_device=False,
+            device=torch.device("cpu"),
+            load_base_model=False,
+            peft_config=PeftConfig(target_modules=["*experts*"], dim=4, alpha=8, expert_weight_format="nvfp4"),
+        )
+    assert all(parameter.dtype.is_floating_point for parameter in model.parameters())
