@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import signal
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from itertools import chain, islice
 from math import ceil
@@ -92,10 +92,13 @@ class StepScheduler(Stateful):
             global_batch_size (int): Total number of samples processed per optimizer step across all GPUs. This is the effective batch size for the entire training step.
             local_batch_size (int): Number of samples per micro-batch per GPU. This is the batch size for a single forward/backward pass on one GPU.
             dp_size (int): Number of GPUs for data parallelism.
-            dataloader: The training dataloader.
+            dataloader: The training dataloader. For an unsized native IterableDataset,
+                ranks agree on the common microbatch count before each update. Excess
+                microbatches on longer shards are discarded at the end of each pass.
             ckpt_every_steps (int | None): Frequency of checkpoint steps.
             save_checkpoint_every_epoch (bool): Whether to save checkpoints at epoch boundaries.
-                When True, checkpoints are saved at the end of each epoch (is_last_batch).
+                A native iterable signals a partial last window in the loop. For an exact
+                multiple, check is_ckpt_step again after stream_exhausted is observed.
                 When False, only periodic, last-step, and SIGTERM checkpoints are saved.
                 Default: True.
             validate_on_checkpoint (bool): Whether checkpoint steps should also run validation. Keeping this enabled
@@ -142,7 +145,7 @@ class StepScheduler(Stateful):
         self._stateful_loader = dataloader if isinstance(dataloader, StatefulDataLoader) else None
         self._synchronized_stream = synchronized_stream
         self._completion_group = process_group
-        # Whether synchronized source exhaustion ended training before its step cap.
+        # A stream pass ended before the step cap. Native streams can repeat.
         # Recipes can use this after iteration to write a final checkpoint without
         # reading ahead into the next optimizer step.
         self.stream_exhausted: bool = False
@@ -161,6 +164,13 @@ class StepScheduler(Stateful):
             self.epoch_len = ceil(len(dataloader) / self.grad_acc_steps) if dataloader is not None else None
         except (NotImplementedError, TypeError, RuntimeError):
             self.epoch_len = None
+
+        self._native_stream = (
+            not synchronized_stream
+            and self.epoch_len is None
+            and isinstance(dataloader, torch.utils.data.DataLoader)
+            and isinstance(dataloader.dataset, torch.utils.data.IterableDataset)
+        )
 
         # This is for backward compatibility in the sense that num_epochs's default value was 10
         if num_epochs is None:
@@ -224,7 +234,12 @@ class StepScheduler(Stateful):
         """
         if self.step >= self.max_steps or self.dataloader is None:
             return
-        if self._synchronized_stream:
+        if self._native_stream:
+            if self.epoch >= self.num_epochs:
+                return
+            self.stream_exhausted = False
+            self._loader_exhausted = False
+        if self._synchronized_stream or self._native_stream:
             yield from self._iter_stream()
             return
         self._loader_exhausted = False
@@ -285,16 +300,12 @@ class StepScheduler(Stateful):
         first = list(islice(source, 1))
         return chain(first, source) if first else iter(loader)
 
-    def _iter_stream(self) -> Iterator[list[Mapping[str, object]]]:
-        """Yield complete accumulation windows after collective availability checks.
+    def _iter_stream(self) -> Iterator[list[Any]]:
+        """Agree on microbatch count before any rank starts a model collective.
 
-        Returns:
-            Iterator of microbatch mappings passed through without mutation. Tensor fields
-            keep their loader-defined layouts (token fields typically have shape
-            [local_batch, sequence]); this scheduler does not transform tensor contents.
-
-        The only buffered data is the current optimizer step, as in the native iterator.
-        There is no next-step lookahead that could advance checkpointed data progress.
+        A native iterable can repeat and train a shared partial window. A
+        synchronized source owns a single pass and requires full windows.
+        Neither can read ahead past an optimizer step at checkpoint time.
         """
         if self.stream_exhausted or self.dataloader is None:
             return
@@ -304,23 +315,37 @@ class StepScheduler(Stateful):
             error = None
             try:
                 if iterator is None:
-                    iterator = iter(self.dataloader)
+                    iterator = self._epoch_batches(self.dataloader) if self._native_stream else iter(self.dataloader)
                 batches = list(islice(iterator, self.grad_acc_steps))
             except Exception as exc:
                 # Propagate source errors on all ranks before any model collective.
                 error = exc
-            status = 0 if error is not None else (2 if len(batches) == self.grad_acc_steps else 1)
+            available = -1 if error is not None else len(batches)
             if dist.is_available() and dist.is_initialized():
                 backend = dist.get_backend(self._completion_group)
                 device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else torch.device("cpu")
-                availability = torch.tensor(status, dtype=torch.int32, device=device)
+                availability = torch.tensor(available, dtype=torch.int32, device=device)
                 dist.all_reduce(availability, op=dist.ReduceOp.MIN, group=self._completion_group)
-                status = int(availability.item())
-            if status == 0:
+                available = int(availability.item())
+            if available < 0:
                 if error is not None:
                     raise RuntimeError("Reading the synchronized training stream failed") from error
                 raise RuntimeError("Reading the synchronized training stream failed on another rank")
-            if status == 1:
+            if self._native_stream and available < self.grad_acc_steps:
+                if len(batches) > available:
+                    logger.warning("Discarding %d unmatched microbatch(es) at end of pass", len(batches) - available)
+                self._loader_exhausted = True
+                if available:
+                    self._step_in_progress = True
+                    yield batches[:available]
+                    self.step += 1
+                    self._step_in_progress = False
+                self.epoch += 1
+                # A short, nonempty window already signalled the epoch boundary
+                # while yielding. Only a full last window needs a post-loop save.
+                self.stream_exhausted = available == 0
+                return
+            if available < self.grad_acc_steps:
                 self.stream_exhausted = True
                 self.epoch += 1
                 if batches:
@@ -351,6 +376,12 @@ class StepScheduler(Stateful):
         """
         self.epoch = epoch
         if self.dataloader is not None:
+            if self._native_stream:
+                # Hugging Face applies a saved cursor only to its original epoch.
+                loader = self._stateful_loader if self._stateful_loader is not None else self.dataloader
+                set_dataset_epoch = getattr(loader.dataset, "set_epoch", None)
+                if callable(set_dataset_epoch):
+                    set_dataset_epoch(epoch)
             sampler = getattr(self.dataloader, "sampler", None)
             sampler_set_epoch = getattr(sampler, "set_epoch", None)
             if callable(sampler_set_epoch):
@@ -388,6 +419,8 @@ class StepScheduler(Stateful):
         Returns:
             bool: if true, the checkpoint should run.
         """
+        if self.stream_exhausted:
+            return self.is_last_step or self.save_checkpoint_every_epoch
         is_ckpt_step = (self.step % self.ckpt_every_steps) == self.ckpt_every_steps - 1
         is_epoch_boundary = self.save_checkpoint_every_epoch and self.is_last_batch
         return is_ckpt_step or is_epoch_boundary or self.is_last_step or self.sigterm_received
@@ -414,9 +447,11 @@ class StepScheduler(Stateful):
         flag (see ``is_ckpt_step`` and the recipes' ``is_final_checkpoint``) --
         are still written.
         """
-        # we +1 here because the step is incremented after
-        # the batch is yielded in the tail handling of __iter__
-        if self.stream_exhausted or self.step + 1 >= self.max_steps:
+        if self.stream_exhausted:
+            # Between passes self.step and self.epoch already point to the next update.
+            return self._synchronized_stream or self.epoch >= self.num_epochs
+        # Inside the training loop, the current update has not advanced step yet.
+        if self.step + 1 >= self.max_steps:
             return True
         # Last batch of the last epoch when epochs are exhausted before max_steps.
         if self.num_epochs is not None and self.epoch + 1 >= self.num_epochs:
@@ -429,7 +464,7 @@ class StepScheduler(Stateful):
         Returns whether this is the last batch for this epoch.
         """
         if self.epoch_len is None:
-            return False
+            return self._native_stream and self._loader_exhausted and self._step_in_progress
         return (self.step % self.epoch_len) == self.epoch_len - 1
 
     @property
@@ -457,7 +492,11 @@ class StepScheduler(Stateful):
         """
         epoch = self.epoch
         for e in range(epoch, self.num_epochs):
-            if self.stream_exhausted or self.step >= self.max_steps or self.sigterm_received:
+            if (
+                (self._synchronized_stream and self.stream_exhausted)
+                or self.step >= self.max_steps
+                or self.sigterm_received
+            ):
                 return
             yield e
 

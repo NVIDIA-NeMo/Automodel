@@ -41,12 +41,13 @@ class _FiniteLoader:
         self.closed = True
 
 
-def _recipe(max_steps=99):
+def _recipe(max_steps=99, *, loader=None, config=None):
     recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
-    recipe.dataloader = _FiniteLoader()
-    recipe.step_scheduler = StepSchedulerConfig(
+    recipe.dataloader = _FiniteLoader() if loader is None else loader
+    config = config or StepSchedulerConfig(
         global_batch_size=2, max_steps=max_steps, ckpt_every_steps=2, preemption_signal=None
-    ).build(recipe.dataloader, 1, 1)
+    )
+    recipe.step_scheduler = config.build(recipe.dataloader, 1, 1)
     recipe.model_parts = [torch.nn.Linear(1, 1)]
     recipe.max_grad_norm = 1.0
     recipe.val_dataloader = None
@@ -115,3 +116,29 @@ def test_vlm_closes_validation_loader_before_progress_bar(training_error):
         recipe.run_train_validation_loop()
     assert recipe.dataloader.closed
     assert closed == ["validation", "progress"]
+
+
+class _NativeStream(torch.utils.data.IterableDataset):
+    def __iter__(self):
+        yield from range(5)
+
+
+@pytest.mark.parametrize("every_epoch", [False, True])
+def test_native_stream_keeps_partial_windows_and_closes_each_pass(every_epoch):
+    loader = torch.utils.data.DataLoader(_NativeStream(), batch_size=None)
+    config = StepSchedulerConfig(
+        global_batch_size=2,
+        max_steps=7,
+        num_epochs=2,
+        save_checkpoint_every_epoch=every_epoch,
+        ckpt_every_steps=10,
+        preemption_signal=None,
+    )
+    recipe = _recipe(loader=loader, config=config)
+    saves = []
+    recipe.save_checkpoint = lambda epoch, step, *args, **kwargs: saves.append(
+        (epoch, step, recipe.step_scheduler.is_last_step)
+    )
+    recipe.run_train_validation_loop()
+    assert [call.args[0] for call in recipe._run_train_optim_step.call_args_list] == [[0, 1], [2, 3], [4]] * 2
+    assert saves == ([(0, 2, False)] if every_epoch else []) + [(1, 5, True)]

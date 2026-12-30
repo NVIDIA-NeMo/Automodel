@@ -209,6 +209,7 @@ class BaseRecipe:
     dist_env: "DistInfo"
     mfu_calculator: AutoMFU = AutoMFU()
     timestamp: float
+    _restored_checkpoint_dir: Path | None = None
 
     @staticmethod
     def _distributed_setup_attributes(distributed_setup):
@@ -336,7 +337,7 @@ class BaseRecipe:
         self,
         epoch: int,
         step: int,
-        train_loss: float,
+        train_loss: float | None,
         val_loss: dict[str, float] | None = None,
         best_metric_key: str = "default",
     ):
@@ -348,7 +349,8 @@ class BaseRecipe:
         Args:
             epoch (int): The current epoch.
             step (int): The current step.
-            train_loss (float): The current training loss.
+            train_loss: Current training loss. Pass None when the restored data cursor
+                ends the stream before another update can run.
             val_loss (dict[str, float]): The current validation losses.
             best_metric_key (str): The validation metric key used to select the best checkpoint.
         """
@@ -386,6 +388,15 @@ class BaseRecipe:
                 return x
 
             # dump the train and val loss to a json file
+            if train_loss is None and self._restored_checkpoint_dir is not None:
+                # A resumed stream can reach EOF without producing a new loss.
+                # Loss metadata is optional and only the writer reads it.
+                try:
+                    losses = json.loads((self._restored_checkpoint_dir / "losses.json").read_text())
+                    if isinstance(losses, dict):
+                        train_loss = losses.get("train_loss")
+                except (OSError, ValueError):
+                    logger.warning("Cannot recover training loss from %s", self._restored_checkpoint_dir)
             loss_dict = {"train_loss": train_loss}
             if val_loss:
                 # the name of the key can be "default", so we rename it to "val_loss"
@@ -718,6 +729,8 @@ class BaseRecipe:
             scheduler,
             optimizer_part_ids=self._get_optimizer_checkpoint_part_ids(),
         )
+
+        self._restored_checkpoint_dir = Path(ckpt_dir)
 
     def _log_experiment_details(self):
         """Log metadata and config on main rank using YAML markers."""
