@@ -24,7 +24,6 @@ from nemo_automodel.components.models.nemotron_shortcut.regions import clamped_r
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.layers import Gate, MoE
-from nemo_automodel.components.moe.router_replay import replay_selection
 
 
 def clamped_relu2(x: torch.Tensor, clamp_value: float, compiled: bool = False) -> torch.Tensor:
@@ -99,26 +98,11 @@ class Nemotron4LogitBiasGate(Gate):
     The routing weights are the uncorrected sigmoid scores of the selected experts, as in the shared gate.
     """
 
-    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Select experts by ``logits + bias`` and weight them by ``sigmoid(logits)``.
-
-        Args:
-            scores: Tensor of shape [tokens, experts]; the router logits.
-
-        Returns:
-            Routing weights of shape [tokens, activated_experts] (normalized over the selected experts and
-            scaled), expert indices of shape [tokens, activated_experts], and the sigmoid scores of shape
-            [tokens, experts] normalized like the weights.
-        """
-        logits = scores.to(dtype=self.score_dtype)
-        original_scores = torch.sigmoid(logits)
-        indices = torch.topk(logits + self._local_score_correction_bias(), k=self.topk, dim=-1, sorted=False)[1]
-        indices = replay_selection(self.router_replay, indices)
-        weights = original_scores.gather(1, indices)
-        if self.norm_topk_prob and self.topk > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-            original_scores = original_scores / (original_scores.sum(dim=-1, keepdim=True) + 1e-20)
-        return weights * self.route_scale, indices, original_scores
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Follow Gate._select_experts, using logit-space bias only for selection."""
+        logits = logits.to(dtype=self.score_dtype)
+        indices = torch.topk(logits + self._local_score_correction_bias(), self.topk, dim=-1, sorted=False).indices
+        return torch.sigmoid(logits), indices
 
 
 class Nemotron4MoE(MoE):
@@ -131,7 +115,11 @@ class Nemotron4MoE(MoE):
     """
 
     def __init__(self, config: Nemotron4TextConfig, moe_config: MoEConfig, backend: BackendConfig) -> None:
-        super().__init__(moe_config, backend)
+        gate = None
+        if config.moe_router_bias_space == "logit" and not backend.fake_balanced_gate:
+            gate = Nemotron4LogitBiasGate(moe_config, gate_precision=backend.gate_precision)
+            gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
+        super().__init__(moe_config, backend, gate=gate)
         # Benchmark static routing replays one dispatch for every microbatch, which needs the same rows each
         # time: padding is then routed like any other token and stays excluded by the loss mask.
         self.route_padding = backend.benchmark_static_routing
@@ -146,9 +134,6 @@ class Nemotron4MoE(MoE):
                 "Nemotron Shortcut routed experts need experts='torch' or 'torch_mm' (with the torch, deepep or hybridep "
                 f"dispatcher), got experts={backend.experts!r} with dispatcher={backend.dispatcher!r}"
             )
-        if config.moe_router_bias_space == "logit" and not backend.fake_balanced_gate:
-            self.gate = Nemotron4LogitBiasGate(moe_config, gate_precision=backend.gate_precision)
-            self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         self.shared_experts = Nemotron4MLP(
             config.hidden_size,
             config.moe_shared_expert_intermediate_size,

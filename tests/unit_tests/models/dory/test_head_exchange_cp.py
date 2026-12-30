@@ -71,10 +71,10 @@ def _compare(
     if window is None:
 
         def full_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
-            layout = pair if pair is not None else group
+            selected_group = pair.group if pair is not None else group
             cuts = pair.offsets if pair is not None else offsets
-            heads = HeadExchange.apply(layout, query, key, value)
-            return TokenExchange.apply(layout, _attention(*heads, cuts, None))
+            heads = HeadExchange.apply(selected_group, pair, query, key, value)
+            return TokenExchange.apply(selected_group, pair, _attention(*heads, cuts, None))
 
         if replay:
             from torch.utils.checkpoint import checkpoint
@@ -116,19 +116,23 @@ def _worker(rank: int, url: str) -> None:
         mesh = dist.init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "cp"))
         for window in (None, 5):
             _compare(mesh["cp"].get_group(), [0, 6, 32] if rank < 2 else [0, 8, 16, 20], window)
-        boundaries = [0, 6, 32] if rank < 2 else [0, 8, 16, 20]
-        cuts = torch.tensor(boundaries, dtype=torch.int32)
-        assert PairedHeads.plan(group, cuts, boundaries, 2, 1000) is None
-        pair = PairedHeads.plan(group, cuts, boundaries, 2, 500)
-        assert pair is not None and pair.same_loops
-        assert pair.offsets.tolist() == [0, 6, 32, 40, 48, 52]
-        for kv in (2, 4):
-            for replay in (False, True):
-                _compare(mesh["cp"].get_group(), boundaries, None, pair, kv, replay)
-        mismatch = PairedHeads.plan(group, cuts, boundaries, 1 if rank < 2 else 2, 500)
-        assert mismatch is not None and not mismatch.same_loops
-        with pytest.raises(ValueError, match="CP peers"):
-            PairedHeads.plan(group, cuts, boundaries, 1 + rank, 500)
+        for ranks in ([[0, 1], [2, 3]], [[0, 2], [1, 3]], [[0, 3], [1, 2]]):
+            layout = dist.device_mesh.DeviceMesh("cpu", ranks, mesh_dim_names=("dp", "cp"))
+            cp = layout["cp"].get_group()
+            boundaries = [0, 6, 32] if rank in ranks[0] else [0, 8, 16, 20]
+            cuts = torch.tensor(boundaries, dtype=torch.int32)
+            assert PairedHeads.plan(group, cp, cuts, boundaries, 2, 1000) is None
+            pair = PairedHeads.plan(group, cp, cuts, boundaries, 2, 500)
+            assert pair is not None and pair.same_loops
+            assert pair.offsets.tolist() == [0, 6, 32, 40, 48, 52]
+            assert pair.splits == [16 if i in ranks[0] else 10 for i in range(4)]
+            for kv in (2, 4):
+                for replay in (False, True):
+                    _compare(cp, boundaries, None, pair, kv, replay)
+            mismatch = PairedHeads.plan(group, cp, cuts, boundaries, 1 if rank in ranks[0] else 2, 500)
+            assert mismatch is not None and not mismatch.same_loops
+            with pytest.raises(ValueError, match="CP peers"):
+                PairedHeads.plan(group, cp, cuts, boundaries, 1 + rank, 500)
     finally:
         dist.destroy_process_group()
 
@@ -144,6 +148,12 @@ def _check_offsets(group: dist.ProcessGroup) -> None:
         return
     short = Halo(group, [0, 8, 16, 24, 32], 1024, torch.device("cpu"))
     assert not short.active and short.longest == 1026 and short.total == 8
+    q = torch.randn(8, 4, 16)
+    k, v = torch.randn(2, 8, 2, 16)
+    expanded = short.expand(q, k, v)
+    assert all(x is y for x, y in zip(expanded, (q, k, v), strict=True))
+    out = q.flatten(1)
+    assert short.trim(out) is out
     halo = Halo(group, [0, 80, 12288], 1024, torch.device("cpu"))
     assert (6144 - halo.prefix - 80) % 320 == 0
     assert 1024 <= halo.prefix < 1024 + 320

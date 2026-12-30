@@ -518,6 +518,16 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture
+def clean_router_replay_registry() -> Iterator[None]:
+    """Isolate the process-global routing replay registry for a model test."""
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    RouterReplay.clear_registry()
+    yield
+    RouterReplay.clear_registry()
+
+
+@pytest.fixture
 def mock_hub_revision(monkeypatch):
     """Keep tests with mocked config/weight loaders independent of Hub access."""
     from nemo_automodel import NeMoAutoConfig

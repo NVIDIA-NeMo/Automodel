@@ -398,7 +398,7 @@ def _thd_logits(model, batch):
 
 
 def _packed_worker(
-    rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int, head_exchange: bool
+    rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int, head_exchange: bool, window: int | None
 ) -> None:
     """One rank of the packed TE-attention parity test under TP or CP (NCCL, bf16).
 
@@ -409,6 +409,7 @@ def _packed_worker(
         tp_size: Tensor-parallel size.
         cp_size: Context-parallel size.
         head_exchange: Use head exchange for full attention and exchange window overlaps for local attention.
+        window: Number of preceding keys, or None for full attention even on sliding layers.
 
     Raises:
         AssertionError: If this rank's logits (its context-parallel token shard), the loss or the gradients differ
@@ -419,7 +420,7 @@ def _packed_worker(
     try:
         # Cut inside the first document for head exchange so both sliding attention
         # and full attention need remote tokens on every recurrent visit.
-        config = tiny_config(n_recurrent_loops=3)
+        config = tiny_config(n_recurrent_loops=3, sliding_window=window)
         backend = BackendConfig(attn="te", linear="te" if head_exchange else "torch", rope_fusion=False)
         reference, model = _model_pair(
             config,
@@ -484,16 +485,18 @@ def _packed_worker(
 @pytest.mark.run_only_on("GPU")
 @requires_two_gpus
 @pytest.mark.parametrize(
-    "tp_size,cp_size,head_exchange", [(1, 2, False), (2, 1, False), (1, 2, True)], ids=["cp2", "tp2", "head_exchange"]
+    "tp_size,cp_size,head_exchange,window",
+    [(1, 2, False, 5), (2, 1, False, 5), (1, 2, True, 5), (1, 2, True, None)],
+    ids=["cp2", "tp2", "head_exchange", "head_exchange_no_window"],
 )
 def test_packed_te_attention_parallel_matches_single_device(
-    tmp_path: Path, tp_size: int, cp_size: int, head_exchange: bool
+    tmp_path: Path, tp_size: int, cp_size: int, head_exchange: bool, window: int | None
 ) -> None:
     """Check packed TE attention with CP2 (default and block layouts) and TP2."""
     pytest.importorskip("transformer_engine.pytorch")
     mp.spawn(
         _packed_worker,
-        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size, head_exchange),
+        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size, head_exchange, window),
         nprocs=2,
         join=True,
     )
@@ -610,12 +613,22 @@ def _paired_head_worker(rank: int, rendezvous: str) -> None:
         positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
         offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
         rows = ids.chunk(4)[cp]
+        # The output block shares both packs even when recurrent visits differ.
+        # Guard against a false pass from silently staying in independent CP.
+        query_shapes: list[torch.Size] = []
+
+        def record_shape(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+            query_shapes.append(args[0].shape)
+
+        model.backbone.layers[-2].mixer.paired_te_attn.register_forward_pre_hook(record_shape)
         for loops in (2, 1 if rank < 4 else 2):
+            query_shapes.clear()
             reference.zero_grad(set_to_none=True)
             model.zero_grad(set_to_none=True)
             batch = dict(qkv_format="thd", cu_seqlens=offsets, max_seqlen=max(lengths), num_loops=loops)
             expected = reference(input_ids=ids, position_ids=positions, **batch).logits[0]
             actual = model(input_ids=ids[rows], position_ids=positions[rows], head_exchange_cp=True, **batch).logits[0]
+            assert query_shapes == [(160, 1, 64)]
             torch.testing.assert_close(actual.float(), expected[rows].float(), atol=8e-3, rtol=0)
             targets = ids.roll(-1)
             targets[offsets[1:].long() - 1] = -100
