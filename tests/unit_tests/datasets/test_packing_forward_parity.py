@@ -38,7 +38,7 @@ from nemo_automodel.components.datasets.utils import neat_packed_collater  # noq
 _HAS_FA = torch.cuda.is_available() and importlib.util.find_spec("flash_attn") is not None
 
 
-def _tiny_causal_lm():
+def _tiny_causal_lm(attn_implementation: str = "sdpa"):
     from transformers import LlamaConfig, LlamaForCausalLM
 
     config = LlamaConfig(
@@ -49,7 +49,7 @@ def _tiny_causal_lm():
         num_attention_heads=4,
         num_key_value_heads=2,
         max_position_embeddings=32,
-        attn_implementation="sdpa",
+        attn_implementation=attn_implementation,
     )
     torch.manual_seed(0)
     model = LlamaForCausalLM(config).eval()
@@ -118,6 +118,35 @@ def test_sdpa_padded_pack_has_no_cross_document_leakage():
         ref_b = model(input_ids=torch.tensor([doc_b])).logits[0]
 
     # Real-document logits are unaffected by the trailing padding block.
+    torch.testing.assert_close(packed_logits[: len(doc_a)], ref_a, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(packed_logits[len(doc_a) : len(doc_a) + len(doc_b)], ref_b, rtol=1e-4, atol=1e-4)
+
+
+def test_eager_padded_pack_has_no_cross_document_leakage() -> None:
+    """Eager attention adds the mask to its scores, so the collated boolean mask must be converted.
+
+    The pack has shape [1, 9]: documents of 4 and 3 tokens and 2 padding tokens.
+    """
+    model = _tiny_causal_lm("eager")
+    packing = configure_packing("eager", model=model)
+
+    doc_a = [5, 9, 13, 21]
+    doc_b = [7, 3, 11]
+    packed_sample = {
+        "input_ids": torch.tensor(doc_a + doc_b + [0, 0]),
+        "labels": torch.tensor(doc_a + doc_b + [-100, -100]),
+        "attention_mask": torch.tensor([1, 1, 1, 1, 2, 2, 2, 0, 0]),
+        "position_ids": torch.tensor([0, 1, 2, 3, 0, 1, 2, 0, 0]),
+    }
+    batch = neat_packed_collater([packed_sample], packing=packing)
+    del batch["labels"]
+
+    with torch.no_grad():
+        packed_logits = model(**batch).logits[0]
+        ref_a = model(input_ids=torch.tensor([doc_a])).logits[0]
+        ref_b = model(input_ids=torch.tensor([doc_b])).logits[0]
+
+    assert packed_logits.isfinite().all()
     torch.testing.assert_close(packed_logits[: len(doc_a)], ref_a, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(packed_logits[len(doc_a) : len(doc_a) + len(doc_b)], ref_b, rtol=1e-4, atol=1e-4)
 
