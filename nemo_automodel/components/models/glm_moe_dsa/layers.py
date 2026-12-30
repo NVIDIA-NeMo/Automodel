@@ -38,6 +38,7 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.deepseek_v3.rope_utils import apply_rotary_emb
 from nemo_automodel.components.models.glm_moe_dsa.cp import (
     glm_dsa_cp_all_gather,
@@ -140,6 +141,8 @@ def _to_additive_key_mask(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tenso
     """
     neg = torch.finfo(dtype).min  # SDPA-safe large-negative (NOT -inf, which breaks F.sdpa kernels)
     if mask.dtype == torch.bool:
+        if mask.ndim == 4:
+            return convert_bool_4d_mask_to_additive(mask, dtype)
         return torch.zeros_like(mask, dtype=dtype).masked_fill(~mask, neg)
     if mask.max() > 0:  # {0,1} keep-mask -> additive (kept -> 0, masked -> neg)
         return torch.zeros_like(mask, dtype=dtype).masked_fill(mask <= 0, neg)
