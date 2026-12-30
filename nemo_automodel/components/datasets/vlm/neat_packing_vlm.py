@@ -43,7 +43,11 @@ import torch.utils.data
 from datasets import Dataset as HfDataset
 from PIL import Image
 
-from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, PackedSequenceContract
+from nemo_automodel.components.datasets.packing import (
+    DEFAULT_PACKED_SEQUENCE_CONTRACT,
+    PackedSequenceContract,
+    thd_cp_alignment,
+)
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
@@ -807,26 +811,32 @@ class NeatPackConfig:
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-        sequence_alignment = 1
+        pack_size = self.pack_size
+        alignment = sequence_alignment = 1
         if self.packing_format == "thd" and cp_size > 1:
-            alignment = packing_contract.pad_each_document_to_multiple_of
-            sequence_alignment = 2 * cp_size if alignment is None else alignment
-        if sequence_alignment > 1:
-            if get_rope_index is not None:
-                raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
-            if self.collate_max_length is not None and self.collate_max_length % sequence_alignment != 0:
-                multiple = (
-                    "2 * cp_size"
-                    if packing_contract.pad_each_document_to_multiple_of is None
-                    else str(sequence_alignment)
-                )
-                raise ValueError(
-                    f"VLM THD collate_max_length must be divisible by {multiple}, "
-                    f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
-                )
+            alignment = thd_cp_alignment(packing_contract, cp_size)
+            if packing_contract.thd_cp_partition == "document":
+                sequence_alignment = alignment
+            elif packing_contract.thd_cp_partition == "pack":
+                # Reserve the tail before binning. Rounding up after packing can exceed the row budget.
+                if self.collate_max_length is None:
+                    pack_size -= pack_size % alignment
+                else:
+                    pack_size = min(pack_size, self.collate_max_length)
+                if pack_size < 1:
+                    raise ValueError(
+                        f"No complete CP partition fits pack_size={self.pack_size}, alignment={alignment}."
+                    )
+        if sequence_alignment > 1 and get_rope_index is not None:
+            raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
+        if self.collate_max_length is not None and self.collate_max_length % alignment:
+            raise ValueError(
+                f"VLM THD collate_max_length must be divisible by {alignment // cp_size} * cp_size, "
+                f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
+            )
         return neat_pack_dataset_vlm(
             dataset=dataset,
-            pack_size=self.pack_size,
+            pack_size=pack_size,
             padding_idx=padding_idx,
             drop_long_samples=self.drop_long_samples,
             max_packs=self.max_packs,

@@ -85,8 +85,13 @@ class PackedSequenceContract(Protocol):
         ...
 
     @property
-    def pad_each_document_to_multiple_of(self) -> int | None:
-        """Token multiple per document under CP. None keeps the default partition."""
+    def thd_cp_partition(self) -> Literal["document", "pack", "sharder"]:
+        """Split each document or the whole pack, or defer padding to the sharder."""
+        ...
+
+    @property
+    def cp_query_layout(self) -> Literal["contiguous", "head_tail"] | None:
+        """Whether each CP rank takes one contiguous chunk or a head/tail pair."""
         ...
 
     @property
@@ -103,7 +108,8 @@ class _DefaultPackedSequenceContract:
     return_packed_sequence_metadata: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
-    pad_each_document_to_multiple_of: int | None = None
+    thd_cp_partition: Literal["document", "pack", "sharder"] = "document"
+    cp_query_layout: Literal["contiguous", "head_tail"] | None = "head_tail"
     # Model-independent defaults serve unpacked/THD and compact streaming paths.
     # Native mask collation requires the model-derived runtime contract.
     prepare_attention_inputs: Callable[[torch.Tensor], dict[str, torch.Tensor | int]] | None = None
@@ -111,6 +117,22 @@ class _DefaultPackedSequenceContract:
 
 DEFAULT_PACKED_SEQUENCE_CONTRACT: Final[PackedSequenceContract] = _DefaultPackedSequenceContract()
 _LEGACY_FLASH_ATTENTION_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
+
+
+def thd_cp_alignment(packing: PackedSequenceContract, cp_size: int) -> int:
+    """Return the token multiple for the unit split by the THD partitioner.
+
+    Contiguous partitioning takes one chunk per rank. Zigzag takes a pair,
+    independently of how attention communicates between ranks.
+    """
+    if cp_size < 1:
+        raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
+    if cp_size == 1 or packing.thd_cp_partition == "sharder":
+        return 1
+    if packing.cp_query_layout not in ("contiguous", "head_tail"):
+        raise ValueError(f"Unknown CP query layout: {packing.cp_query_layout!r}")
+    chunks_per_rank = 2 if packing.cp_query_layout == "head_tail" else 1
+    return cp_size * chunks_per_rank
 
 
 def resolve_packing_contract(

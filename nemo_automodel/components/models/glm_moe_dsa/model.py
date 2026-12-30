@@ -23,6 +23,7 @@ import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
 
+from nemo_automodel._transformers.model_capabilities import ModelCapabilities as BaseModelCapabilities
 from nemo_automodel.components.models.common import (
     BackendConfig,
     LMHead,
@@ -496,7 +497,7 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
     flops_formula = staticmethod(model_flops)
 
     @dataclass(frozen=True)
-    class ModelCapabilities:
+    class ModelCapabilities(BaseModelCapabilities):
         """Declared parallelism capabilities for this model class."""
 
         supports_tp: bool = False

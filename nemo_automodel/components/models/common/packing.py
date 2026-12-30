@@ -55,8 +55,8 @@ class PackingCapabilities:
     ``uses_native_fa4`` is model setup information, not an emitted batch field.
     ``max_sequence_length`` is the configured decoder input-token limit per packed
     document, before batch flattening; it applies to either output format.
-    ``pad_each_document_to_multiple_of`` overrides per-document CP padding.
-    One keeps adjacent documents contiguous. The pack tail can still be padded.
+    ``thd_cp_partition`` selects where padding is allowed; ``cp_query_layout``
+    determines how many chunks each rank takes from that unit.
     """
 
     packed_mask_type: PackedMaskType
@@ -64,7 +64,8 @@ class PackingCapabilities:
     uses_native_fa4: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
-    pad_each_document_to_multiple_of: int | None = None
+    thd_cp_partition: Literal["document", "pack", "sharder"] = "document"
+    cp_query_layout: Literal["contiguous", "head_tail"] | None = "head_tail"
 
     def prepare_attention_inputs(self, document_ids: torch.Tensor) -> dict[str, torch.Tensor | int]:
         """Convert native collator document IDs using the selected model interface.
@@ -241,14 +242,22 @@ def get_packing_capabilities(
         mask_type = "flash_varlen"
     else:
         mask_type = model_mask_type or "block_causal"
-    capabilities = ModelCapabilities() if model is None else query_capabilities(model, default=ModelCapabilities())
+    partition = None if model is None else query_capabilities(model, default=ModelCapabilities()).thd_cp_partition
+    if partition is None:
+        # Legacy TE-compatible THD splits each document into head/tail pairs.
+        partition, query_layout = "document", "head_tail"
+    elif partition == "sharder":
+        query_layout = None
+    else:
+        query_layout = model.backend.cp_query_layout
     return PackingCapabilities(
         packed_mask_type=mask_type,
         return_packed_sequence_metadata=requires_metadata or uses_native_fa4,
         return_document_ids=isinstance(model, DocumentAttentionMaskConsumer),
         uses_native_fa4=uses_native_fa4,
         max_sequence_length=max_sequence_length,
-        pad_each_document_to_multiple_of=capabilities.pad_each_document_to_multiple_of,
+        thd_cp_partition=partition,
+        cp_query_layout=query_layout,
     )
 
 

@@ -17,7 +17,7 @@ from contextlib import AbstractContextManager
 from copy import copy
 from dataclasses import dataclass
 from functools import partial
-from typing import NamedTuple, TypedDict, Unpack
+from typing import Literal, NamedTuple, TypedDict, Unpack
 
 import torch
 from torch import nn
@@ -268,6 +268,7 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         """Shard whole images within the same CP group as the text queries."""
 
         supports_cp_vision_frame_sharding: bool = True
+        thd_cp_partition: Literal["pack"] = "pack"
 
     flops_formula = staticmethod(model_flops)
     decoder_cls = GlmLoopTextModel

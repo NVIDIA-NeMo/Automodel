@@ -111,7 +111,7 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
     assert model.supports.supports_packed_mrope_cp
     wrapped = torch.nn.Module()
     wrapped.module = model
-    assert get_packing_capabilities_for_models([wrapped]).pad_each_document_to_multiple_of == 1
+    assert get_packing_capabilities_for_models([wrapped]).thd_cp_partition == "sharder"
     assert query_capabilities(model) == ModelCapabilities(
         supports_cp=True,
         supports_pp=True,
@@ -119,7 +119,7 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
         supports_mtp_cp=True,
         supports_cp_vision_frame_sharding=True,
         supports_packed_mrope_cp=True,
-        pad_each_document_to_multiple_of=1,
+        thd_cp_partition="sharder",
     )
 
 

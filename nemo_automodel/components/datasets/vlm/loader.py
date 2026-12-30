@@ -40,6 +40,7 @@ from nemo_automodel.components.datasets.packing import (
     BatchOutputFormat,
     PackedSequenceContract,
     resolve_packing_contract,
+    thd_cp_alignment,
 )
 from nemo_automodel.components.datasets.vlm.collate_fns import (
     COLLATE_FNS,
@@ -427,6 +428,12 @@ class VlmDataloaderConfig:
                     padding_idx=padding_idx,
                     max_length=self.packing.collate_max_length,
                 )
+                if (
+                    cp_size > 1
+                    and packing_contract.thd_cp_partition == "pack"
+                    and self.packing.collate_max_length is None
+                ):
+                    collate_fn = partial(collate_fn, pack_alignment=thd_cp_alignment(packing_contract, cp_size))
             else:
                 materialize_4d_mask = cp_size <= 1
                 if not materialize_4d_mask:

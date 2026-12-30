@@ -30,7 +30,7 @@ returns the canonical :class:`ModelCapabilities` defined here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Literal, Union
 
 import torch.nn as nn
 
@@ -61,8 +61,9 @@ class ModelCapabilities:
             context-parallel ranks.
         supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
             and boundaries for contiguous packed documents with no padding between them.
-        pad_each_document_to_multiple_of: Document padding multiple under CP.
-            None keeps the loader default. One leaves documents adjacent.
+        thd_cp_partition: Unit split according to the backend's CP query layout.
+            "sharder" defers padding to the CP implementation. None retains
+            the existing TE-compatible per-document head/tail split.
     """
 
     supports_tp: bool = False
@@ -74,7 +75,7 @@ class ModelCapabilities:
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
     supports_packed_mrope_cp: bool = False
-    pad_each_document_to_multiple_of: int | None = None
+    thd_cp_partition: Literal["document", "pack", "sharder"] | None = None
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -95,7 +96,7 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
         supports_packed_mrope_cp=native.supports_packed_mrope_cp,
-        pad_each_document_to_multiple_of=native.pad_each_document_to_multiple_of,
+        thd_cp_partition=native.thd_cp_partition,
     )
 
 

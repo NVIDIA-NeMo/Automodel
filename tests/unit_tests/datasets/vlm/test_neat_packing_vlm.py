@@ -33,7 +33,7 @@ from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     _shift_sample,
     neat_pack_dataset_vlm,
 )
-from nemo_automodel.components.models.common.packing import get_packing_capabilities
+from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
 
 
 class _FakeDataset:
@@ -307,6 +307,34 @@ class TestNeatPackDatasetVlm:
             item = packed[i]
             assert sum(item["seq_lens_padded"]) == len(item["input_ids"])
             assert all(length % 8 == 0 for length in item["seq_lens_padded"])
+
+    @pytest.mark.parametrize(("layout", "expected"), [("contiguous", [4, 4]), ("head_tail", [8, 8])])
+    def test_document_partition_uses_actual_query_layout(self, layout, expected):
+        contract = PackingCapabilities(
+            packed_mask_type="document_ids", thd_cp_partition="document", cp_query_layout=layout
+        )
+        packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
+            dataset=_FakeDataset([_make_vlm_sample(4), _make_vlm_sample(4)]),
+            padding_idx=0,
+            ds_raw=[{"_text_tokens": 4, "conversation": []}] * 2,
+            cp_size=4,
+            packing_contract=contract,
+        )
+        assert packed[0]["seq_lens"] == [3, 3]
+        assert packed[0]["seq_lens_padded"] == expected
+
+    @pytest.mark.parametrize(("layout", "num_packs"), [("contiguous", 1), ("head_tail", 2)])
+    def test_dynamic_cp_tail_fits_pack_budget(self, layout, num_packs):
+        contract = PackingCapabilities(packed_mask_type="document_ids", thd_cp_partition="pack", cp_query_layout=layout)
+        packed = NeatPackConfig(pack_size=12, packing_format="thd").build(
+            dataset=_FakeDataset([_make_vlm_sample(6), _make_vlm_sample(7)]),
+            padding_idx=0,
+            ds_raw=[{"_text_tokens": length, "conversation": []} for length in (6, 7)],
+            cp_size=4,
+            packing_contract=contract,
+        )
+        assert len(packed) == num_packs
+        assert sorted(length for i in range(len(packed)) for length in packed[i]["seq_lens"]) == [5, 6]
 
     def test_thd_config_derives_alignment_from_cp_size(self):
         samples = [_make_vlm_sample(4)]
