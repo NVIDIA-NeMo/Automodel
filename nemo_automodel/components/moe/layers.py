@@ -36,7 +36,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
     MoEAuxLossAutoScaler,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
+from nemo_automodel.components.moe.router_replay import RouterReplay, RouterReplayMode, replay_and_gather
 
 
 def sqrt_softplus_stable(scores: torch.Tensor) -> torch.Tensor:
@@ -483,6 +483,31 @@ class Gate(nn.Module):
             scores = _mask_unselected_groups(grouped, group_idx)
         return torch.topk(scores, self.topk, dim=-1, sorted=sorted).indices
 
+    def _expert_scores(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute live weighting and selection scores independently of ranking.
+
+        Args:
+            logits: Local router logits of shape [tokens, experts].
+
+        Returns:
+            Weighting and selection scores of shape [tokens, experts]. The first
+            includes a correction only when the gate uses it for weights.
+        """
+        if self.score_func in ("softmax", "softmax_with_bias"):
+            scores = logits.softmax(dim=-1, dtype=self.score_dtype)
+            if self.score_func == "softmax":
+                return scores, scores
+        elif self.score_func == "sqrtsoftplus":
+            scores = sqrt_softplus_stable(logits)
+        else:
+            # Scoring in bf16 can flip near-tied correction-bias selections.
+            scores = torch.sigmoid(logits.to(dtype=self.score_dtype))
+        correction = self._local_score_correction_bias()
+        choice = scores if correction is None else scores + correction
+        if self.score_func == "sigmoid" and self.router_weight_uses_score_correction_bias:
+            scores = choice
+        return scores, choice
+
     def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute live scores and the native selection, before routing replay.
 
@@ -493,29 +518,42 @@ class Gate(nn.Module):
             Scores used for weighting of shape [tokens, experts] and native expert
             IDs of shape [tokens, topk]. Selection-only biases never enter the weights.
         """
-        if self.score_func == "softmax":
-            scores = logits.softmax(dim=-1, dtype=self.score_dtype)
-            return scores, torch.topk(scores, self.topk, dim=-1).indices
-
-        correction = self._local_score_correction_bias()
-        if self.score_func == "sqrtsoftplus":
-            scores = sqrt_softplus_stable(logits)
-            choice = scores if correction is None else scores + correction
-            return scores, torch.topk(choice, self.topk, dim=-1).indices
-
-        if self.score_func == "softmax_with_bias":
-            scores = logits.softmax(dim=-1, dtype=self.score_dtype)
-        else:
-            # Scoring in bf16 can flip near-tied correction-bias selections.
-            scores = torch.sigmoid(logits.to(dtype=self.score_dtype))
-        choice = scores if correction is None else scores + correction
-        if self.score_func in ("sigmoid_with_bias", "softmax_with_bias"):
+        scores, choice = self._expert_scores(logits)
+        # Keep the saved tensors identical if a recorded forward recomputes
+        # under replay. Only the live score gather needs gradients.
+        if self.router_replay is not None:
+            choice = choice.detach()
+        if self.score_func in ("softmax", "sqrtsoftplus"):
+            indices = torch.topk(choice, self.topk, dim=-1).indices
+        elif self.score_func in ("sigmoid_with_bias", "softmax_with_bias"):
             indices = self._grouped_topk(choice, sorted=self.score_func == "softmax_with_bias")
         else:
-            indices = self._grouped_topk(choice, sorted=True, use_max=correction is None)
-            if self.router_weight_uses_score_correction_bias:
-                scores = choice
+            indices = self._grouped_topk(choice, sorted=True, use_max=self.e_score_correction_bias is None)
         return scores, indices
+
+    def _route_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Reuse recorded expert IDs only for the stock selector.
+
+        Args:
+            logits: Local router logits of shape [tokens, experts].
+
+        Returns:
+            Weights and expert IDs of shape [tokens, topk], plus live scores
+            of shape [tokens, experts] for the auxiliary loss.
+        """
+        replay = self.router_replay
+        # Custom selectors may consume per-token metadata or change the scores.
+        if (
+            replay is not None
+            and replay.mode == RouterReplayMode.REPLAY
+            and type(self)._select_experts is Gate._select_experts
+        ):
+            indices = replay.target_for(logits.shape[:-1] + (self.topk,), logits.device, torch.long)
+            scores, _ = self._expert_scores(logits)
+            return scores.gather(-1, indices), indices, scores
+        scores, indices = self._select_experts(logits)
+        weights, indices = replay_and_gather(replay, scores, indices)
+        return weights, indices, scores
 
     def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Replay the selection before computing weights from live scores.
@@ -530,18 +568,28 @@ class Gate(nn.Module):
         if self.score_func == "softmax" and not self.softmax_before_topk:
             # Reuse topk's values on the default path. The auxiliary loss still
             # needs probabilities over all experts, not the raw logits.
-            values, indices = torch.topk(scores, k=self.topk, dim=-1)
-            values, indices = replay_and_gather(self.router_replay, scores, indices, topk_values=values)
+            replay = self.router_replay
+            values = None
+            if replay is not None and replay.mode == RouterReplayMode.REPLAY:
+                indices = replay.target_for(scores.shape[:-1] + (self.topk,), scores.device, torch.long)
+            elif replay is not None and scores.requires_grad:
+                # A checkpoint may replay IDs during backward. Both passes
+                # must save the same tensors even when recording has ended.
+                indices = replay.apply(scores.detach().topk(self.topk, dim=-1).indices)
+            else:
+                values, indices = torch.topk(scores, k=self.topk, dim=-1)
+                values, indices = replay_and_gather(replay, scores, indices, topk_values=values)
             original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)
             # A normalized top-1 gate (Beam) needs the selected full probability
             # for the epsilon term, even when selection is based on raw logits.
             if self.topk == 1 and self._normalization_eps is not None:
                 weights = original_scores.gather(1, indices)
             else:
+                if values is None:
+                    values = scores.gather(-1, indices)
                 weights = values.softmax(dim=1, dtype=self.score_dtype)
         else:
-            original_scores, indices = self._select_experts(scores)
-            weights, indices = replay_and_gather(self.router_replay, original_scores, indices)
+            weights, indices, original_scores = self._route_experts(scores)
 
         if self._normalization_eps is not None:
             denom_w = weights.sum(dim=-1, keepdim=True) + self._normalization_eps
