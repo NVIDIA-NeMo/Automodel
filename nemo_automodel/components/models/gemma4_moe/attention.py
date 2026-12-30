@@ -17,6 +17,7 @@
 import torch
 from transformers.configuration_utils import PreTrainedConfig
 
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.shared.import_utils import safe_import
 
 _, _gemma4 = safe_import("transformers.models.gemma4.modeling_gemma4")
@@ -82,7 +83,7 @@ def prepare_gemma4_document_mask(
     native_allowed &= document_pairs
     if config._attn_implementation == "sdpa":
         return {"full_attention": allowed, "sliding_attention": native_allowed}
-    minimum = torch.finfo(dtype).min
-    full = torch.zeros_like(allowed, dtype=dtype).masked_fill(~allowed, minimum)
-    sliding = torch.zeros_like(allowed, dtype=dtype).masked_fill(~native_allowed, minimum)
-    return {"full_attention": full, "sliding_attention": sliding}
+    return {
+        "full_attention": convert_bool_4d_mask_to_additive(allowed, dtype),
+        "sliding_attention": convert_bool_4d_mask_to_additive(native_allowed, dtype),
+    }

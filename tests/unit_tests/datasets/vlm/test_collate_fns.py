@@ -13,12 +13,17 @@
 # limitations under the License.
 
 import importlib
+import io
+import re
 import sys
 import types
+from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image as PILImage
+from transformers.video_utils import VideoMetadata
 
 from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
 
@@ -564,6 +569,10 @@ class DummyNemotronOmniProcessor:
         self.sample_lens = [3, 5]
         self._call_idx = 0
 
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        assert not add_special_tokens
+        return {"<|im_start|>assistant\n": [10, 1503, 19464, 1010], "<|im_end|>\n": [11, 1010]}[text]
+
     def convert_tokens_to_ids(self, token):
         assert token == self.image_token
         return self.IMAGE_TOKEN_ID
@@ -583,17 +592,10 @@ class DummyNemotronOmniProcessor:
         }
 
 
-def test_nemotron_omni_collate_text_only_pads_and_shifts(collate_mod, monkeypatch):
+def test_nemotron_omni_collate_text_only_pads_and_shifts(collate_mod: types.ModuleType) -> None:
     """Two text-only samples of differing length right-pad to the longer one,
     then the per-token shift drops the trailing position so labels are aligned."""
     processor = DummyNemotronOmniProcessor()
-
-    # build_labels is exercised in its own tests; stub it to return a fixed tensor.
-    def fake_build_labels(input_ids, conversations, processor_arg):
-        assert processor_arg is processor
-        return torch.full(input_ids.shape, -100, dtype=torch.long)
-
-    monkeypatch.setattr(collate_mod, "build_labels", fake_build_labels, raising=True)
 
     examples = [
         {"conversation": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]},
@@ -613,6 +615,162 @@ def test_nemotron_omni_collate_text_only_pads_and_shifts(collate_mod, monkeypatc
         assert k not in batch
 
 
+class _OmniAudioProcessor(DummyNemotronOmniProcessor):
+    """Minimal ChatML tokenizer. Each ordinary word is one token."""
+
+    ids = {
+        "<so_start>": 28,
+        "<so_embedding>": 27,
+        "<so_end>": 29,
+        "</img>": 20,
+        "<image>": 9,
+        "<|im_start|>": 10,
+        "<|im_end|>": 11,
+        "\n": 1010,
+        "user": 1,
+        "assistant": 2,
+    }
+
+    def convert_tokens_to_ids(self, token: str | list[str]) -> int | list[int]:
+        return self.ids[token] if isinstance(token, str) else [self.ids[t] for t in token]
+
+    def encode(self, text: str, *, add_special_tokens: bool) -> list[int]:
+        return [self.ids.get(t, 3) for t in re.findall(r"<[^>]+>|\w+|\n", text)]
+
+    def apply_chat_template(self, text_conversation: list[dict[str, str]], *, tokenize: bool = False) -> str:
+        return "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in text_conversation)
+
+    def __call__(self, *, text: str, return_tensors: None, **kwargs) -> dict[str, torch.Tensor]:
+        ids = self.encode(text.replace("<image>", "<image></img>"), add_special_tokens=False)
+        return {"input_ids": torch.tensor(ids), "attention_mask": torch.ones(len(ids), dtype=torch.long)}
+
+
+@pytest.fixture
+def omni_waves(collate_mod: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[np.ndarray]:
+    """Keep audio tests offline. Model a final padded mel frame and record the wave seen by Parakeet."""
+    waves: list[np.ndarray] = []
+
+    def extract(wave: np.ndarray, **kwargs) -> dict[str, torch.Tensor]:
+        waves.append(wave)
+        n = len(wave) // 160
+        return {"input_features": torch.ones(1, n + 1, 128), "attention_mask": torch.tensor([[1] * n + [0]])}
+
+    def resample(wave: np.ndarray, *, orig_sr: int, target_sr: int) -> np.ndarray:
+        assert (orig_sr, target_sr) == (8000, 16000)
+        assert wave.ndim == 1 and np.all(wave == 2)
+        return wave.repeat(2)
+
+    stereo = np.tile([1, 3], (8000, 1))
+    librosa = types.SimpleNamespace(resample=resample, load=lambda *args, **kwargs: (stereo, 8000))
+    monkeypatch.setattr(collate_mod, "safe_import", lambda *args, **kwargs: (True, librosa))
+    monkeypatch.setattr(collate_mod, "_omni_sound_extractor", lambda: extract, raising=False)
+    return waves
+
+
+@pytest.mark.parametrize("form", ["path", "tensor", "array"])
+def test_omni_audio_downmix_before_resampling(
+    collate_mod: types.ModuleType, omni_waves: list[np.ndarray], form: str
+) -> None:
+    stereo = torch.tensor([[1.0, 3.0]]).repeat(8000, 1)
+    sources = {
+        "path": {"audio_path": "clip.wav"},
+        "tensor": {"audio": (stereo, 8000)},
+        "array": {"audio": {"array": stereo.numpy(), "sampling_rate": 8000}},
+    }
+    sample = {"conversation": CONVERSATION, **sources[form]}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert len(omni_waves) == 1 and np.array_equal(omni_waves[0], np.full(16000, 2.0))
+    assert batch["input_ids"].eq(27).sum() == 13
+
+
+def test_omni_audio_cap_valid_frames_and_padding(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """3001 physical frames, only 3000 valid. The boundary frame must not add a 376th token."""
+    sample = {"conversation": CONVERSATION, "audio": np.ones(31 * 16000)}
+    fn = collate_mod.nemotron_omni_collate_fn
+    batch = fn([sample, {**sample, "max_audio_duration": 2}], _OmniAudioProcessor())
+    assert [len(w) for w in omni_waves] == [480000, 32000]
+    assert batch["input_ids"].eq(27).sum(1).tolist() == [375, 25]
+    assert batch["sound_attention_mask"].sum(1).tolist() == [3000, 200]
+    assert batch["sound_features"].shape == (2, 3001, 128)
+    assert not batch["sound_features"][1, 201:].any()
+    short = fn([sample], _OmniAudioProcessor(), max_audio_duration=10)
+    assert short["input_ids"].eq(27).sum() == 125
+
+
+@pytest.mark.parametrize("placement", ["marker", "inline", "unmarked"])
+def test_omni_audio_later_user_turn(
+    collate_mod: types.ModuleType, omni_waves: list[np.ndarray], placement: str
+) -> None:
+    wave = torch.ones(1280)
+    content = [{"type": "text", "text": "Question"}]
+    sample = {"conversation": [*CONVERSATION, {"role": "user", "content": content}, CONVERSATION[1]]}
+    if placement == "inline":
+        content.insert(0, {"type": "audio", "audio": wave})
+    else:
+        sample["audio"] = wave
+        if placement == "marker":
+            content.insert(0, {"type": "text", "text": "<|audio_1|>"})
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert batch["input_ids"][0, 12:20].tolist() == [10, 1, 1010, 28, 27, 29, 1010, 3]
+    assert batch["labels"][0, 8:11].tolist() == [3, 11, 1010]
+
+
+def test_omni_audio_after_last_visual(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    image = {"type": "image", "image": PILImage.new("RGB", (2, 2))}
+    user = {"role": "user", "content": [image, image, {"type": "text", "text": "Question"}]}
+    sample = {"conversation": [user, CONVERSATION[1]], "audio": np.ones(1280)}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+    assert batch["input_ids"][0, 3:13].tolist() == [9, 20, 1010, 9, 20, 28, 27, 29, 1010, 3]
+
+
+@pytest.mark.parametrize(
+    "marker", ["<so_embedding>", "<|audio_1|>", "<|audio_1|> A <|audio_1|>", "<so_start><|audio_1|>"]
+)
+def test_omni_audio_invalid_markers(collate_mod: types.ModuleType, omni_waves: list[np.ndarray], marker: str) -> None:
+    sample = {"conversation": [{"role": "user", "content": marker}, CONVERSATION[1]]}
+    if marker != "<|audio_1|>":
+        sample["audio"] = np.ones(1280)
+    with pytest.raises(ValueError, match="sound placeholder|Audio placeholder|contiguous"):
+        collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor())
+
+
+def test_omni_audio_truncated_reply(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """Keep the partial block and shifted sound targets. The model rejects the vector count mismatch."""
+    reply = {"role": "assistant", "content": "Hello <|audio_1|>"}
+    sample = {"conversation": [CONVERSATION[0], reply], "audio": np.ones(16000)}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor(), max_length=15)
+    assert batch["input_ids"][0, 9:].tolist() == [3, 28, 27, 27, 27]
+    assert batch["labels"][0, 8:].tolist() == [3, 28, 27, 27, 27, 27]
+
+
+def test_omni_audio_rejects_lost_answer(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    sample = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    with pytest.raises(ValueError, match="removes every supervised"):
+        collate_mod.nemotron_omni_collate_fn([sample], _OmniAudioProcessor(), max_length=10)
+
+
+def test_omni_audio_rejects_dropped_marker(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    """Even a template that drops a turn must not silently discard its audio."""
+    sample = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    processor = _OmniAudioProcessor()
+    processor.apply_chat_template = MagicMock(return_value="Question")
+    with pytest.raises(ValueError, match="no sound placeholder"):
+        collate_mod.nemotron_omni_collate_fn([sample], processor)
+
+
+def test_omni_audio_mixed_rows_match_singles(collate_mod: types.ModuleType, omni_waves: list[np.ndarray]) -> None:
+    audio = {"conversation": CONVERSATION, "audio": np.ones(16000)}
+    text = {"conversation": CONVERSATION}
+    fn = collate_mod.nemotron_omni_collate_fn
+    for rows in ([audio, text], [text, audio]):
+        batch = fn(rows, _OmniAudioProcessor(), max_length=40)
+        assert batch["sound_features"].shape == (1, 101, 128)
+        for i, row in enumerate(rows):
+            single = fn([row], _OmniAudioProcessor(), max_length=40)
+            for key in ("input_ids", "attention_mask", "labels"):
+                assert torch.equal(batch[key][i], single[key][0])
+
+
 class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):
     """Variant that records call kwargs and emits ``pixel_values`` when images are passed."""
 
@@ -630,17 +788,156 @@ class DummyNemotronOmniImageProcessor(DummyNemotronOmniProcessor):
         return out
 
 
-def test_nemotron_omni_collate_extracts_images(collate_mod, monkeypatch):
+class _OmniVideoProcessor(DummyNemotronOmniImageProcessor):
+    """Capture the real frames and model a processor that groups pairs before expansion."""
+
+    image_start_token = "<img>"
+    image_end_token = "</img>"
+    video_temporal_patch_dim = 2
+    image_processor = types.SimpleNamespace(
+        patch_size=16, downsample_ratio=0.5, norm_mean=[0.5] * 3, norm_std=[0.25] * 3
+    )
+
+    def apply_chat_template(self, text_conversation: list[dict[str, str]], *, tokenize: bool = False) -> str:
+        return text_conversation[0]["content"]
+
+    def __call__(
+        self,
+        *,
+        text: str,
+        return_tensors: None,
+        videos: list[PILImage.Image] | None = None,
+        images: list[PILImage.Image] | None = None,
+        videos_kwargs: dict[str, VideoMetadata] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        self.seen_kwargs.append(dict(text=text, videos=videos, videos_kwargs=videos_kwargs))
+        result = {}
+        tokens = text.count(self.image_token)
+        if images:
+            result["pixel_values"] = torch.zeros(len(images), 3, 4, 4)
+        if videos:
+            tokens += (len(videos) + 1) // 2
+            result["pixel_values_videos"] = torch.tensor([frame.getpixel((0, 0)) for frame in videos])[:, :, None, None]
+        ids = torch.tensor([[1, *([self.IMAGE_TOKEN_ID] * tokens), 10, 1503, 19464, 1010, 2, 3, 11, 1010]])
+        return dict(input_ids=ids, attention_mask=torch.ones_like(ids), **result)
+
+
+def test_omni_content_separators(collate_mod: types.ModuleType) -> None:
+    """Insert missing separators but keep source newlines, including intentional blank lines."""
+    processor = _OmniVideoProcessor()
+    image = {"type": "image", "image": PILImage.new("RGB", (4, 4))}
+    video = {"type": "video", "video": [PILImage.new("RGB", (4, 4))]}
+    content = [
+        {"type": "text", "text": "First\n"},
+        image,
+        video,
+        image,
+        {"type": "text", "text": "\nQuestion\n"},
+        {"type": "text", "text": "\nDetails"},
+    ]
+    sample = {"conversation": [{"role": "user", "content": content}]}
+    collate_mod.nemotron_omni_collate_fn([sample], processor)
+    tile = "<img>" + "<image>" * 256 + "</img>"
+    assert processor.seen_kwargs[0]["text"] == f"First\n{tile}\n<video>\n{tile}\nQuestion\n\nDetails"
+
+
+def test_omni_decoded_video_timestamps(collate_mod: types.ModuleType) -> None:
+    """Default to one fps before temporal padding and preserve explicit source timestamps."""
+    processor = _OmniVideoProcessor()
+    frames = [PILImage.new("RGB", (4, 4))] * 3
+    video = {"type": "video", "video": frames}
+    source = VideoMetadata(total_num_frames=30, fps=10.0, frames_indices=[0, 12, 29])
+    examples = [
+        {"conversation": [{"role": "user", "content": [video]}]},
+        {"conversation": [{"role": "user", "content": [dict(video, metadata=source)]}]},
+    ]
+    collate_mod.nemotron_omni_collate_fn(examples, processor)
+    metadata = processor.seen_kwargs[0]["videos_kwargs"]["video_metadata"]
+    assert metadata.total_num_frames == 3 and metadata.fps == 1.0 and metadata.duration == 3.0
+    assert metadata.frames_indices == [0, 1, 2]
+    assert processor.seen_kwargs[1]["videos_kwargs"]["video_metadata"] is source
+
+
+@pytest.mark.parametrize(
+    ("total", "fps", "cap", "expected"),
+    [
+        (10, 3.0, None, [0, 4, 9]),
+        (3, 30.0, None, [0]),
+        (10, 1.0, None, list(range(10))),
+        (11, 1.0, 3, [0, 5, 10]),
+    ],
+)
+def test_omni_file_sampling_and_jpeg(
+    collate_mod: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    total: int,
+    fps: float,
+    cap: int | None,
+    expected: list[int],
+) -> None:
+    """Use source indices, default Pillow JPEG and a final repeated frame for odd groups."""
+    raw = np.random.default_rng(7).integers(0, 256, (total, 8, 8, 3), dtype=np.uint8)
+    decord = MagicMock()
+    reader = decord.VideoReader.return_value
+    reader.__len__.return_value = total
+    reader.get_avg_fps.return_value = fps
+    reader.get_batch.side_effect = lambda indices: types.SimpleNamespace(
+        asnumpy=lambda: raw[indices], numpy=lambda: raw[indices]
+    )
+    monkeypatch.setitem(sys.modules, "decord", decord)
+    processor = _OmniVideoProcessor()
+    sample = {"conversation": [{"role": "user", "content": [{"type": "video", "video": "clip.mp4"}]}]}
+    options = {} if cap is None else {"max_video_frames": cap}
+    batch = collate_mod.nemotron_omni_collate_fn([sample], processor, **options)
+    call = processor.seen_kwargs[0]
+    metadata = call["videos_kwargs"]["video_metadata"]
+    assert metadata.frames_indices == expected
+    assert metadata.total_num_frames == total and metadata.fps == fps
+    for frame, index in zip(call["videos"], expected, strict=True):
+        buffer = io.BytesIO()
+        PILImage.fromarray(raw[index]).save(buffer, format="JPEG", quality=75, subsampling=2)
+        with PILImage.open(buffer) as reference:
+            np.testing.assert_array_equal(frame, reference)
+        assert not np.array_equal(frame, raw[index])
+    frames = batch["pixel_values_videos"]
+    assert len(frames) == len(expected) + len(expected) % 2
+    if len(expected) % 2:
+        assert torch.equal(frames[-2], frames[-1])
+
+
+def test_omni_mixed_sample_resize_is_row_local(collate_mod: types.ModuleType) -> None:
+    """A neighboring image-only row keeps its native processing and decoded frames bypass JPEG."""
+    processor = _OmniVideoProcessor()
+    frame = PILImage.new("RGB", (12, 8), color=(3, 140, 221))
+    image = {"type": "image", "image": PILImage.new("RGB", (20, 10), "white")}
+    video = {"type": "video", "video": [frame]}
+    examples = [
+        {"conversation": [{"role": "user", "content": [image]}]},
+        {"conversation": [{"role": "user", "content": [image, video, image]}]},
+    ]
+    batch = collate_mod.nemotron_omni_collate_fn(examples, processor)
+    native, first, last = batch["pixel_values"]
+    assert native.shape == (3, 4, 4)
+    assert first.shape == last.shape == (3, 512, 512)
+    torch.testing.assert_close(first.float(), torch.full((3, 512, 512), 2.0))
+    assert torch.equal(first, last)
+    assert processor.seen_kwargs[1]["videos"] == [frame]
+    assert (batch["input_ids"] == processor.IMAGE_TOKEN_ID).sum(dim=1).tolist() == [1, 513]
+
+
+def test_omni_overlong_video_losing_all_supervision_raises(collate_mod: types.ModuleType) -> None:
+    """Reject a video if no supervised tokens survive truncation."""
+    processor = _OmniVideoProcessor()
+    video = {"type": "video", "video": [PILImage.new("RGB", (4, 4))] * 10}
+    sample = {"conversation": [{"role": "user", "content": [video]}, {"role": "assistant", "content": "answer"}]}
+    with pytest.raises(ValueError, match="supervised"):
+        collate_mod.nemotron_omni_collate_fn([sample], processor, max_length=5)
+
+
+def test_nemotron_omni_collate_extracts_images(collate_mod: types.ModuleType) -> None:
     """List-content with ``type=='image'`` items should be collected into pixel_values
     and an ``<image>`` token spliced into the text content."""
     processor = DummyNemotronOmniImageProcessor()
-
-    monkeypatch.setattr(
-        collate_mod,
-        "build_labels",
-        lambda ids, conv, p: torch.zeros_like(ids),
-        raising=True,
-    )
 
     from PIL import Image as PILImage
 
@@ -690,6 +987,45 @@ class DummyNemotronOmniTruncationProcessor(DummyNemotronOmniProcessor):
         return out
 
 
+@pytest.mark.parametrize("cut", [False, True])
+def test_omni_chatml_labels(collate_mod: types.ModuleType, cut: bool) -> None:
+    """Supervise each rendered reply through its newline, even if the last answer is cut short."""
+    user = [10, 99, 1010, 1, 2, 3, 11, 1010]
+    header = [10, 1503, 19464, 1010]
+    first = [12, 13, 1, 2, 3, 11, 1010]
+    second = [12, 42, 13, 1, 2, 3, 11, 1010]
+    ids = user + header + first + user + header + second
+    processor = DummyNemotronOmniTruncationProcessor([ids])
+    processor.tokenizer = MagicMock(wraps=processor, pad_token_id=11)
+    processor.tokenizer.return_value = {"input_ids": torch.tensor([[1, 2, 3]])}
+    turns = [{"role": "user", "content": "repeat abc"}, {"role": "assistant", "content": "abc"}]
+    max_length = len(ids) - 4 if cut else len(ids) + 2
+    batch = collate_mod.nemotron_omni_collate_fn([{"conversation": turns * 2}], processor, max_length=max_length)
+    ignored = [-100] * (len(user) + len(header))
+    expected = ignored + first + ignored + (second[:4] if cut else second + [-100, -100])
+    assert batch["labels"][0].tolist() == expected[1:]
+
+
+@pytest.mark.parametrize("max_length", [4096, 70])
+def test_omni_masks_image_in_assistant_reply(collate_mod: types.ModuleType, max_length: int) -> None:
+    """Keep the reply and image delimiters supervised even when truncation cuts through the image."""
+    prompt = [10, 25708, 1010, 11, 1010, 10, 3263, 1010, 15773, 1261, 31488, 1046, 11, 1010]
+    header = [10, 1503, 19464, 1010]
+    reply = [12, 13, 1065, 31488, 1626, 19]
+    end = [20, 11, 1010]
+    processor = DummyNemotronOmniTruncationProcessor([prompt + header + reply + [9] * 300 + end])
+    content = [{"type": "text", "text": "A crop."}, {"type": "image", "image": PILImage.new("RGB", (640, 480))}]
+    turns = [{"role": "user", "content": "Return a crop."}, {"role": "assistant", "content": content}]
+    batch = collate_mod.nemotron_omni_collate_fn([{"conversation": turns}], processor, max_length=max_length)
+
+    # Bridge supervises the six tokens through <img> and, if retained, </img> and the ChatML ending.
+    expected = torch.full((max_length - 1,), -100)
+    expected[17:23] = torch.tensor(reply)
+    if max_length == 4096:
+        expected[323:326] = torch.tensor(end)
+    assert torch.equal(batch["labels"][0], expected)
+
+
 def _nemotron_omni_image_examples(n):
     from PIL import Image as PILImage
 
@@ -719,7 +1055,9 @@ def _nemotron_omni_image_examples(n):
         [1, 7, 9, 9, 9, 8, 2],
     ],
 )
-def test_nemotron_omni_collate_drops_images_cut_by_truncation(collate_mod, monkeypatch, first_sample_ids):
+def test_nemotron_omni_collate_drops_images_cut_by_truncation(
+    collate_mod: types.ModuleType, first_sample_ids: list[int]
+) -> None:
     """A row whose image tokens are cut must not keep its image features.
 
     The model scatters the concatenated features of the whole batch into the
@@ -728,7 +1066,6 @@ def test_nemotron_omni_collate_drops_images_cut_by_truncation(collate_mod, monke
     """
     second_sample_ids = [1, 7, 9, 9, 8, 2]
     processor = DummyNemotronOmniTruncationProcessor([first_sample_ids, second_sample_ids])
-    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
 
     batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_image_examples(2), processor=processor, max_length=5)
 
@@ -743,12 +1080,11 @@ def test_nemotron_omni_collate_drops_images_cut_by_truncation(collate_mod, monke
     assert batch["input_ids"].tolist() == [[1, 7, 0, 0], second_sample_ids[:4]]
 
 
-def test_nemotron_omni_collate_keeps_images_when_truncation_spares_them(collate_mod, monkeypatch):
+def test_nemotron_omni_collate_keeps_images_when_truncation_spares_them(collate_mod: types.ModuleType) -> None:
     """Truncating only text after the image keeps every image and image token."""
     first_sample_ids = [1, 7, 9, 9, 8, 2, 3, 4]
     second_sample_ids = [1, 7, 9, 9, 8, 2]
     processor = DummyNemotronOmniTruncationProcessor([first_sample_ids, second_sample_ids])
-    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
 
     batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_image_examples(2), processor=processor, max_length=6)
 
@@ -792,7 +1128,7 @@ def _nemotron_omni_multi_image_example(n_images):
     ]
 
 
-def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod, monkeypatch):
+def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod: types.ModuleType) -> None:
     """A single sample carrying several images of different native resolutions must not crash.
 
     With return_tensors=None the processor hands pixel_values back as a per-image list; the collate
@@ -800,7 +1136,6 @@ def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod
     raised "stack expects each tensor to be equal size".
     """
     processor = DummyNemotronOmniMixedResProcessor([(8, 8), (4, 6)])
-    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
 
     batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
 
@@ -810,11 +1145,10 @@ def test_nemotron_omni_collate_mixed_resolution_images_in_one_sample(collate_mod
     assert batch["image_flags"].shape == (2, 1)
 
 
-def test_nemotron_omni_collate_equal_resolution_images_in_one_sample_still_stack(collate_mod, monkeypatch):
+def test_nemotron_omni_collate_equal_resolution_images_in_one_sample_still_stack(collate_mod: types.ModuleType) -> None:
     """Regression: when a sample's images share a resolution the collate still stacks them into one
     tensor, so the equal-size common path is unchanged by the mixed-resolution fix."""
     processor = DummyNemotronOmniMixedResProcessor([(4, 4), (4, 4)])
-    monkeypatch.setattr(collate_mod, "build_labels", lambda ids, conv, p: torch.zeros_like(ids), raising=True)
 
     batch = collate_mod.nemotron_omni_collate_fn(_nemotron_omni_multi_image_example(2), processor=processor)
 

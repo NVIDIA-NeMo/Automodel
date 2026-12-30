@@ -26,6 +26,8 @@ import math
 import torch
 import torch.distributed as dist
 
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
+
 _SEQ_LENS_PADDING_VALUE = -1000
 
 
@@ -173,12 +175,7 @@ def build_dsv4_cp_packed_causal_padding_mask(
     if padding_mask_full is not None:
         allowed = allowed & ~padding_mask_full.to(device=device, dtype=torch.bool).unsqueeze(1)
 
-    min_value = torch.finfo(dtype).min
-    return torch.where(
-        allowed.unsqueeze(1),
-        torch.zeros((), dtype=dtype, device=device),
-        torch.full((), min_value, dtype=dtype, device=device),
-    )
+    return convert_bool_4d_mask_to_additive(allowed.unsqueeze(1), dtype)
 
 
 def build_dsv4_cp_causal_padding_mask(
@@ -211,12 +208,7 @@ def build_dsv4_cp_causal_padding_mask(
     if padding_mask_full is not None:
         allowed = allowed & ~padding_mask_full.to(device=device, dtype=torch.bool).view(batch, 1, key_len)
 
-    min_value = torch.finfo(dtype).min
-    return torch.where(
-        allowed.unsqueeze(1),
-        torch.zeros((), dtype=dtype, device=device),
-        torch.full((), min_value, dtype=dtype, device=device),
-    )
+    return convert_bool_4d_mask_to_additive(allowed.unsqueeze(1), dtype)
 
 
 # ---------------------------------------------------------------------------

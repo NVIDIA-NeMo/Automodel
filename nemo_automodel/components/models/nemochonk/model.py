@@ -14,6 +14,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.nemochonk.config import NemoChonkConfig
 from nemo_automodel.components.models.nemochonk.state_dict_adapter import NemoChonkStateDictAdapter
 from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
+from nemo_automodel.components.moe.config import MoEOverrides
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
         config: NemoChonkConfig,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
         build_vision_tower: bool = False,
         mtp_loss_scaling_factor: float = 0.1,
@@ -56,6 +58,7 @@ class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
         Args:
             config: Configuration translated from the checkpoint's ``params.json``.
             backend: Kernel choices of the layers; the defaults when None.
+            moe_overrides: Optional routing replay switch for the shortcut layers.
             logits_dtype: Dtype of the logits; None keeps the compute dtype.
             build_vision_tower: Build and load the checkpoint's vision tower and projector, for image inputs.
             mtp_loss_scaling_factor: Weight of the summed losses of the multi-token prediction depths.
@@ -69,6 +72,7 @@ class NemoChonkForCausalLM(Nemotron4ForConditionalGeneration):
         super().__init__(
             config,
             backend,
+            moe_overrides=moe_overrides,
             logits_dtype=logits_dtype,
             build_vision_tower=build_vision_tower,
             mtp_loss_scaling_factor=mtp_loss_scaling_factor,

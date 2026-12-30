@@ -41,6 +41,7 @@ from nemo_automodel.components.models.common.utils import restore_pretrained_gen
 from nemo_automodel.components.models.flint import FlintConfig, FlintForCausalLM
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from tests.unit_tests.models.flint.conftest import checkpoint_style_config, cpu_loader
 
 pytestmark = pytest.mark.cpu_only
@@ -115,6 +116,19 @@ def test_checkpoint_config_resolves_local_class_without_remote_module(tmp_path: 
     assert config.rope_parameters == {"rope_type": "default", "rope_theta": 10000.0}
     assert not hasattr(config, "rope_theta")
     assert len(config.no_rope_layer_indices) == 14
+
+
+def test_replay_includes_only_the_sparse_layers(clean_router_replay_registry: None) -> None:
+    model = FlintForCausalLM.from_config(
+        _config(router_aux_loss_coef=0.0), backend=_backend(), moe_overrides={"enable_routing_replay": True}
+    )
+    inputs = torch.arange(8).view(1, -1)
+    with torch.no_grad(), RouterReplay.record():
+        reference = model(inputs).logits
+    recorded = RouterReplay.collect()
+    assert len(recorded) == 2
+    with torch.no_grad(), RouterReplay.replay(recorded):
+        torch.testing.assert_close(model(inputs).logits, reference, rtol=0, atol=0)
 
 
 def test_public_random_init_is_finite_trainable_and_untied() -> None:

@@ -67,6 +67,7 @@ from nemo_automodel.components.models.common import (
     BackendConfig,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.deepseek_v4.config import DeepseekV4Config
 from nemo_automodel.components.models.deepseek_v4.cp import (
     dsv4_cp_all_gather,
@@ -743,13 +744,17 @@ def build_causal_padding_mask(
 
     Inputs:
         attention_mask: 2D ``[B, S]`` tensor with 1=valid, 0=padding (HF convention),
-            or already-4D additive mask, or ``None``.
+            or a prepared 4D boolean keep-mask or additive mask, or ``None``.
         sliding_window: if not None, mask out keys further back than this many
             positions from the query (in addition to causal masking).
     Returns:
         ``[B, 1, S, S]`` additive mask of ``dtype`` (0 where keep, large negative
         where mask).
     """
+    if attention_mask is not None and attention_mask.dim() == 4:
+        if dtype.is_floating_point:
+            attention_mask = convert_bool_4d_mask_to_additive(attention_mask, dtype)
+        return attention_mask.to(dtype)
     min_value = torch.finfo(dtype).min if dtype.is_floating_point else -1e9
     causal = torch.full((seq_len, seq_len), min_value, dtype=dtype, device=device)
     causal = torch.triu(causal, diagonal=1)
@@ -765,8 +770,6 @@ def build_causal_padding_mask(
     causal = causal.unsqueeze(0).unsqueeze(0)  # [1,1,S,S]
     if attention_mask is None:
         return causal.expand(batch_size, 1, seq_len, seq_len).contiguous()
-    if attention_mask.dim() == 4:
-        return attention_mask.to(dtype)
     if attention_mask.dim() == 2:
         # 1=valid, 0=padding.  Overwrite padded key columns with ``min_value``
         # instead of ADDING a second ``min_value`` plane: a cell that is masked
@@ -811,11 +814,11 @@ def build_packed_causal_padding_mask(
     if sliding_window is not None and sliding_window > 0:
         allowed = allowed & ((idx.unsqueeze(1) - idx.unsqueeze(0)) < sliding_window).unsqueeze(0)
 
-    min_value = torch.finfo(dtype).min if dtype.is_floating_point else -1e9
+    keep = allowed.unsqueeze(1)
+    if dtype.is_floating_point:
+        return convert_bool_4d_mask_to_additive(keep, dtype)
     return torch.where(
-        allowed.unsqueeze(1),
-        torch.zeros((), dtype=dtype, device=device),
-        torch.full((), min_value, dtype=dtype, device=device),
+        keep, torch.zeros((), dtype=dtype, device=device), torch.full((), -1e9, dtype=dtype, device=device)
     )
 
 

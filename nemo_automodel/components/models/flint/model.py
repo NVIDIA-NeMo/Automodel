@@ -43,6 +43,7 @@ from nemo_automodel.components.models.flint.magi import FlintMagiBatchPlans
 from nemo_automodel.components.models.flint.packing import _prepare_inputs_for_cp
 from nemo_automodel.components.models.flint.parallelization import FlintModelParallelizer
 from nemo_automodel.components.models.flint.state_dict_adapter import FlintStateDictAdapter
+from nemo_automodel.components.moe.config import MoEOverrides, routing_replay_enabled
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -52,12 +53,13 @@ class FlintModel(nn.Module):
 
     _flint_preserve_output_dtype: bool = True
 
-    def __init__(self, config: FlintConfig, backend: BackendConfig) -> None:
+    def __init__(self, config: FlintConfig, backend: BackendConfig, *, enable_routing_replay: bool = False) -> None:
         """Create the backbone with explicit parameter dtype and layer schedule.
 
         Args:
             config: Validated architecture settings.
             backend: Eager/torch settings passed to every block.
+            enable_routing_replay: Record or replay expert selections on sparse layers.
         """
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -66,7 +68,10 @@ class FlintModel(nn.Module):
         # EOS can also occur as a valid input, so it is not a frozen embedding row.
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
         self.layers = nn.ModuleList(
-            [FlintDecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
+            [
+                FlintDecoderLayer(config, index, backend, enable_routing_replay=enable_routing_replay)
+                for index in range(config.num_hidden_layers)
+            ]
         )
         self.norm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=dtype
@@ -177,6 +182,7 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         config: FlintConfig,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
     ) -> None:
         """Build the source architecture with an explicit CE-only objective.
@@ -184,6 +190,7 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         Args:
             config: Original local config; the tying guard runs before use.
             backend: Kernel choices, defaulting to the verified torch path.
+            moe_overrides: Optional enable_routing_replay switch for sparse layers.
             logits_dtype: Dtype of the LM head's logits; None keeps the head's weight dtype.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
@@ -204,7 +211,7 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
             gate_precision=None,
         )
         self.cp_mesh: DeviceMesh | None = None
-        self.model = FlintModel(config, self.backend)
+        self.model = FlintModel(config, self.backend, enable_routing_replay=routing_replay_enabled(moe_overrides))
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=torch.float32, logits_dtype=logits_dtype)
         # Seeded from the model config like PreTrainedModel does for generating
         # models, so bos/eos/pad are set; the loader then restores the checkpoint's
@@ -218,17 +225,20 @@ class FlintForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         self.post_init()
 
     @classmethod
-    def from_config(cls, config: FlintConfig, *, backend: BackendConfig | None = None) -> FlintForCausalLM:
+    def from_config(
+        cls, config: FlintConfig, *, backend: BackendConfig | None = None, moe_overrides: MoEOverrides | None = None
+    ) -> FlintForCausalLM:
         """Construct the native model through the config-owned build boundary.
 
         Args:
             config: Local architecture settings.
             backend: Runtime kernel choices.
+            moe_overrides: Optional enable_routing_replay switch for sparse layers.
 
         Returns:
             Initialized native model, without loading any checkpoint weights.
         """
-        return config.build(backend=backend)
+        return config.build(backend=backend, moe_overrides=moe_overrides)
 
     @classmethod
     def from_pretrained(

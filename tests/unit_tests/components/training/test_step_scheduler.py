@@ -16,7 +16,11 @@ import os
 import signal as _signal
 
 import pytest
+from torch.utils.data import DistributedSampler
+from torchdata.stateful_dataloader import StatefulDataLoader
+from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 
+from nemo_automodel.components.datasets.llm.length_grouped_sampler import LengthGroupedSampler
 from nemo_automodel.components.training.step_scheduler import (
     StepScheduler,
     StepSchedulerConfig,
@@ -90,6 +94,111 @@ def test_checkpoint_between_epochs(num_batches: int, steps_per_epoch: int) -> No
     resumed = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
     resumed.load_state_dict(state)
     assert len(list(resumed)) == steps_per_epoch
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "sampler_cls, workers, between",
+    [
+        (DistributedSampler, 0, False),
+        (StatefulDistributedSampler, 0, False),
+        (StatefulDistributedSampler, 0, True),
+        (LengthGroupedSampler, 1, False),
+    ],
+)
+@pytest.mark.parametrize("size", [4, 5])
+def test_resume_at_last_update_preserves_next_epoch(sampler_cls, workers: int, between: bool, size: int) -> None:
+    """Saving during or just after the final update must leave exactly one shuffled epoch."""
+
+    def build():
+        data = [{"input_ids": [i]} for i in range(size)]
+        sampler = sampler_cls(data, num_replicas=1, rank=0, seed=17)
+        loader = StatefulDataLoader(data, batch_size=None, sampler=sampler, num_workers=workers)
+        steps = StepScheduler(2, 1, 1, loader, num_epochs=2, start_step=1, max_steps=10, preemption_signal=None)
+        return loader, steps
+
+    loader, steps = build()
+    steps.set_epoch(0)
+    iterator = iter(steps)
+    for _ in range((size + 1) // 2):
+        next(iterator)
+    if between:
+        assert list(iterator) == []
+    saved = steps.state_dict()
+    assert steps.epoch == int(between)
+    restored, resumed = build()
+    restored.load_state_dict(loader.state_dict())
+    resumed.load_state_dict(saved)
+    assert resumed.state_dict() == saved
+    resume_epoch = resumed.epoch
+
+    assert list(iterator) == []
+    steps.set_epoch(1)
+    expected = list(steps)
+    actual = []
+    for epoch in resumed.epochs:
+        resumed.set_epoch(epoch)
+        actual.extend(resumed)
+    assert actual == expected
+    assert resumed.step == steps.step
+    assert saved["step"] == 1 + (size + 1) // 2
+    assert saved["epoch"] == int(between)  # Legacy readers drain the previous cursor.
+    assert resume_epoch == int(between or size % 2 != 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("workers", [0, 1])
+def test_partial_window_with_explicit_batch_sampler(wrapped: bool, workers: int) -> None:
+    """Diffusion restores the batch sampler's end cursor even under a rank-zero progress bar."""
+    from tqdm import tqdm
+
+    from nemo_automodel.components.datasets.diffusion.sampler import SequentialBucketSampler
+
+    class Bucket(list):
+        sorted_bucket_keys = [0]
+        bucket_groups = {0: {"indices": list(range(5)), "resolution": (512, 512)}}
+        calculator = None
+
+    def build():
+        data = Bucket(range(5))
+        sampler = SequentialBucketSampler(data, num_replicas=1, rank=0, base_batch_size=1)
+        loader = StatefulDataLoader(
+            data, batch_sampler=sampler, collate_fn=list, num_workers=workers, persistent_workers=bool(workers)
+        )
+        scheduler = StepScheduler(2, 1, 1, loader, num_epochs=2, preemption_signal=None)
+        return loader, scheduler
+
+    def updates(loader, scheduler):
+        for epoch in scheduler.epochs:
+            loader.batch_sampler.set_epoch(epoch)
+            if wrapped:
+                scheduler.dataloader = tqdm(loader, disable=True)
+            for group in scheduler:
+                yield epoch, group
+
+    loader, scheduler = build()
+    original = updates(loader, scheduler)
+    assert [len(next(original)[1]) for _ in range(3)] == [2, 2, 1]
+    restored, resumed = build()
+    restored.load_state_dict(loader.state_dict())
+    resumed.load_state_dict(scheduler.state_dict())
+    expected = list(original)
+    assert len(expected) == 3
+    assert list(updates(restored, resumed)) == expected
+    assert resumed.step == scheduler.step == 6
+
+
+@pytest.mark.cpu_only
+def test_tail_checkpoint_uses_observed_exhaustion() -> None:
+    """Neither a step offset nor an estimated length identifies the last window."""
+
+    class EstimatedLoader(SizedDataLoader):
+        def __len__(self):
+            return 5
+
+    steps = StepScheduler(2, 1, 1, EstimatedLoader(7), start_step=1, num_epochs=2, preemption_signal=None)
+    assert [(len(group), steps.state_dict()["epoch"]) for group in steps] == [(2, 0), (2, 0), (2, 0), (1, 1)]
 
 
 @pytest.mark.cpu_only

@@ -21,7 +21,6 @@ from nemo_automodel.components.models.mimo_v2_flash.model import (
     MiMoV2FlashRotaryEmbedding,
     MiMoV2RMSNorm,
     _apply_rotary_pos_emb,
-    _convert_bool_4d_mask_to_additive,
     _derive_padding_mask,
     _fallback_additive_mask,
     _repeat_kv,
@@ -78,22 +77,6 @@ class TestRepeatKv:
         # Adjacent groups of 4 along dim=1 should be identical (broadcasted copies).
         torch.testing.assert_close(out[:, 0], out[:, 1])
         torch.testing.assert_close(out[:, 0], out[:, 3])
-
-
-class TestConvertBool4dMaskToAdditive:
-    def test_passes_through_non_bool_or_non_4d(self):
-        x = torch.zeros(1, 1, 4, 4, dtype=torch.float32)
-        assert _convert_bool_4d_mask_to_additive(x, torch.float32) is x
-        boolean_2d = torch.ones(2, 3, dtype=torch.bool)
-        assert _convert_bool_4d_mask_to_additive(boolean_2d, torch.float32) is boolean_2d
-
-    def test_converts_bool_4d_to_additive(self):
-        mask = torch.tensor([[[[True, False], [True, True]]]])  # shape (1,1,2,2)
-        out = _convert_bool_4d_mask_to_additive(mask, torch.float32)
-        assert out.dtype == torch.float32
-        min_value = torch.finfo(torch.float32).min
-        expected = torch.tensor([[[[0.0, min_value], [0.0, 0.0]]]])
-        torch.testing.assert_close(out, expected)
 
 
 class TestDerivePaddingMask:
