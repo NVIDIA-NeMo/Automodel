@@ -49,6 +49,7 @@ from nemo_automodel.components.models.nemotron_shortcut.layers import Nemotron4A
 from nemo_automodel.components.models.nemotron_shortcut.model import Nemotron4ForConditionalGeneration
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.moe.parallelizer import apply_fsdp, checkpoint_moe_block, router_save_checkpoint_policy
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.recipes.base_recipe import BaseRecipe
 
 LAYER_TYPES: list[LayerType] = [
@@ -515,6 +516,25 @@ def test_residual_in_fp32_keeps_the_streams_fp32_between_bf16_branches() -> None
     assert pair[0].dtype == pair[1].dtype == torch.bfloat16
     written, normed = regions.write_read_norm_chain(streams, streams[..., :8], logit, logit, logit, weight, 0.1, 1e-5)
     assert written.dtype == torch.float32 and normed.dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("bias_space", ["score", "logit"])
+def test_router_replay_registers_one_gate_per_layer(bias_space: str, clean_router_replay_registry: None) -> None:
+    base = make_model(moe_router_bias_space=bias_space)
+    model = Nemotron4ForConditionalGeneration.from_config(
+        base.config, base.backend, moe_overrides={"enable_routing_replay": True}
+    )
+    model.load_state_dict(base.state_dict())
+    model.eval()
+    gates = [model.model.language_model.layers[i].moe.gate for i in ("2", "3")]
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+    inputs = torch.arange(12).view(1, -1)
+    with torch.no_grad(), RouterReplay.record():
+        reference = model(inputs).logits
+    recorded = RouterReplay.collect()
+    with RouterReplay.replay(recorded):
+        torch.testing.assert_close(model(inputs).logits, reference, rtol=0, atol=0)
 
 
 def test_masks_keep_valid_tokens_skip_padded_routing_and_gradients_reach_router_and_decay() -> None:
