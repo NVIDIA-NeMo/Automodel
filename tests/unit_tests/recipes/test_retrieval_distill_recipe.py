@@ -387,6 +387,8 @@ def test_validation_epoch_runs_with_projection_student(monkeypatch: pytest.Monke
     recipe = mod.EmbeddingDistillRecipe.__new__(mod.EmbeddingDistillRecipe)
     # The constructor puts the projection on the current GPU when there is one.
     model = _projection_student(l2_normalize).cpu()
+    # Validation falls back to single-vector scoring when the wrapper has no pooling mode.
+    assert model.pooling == model.student.pooling
     recipe.model_parts = [model]
     recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
     recipe.step_scheduler = SimpleNamespace(step=1, epoch=0)
