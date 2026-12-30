@@ -23,6 +23,7 @@ from typing import Protocol
 import torch
 import torch.distributed as dist
 from torch import Tensor
+from torch.distributed.nn.functional import all_to_all_single
 
 
 @dataclass(frozen=True)
@@ -97,122 +98,72 @@ class PairedHeads:
         return cls(group, splits, pack_order, combined, max(a[3], b[3]), a[4] == b[4])
 
 
-class _ExchangeContext(Protocol):
-    group: dist.ProcessGroup
-    pair: PairedHeads | None
-
-
-class _HeadContext(_ExchangeContext, Protocol):
-    shared_kv: bool
-
-
 class _HaloContext(Protocol):
     halo: Halo
 
 
-def _exchange(
-    group: dist.ProcessGroup, pair: PairedHeads | None, parts: tuple[Tensor, ...], to_heads: bool
-) -> tuple[Tensor, ...]:
-    """Transpose token and head ownership in one all-to-all.
+def exchange_heads(
+    group: dist.ProcessGroup, pair: PairedHeads | None, q: Tensor, k: Tensor, v: Tensor
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Gather packed tokens and split heads in one differentiable all-to-all.
 
     Args:
-        group: Selected process group of size P, either one CP group or both shards.
-        pair: Plan for two packs, or None for independent CP. When a KV head is shared,
-            two adjacent destinations each receive a copy for their portion of the queries.
-        parts: One output or a Q/K/V tuple on the same device and of the same dtype.
-            Each tensor is [local_tokens, heads, head_dim] for a forward head exchange
-            or [global_tokens, heads / P, head_dim] for its inverse. Head counts can differ.
-        to_heads: True to gather tokens and shard heads, False for the inverse.
+        group: CP ranks for one pack or the combined group for two packs.
+        pair: Assignment for two packs, or None for independent CP.
+        q: Local queries [tokens, query_heads, head_dim].
+        k: Local keys [tokens, kv_heads, head_dim].
+        v: Local values with the same shape as k.
 
     Returns:
-        New tensors in the opposite layout, in the same order as the inputs.
+        Contiguous Q/K/V with all tokens and one rank's share of each head axis.
+    """
+    p = group.size()
+    # When two destinations share one KV head, give each half its queries.
+    # Expanding a view makes backward sum the corresponding KV gradients.
+    copies = 2 if pair is not None and k.size(1) < p else 1
+    queries = q.unflatten(1, (p // copies, copies, -1)).movedim(0, 2)
+
+    def kv(x: Tensor) -> Tensor:
+        return x.unflatten(1, (p // copies, 1, -1)).movedim(0, 2).expand(-1, copies, -1, -1, -1)
+
+    keys, values = kv(k), kv(v)
+    send = torch.cat((queries, keys, values), dim=3).flatten(0, 2)
+    splits = pair.splits if pair is not None else None
+    recv = send.new_empty(sum(splits) if splits else send.size(0), *send.shape[1:])
+    received = all_to_all_single(recv, send, output_split_sizes=splits, group=group)
+    del send
+    widths = (queries.size(3), keys.size(3), values.size(3))
+    if pair is not None and pair.pack_order is not None:
+        # Reassemble documents while unpacking Q/K/V when CP groups are interleaved.
+        blocks = received.split(pair.splits)
+        parts = [blocks[i].split(widths, dim=1) for i in pair.pack_order]
+        q, k, v = (torch.cat(xs) for xs in zip(*parts, strict=True))
+        return q, k, v
+    q, k, v = received.split(widths, dim=1)
+    return q.contiguous(), k.contiguous(), v.contiguous()
+
+
+def exchange_tokens(group: dist.ProcessGroup, pair: PairedHeads | None, output: Tensor) -> Tensor:
+    """Return all attention heads to the rank holding their residual and gate.
+
+    Args:
+        group: CP ranks for one pack or the combined group for two packs.
+        pair: Assignment for two packs, or None for independent CP.
+        output: Attention output [global_tokens, local_heads, head_dim].
+
+    Returns:
+        Contiguous output [local_tokens, all_heads, head_dim].
     """
     p = group.size()
     splits = pair.splits if pair is not None else None
-    order = pair.pack_order if pair is not None else None
-    n = parts[0].size(0) if to_heads else (splits[group.rank()] if splits else parts[0].size(0) // p)
-    heads = [max(1, x.size(1) // p) if to_heads else x.size(1) for x in parts]
-    shape = (sum(heads), parts[0].size(-1))
-    if to_heads:
-        send = parts[0].new_empty(p, n, *shape)
-        for x, dst in zip(parts, send.split(heads, dim=2), strict=True):
-            if x.size(1) < p:
-                # One KV head per CP rank. Adjacent destinations split the queries for that head.
-                dst.unflatten(0, (p // 2, 2)).copy_(x.transpose(0, 1)[:, None, :, None, :])
-            else:
-                dst.copy_(x.unflatten(1, (p, -1)).transpose(0, 1))
-        received = send.new_empty(sum(splits) if splits else n * p, *shape)
-        dist.all_to_all_single(received, send.flatten(0, 1), output_split_sizes=splits, group=group)
-        del send
-        if pair is not None and order is not None:
-            # Fold reordering into the existing Q/K/V unpack, avoiding a second full buffer.
-            blocks = received.split(pair.splits)
-            return tuple(torch.cat(xs) for xs in zip(*(blocks[i].split(heads, dim=1) for i in order), strict=True))
-        return tuple(x.contiguous() for x in received.split(heads, dim=1))
-
-    if pair is not None and order is not None:
-        # Restore collective order directly in the output or Q/K/V gradient send buffer.
-        send = parts[0].new_empty(sum(pair.splits), *shape)
-        blocks = send.split(pair.splits)
-        start = 0
-        for i in order:
-            stop = start + pair.splits[i]
-            for part, dst in zip(parts, blocks[i].split(heads, dim=1), strict=True):
-                dst.copy_(part[start:stop])
-            start = stop
-    else:
-        send = parts[0].contiguous() if len(parts) == 1 else torch.cat(parts, dim=1)
-    received = send.new_empty(p * n, *shape)
-    dist.all_to_all_single(received, send, input_split_sizes=splits, group=group)
-    del send
-    unpacked = received.view(p, n, *shape).transpose(0, 1)
-    return tuple(x.contiguous().flatten(1, 2) for x in unpacked.split(heads, dim=2))
-
-
-class HeadExchange(torch.autograd.Function):
-    """Exchange local Q/K/V rows for global rows of this rank's heads.
-
-    Inputs have shape [owned_tokens, heads, head_dim] with all query or KV heads
-    on a common device and dtype. Outputs own new storage of shape
-    [global_tokens, max(1, heads / group_size), head_dim]. Paired attention
-    uses the total tokens of both packs. Backward sums any shared KV gradients.
-    """
-
-    @staticmethod
-    def forward(
-        ctx: _HeadContext, group: dist.ProcessGroup, pair: PairedHeads | None, q: Tensor, k: Tensor, v: Tensor
-    ) -> tuple[Tensor, ...]:
-        ctx.group = group
-        ctx.pair = pair
-        ctx.shared_kv = pair is not None and k.size(1) < group.size()
-        return _exchange(group, pair, (q, k, v), True)
-
-    @staticmethod
-    def backward(ctx: _HeadContext, *grads: Tensor) -> tuple[None, None, Tensor, Tensor, Tensor]:
-        q, k, v = _exchange(ctx.group, ctx.pair, grads, False)
-        if ctx.shared_kv:
-            k = k.unflatten(1, (-1, 2)).sum(2)
-            v = v.unflatten(1, (-1, 2)).sum(2)
-        return None, None, q, k, v
-
-
-class TokenExchange(torch.autograd.Function):
-    """Return all output heads to the rank holding their residual and gate.
-
-    The input is [global_tokens, local_query_heads, head_dim]. The result is a new
-    [owned_tokens, query_heads, head_dim] tensor of the same dtype and device.
-    Backward returns gradients to the head owners.
-    """
-
-    @staticmethod
-    def forward(ctx: _ExchangeContext, group: dist.ProcessGroup, pair: PairedHeads | None, output: Tensor) -> Tensor:
-        ctx.group = group
-        ctx.pair = pair
-        return _exchange(group, pair, (output,), False)[0]
-
-    @staticmethod
-    def backward(ctx: _ExchangeContext, *grads: Tensor) -> tuple[None, None, Tensor]:
-        return None, None, _exchange(ctx.group, ctx.pair, grads, True)[0]
+    if pair is not None and pair.pack_order is not None:
+        order = pair.pack_order
+        blocks = output.split([pair.splits[i] for i in order])
+        output = torch.cat([blocks[i] for i in sorted(range(p), key=order.__getitem__)])
+    n = splits[group.rank()] if splits else output.size(0) // p
+    recv = output.new_empty(p * n, *output.shape[1:])
+    received = all_to_all_single(recv, output.contiguous(), input_split_sizes=splits, group=group)
+    return received.unflatten(0, (p, n)).transpose(0, 1).contiguous().flatten(1, 2)
 
 
 @dataclass(frozen=True)

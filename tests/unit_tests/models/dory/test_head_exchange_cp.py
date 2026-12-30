@@ -22,7 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, PairedHeads, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, PairedHeads, exchange_heads, exchange_tokens
 
 pytestmark = pytest.mark.cpu_only
 
@@ -73,8 +73,8 @@ def _compare(
         def full_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
             selected_group = pair.group if pair is not None else group
             cuts = pair.offsets if pair is not None else offsets
-            heads = HeadExchange.apply(selected_group, pair, query, key, value)
-            return TokenExchange.apply(selected_group, pair, _attention(*heads, cuts, None))
+            heads = exchange_heads(selected_group, pair, query, key, value)
+            return exchange_tokens(selected_group, pair, _attention(*heads, cuts, None))
 
         if replay:
             from torch.utils.checkpoint import checkpoint

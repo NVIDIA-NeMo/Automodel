@@ -74,7 +74,7 @@ from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory._fixed_output_layout import _OutputGroup
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.fixed_output import DoryFixedOutputStep
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, PairedHeads, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, PairedHeads, exchange_heads, exchange_tokens
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -983,9 +983,9 @@ class DoryAttention(nn.Module):
                 if pair is not None:
                     kwargs["cu_seqlens"] = pair.offsets
                     kwargs["max_seqlen"] = pair.longest
-                q, k, v = HeadExchange.apply(group, pair, q, k, v)
+                q, k, v = exchange_heads(group, pair, q, k, v)
                 attended = self._core_attention_te(q, k, v, True, kwargs)
-                out = TokenExchange.apply(group, pair, attended.view_as(q))
+                out = exchange_tokens(group, pair, attended.view_as(q))
             else:
                 halo = kwargs["cp_halo"]
                 local: PackedSequenceKwargs = {
