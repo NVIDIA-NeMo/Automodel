@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+from huggingface_hub.errors import StrictDataclassFieldValidationError
 from packaging.version import Version
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -127,6 +128,7 @@ def _documents(lengths, vocab, seed=1):
 
 def test_default_config_is_the_released_layout():
     config = Dory2Config()
+    assert config.recurrent_kv_cache_mode == "per_loop"
     assert len(config.layer_types) == 52
     counts = {t: config.layer_types.count(t) for t in set(config.layer_types)}
     assert counts == {"linear_attention": 23, "full_attention": 6, "mlp": 23}
@@ -198,6 +200,11 @@ def test_dory2_is_registered_and_a_checkpoint_config_resolves(tmp_path):
     assert isinstance(config, Dory2Config)
     assert config.layer_types == released["layer_types"]
     assert (config.n_input_layers, config.n_recurrent_layers, config.n_recurrent_loops) == (3, 3, 3)
+    shared = AutoConfig.from_pretrained(tmp_path, recurrent_kv_cache_mode="last_loop")
+    shared.save_pretrained(tmp_path / "shared")
+    assert AutoConfig.from_pretrained(tmp_path / "shared").recurrent_kv_cache_mode == "last_loop"
+    with pytest.raises(StrictDataclassFieldValidationError, match="recurrent_kv_cache_mode"):
+        AutoConfig.from_pretrained(tmp_path, recurrent_kv_cache_mode="unknown")
 
 
 def test_random_init_is_finite_and_starts_with_identity_loop_modules():
@@ -305,6 +312,72 @@ def test_cached_generation_matches_full_recompute(use_inputs_embeds):
     assert torch.equal(logits[:, -7:-1].argmax(-1), sequence[:, -6:])
 
 
+@pytest.mark.parametrize("num_loops", [1, 4])
+@torch.no_grad()
+def test_last_loop_cache_matches_copying_the_final_loop_after_each_chunk(num_loops: int) -> None:
+    """Each pass reads the previous chunk's final KV and attends to its own new tokens."""
+    reference = conditioned_model().eval()
+    model = conditioned_model(tiny_config(recurrent_kv_cache_mode="last_loop")).eval()
+    ids = torch.arange(1, 17).view(2, 8)
+    mask = torch.ones_like(ids)
+    mask[0, :2] = 0
+    cache = reference_cache = None
+    # Left-padded prefill, a two-token continuation, then a single decode step.
+    for start, end in ((0, 5), (5, 7), (7, 8)):
+        kwargs = dict(input_ids=ids[:, start:end], attention_mask=mask[:, :end], use_cache=True, num_loops=num_loops)
+        expected = reference(past_key_values=reference_cache, **kwargs)
+        actual = model(past_key_values=cache, **kwargs)
+        reference_cache, cache = expected.past_key_values, actual.past_key_values
+        torch.testing.assert_close(actual.logits, expected.logits)
+        torch.testing.assert_close(cache.conv_states, reference_cache.conv_states)
+        torch.testing.assert_close(cache.recurrent_states, reference_cache.recurrent_states)
+
+        # One complete KV history per physical attention layer, independent of the loop count.
+        assert cache.get_seq_length() == end
+        histories = [layer for layer in cache.layers if layer.is_initialized]
+        shape = (ids.shape[0], model.config.num_key_value_heads, end, model.config.head_dim)
+        assert len(histories) == model.config.layer_types.count("full_attention")
+        assert all(layer.keys.shape == layer.values.shape == shape for layer in histories)
+
+        # In tiny_config the only recurrent attention layer is layer 4. Give each earlier
+        # pass a copy of the last pass's prefix in the ordinary per-loop cache.
+        layers = reference_cache.layers[4 :: model.config.num_hidden_layers]
+        assert len(layers) == num_loops
+        torch.testing.assert_close(cache.layers[4].keys, layers[-1].keys)
+        torch.testing.assert_close(cache.layers[4].values, layers[-1].values)
+        for layer in layers[:-1]:
+            layer.keys.copy_(layers[-1].keys)
+            layer.values.copy_(layers[-1].values)
+
+
+@torch.no_grad()
+def test_nonempty_cache_rejects_changes_to_loop_count_or_kv_mode() -> None:
+    model = conditioned_model().eval()
+    model.config.recurrent_kv_cache_mode = "last_loop"
+    result = model.generate(
+        torch.tensor([[1, 2]]),
+        num_loops=4,
+        use_cache=True,
+        max_new_tokens=2,
+        do_sample=False,
+        eos_token_id=None,
+        pad_token_id=0,
+        return_dict_in_generate=True,
+    )
+    cache = result.past_key_values
+    token = result.sequences[:, -1:]
+    with pytest.raises(ValueError, match="num_loops"):
+        model(token, past_key_values=cache, use_cache=True, num_loops=2)
+    model.config.recurrent_kv_cache_mode = "per_loop"
+    with pytest.raises(ValueError, match="recurrent_kv_cache_mode"):
+        model(token, past_key_values=cache, use_cache=True, num_loops=4)
+    assert cache.get_seq_length() == 3
+    # Both errors must leave every layer ready to continue at the original depth.
+    model.config.recurrent_kv_cache_mode = "last_loop"
+    model(token, past_key_values=cache, use_cache=True, num_loops=4)
+    assert cache.get_seq_length() == 4
+
+
 def test_beam_search_with_the_cache_matches_full_recompute():
     """The recurrent and convolution states follow their beams, as the keys and values do."""
     # Weights large enough that a state left on the wrong beam changes the tokens, not only the scores.
@@ -323,8 +396,9 @@ def test_beam_search_with_the_cache_matches_full_recompute():
     torch.testing.assert_close(cached.sequences_scores, recomputed.sequences_scores)
 
 
-def test_cache_reorder_moves_every_state():
-    model = conditioned_model().eval()
+@pytest.mark.parametrize("mode", ["per_loop", "last_loop"])
+def test_cache_reorder_moves_every_state(mode: str) -> None:
+    model = conditioned_model(tiny_config(recurrent_kv_cache_mode=mode)).eval()
     ids = torch.randint(0, 64, (3, 6), generator=torch.Generator().manual_seed(3))
     order = torch.tensor([2, 0, 0])
     with torch.no_grad():
@@ -335,6 +409,11 @@ def test_cache_reorder_moves_every_state():
     for slot in expected.conv_states:
         torch.testing.assert_close(cache.conv_states[slot], expected.conv_states[slot])
         torch.testing.assert_close(cache.recurrent_states[slot], expected.recurrent_states[slot])
+    with torch.no_grad():
+        continuation = torch.tensor([[3], [4], [5]])
+        actual_logits = model(continuation, past_key_values=cache, use_cache=True).logits
+        expected_logits = model(continuation, past_key_values=expected, use_cache=True).logits
+        torch.testing.assert_close(actual_logits, expected_logits)
 
 
 def test_num_loops_sets_the_recurrent_loop_count():
