@@ -255,6 +255,35 @@ def test_parse_named_call_ignores_call_syntax_quoted_in_a_list_argument(quote):
     assert (call.name, call.arguments) == ("write", {"lines": [quote]})
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        '[TOOL_CALLS][{"name": "write", "arguments": {"lines": ["a", "QUOTE"]}}]',
+        '[TOOL_CALLS]write[ARGS]{"lines": ["a", "QUOTE"]}</s>',
+        '<|python_tag|>{"name": "write", "parameters": {"lines": ["a", "QUOTE"]}}<|eom_id|>',
+        '{"name": "write", "arguments": {"lines": ["a", "QUOTE"]}}',
+    ],
+)
+@pytest.mark.parametrize("quote", [KIMI_QUOTE, DEEPSEEK_QUOTE])
+def test_parse_json_call_ignores_call_syntax_quoted_in_a_list_argument(template, quote):
+    [call] = parse_tool_calls(template.replace("QUOTE", quote))
+    assert (call.name, call.arguments) == ("write", {"lines": ["a", quote]})
+
+
+@pytest.mark.parametrize("prose", ['Search for `"error": "`. ', 'The key is "id": "', '{"status": "'])
+@pytest.mark.parametrize(
+    "call_text",
+    [
+        '<|tool_call_begin|>functions.search:0<|tool_call_argument_begin|>{"q": "logs"}<|tool_call_end|>',
+        '<｜tool▁call▁begin｜>search<｜tool▁sep｜>{"q": "logs"}<｜tool▁call▁end｜>',
+        '<｜tool▁call▁begin｜>function<｜tool▁sep｜>search\n```json\n{"q": "logs"}\n```<｜tool▁call▁end｜>',
+    ],
+)
+def test_parse_named_call_after_an_unfinished_json_field_in_prose(prose, call_text):
+    [call] = parse_tool_calls(prose + call_text)
+    assert (call.name, call.arguments) == ("search", {"q": "logs"})
+
+
 def test_parse_llama_python_tag():
     text = '<|python_tag|>{"name": "search", "parameters": {"q": "cats"}}<|eom_id|>'
     calls = parse_tool_calls(text)

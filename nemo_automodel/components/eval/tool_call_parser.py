@@ -112,9 +112,10 @@ _INVOKE_PARAMETER_RE = re.compile(
 )
 # DeepSeek V3 / V3.1 and Kimi K2: the name comes before a JSON object that holds only the arguments. V3 puts the
 # call type before the name and a Markdown fence around the object. Kimi writes the call id, ``functions.NAME:INDEX``.
-# The first alternative consumes a JSON string field, so a call quoted in an argument of another format is not a match.
+# The first alternative consumes a JSON string, so a call quoted in an argument of another format is not a match. It
+# needs JSON punctuation on both sides, so an open quote in the text before a call does not hide the call.
 _NAMED_CALL_RE = re.compile(
-    r"(?<!\\)\"(?:[^\"\\]|\\.)*\"\s*:\s*\"(?:[^\"\\]|\\.)*\""
+    r"[{:,\[]\s*\"(?:[^\"\\]|\\.)*\"(?=\s*[:,}\]])"
     r"|<｜tool▁call▁begin｜>(?:function<｜tool▁sep｜>)?(?P<deepseek>[\w\-.]+)(?:<｜tool▁sep｜>|\s*```json)\s*"
     r"|<\|tool_call_begin\|>\s*(?:functions\.)?(?P<kimi>[\w\-.]+)(?::\d+)?\s*<\|tool_call_argument_begin\|>\s*",
     re.DOTALL,
@@ -344,7 +345,7 @@ def _parse_named_call_style(text: str) -> list[ParsedToolCall]:
     end = 0
     for m in _NAMED_CALL_RE.finditer(text):
         name = m["deepseek"] or m["kimi"]
-        if name is None or m.start() < end:  # a JSON string field, or quoted in an argument of the previous call
+        if name is None or m.start() < end:  # a JSON string, or quoted in an argument of the previous call
             continue
         body = _extract_balanced(text, m.end(), "{", "}")
         args, valid = _coerce_args(body) if body is not None else ({}, False)
