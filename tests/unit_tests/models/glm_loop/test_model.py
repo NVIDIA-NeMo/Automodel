@@ -14,12 +14,15 @@ from nemo_automodel.components.distributed.pipelining.functional import generate
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig, GlmLoopVisionConfig
 from nemo_automodel.components.models.glm_loop.model import GlmLoopForConditionalGeneration
+from nemo_automodel.components.moe.parallelizer import apply_ac
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.fixture
-def model() -> GlmLoopForConditionalGeneration:
+def _make_model(
+    moe_overrides: dict[str, bool | int | float | str] | None = None, *, loop_cycles: int = 2
+) -> GlmLoopForConditionalGeneration:
     torch.manual_seed(182)
     text = GlmLoopTextConfig(
         dtype="float32",
@@ -29,6 +32,7 @@ def model() -> GlmLoopForConditionalGeneration:
         loop_prelude_layers=1,
         loop_layers=2,
         loop_coda_layers=1,
+        loop_cycles=loop_cycles,
         loop_swa_window=2,
         intermediate_size=64,
         num_attention_heads=2,
@@ -71,9 +75,48 @@ def model() -> GlmLoopForConditionalGeneration:
         dispatcher="torch",
         rope_fusion=False,
     )
-    result = GlmLoopForConditionalGeneration(cfg, backend=backend)
+    result = GlmLoopForConditionalGeneration(cfg, backend=backend, moe_overrides=moe_overrides)
     result.model.init_weights(torch.device("cpu"))
     return result
+
+
+@pytest.fixture
+def model() -> GlmLoopForConditionalGeneration:
+    return _make_model()
+
+
+@pytest.mark.parametrize("moe_only", [False, True], ids=["whole", "moe"])
+@pytest.mark.parametrize("cycles", [2, 3])
+def test_loop_blocks_record_one_route_per_cycle(
+    clean_router_replay_registry: None, moe_only: bool, cycles: int
+) -> None:
+    model = _make_model(moe_overrides={"enable_routing_replay": True}, loop_cycles=cycles)
+    loop = model.config.get_text_config().loop_config
+    assert loop == {"core_start": 1, "core_end": 3, "num_passes": cycles}
+    ids = torch.arange(1, 13)[None]
+    with RouterReplay.record():
+        model(ids)
+    routes = RouterReplay.collect()
+    # Each of the two recurrent gates records [cycles, tokens, experts_per_token].
+    assert [route.shape for route in routes] == [(cycles, 12, 2), (cycles, 12, 2)]
+    # Give each visit distinct valid experts even when the tiny model routes identically.
+    for route in routes:
+        for cycle in range(1, cycles):
+            route[cycle] = (route[0] + cycle) % model.config.text_config.n_routed_experts
+
+    used: list[torch.Tensor] = []
+    gates = [layer.mlp.gate for layer in model.model.layers.values() if layer.is_moe]
+    for gate in gates:
+        gate.register_forward_hook(lambda module, args, output: used.append(output[1]))
+    apply_ac(model, ignore_router=True, moe_only=moe_only, activation_checkpointing_scope="language")
+    with RouterReplay.replay(routes):
+        model(ids.flip(1)).logits.sum().backward()
+    expected = [route[cycle] for cycle in range(cycles) for route in routes]
+    for observed, recorded in zip(used, expected + expected[::-1], strict=True):
+        torch.testing.assert_close(observed, recorded)
+    for gate in gates:
+        grad = gate.weight.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
 
 
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):

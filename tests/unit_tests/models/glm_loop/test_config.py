@@ -28,12 +28,31 @@ def test_released_config_resolves_loop_schedule(tmp_path: Path) -> None:
     assert isinstance(cfg, GlmLoopConfig) and isinstance(text, GlmLoopTextConfig)
     assert isinstance(cfg.vision_config, GlmLoopVisionConfig)
     assert (text.loop_prelude_layers, text.loop_layers, text.loop_coda_layers, text.loop_cycles) == (26, 28, 24, 2)
+    assert text.loop_config == {"core_start": 26, "core_end": 54, "num_passes": 2}
     assert text.effective_num_hidden_layers == 106
     assert text.indexer_types[:8] == ["full", "full", "full", "shared", "shared", "shared", "full", "shared"]
     assert text.mlp_layer_types == ["dense"] * 3 + ["sparse"] * 75
     assert text.dtype == torch.bfloat16
     # One native 8K pretraining row, including all 106 decoder calls and the vocabulary projection.
     assert cfg.flops_formula(cfg, gbs=1, seq_len=8192) == 2_988_569_694_044_160
+
+
+def test_loop_config_is_derived_from_checkpoint_fields(tmp_path: Path) -> None:
+    cfg = GlmLoopConfig(
+        text_config={
+            "num_hidden_layers": 4,
+            "loop_prelude_layers": 1,
+            "loop_layers": 2,
+            "loop_coda_layers": 1,
+            "loop_cycles": 3,
+        }
+    )
+    cfg.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "config.json").read_text())["text_config"]
+    assert "loop_config" not in saved
+    text = AutoConfig.from_pretrained(tmp_path).get_text_config()
+    assert text.loop_config == {"core_start": 1, "core_end": 3, "num_passes": 3}
+    assert text.effective_num_hidden_layers == 8
 
 
 def test_mxfp8_requires_different_checkpoint_layout() -> None:
