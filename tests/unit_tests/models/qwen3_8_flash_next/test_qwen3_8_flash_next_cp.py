@@ -335,6 +335,8 @@ def test_packs_with_padding_between_documents_are_rejected() -> None:
     tail_padded = packed_batch([1] * 3 + [2] * 5 + [3] * 2 + [0] * 6)
     _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, tail_padded, pad_multiple=2)
     assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
+    assert batch["padding_mask"].tolist() == [[False] * 10 + [True] * 6]
+    assert torch.equal(batch["padding_mask"], batch["_qwen3_8_flash_next_cp_context"].global_padding_mask)
 
     padded = packed_batch([1] * 3 + [0] + [2] * 5 + [0] * 3 + [3] * 2 + [0] * 2)
     with pytest.raises(NotImplementedError, match="padding before a document"):
@@ -362,6 +364,8 @@ def test_thd_packs_with_padding_between_documents_are_rejected() -> None:
 
     _, batch, _ = shard_batch_for_qwen3_8_flash_next_cp(_FakeMesh(1), None, loader_batch(1), pad_multiple=2)
     assert batch["_qwen3_8_flash_next_cp_context"].global_cu_seqlens.tolist() == [0, 3, 8, 10, 16]
+    assert batch["padding_mask"].tolist() == [[False] * 10 + [True] * 6]
+    assert torch.equal(batch["padding_mask"], batch["_qwen3_8_flash_next_cp_context"].global_padding_mask)
 
     padded = loader_batch(4)
     assert padded["seq_lens_padded"].tolist() == [[4, 8, 4]]

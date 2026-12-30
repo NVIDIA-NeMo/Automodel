@@ -352,6 +352,11 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         if padding_mask.dtype != torch.bool and not bool(((padding_mask == 0) | (padding_mask == 1)).all()):
             raise ValueError("Qwen3.8-Flash-Next CP padding_mask must contain only binary 0/1 values")
         global_valid_mask = _validate_right_tail_mask(padding_mask.logical_not(), full_input_ids)
+    elif document_ids is not None:
+        global_valid_mask = document_ids.reshape_as(full_input_ids).to(full_input_ids.device) > 0
+    elif loader_seq_lens is not None:
+        used = loader_seq_lens.clamp_min(0).sum().to(full_input_ids.device)
+        global_valid_mask = (torch.arange(full_input_ids.shape[1], device=full_input_ids.device) < used)[None]
     else:
         global_valid_mask = torch.ones_like(full_input_ids, dtype=torch.bool)
 
@@ -376,12 +381,6 @@ def shard_batch_for_qwen3_8_flash_next_cp(
             # Packed documents have independent mRoPE origins, but their images share one
             # vision output tensor. Reset positions per document and only offset feature IDs.
             bounds = packed_cu_seqlens.tolist()
-            if document_ids is not None:
-                global_valid_mask = document_ids.reshape_as(full_input_ids).to(full_input_ids.device) > 0
-            elif loader_seq_lens is not None:
-                used = loader_seq_lens[loader_seq_lens > 0].sum().to(full_input_ids.device)
-                global_valid_mask = (torch.arange(full_input_ids.shape[1], device=full_input_ids.device) < used)[None]
-            batch["padding_mask"] = ~global_valid_mask
             is_image = full_input_ids == image_token_id
             if bool((is_image & ~global_valid_mask).any()):
                 raise ValueError("packed image placeholder in tail padding")
