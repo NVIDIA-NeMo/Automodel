@@ -815,9 +815,9 @@ class NeatPackConfig:
         alignment = sequence_alignment = 1
         if self.packing_format == "thd" and cp_size > 1:
             alignment = thd_cp_alignment(packing_contract, cp_size)
-            if packing_contract.thd_cp_partition == "document":
+            if packing_contract.cp_padding == "per_document":
                 sequence_alignment = alignment
-            elif packing_contract.thd_cp_partition == "pack":
+            elif alignment > 1:
                 # Reserve the tail before binning. Rounding up after packing can exceed the row budget.
                 if self.collate_max_length is None:
                     pack_size -= pack_size % alignment

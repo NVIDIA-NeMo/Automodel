@@ -61,9 +61,8 @@ class ModelCapabilities:
             context-parallel ranks.
         supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
             and boundaries for contiguous packed documents with no padding between them.
-        thd_cp_partition: Unit split according to the backend's CP query layout.
-            "sharder" defers padding to the CP implementation. None retains
-            the existing TE-compatible per-document head/tail split.
+        cp_padding: Where THD adds CP padding, after each document or after the whole pack.
+        cp_sharder_pads_tail: Whether the model's CP sharder pads the pack tail itself.
     """
 
     supports_tp: bool = False
@@ -75,7 +74,8 @@ class ModelCapabilities:
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
     supports_packed_mrope_cp: bool = False
-    thd_cp_partition: Literal["document", "pack", "sharder"] | None = None
+    cp_padding: Literal["per_document", "per_pack"] = "per_document"
+    cp_sharder_pads_tail: bool = False
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -96,7 +96,8 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
         supports_packed_mrope_cp=native.supports_packed_mrope_cp,
-        thd_cp_partition=native.thd_cp_partition,
+        cp_padding=native.cp_padding,
+        cp_sharder_pads_tail=native.cp_sharder_pads_tail,
     )
 
 

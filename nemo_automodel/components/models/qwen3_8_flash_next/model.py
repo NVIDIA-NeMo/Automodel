@@ -157,6 +157,7 @@ def _qwen3_8_flash_next_backend(backend: BackendConfig | None = None) -> Backend
     """Return a typed backend with the model's unfused rotary path."""
     resolved = copy.copy(backend) if backend is not None else BackendConfig()
     resolved.rope_fusion = False
+    resolved.cp_query_layout = "contiguous"  # QSA always slices consecutive tokens.
     return resolved
 
 
@@ -878,7 +879,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
         supports_packed_mrope_cp: bool = True
-        thd_cp_partition: Literal["sharder"] = "sharder"
+        cp_padding: Literal["per_pack"] = "per_pack"
+        cp_sharder_pads_tail: bool = True  # QSA aligns each rank to its compression ratio.
 
     @classmethod
     def from_config(

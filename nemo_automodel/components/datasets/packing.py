@@ -85,13 +85,18 @@ class PackedSequenceContract(Protocol):
         ...
 
     @property
-    def thd_cp_partition(self) -> Literal["document", "pack", "sharder"]:
-        """Split each document or the whole pack, or defer padding to the sharder."""
+    def cp_padding(self) -> Literal["per_document", "per_pack"]:
+        """Where THD adds CP padding, after each document or after the whole pack."""
         ...
 
     @property
-    def cp_query_layout(self) -> Literal["contiguous", "head_tail"] | None:
+    def cp_query_layout(self) -> Literal["contiguous", "head_tail"]:
         """Whether each CP rank takes one contiguous chunk or a head/tail pair."""
+        ...
+
+    @property
+    def cp_sharder_pads_tail(self) -> bool:
+        """Whether the model's CP sharder pads the pack tail itself."""
         ...
 
     @property
@@ -108,8 +113,9 @@ class _DefaultPackedSequenceContract:
     return_packed_sequence_metadata: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
-    thd_cp_partition: Literal["document", "pack", "sharder"] = "document"
-    cp_query_layout: Literal["contiguous", "head_tail"] | None = "head_tail"
+    cp_padding: Literal["per_document", "per_pack"] = "per_document"
+    cp_query_layout: Literal["contiguous", "head_tail"] = "head_tail"
+    cp_sharder_pads_tail: bool = False
     # Model-independent defaults serve unpacked/THD and compact streaming paths.
     # Native mask collation requires the model-derived runtime contract.
     prepare_attention_inputs: Callable[[torch.Tensor], dict[str, torch.Tensor | int]] | None = None
@@ -120,19 +126,17 @@ _LEGACY_FLASH_ATTENTION_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash
 
 
 def thd_cp_alignment(packing: PackedSequenceContract, cp_size: int) -> int:
-    """Return the token multiple for the unit split by the THD partitioner.
+    """Return the alignment required of the THD loader.
 
-    Contiguous partitioning takes one chunk per rank. Zigzag takes a pair,
-    independently of how attention communicates between ranks.
+    Head/tail gives each rank two equal slices. Contiguous gives it one.
     """
     if cp_size < 1:
         raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-    if cp_size == 1 or packing.thd_cp_partition == "sharder":
+    if cp_size == 1 or packing.cp_sharder_pads_tail:
         return 1
     if packing.cp_query_layout not in ("contiguous", "head_tail"):
         raise ValueError(f"Unknown CP query layout: {packing.cp_query_layout!r}")
-    chunks_per_rank = 2 if packing.cp_query_layout == "head_tail" else 1
-    return cp_size * chunks_per_rank
+    return 2 * cp_size if packing.cp_query_layout == "head_tail" else cp_size
 
 
 def resolve_packing_contract(

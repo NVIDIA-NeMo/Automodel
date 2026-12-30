@@ -99,6 +99,7 @@ def _build_model() -> Qwen3_8_FlashNextForConditionalGeneration:
             experts="torch",
             dispatcher="torch",
             gate_precision="float32",
+            cp_query_layout="head_tail",  # GLM setting. QSA still splits the row contiguously.
             enable_hf_state_dict_adapter=False,
         ),
     )
@@ -111,7 +112,9 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
     assert model.supports.supports_packed_mrope_cp
     wrapped = torch.nn.Module()
     wrapped.module = model
-    assert get_packing_capabilities_for_models([wrapped]).thd_cp_partition == "sharder"
+    packing = get_packing_capabilities_for_models([wrapped])
+    assert (packing.cp_padding, packing.cp_query_layout) == ("per_pack", "contiguous")
+    assert packing.cp_sharder_pads_tail
     assert query_capabilities(model) == ModelCapabilities(
         supports_cp=True,
         supports_pp=True,
@@ -119,7 +122,8 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
         supports_mtp_cp=True,
         supports_cp_vision_frame_sharding=True,
         supports_packed_mrope_cp=True,
-        thd_cp_partition="sharder",
+        cp_padding="per_pack",
+        cp_sharder_pads_tail=True,
     )
 
 

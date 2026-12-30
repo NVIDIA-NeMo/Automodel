@@ -268,7 +268,7 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         """Shard whole images within the same CP group as the text queries."""
 
         supports_cp_vision_frame_sharding: bool = True
-        thd_cp_partition: Literal["pack"] = "pack"
+        cp_padding: Literal["per_pack"] = "per_pack"
 
     flops_formula = staticmethod(model_flops)
     decoder_cls = GlmLoopTextModel

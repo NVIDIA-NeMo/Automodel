@@ -309,9 +309,9 @@ class TestNeatPackDatasetVlm:
             assert all(length % 8 == 0 for length in item["seq_lens_padded"])
 
     @pytest.mark.parametrize(("layout", "expected"), [("contiguous", [4, 4]), ("head_tail", [8, 8])])
-    def test_document_partition_uses_actual_query_layout(self, layout, expected):
+    def test_document_padding_uses_actual_query_layout(self, layout, expected):
         contract = PackingCapabilities(
-            packed_mask_type="document_ids", thd_cp_partition="document", cp_query_layout=layout
+            packed_mask_type="document_ids", cp_padding="per_document", cp_query_layout=layout
         )
         packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
             dataset=_FakeDataset([_make_vlm_sample(4), _make_vlm_sample(4)]),
@@ -325,7 +325,7 @@ class TestNeatPackDatasetVlm:
 
     @pytest.mark.parametrize(("layout", "num_packs"), [("contiguous", 1), ("head_tail", 2)])
     def test_dynamic_cp_tail_fits_pack_budget(self, layout, num_packs):
-        contract = PackingCapabilities(packed_mask_type="document_ids", thd_cp_partition="pack", cp_query_layout=layout)
+        contract = PackingCapabilities(packed_mask_type="document_ids", cp_padding="per_pack", cp_query_layout=layout)
         packed = NeatPackConfig(pack_size=12, packing_format="thd").build(
             dataset=_FakeDataset([_make_vlm_sample(6), _make_vlm_sample(7)]),
             padding_idx=0,

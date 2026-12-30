@@ -430,7 +430,7 @@ class VlmDataloaderConfig:
                 )
                 if (
                     cp_size > 1
-                    and packing_contract.thd_cp_partition == "pack"
+                    and packing_contract.cp_padding == "per_pack"
                     and self.packing.collate_max_length is None
                 ):
                     collate_fn = partial(collate_fn, pack_alignment=thd_cp_alignment(packing_contract, cp_size))

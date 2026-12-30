@@ -205,6 +205,7 @@ def test_packed_boundaries_cannot_spill_into_another_batch_row(model):
         ("contiguous", 4, None, 12),
         ("head_tail", 4, None, 16),
         ("contiguous", 4, 12, 12),
+        ("contiguous", 4, 14, None),
         ("head_tail", 4, 12, None),
         ("head_tail", 1, None, 9),
     ],
@@ -219,6 +220,9 @@ def test_thd_cp_aligns_only_the_pack_tail(model, monkeypatch, layout, cp_size, w
     from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
 
     model.backend.cp_query_layout = layout
+    packing = get_packing_capabilities_for_models([model])
+    assert (packing.cp_padding, packing.cp_query_layout) == ("per_pack", layout)
+    assert not packing.cp_sharder_pads_tail
     docs = [torch.tensor([2, 39, 39, 3]), torch.tensor([4, 5, 6, 7, 8, 9, 10])]
     samples = [{"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)} for ids in docs]
     samples[0].update(pixel_values=torch.randn(8, 12), image_grid_thw=torch.tensor([[1, 2, 4]]))
@@ -242,7 +246,7 @@ def test_thd_cp_aligns_only_the_pack_tail(model, monkeypatch, layout, cp_size, w
             dp_world_size=1,
             batch_size=1,
             cp_size=cp_size,
-            packing_contract=get_packing_capabilities_for_models([model]),
+            packing_contract=packing,
         ).dataloader
 
     if expected is None:
