@@ -632,7 +632,9 @@ class InklingTextModel(nn.Module):
                 ``[batch, sequence, hidden]`` through this argument.
             attention_mask: Optional padding tensor of shape ``[batch, total_sequence]``,
                 a prepared boolean keep-mask or additive bias of shape ``[batch, 1, query, key]``,
-                or a mapping of prepared masks by layer type.
+                or a mapping by layer type. Each ``full_attention`` or ``sliding_attention`` entry
+                must be a prepared additive mask of that shape. The optional ``linear_attention``
+                entry is a convolution keep-mask of shape ``[batch, query]``.
             position_ids: Optional long tensor of shape ``[batch, sequence]``.
             past_key_values: Optional model-owned decoding cache.
             inputs_embeds: Optional tensor of shape ``[batch, sequence, hidden]``.
