@@ -82,6 +82,7 @@ from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+    from transformer_engine.pytorch.attention import DotProductAttention as TEDotProductAttention
 
 # Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used, and everything else runs
 # on PyTorch.
@@ -682,13 +683,13 @@ class DoryAttention(nn.Module):
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
         self.cp_size = 1
-        self.paired_te_attn: nn.Module | None = None
+        self.paired_te_attn: TEDotProductAttention | None = None
         self.head_exchange_group: dist.ProcessGroup | None = None
         self.te_attn = None
         if self.attn_impl == "te":
             self.te_attn = self._make_te_attention()
 
-    def _make_te_attention(self, partitions: int = 1) -> nn.Module:
+    def _make_te_attention(self, partitions: int = 1) -> TEDotProductAttention:
         """Match the head counts of the tensors consumed by local TE attention."""
         return DotProductAttention(
             num_attention_heads=self.num_heads // partitions,
@@ -980,7 +981,8 @@ class DoryAttention(nn.Module):
                 pair = kwargs.get("cp_pair")
                 group = pair.group if pair is not None else self.head_exchange_group
                 if pair is not None:
-                    kwargs = dict(kwargs, cu_seqlens=pair.offsets, max_seqlen=pair.longest)
+                    kwargs["cu_seqlens"] = pair.offsets
+                    kwargs["max_seqlen"] = pair.longest
                 q, k, v = HeadExchange.apply(group, pair, q, k, v)
                 attended = self._core_attention_te(q, k, v, True, kwargs)
                 out = TokenExchange.apply(group, pair, attended.view_as(q))
