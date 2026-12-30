@@ -26,6 +26,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from nemo_automodel.components.checkpoint.checkpointing import save_losses
 from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
 from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
@@ -2665,6 +2666,7 @@ def test_empty_vlm_validation_preserves_best_checkpoint(recipe_cls, tmp_path, mo
                 losses.append(metrics["val_loss"])
                 path = str(tmp_path / f"epoch_0_step_{step}")
                 lifecycle.reserve(path)
+                save_losses({"train_loss": 1.0, **metrics}, path)
                 lifecycle.publish(path, best_val_metric=metrics["val_loss"], metric_key="val_loss")
                 best_steps.append(read_checkpoint_pointer(tmp_path, "LOWEST_VAL").name)
 
@@ -2673,6 +2675,11 @@ def test_empty_vlm_validation_preserves_best_checkpoint(recipe_cls, tmp_path, mo
         json.dumps(records, allow_nan=False)
         assert [record["num_label_tokens"] for record in records] == [3, 0, 0, 3, 3]
         assert [record["val_loss"] for record in records] == [losses[0], None, None, losses[3], losses[4]]
+        checkpoint_losses = [
+            json.loads((tmp_path / f"epoch_0_step_{step}" / "losses.json").read_text()) for step in range(len(losses))
+        ]
+        json.dumps(checkpoint_losses, allow_nan=False)
+        assert checkpoint_losses == [{"train_loss": 1.0, "val_loss": record["val_loss"]} for record in records]
         ce_weight = 1.0 if recipe_cls is FinetuneRecipeForVLM else 1 - recipe.kd_ratio
         assert losses[0] == losses[3] == pytest.approx(ce_weight * math.log(8))
         assert math.isnan(losses[1]) and math.isnan(losses[2])

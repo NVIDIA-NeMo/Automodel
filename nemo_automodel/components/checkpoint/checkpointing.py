@@ -17,6 +17,7 @@ import glob
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import threading
@@ -2729,11 +2730,16 @@ def save_losses(losses: dict[str, Any], weights_path: str) -> None:
     only, so raising would strand the other ranks in the next collective.
 
     Args:
-        losses: Loss values to record. Values must be JSON-serializable.
+        losses: Loss values to record. Non-finite scalar floats are written as
+            JSON null. Other values must be JSON-serializable.
         weights_path: Checkpoint directory.
     """
     losses_path = os.path.join(weights_path, "losses.json")
     try:
+        losses = {
+            key: None if isinstance(value, float) and not math.isfinite(value) else value
+            for key, value in losses.items()
+        }
         if is_cloud_path(weights_path):
             _ensure_msc_available()
             with msc.open(losses_path, "w") as f:
