@@ -55,9 +55,7 @@ class PackingCapabilities:
     ``uses_native_fa4`` is model setup information, not an emitted batch field.
     ``max_sequence_length`` is the configured decoder input-token limit per packed
     document, before batch flattening; it applies to either output format.
-    ``cp_padding`` selects where THD adds padding. ``cp_query_layout`` describes
-    whether each rank reads consecutive tokens or a head/tail pair.
-    ``cp_sharder_pads_tail`` lets the model's sharder align the pack instead of the loader.
+    ``thd_cp_split`` and ``cp_query_layout`` describe the CP sharder, independently of the data format.
     """
 
     packed_mask_type: PackedMaskType
@@ -65,9 +63,18 @@ class PackingCapabilities:
     uses_native_fa4: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
-    cp_padding: Literal["per_document", "per_pack"] = "per_document"
+    thd_cp_split: Literal["split_each_document", "split_pack", "pad_and_split_pack"] = "split_each_document"
     cp_query_layout: Literal["contiguous", "head_tail"] = "head_tail"
-    cp_sharder_pads_tail: bool = False
+
+    def thd_padding_multiples(self, cp_size: int) -> tuple[int, int]:
+        """Return the required document and pack length multiples for the THD loader."""
+        if cp_size == 1 or self.thd_cp_split == "pad_and_split_pack":
+            return 1, 1
+        if self.cp_query_layout not in ("contiguous", "head_tail"):
+            raise ValueError(f"Unknown CP query layout: {self.cp_query_layout!r}")
+        # A head/tail rank takes two equal slices, a contiguous rank takes one.
+        multiple = 2 * cp_size if self.cp_query_layout == "head_tail" else cp_size
+        return (multiple, multiple) if self.thd_cp_split == "split_each_document" else (1, multiple)
 
     def prepare_attention_inputs(self, document_ids: torch.Tensor) -> dict[str, torch.Tensor | int]:
         """Convert native collator document IDs using the selected model interface.
@@ -247,19 +254,17 @@ def get_packing_capabilities(
     capabilities = ModelCapabilities()
     if model is not None:
         capabilities = query_capabilities(model, default=capabilities)
-    # TE splits each document into head/tail pairs. Whole-pack backends choose their query layout.
-    query_layout = (
-        model.backend.cp_query_layout if model is not None and capabilities.cp_padding == "per_pack" else "head_tail"
-    )
+    query_layout = "head_tail"
+    if model is not None and capabilities.thd_cp_split != "split_each_document":
+        query_layout = model.backend.cp_query_layout
     return PackingCapabilities(
         packed_mask_type=mask_type,
         return_packed_sequence_metadata=requires_metadata or uses_native_fa4,
         return_document_ids=isinstance(model, DocumentAttentionMaskConsumer),
         uses_native_fa4=uses_native_fa4,
         max_sequence_length=max_sequence_length,
-        cp_padding=capabilities.cp_padding,
+        thd_cp_split=capabilities.thd_cp_split,
         cp_query_layout=query_layout,
-        cp_sharder_pads_tail=capabilities.cp_sharder_pads_tail,
     )
 
 

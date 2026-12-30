@@ -221,8 +221,8 @@ def test_thd_cp_aligns_only_the_pack_tail(model, monkeypatch, layout, cp_size, w
 
     model.backend.cp_query_layout = layout
     packing = get_packing_capabilities_for_models([model])
-    assert (packing.cp_padding, packing.cp_query_layout) == ("per_pack", layout)
-    assert not packing.cp_sharder_pads_tail
+    assert packing.thd_padding_multiples(4) == (1, 4 if layout == "contiguous" else 8)
+    assert packing.thd_padding_multiples(1) == (1, 1)
     docs = [torch.tensor([2, 39, 39, 3]), torch.tensor([4, 5, 6, 7, 8, 9, 10])]
     samples = [{"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)} for ids in docs]
     samples[0].update(pixel_values=torch.randn(8, 12), image_grid_thw=torch.tensor([[1, 2, 4]]))
@@ -274,6 +274,14 @@ def test_thd_cp_aligns_only_the_pack_tail(model, monkeypatch, layout, cp_size, w
         features.extend(local["image_feature_indices"].tolist())
         assert local["input_ids"].numel() == expected // cp_size
     assert sorted(features) == [0, 1]
+
+
+def test_thd_rejects_invalid_query_layout(model):
+    from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+    model.backend.cp_query_layout = "invalid"
+    with pytest.raises(ValueError, match="CP query layout"):
+        get_packing_capabilities_for_models([model]).thd_padding_multiples(4)
 
 
 def test_packed_image_documents_match_unpacked_and_isolate_gradients(model):

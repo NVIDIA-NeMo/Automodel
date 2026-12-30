@@ -61,8 +61,7 @@ class ModelCapabilities:
             context-parallel ranks.
         supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
             and boundaries for contiguous packed documents with no padding between them.
-        cp_padding: Where THD adds CP padding, after each document or after the whole pack.
-        cp_sharder_pads_tail: Whether the model's CP sharder pads the pack tail itself.
+        thd_cp_split: What the CP implementation splits and whether it first pads the pack.
     """
 
     supports_tp: bool = False
@@ -74,8 +73,7 @@ class ModelCapabilities:
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
     supports_packed_mrope_cp: bool = False
-    cp_padding: Literal["per_document", "per_pack"] = "per_document"
-    cp_sharder_pads_tail: bool = False
+    thd_cp_split: Literal["split_each_document", "split_pack", "pad_and_split_pack"] = "split_each_document"
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -96,8 +94,7 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
         supports_packed_mrope_cp=native.supports_packed_mrope_cp,
-        cp_padding=native.cp_padding,
-        cp_sharder_pads_tail=native.cp_sharder_pads_tail,
+        thd_cp_split=native.thd_cp_split,
     )
 
 

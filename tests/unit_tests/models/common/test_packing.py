@@ -298,7 +298,8 @@ class TestConfigurePacking:
         capabilities = get_packing_capabilities("sdpa", model=model)
 
         assert capabilities.packed_mask_type == "document_ids"
-        assert (capabilities.cp_padding, capabilities.cp_query_layout) == ("per_document", "head_tail")
+        assert capabilities.thd_padding_multiples(4) == (8, 8)
+        assert capabilities.thd_padding_multiples(1) == (1, 1)
         assert capabilities.return_packed_sequence_metadata is True
 
     def test_fa4_requires_explicit_native_consumer_capability(self):

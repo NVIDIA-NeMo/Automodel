@@ -27,6 +27,23 @@ BatchOutputFormat = Literal["batched", "thd"]
 PackedMaskType = Literal["block_causal", "document_ids", "flash_varlen"]
 
 
+@dataclass(frozen=True)
+class PackingMultiples:
+    """Token alignment for each document and for the completed pack. One means no extra padding."""
+
+    pad_each_document_to_multiple_of: int = 1
+    pad_pack_to_multiple_of: int = 1
+
+    def __post_init__(self) -> None:
+        if self.pad_each_document_to_multiple_of < 1 or self.pad_pack_to_multiple_of < 1:
+            raise ValueError("Padding multiples must be positive.")
+
+    @property
+    def needs_pack_padding(self) -> bool:
+        """Whether aligned documents can still leave an unaligned pack."""
+        return self.pad_each_document_to_multiple_of % self.pad_pack_to_multiple_of != 0
+
+
 class PackedSequenceContract(Protocol):
     """Model-derived requests passed to every loader, independently of format.
 
@@ -84,19 +101,8 @@ class PackedSequenceContract(Protocol):
         """
         ...
 
-    @property
-    def cp_padding(self) -> Literal["per_document", "per_pack"]:
-        """Where THD adds CP padding, after each document or after the whole pack."""
-        ...
-
-    @property
-    def cp_query_layout(self) -> Literal["contiguous", "head_tail"]:
-        """Whether each CP rank takes one contiguous chunk or a head/tail pair."""
-        ...
-
-    @property
-    def cp_sharder_pads_tail(self) -> bool:
-        """Whether the model's CP sharder pads the pack tail itself."""
+    def thd_padding_multiples(self, cp_size: int) -> tuple[int, int]:
+        """Return document and pack length multiples, in that order."""
         ...
 
     @property
@@ -113,30 +119,18 @@ class _DefaultPackedSequenceContract:
     return_packed_sequence_metadata: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
-    cp_padding: Literal["per_document", "per_pack"] = "per_document"
-    cp_query_layout: Literal["contiguous", "head_tail"] = "head_tail"
-    cp_sharder_pads_tail: bool = False
     # Model-independent defaults serve unpacked/THD and compact streaming paths.
     # Native mask collation requires the model-derived runtime contract.
     prepare_attention_inputs: Callable[[torch.Tensor], dict[str, torch.Tensor | int]] | None = None
 
+    def thd_padding_multiples(self, cp_size: int) -> tuple[int, int]:
+        """Preserve TE's per-document head/tail split for callers without a model."""
+        multiple = 2 * cp_size if cp_size > 1 else 1
+        return multiple, multiple
+
 
 DEFAULT_PACKED_SEQUENCE_CONTRACT: Final[PackedSequenceContract] = _DefaultPackedSequenceContract()
 _LEGACY_FLASH_ATTENTION_IMPLEMENTATIONS = frozenset({"flash_attention_2", "flash_attention_3", "flash_attention_4"})
-
-
-def thd_cp_alignment(packing: PackedSequenceContract, cp_size: int) -> int:
-    """Return the alignment required of the THD loader.
-
-    Head/tail gives each rank two equal slices. Contiguous gives it one.
-    """
-    if cp_size < 1:
-        raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-    if cp_size == 1 or packing.cp_sharder_pads_tail:
-        return 1
-    if packing.cp_query_layout not in ("contiguous", "head_tail"):
-        raise ValueError(f"Unknown CP query layout: {packing.cp_query_layout!r}")
-    return 2 * cp_size if packing.cp_query_layout == "head_tail" else cp_size
 
 
 def resolve_packing_contract(

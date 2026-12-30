@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.datasets.packing import PackingMultiples
 from nemo_automodel.components.datasets.vlm.collate_fns import _extract_image_config as collate_extract_image_config
 from nemo_automodel.components.datasets.vlm.collate_fns import neat_packed_vlm_collater
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
@@ -33,7 +34,7 @@ from nemo_automodel.components.datasets.vlm.neat_packing_vlm import (
     _shift_sample,
     neat_pack_dataset_vlm,
 )
-from nemo_automodel.components.models.common.packing import PackingCapabilities, get_packing_capabilities
+from nemo_automodel.components.models.common.packing import get_packing_capabilities
 
 
 class _FakeDataset:
@@ -308,33 +309,43 @@ class TestNeatPackDatasetVlm:
             assert sum(item["seq_lens_padded"]) == len(item["input_ids"])
             assert all(length % 8 == 0 for length in item["seq_lens_padded"])
 
-    @pytest.mark.parametrize(("layout", "expected"), [("contiguous", [4, 4]), ("head_tail", [8, 8])])
-    def test_document_padding_uses_actual_query_layout(self, layout, expected):
-        contract = PackingCapabilities(
-            packed_mask_type="document_ids", cp_padding="per_document", cp_query_layout=layout
-        )
+    @pytest.mark.parametrize("multiple", [1, 4, 8])
+    def test_document_padding_uses_explicit_multiple(self, multiple):
         packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
             dataset=_FakeDataset([_make_vlm_sample(4), _make_vlm_sample(4)]),
             padding_idx=0,
             ds_raw=[{"_text_tokens": 4, "conversation": []}] * 2,
-            cp_size=4,
-            packing_contract=contract,
+            padding=PackingMultiples(pad_each_document_to_multiple_of=multiple),
         )
         assert packed[0]["seq_lens"] == [3, 3]
-        assert packed[0]["seq_lens_padded"] == expected
+        assert packed[0]["seq_lens_padded"] == [max(3, multiple)] * 2
 
-    @pytest.mark.parametrize(("layout", "num_packs"), [("contiguous", 1), ("head_tail", 2)])
-    def test_dynamic_cp_tail_fits_pack_budget(self, layout, num_packs):
-        contract = PackingCapabilities(packed_mask_type="document_ids", cp_padding="per_pack", cp_query_layout=layout)
+    @pytest.mark.parametrize(("multiple", "num_packs"), [(4, 1), (8, 2)])
+    def test_dynamic_cp_tail_fits_pack_budget(self, multiple, num_packs):
         packed = NeatPackConfig(pack_size=12, packing_format="thd").build(
             dataset=_FakeDataset([_make_vlm_sample(6), _make_vlm_sample(7)]),
             padding_idx=0,
             ds_raw=[{"_text_tokens": length, "conversation": []} for length in (6, 7)],
-            cp_size=4,
-            packing_contract=contract,
+            padding=PackingMultiples(pad_pack_to_multiple_of=multiple),
         )
         assert len(packed) == num_packs
         assert sorted(length for i in range(len(packed)) for length in packed[i]["seq_lens"]) == [5, 6]
+
+    @pytest.mark.parametrize(("document", "pack"), [(0, 1), (1, 0), (-1, 1), (1, -1)])
+    def test_thd_config_rejects_invalid_multiples(self, document, pack):
+        with pytest.raises(ValueError, match="positive"):
+            PackingMultiples(pad_each_document_to_multiple_of=document, pad_pack_to_multiple_of=pack)
+
+    def test_thd_config_explicit_padding_overrides_legacy_cp_default(self):
+        config = NeatPackConfig(pack_size=14, collate_max_length=14, packing_format="thd")
+        packed = config.build(
+            dataset=_FakeDataset([_make_vlm_sample(4)]),
+            padding_idx=0,
+            ds_raw=[{"_text_tokens": 4, "conversation": []}],
+            cp_size=4,
+            padding=PackingMultiples(),
+        )
+        assert packed[0]["seq_lens_padded"] == [3]
 
     def test_thd_config_derives_alignment_from_cp_size(self):
         samples = [_make_vlm_sample(4)]

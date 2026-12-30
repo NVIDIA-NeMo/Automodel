@@ -113,8 +113,8 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
     wrapped = torch.nn.Module()
     wrapped.module = model
     packing = get_packing_capabilities_for_models([wrapped])
-    assert (packing.cp_padding, packing.cp_query_layout) == ("per_pack", "contiguous")
-    assert packing.cp_sharder_pads_tail
+    assert packing.cp_query_layout == "contiguous"
+    assert packing.thd_padding_multiples(4) == (1, 1)
     assert query_capabilities(model) == ModelCapabilities(
         supports_cp=True,
         supports_pp=True,
@@ -122,8 +122,7 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
         supports_mtp_cp=True,
         supports_cp_vision_frame_sharding=True,
         supports_packed_mrope_cp=True,
-        cp_padding="per_pack",
-        cp_sharder_pads_tail=True,
+        thd_cp_split="pad_and_split_pack",
     )
 
 

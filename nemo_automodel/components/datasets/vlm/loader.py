@@ -39,8 +39,8 @@ from nemo_automodel.components.datasets.packing import (
     DEFAULT_PACKED_SEQUENCE_CONTRACT,
     BatchOutputFormat,
     PackedSequenceContract,
+    PackingMultiples,
     resolve_packing_contract,
-    thd_cp_alignment,
 )
 from nemo_automodel.components.datasets.vlm.collate_fns import (
     COLLATE_FNS,
@@ -412,6 +412,9 @@ class VlmDataloaderConfig:
             packing_contract = resolve_packing_contract(packing_contract, legacy_attn_implementation)
             tokenizer = getattr(processor, "tokenizer", None)
             padding_idx = getattr(tokenizer, "pad_token_id", 0) or 0
+            padding = PackingMultiples()
+            if self.packing.packing_format == "thd":
+                padding = PackingMultiples(*packing_contract.thd_padding_multiples(cp_size))
             dataset = self.packing.build(
                 dataset=dataset,
                 padding_idx=padding_idx,
@@ -419,7 +422,7 @@ class VlmDataloaderConfig:
                 get_rope_index=get_rope_index,
                 processor=processor,
                 cp_size=cp_size,
-                packing_contract=packing_contract,
+                padding=padding,
             )
             if self.packing.packing_format == "thd":
                 logger.info("Configured VLM THD packing with document lengths")
@@ -428,12 +431,8 @@ class VlmDataloaderConfig:
                     padding_idx=padding_idx,
                     max_length=self.packing.collate_max_length,
                 )
-                if (
-                    cp_size > 1
-                    and packing_contract.cp_padding == "per_pack"
-                    and self.packing.collate_max_length is None
-                ):
-                    collate_fn = partial(collate_fn, pack_alignment=thd_cp_alignment(packing_contract, cp_size))
+                if padding.needs_pack_padding and self.packing.collate_max_length is None:
+                    collate_fn = partial(collate_fn, pack_alignment=padding.pad_pack_to_multiple_of)
             else:
                 materialize_4d_mask = cp_size <= 1
                 if not materialize_4d_mask:

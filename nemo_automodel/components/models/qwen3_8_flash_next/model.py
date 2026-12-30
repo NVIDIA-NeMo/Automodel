@@ -879,8 +879,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
         supports_packed_mrope_cp: bool = True
-        cp_padding: Literal["per_pack"] = "per_pack"
-        cp_sharder_pads_tail: bool = True  # QSA aligns each rank to its compression ratio.
+        thd_cp_split: Literal["pad_and_split_pack"] = "pad_and_split_pack"  # QSA aligns to its compression ratio.
 
     @classmethod
     def from_config(
