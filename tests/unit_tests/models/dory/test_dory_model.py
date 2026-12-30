@@ -1175,10 +1175,10 @@ def test_automodel_forwards_training_options_to_the_constructor():
         truncation_depth=1,
         checkpoint_group_size=2,
         fsdp_root_layers="2-5",
-        contiguous_cp=True,
+        head_exchange_cp=True,
     )
     assert isinstance(model, DoryForCausalLM)
-    assert model.contiguous_cp
+    assert model.head_exchange_cp
     assert model.loop_schedule == LoopSchedule(max_loops=3)
     assert model.backbone.truncation_depth == 1
     assert model.backbone.checkpoint_group_size == 2

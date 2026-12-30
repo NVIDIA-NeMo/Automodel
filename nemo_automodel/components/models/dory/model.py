@@ -70,7 +70,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory.config import DoryConfig
-from nemo_automodel.components.models.dory.contiguous_cp import Halo, HeadExchange, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, TokenExchange
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -115,7 +115,7 @@ class PackedSequenceKwargs(TypedDict, total=False):
         cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
         cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
         max_seqlen: Longest (padded) document length.
-        cp_halo: Overlap plan for local sliding attention on contiguous CP blocks.
+        cp_halo: Overlap plan for sliding attention at document cuts.
     """
 
     qkv_format: str
@@ -1594,8 +1594,8 @@ class DoryForCausalLM(
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
         fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
             training on the Transformer Engine attention path. Other layouts use the standard operators.
-        contiguous_cp: Assign each CP rank a contiguous block of the packed TE token stream. Supply
-            ``contiguous_cp=True`` on each packed forward with CP active and shard the token dimension as
+        head_exchange_cp: Assign each CP rank a contiguous block of the packed TE token stream. Supply
+            ``head_exchange_cp=True`` on each packed forward with CP active and shard the token dimension as
             ``x.chunk(cp_size, dim=0)[rank]`` after padding. Keep global packed offsets. Full attention
             exchanges heads and sliding attention exchanges boundary rows.
             Leave disabled for the standard TE batch sharder. For grouped activation checkpointing with
@@ -1637,7 +1637,7 @@ class DoryForCausalLM(
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         fuse_packed_rotary_norm: bool = False,
-        contiguous_cp: bool = False,
+        head_exchange_cp: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1656,8 +1656,8 @@ class DoryForCausalLM(
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
-        self.contiguous_cp = contiguous_cp
-        self.contiguous_cp_group: dist.ProcessGroup | None = None
+        self.head_exchange_cp = head_exchange_cp
+        self.head_exchange_group: dist.ProcessGroup | None = None
         self.loop_schedule = loop_schedule
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
@@ -1837,7 +1837,7 @@ class DoryForCausalLM(
         return_dict: bool | None = None,
         compute_logits: bool = True,
         num_loops: int | None = None,
-        contiguous_cp: bool = False,
+        head_exchange_cp: bool = False,
         final_hidden_only: bool = False,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast:
@@ -1863,7 +1863,7 @@ class DoryForCausalLM(
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
                 draw); ``None`` runs ``config.n_recurrent_loops``.
-            contiguous_cp: Confirm that the local embedding and position rows belong to this rank's contiguous block.
+            head_exchange_cp: Confirm that the local embedding and position rows belong to this rank's contiguous block.
             final_hidden_only: Return just the final hidden state when requesting hidden states for fused loss.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
@@ -1887,13 +1887,13 @@ class DoryForCausalLM(
                 "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
                 f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
             )
-        group = self.contiguous_cp_group
+        group = self.head_exchange_group
         if group is not None and not is_thd:
-            raise ValueError("Contiguous context parallelism requires packed THD sequences")
-        if contiguous_cp != (group is not None):
-            raise ValueError("The batch contiguous_cp flag must match the active Dory CP layout")
+            raise ValueError("Head exchange requires packed THD sequences")
+        if head_exchange_cp != (group is not None):
+            raise ValueError("The batch head_exchange_cp flag must match the active Dory CP layout")
         if group is not None and labels is not None and compute_logits:
-            raise ValueError("Shift targets before contiguous CP sharding and compute the loss on local rows")
+            raise ValueError("Shift targets before sharding and compute the loss on local rows")
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
@@ -1915,10 +1915,10 @@ class DoryForCausalLM(
                 packed["max_seqlen"] = int(kwargs["max_seqlen"])
             if group is not None:
                 if "cu_seqlens" not in packed:
-                    raise ValueError("Contiguous CP requires global cu_seqlens")
+                    raise ValueError("Head exchange requires global cu_seqlens")
                 offsets = packed["cu_seqlens"].tolist()
                 if "cu_seqlens_padded" in packed and packed.pop("cu_seqlens_padded").tolist() != offsets:
-                    raise ValueError("Contiguous CP expects a single cumulative length vector including alignment rows")
+                    raise ValueError("Head exchange expects a single cumulative length vector including alignment rows")
                 if (
                     len(offsets) < 2
                     or offsets[0] != 0

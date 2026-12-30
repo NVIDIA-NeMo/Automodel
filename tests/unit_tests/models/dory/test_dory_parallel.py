@@ -397,7 +397,9 @@ def _thd_logits(model, batch):
     return model(**{key: batch[key] for key in keys}, qkv_format="thd").logits.squeeze(0)
 
 
-def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int, contiguous: bool) -> None:
+def _packed_worker(
+    rank: int, world_size: int, rendezvous: str, tp_size: int, cp_size: int, head_exchange: bool
+) -> None:
     """One rank of the packed TE-attention parity test under TP or CP (NCCL, bf16).
 
     Args:
@@ -406,7 +408,7 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
         rendezvous: ``init_method`` URL of the process group.
         tp_size: Tensor-parallel size.
         cp_size: Context-parallel size.
-        contiguous: Use contiguous inputs and outputs with a local sliding window.
+        head_exchange: Use head exchange for full attention and exchange window overlaps for local attention.
 
     Raises:
         AssertionError: If this rank's logits (its context-parallel token shard), the loss or the gradients differ
@@ -415,25 +417,25 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size)
     try:
-        # Cut inside the first document for contiguous CP so both sliding attention
+        # Cut inside the first document for head exchange so both sliding attention
         # and full attention need remote tokens on every recurrent visit.
         config = tiny_config(n_recurrent_loops=3)
-        backend = BackendConfig(attn="te", linear="te" if contiguous else "torch", rope_fusion=False)
+        backend = BackendConfig(attn="te", linear="te" if head_exchange else "torch", rope_fusion=False)
         reference, model = _model_pair(
             config,
             backend,
             "cuda",
             torch.bfloat16,
-            contiguous_cp=contiguous,
-            checkpoint_group_size=2 if contiguous else 0,
-            fsdp_root_layers="2-5" if contiguous else None,
+            head_exchange_cp=head_exchange,
+            checkpoint_group_size=2 if head_exchange else 0,
+            fsdp_root_layers="2-5" if head_exchange else None,
         )
         model, mesh = _parallelize(model, world_size, torch.bfloat16, tp_size=tp_size, cp_size=cp_size)
         cp_mesh = mesh["cp"] if cp_size > 1 else None
-        lengths = [28, 12, 8] if contiguous else [24, 16, 8]
+        lengths = [28, 12, 8] if head_exchange else [24, 16, 8]
         ids, batch, make_cp_batch_for_te = _packed_batch(config, lengths, "cuda")
         expected = _thd_logits(reference, make_cp_batch_for_te(None, batch()))
-        if contiguous:
+        if head_exchange:
             local_indices = torch.arange(ids.numel(), device="cuda").chunk(cp_size)[rank]
             args = dict(
                 input_ids=ids[local_indices],
@@ -442,11 +444,11 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
                 max_seqlen=max(lengths),
                 qkv_format="thd",
             )
-            with pytest.raises(ValueError, match="contiguous_cp"):
+            with pytest.raises(ValueError, match="head_exchange_cp"):
                 model(**args)
             with pytest.raises(ValueError, match="Shift targets"):
-                model(**args, contiguous_cp=True, labels=ids[local_indices])
-            logits = model(**args, contiguous_cp=True).logits.squeeze(0)
+                model(**args, head_exchange_cp=True, labels=ids[local_indices])
+            logits = model(**args, head_exchange_cp=True).logits.squeeze(0)
         else:
             local_batch, local_indices = make_cp_batch_for_te(cp_mesh, batch(), return_local_indices=True)
             logits = _full(_thd_logits(model, local_batch))
@@ -482,16 +484,16 @@ def _packed_worker(rank: int, world_size: int, rendezvous: str, tp_size: int, cp
 @pytest.mark.run_only_on("GPU")
 @requires_two_gpus
 @pytest.mark.parametrize(
-    "tp_size,cp_size,contiguous", [(1, 2, False), (2, 1, False), (1, 2, True)], ids=["cp2", "tp2", "contiguous"]
+    "tp_size,cp_size,head_exchange", [(1, 2, False), (2, 1, False), (1, 2, True)], ids=["cp2", "tp2", "head_exchange"]
 )
 def test_packed_te_attention_parallel_matches_single_device(
-    tmp_path: Path, tp_size: int, cp_size: int, contiguous: bool
+    tmp_path: Path, tp_size: int, cp_size: int, head_exchange: bool
 ) -> None:
-    """Check packed TE attention with CP2 (default and contiguous layouts) and TP2."""
+    """Check packed TE attention with CP2 (default and block layouts) and TP2."""
     pytest.importorskip("transformer_engine.pytorch")
     mp.spawn(
         _packed_worker,
-        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size, contiguous),
+        args=(2, (tmp_path / "rendezvous").as_uri(), tp_size, cp_size, head_exchange),
         nprocs=2,
         join=True,
     )
@@ -559,12 +561,12 @@ def test_context_parallel_requires_te_attention_and_packed_input():
         model(input_ids=torch.zeros(1, 8, dtype=torch.long))
 
 
-def test_contiguous_cp_checks_ownership_and_final_hidden_contract() -> None:
+def test_head_exchange_cp_checks_ownership_and_final_hidden_contract() -> None:
     """The input layout flag must match the active context-parallel layout."""
-    model = DoryForCausalLM(tiny_config(), contiguous_cp=True)
+    model = DoryForCausalLM(tiny_config(), head_exchange_cp=True)
     ids = torch.arange(8).unsqueeze(0)
-    with pytest.raises(ValueError, match="contiguous_cp"):
-        model(input_ids=ids, contiguous_cp=True)
+    with pytest.raises(ValueError, match="head_exchange_cp"):
+        model(input_ids=ids, head_exchange_cp=True)
     complete = model(input_ids=ids, output_hidden_states=True)
     final = model(input_ids=ids, output_hidden_states=True, final_hidden_only=True, compute_logits=False)
     assert len(final["hidden_states"]) == 1

@@ -22,7 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from nemo_automodel.components.models.dory.contiguous_cp import Halo, HeadExchange, TokenExchange
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, HeadExchange, TokenExchange
 
 pytestmark = pytest.mark.cpu_only
 
@@ -102,7 +102,7 @@ def _worker(rank: int, url: str) -> None:
         dist.destroy_process_group()
 
 
-def test_contiguous_cp_matches_unsharded_attention(tmp_path: Path) -> None:
+def test_head_exchange_cp_matches_unsharded_attention(tmp_path: Path) -> None:
     """Run on CPU with four ranks, including peers with no local overlaps."""
     mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=4)
 
