@@ -16,7 +16,6 @@ import abc
 import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import chain
 from typing import Literal
 
 import torch
@@ -161,27 +160,18 @@ class MegatronPretrainingSampler(BaseMegatronSampler):
         the last global batch when `drop_last` is False and
         `pad_samples_to_global_batch_size` is True.
         """
-        batch = []
-        indices = range(self.total_samples)
-        pad_samples_num = self._num_padding_samples()
-        if pad_samples_num:
-            pad_indices = range(-1, -pad_samples_num - 1, -1)
-            indices = chain(indices, pad_indices)
-
-        for idx in indices:
-            batch.append(idx)
-            if len(batch) == self.micro_batch_times_data_parallel_size:
-                start_idx, end_idx = self.get_start_end_idx()
-                yield batch[start_idx:end_idx]
-                batch = []
-
-        # Check the last partial batch and see drop_last is set
-        if len(batch) > 0 and not self.drop_last:
-            assert not self.pad_samples_to_global_batch_size, (
-                "with pad_samples_to_global_batch_size all batches should be complete"
-            )
-            start_idx, end_idx = self.get_start_end_idx()
-            yield batch[start_idx:end_idx]
+        rank_start, rank_end = self.get_start_end_idx()
+        stride = self.micro_batch_times_data_parallel_size
+        # All ranks take the same number of steps, even if the last local slice is empty.
+        for offset in range(0, len(self) * stride, stride):
+            start, end = offset + rank_start, offset + rank_end
+            if end <= self.total_samples:
+                yield list(range(start, end))
+            elif self.pad_samples_to_global_batch_size:
+                # Padding IDs count down from -1 across ranks and accumulation steps.
+                yield [i if i < self.total_samples else self.total_samples - i - 1 for i in range(start, end)]
+            else:
+                yield list(range(start, self.total_samples))
 
 
 class MegatronPretrainingRandomSampler(BaseMegatronSampler):
@@ -257,21 +247,15 @@ class MegatronPretrainingRandomSampler(BaseMegatronSampler):
 
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
-        random_idx = torch.randperm(bucket_size, generator=g).tolist()
-        idx_range = [start_idx + x for x in random_idx[bucket_offset:]]
-
-        batch = []
-        # Last batch if not complete will be dropped.
-        for idx in idx_range:
-            batch.append(idx)
-            if len(batch) == self.micro_batch_size:
+        # Each rank's bucket contains only complete micro-batches. Keep the
+        # permutation compact and materialize Python lists a block at a time.
+        indices = torch.randperm(bucket_size, generator=g)[bucket_offset:]
+        batches = indices.add_(start_idx).view(-1, self.micro_batch_size)
+        batches_per_block = max(1, 4096 // self.micro_batch_size)
+        for start in range(0, len(batches), batches_per_block):
+            for batch in batches[start : start + batches_per_block].tolist():
                 self.consumed_samples += self.micro_batch_times_data_parallel_size
                 yield batch
-                batch = []
-
-        # Check the last partial batch and see drop_last is set
-        if len(batch) > 0 and not self.drop_last:
-            yield batch
 
 
 def create_megatron_sampler(
