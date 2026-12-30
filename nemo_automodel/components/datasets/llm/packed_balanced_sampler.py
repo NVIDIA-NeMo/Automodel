@@ -106,11 +106,15 @@ class PackedBalancedSampler(Sampler[int]):
 
     Args:
         dataset: Sized packed (or unpacked) map-style dataset.
+        batch_size: Per-rank local batch size used to reserve any trailing incomplete
+            batch from the epoch order before sorting complete batches by cost.
         seed: Base random seed shared across all data-parallel ranks.
         num_replicas: Data-parallel world size (defaults to ``dist.get_world_size()`` or ``1``).
         rank: Data-parallel rank (defaults to ``dist.get_rank()`` or ``0``).
         window_steps: Number of per-rank packs grouped into each balancing window.
             Each window contains ``num_replicas * window_steps`` packs.
+        shuffle: Whether to permute pack order deterministically per epoch. When ``False``,
+            preserves source dataset order (and breaks equal-cost ties in source order).
         drop_last: Drop the incomplete trailing remainder so every rank yields the same
             number of packs without duplicating samples.
     """
@@ -119,16 +123,20 @@ class PackedBalancedSampler(Sampler[int]):
         self,
         dataset: Dataset[Any],
         *,
+        batch_size: int = 1,
         seed: int = 42,
         num_replicas: int | None = None,
         rank: int | None = None,
         window_steps: int = 4,
+        shuffle: bool = True,
         drop_last: bool = True,
     ) -> None:
         if num_replicas is None:
             num_replicas = dist.get_world_size() if dist.is_initialized() else 1
         if rank is None:
             rank = dist.get_rank() if dist.is_initialized() else 0
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
         if num_replicas < 1:
             raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
         if not 0 <= rank < num_replicas:
@@ -137,10 +145,12 @@ class PackedBalancedSampler(Sampler[int]):
             raise ValueError(f"window_steps must be >= 1, got {window_steps}")
 
         self.dataset = dataset
+        self.batch_size = batch_size
         self.seed = seed
         self.num_replicas = num_replicas
         self.rank = rank
         self.window_steps = window_steps
+        self.shuffle = shuffle
         self.drop_last = drop_last
         self.epoch = 0
         self.yielded = 0
@@ -154,10 +164,11 @@ class PackedBalancedSampler(Sampler[int]):
     def set_epoch(self, epoch: int) -> None:
         """Set the epoch for deterministic per-epoch reshuffling."""
         if epoch != self.epoch:
+            self.yielded = 0
             self._next_yielded = None
         self.epoch = epoch
 
-    def state_dict(self) -> dict[str, Any]:
+    def state_dict(self) -> dict[str, int]:
         """Return checkpointable iteration progress matching ``LengthGroupedSampler``."""
         yielded = self._next_yielded if self._next_yielded is not None else self.yielded
         return {"yielded": yielded, "epoch": self.epoch}
@@ -173,32 +184,47 @@ class PackedBalancedSampler(Sampler[int]):
         if n == 0 or self._usable == 0:
             return []
 
-        g = torch.Generator()
-        g.manual_seed(self.seed + self.epoch)
-        perm = torch.randperm(n, generator=g).tolist()
+        if self.shuffle:
+            g = torch.Generator()
+            g.manual_seed(self.seed + self.epoch)
+            order = torch.randperm(n, generator=g).tolist()
+        else:
+            order = list(range(n))
+
         if self.drop_last:
-            indices = perm[: self._usable]
+            indices = order[: self._usable]
         else:
             total = self._num_samples * self.num_replicas
-            indices = list(itertools.islice(itertools.cycle(perm), total))
+            indices = list(itertools.islice(itertools.cycle(order), total))
 
         world = self.num_replicas
         if world == 1:
             return indices
 
+        # Reserve any trailing partial local batch from the epoch order before sorting by cost
+        # so DataLoader(drop_last=True) does not systematically drop the lowest-cost packs.
+        complete_per_rank = (self._num_samples // self.batch_size) * self.batch_size
+        complete_total = complete_per_rank * world
+        body = indices[:complete_total]
+        tail = indices[complete_total:]
+
         win_size = world * self.window_steps
         rank_slots: list[int] = []
         costs = self.costs
-        for start in range(0, len(indices), win_size):
-            window = sorted(indices[start : start + win_size], key=lambda idx: (-costs[idx], idx))
+        for start in range(0, len(body), win_size):
+            # Stable sort preserves incoming (shuffled or source) order among equal-cost ties.
+            window = sorted(body[start : start + win_size], key=lambda idx: -costs[idx])
             totals = [0] * world
             for offset in range(0, len(window), world):
                 wave = window[offset : offset + world]
-                order = sorted(range(world), key=lambda r: (totals[r], r))
-                for r, sample_idx in zip(order, wave, strict=True):
+                rank_order = sorted(range(world), key=lambda r: (totals[r], r))
+                for r, sample_idx in zip(rank_order, wave, strict=True):
                     if r == self.rank:
                         rank_slots.append(sample_idx)
                     totals[r] += costs[sample_idx]
+
+        if tail:
+            rank_slots.extend(tail[self.rank :: world])
         return rank_slots
 
     def __iter__(self) -> Iterator[int]:

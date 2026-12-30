@@ -717,7 +717,14 @@ def _make_sampler(
     if balance_packed_ranks:
         from nemo_automodel.components.datasets.llm.packed_balanced_sampler import PackedBalancedSampler
 
-        return PackedBalancedSampler(dataset=dataset, seed=seed, num_replicas=dp_world_size, rank=dp_rank)
+        return PackedBalancedSampler(
+            dataset=dataset,
+            batch_size=batch_size,
+            seed=seed,
+            num_replicas=dp_world_size,
+            rank=dp_rank,
+            shuffle=shuffle,
+        )
     return StatefulDistributedSampler(
         dataset, seed=seed, drop_last=True, num_replicas=dp_world_size, rank=dp_rank, shuffle=shuffle
     )

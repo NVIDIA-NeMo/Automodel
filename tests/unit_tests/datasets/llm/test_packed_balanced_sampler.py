@@ -114,7 +114,60 @@ def test_state_dict_resave_and_set_epoch_cursor_reset():
     # Advancing epoch after load_state_dict clears the previous epoch's resume offset.
     restored.load_state_dict(state)
     restored.set_epoch(1)
+    assert restored.state_dict() == {"yielded": 0, "epoch": 1}
     assert len(list(restored)) == len(full)
+
+    # Exhausting epoch 0 then calling set_epoch(1) resets the live cursor before iteration.
+    live = PackedBalancedSampler(ds, seed=3, num_replicas=2, rank=1)
+    _ = list(live)
+    live.set_epoch(1)
+    snap = live.state_dict()
+    assert snap == {"yielded": 0, "epoch": 1}
+    fresh = PackedBalancedSampler(ds, seed=3, num_replicas=2, rank=1)
+    fresh.load_state_dict(snap)
+    assert list(fresh) == list(live)
+
+
+def test_reserves_incomplete_batch_tail_before_cost_sorting():
+    # 6 packs across 2 DP ranks (3 packs/rank) with local batch_size=2:
+    # 4 heavy packs (1x8) and 2 light packs (4x2). Reserving the partial tail from epoch
+    # order keeps cost sorting from always putting the 2 light packs in the dropped tail.
+    ds = _make_thd_dataset([[8], [8], [8], [8], [2, 2, 2, 2], [2, 2, 2, 2]])
+    dropped_tails = set()
+    for seed in (0, 7):
+        for epoch in (0, 1, 2):
+            samplers = [PackedBalancedSampler(ds, batch_size=2, seed=seed, num_replicas=2, rank=r) for r in range(2)]
+            for s in samplers:
+                s.set_epoch(epoch)
+            per_rank = [list(s) for s in samplers]
+            # Every rank yields 3 packs; keeping all packs preserves all 6 indices.
+            assert Counter(i for xs in per_rank for i in xs) == Counter(range(6))
+            # Tail dropped by DataLoader(drop_last=True) is the 3rd pack on each rank.
+            dropped_tails.add(frozenset(xs[2] for xs in per_rank))
+    assert len(dropped_tails) > 1
+
+
+def test_honors_shuffle_false_and_stable_equal_cost_ties():
+    ds = _make_thd_dataset([[8], [4, 4], [2] * 4, [8], [4, 4], [2] * 4])
+    # shuffle=False with world_size=1 preserves exact source order across seeds/epochs.
+    for seed in (0, 7):
+        s = PackedBalancedSampler(ds, seed=seed, num_replicas=1, rank=0, shuffle=False)
+        for epoch in (0, 1, 2):
+            s.set_epoch(epoch)
+            assert list(s) == [0, 1, 2, 3, 4, 5]
+
+    # shuffle=True with equal-cost packs breaks ties via shuffled incoming order (not index).
+    eq_ds = _make_thd_dataset([[8]] * 4)
+    schedules = set()
+    for seed in (0, 1, 2, 3):
+        for epoch in (0, 1):
+            pair = []
+            for r in range(2):
+                s = PackedBalancedSampler(eq_ds, seed=seed, num_replicas=2, rank=r, shuffle=True)
+                s.set_epoch(epoch)
+                pair.append(tuple(s))
+            schedules.add(tuple(pair))
+    assert len(schedules) > 1
 
 
 def test_columnar_fast_paths_for_seq_lens_and_attention_mask():
