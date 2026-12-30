@@ -385,7 +385,8 @@ def test_validation_epoch_runs_with_projection_student(monkeypatch: pytest.Monke
     """
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     recipe = mod.EmbeddingDistillRecipe.__new__(mod.EmbeddingDistillRecipe)
-    model = _projection_student(l2_normalize)
+    # The constructor puts the projection on the current GPU when there is one.
+    model = _projection_student(l2_normalize).cpu()
     recipe.model_parts = [model]
     recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
     recipe.step_scheduler = SimpleNamespace(step=1, epoch=0)
