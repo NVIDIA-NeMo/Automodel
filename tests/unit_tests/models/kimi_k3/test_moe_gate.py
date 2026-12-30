@@ -78,18 +78,6 @@ def _build_moe(backend: BackendConfig, moe_overrides: dict[str, bool] | None = N
     return KimiK3MoE(config, moe_config, backend)
 
 
-@pytest.fixture
-def clean_router_replay_registry():
-    """Isolate the process-global RouterReplay registry around a test.
-
-    Yields:
-        None.
-    """
-    RouterReplay.clear_registry()
-    yield
-    RouterReplay.clear_registry()
-
-
 def _build_replay_gate() -> KimiK3Gate:
     """Build a K3 gate with a RouterReplay handle and distinct, non-trivial router state.
 
@@ -102,6 +90,13 @@ def _build_replay_gate() -> KimiK3Gate:
         gate.weight.normal_(0.0, 1.0)
         gate.e_score_correction_bias.normal_(0.0, 0.1)
     return gate
+
+
+@pytest.mark.cpu_only
+def test_plain_softmax_cannot_bypass_kimi_router() -> None:
+    config = _build_moe_config(_tiny_config(), torch.float32, {"score_func": "softmax"})
+    with pytest.raises(ValueError, match="correction-bias router"):
+        KimiK3Gate(config)(torch.ones(3, config.dim), torch.ones(3, dtype=torch.bool))
 
 
 def test_kimi_k3_moe_uses_learned_gate_by_default():

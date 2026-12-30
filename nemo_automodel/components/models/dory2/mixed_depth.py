@@ -73,10 +73,13 @@ class _MixedDepth:
         """
         active = self.groups[:groups]
         documents = sum(group.documents for group in active)
+        sizes = self.sizes[:groups]
+        workspace_tokens = self.stream.gdp_workspace_tokens
         return _Stream(
             self.stream.cu_seqlens[: documents + 1],
             max(group.max_seqlen for group in active),
-            conditioning_group_sizes=self.sizes[:groups],
+            conditioning_group_sizes=sizes,
+            gdp_workspace_tokens=workspace_tokens if workspace_tokens < sum(sizes) else 0,
         )
 
     @classmethod
@@ -93,7 +96,7 @@ class _MixedDepth:
         Raises:
             ValueError: For invalid depths, offsets, or a mismatch between documents and depths.
         """
-        offsets = stream.cu_seqlens.tolist()
+        offsets = stream.host_cu_seqlens
         lengths = [end - start for start, end in zip(offsets, offsets[1:])]
         if len(loop_counts) != len(lengths) - int(stream.padded_tail) or not loop_counts:
             raise ValueError("document_num_loops needs one loop count per packed document")
@@ -120,5 +123,5 @@ class _MixedDepth:
             starts - offsets_tensor[:-1], offsets_tensor.diff().long(), output_size=tokens
         )
         inverse = torch.empty_like(order).scatter_(0, order, rows)
-        ordered_stream = _Stream(offsets_tensor, stream.max_seqlen)
+        ordered_stream = _Stream(offsets_tensor, stream.max_seqlen, gdp_workspace_tokens=stream.gdp_workspace_tokens)
         return cls(ordered_stream, tuple(groups), order, inverse)

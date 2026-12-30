@@ -364,6 +364,7 @@ class GlmLoopBlock(Block):
         prev_topk_indices: torch.Tensor | None = None,
         loop_prefix_kv: torch.Tensor | None = None,
         save_kv: bool = False,
+        loop_visit: int = 0,
         **metadata: Unpack[_PackedArgs],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Apply attention, the residual MLP or MoE, and carry the selection and first-cycle KV.
@@ -376,6 +377,8 @@ class GlmLoopBlock(Block):
             prev_topk_indices: Prior selection in the layout of GlmLoopMLA.forward.
             loop_prefix_kv: First-cycle global compressed KV in the layout of GlmLoopMLA.forward.
             save_kv: Return the current global compressed KV for another cycle.
+            loop_visit: Zero-based loop cycle passed into the MoE so its backward recomputation
+                uses the selection recorded for that cycle.
             **metadata: Packed/CP metadata described by GlmLoopMLA.forward.
 
         Returns:
@@ -394,4 +397,6 @@ class GlmLoopBlock(Block):
             **metadata,
         )
         x = x + out
-        return x + self._mlp(self.post_attention_layernorm(x), padding_mask), topk, kv
+        normalized = self.post_attention_layernorm(x)
+        mlp = self.mlp(normalized, padding_mask, visit=loop_visit) if self.is_moe else self.mlp(normalized)
+        return x + mlp, topk, kv
