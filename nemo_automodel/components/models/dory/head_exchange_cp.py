@@ -23,7 +23,9 @@ from typing import Protocol
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.distributed.nn.functional import all_to_all_single
+from torch.distributed._functional_collectives import all_to_all_single_autograd
+
+from nemo_automodel.components.models.common.utils import wait_for_collective
 
 
 @dataclass(frozen=True)
@@ -129,8 +131,8 @@ def exchange_heads(
     keys, values = kv(k), kv(v)
     send = torch.cat((queries, keys, values), dim=3).flatten(0, 2)
     splits = pair.splits if pair is not None else None
-    recv = send.new_empty(sum(splits) if splits else send.size(0), *send.shape[1:])
-    received = all_to_all_single(recv, send, output_split_sizes=splits, group=group)
+    local = [q.size(0)] * p if splits else None
+    received = wait_for_collective(all_to_all_single_autograd(send, splits, local, group))
     del send
     widths = (queries.size(3), keys.size(3), values.size(3))
     if pair is not None and pair.pack_order is not None:
@@ -161,8 +163,8 @@ def exchange_tokens(group: dist.ProcessGroup, pair: PairedHeads | None, output: 
         blocks = output.split([pair.splits[i] for i in order])
         output = torch.cat([blocks[i] for i in sorted(range(p), key=order.__getitem__)])
     n = splits[group.rank()] if splits else output.size(0) // p
-    recv = output.new_empty(p * n, *output.shape[1:])
-    received = all_to_all_single(recv, output.contiguous(), input_split_sizes=splits, group=group)
+    local = [n] * p if splits else None
+    received = wait_for_collective(all_to_all_single_autograd(output.contiguous(), local, splits, group))
     return received.unflatten(0, (p, n)).transpose(0, 1).contiguous().flatten(1, 2)
 
 
