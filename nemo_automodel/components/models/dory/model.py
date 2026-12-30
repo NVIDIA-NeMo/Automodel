@@ -1346,14 +1346,16 @@ class DoryBackbone(nn.Module):
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group)
             else:
-                # Each recurrent visit needs independent state, even for the same physical layers.
-                attention_replay = None
-                if self.cache_full_attention and kw.get("qkv_format") == "thd":
-                    attention_replay = {
-                        layer.layer_idx: AttentionReplay() for layer in group if layer.layer_type == "full_attention"
-                    }
                 storage = checkpoint_inputs.store(h) if checkpoint_inputs is not None else nullcontext()
                 with storage:
+                    # Each recurrent visit needs independent state, even for the same physical layers.
+                    attention_replay = None
+                    if self.cache_full_attention and kw.get("qkv_format") == "thd":
+                        attention_replay = {
+                            layer.layer_idx: AttentionReplay()
+                            for layer in group
+                            if layer.layer_type == "full_attention"
+                        }
                     if delayed:
                         # TE's saved weight layout depends on whether the input needs a gradient. A
                         # temporary leaf keeps the layout stable in replay for a frozen input while
