@@ -14,7 +14,6 @@ import torch
 import torch.distributed
 from torch.nn.parallel import DistributedDataParallel
 
-from nemo_automodel.components.checkpoint.addons import _save_generated_hf_assets
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import get_sync_ctx
@@ -751,16 +750,8 @@ class EmbeddingDistillRecipe(TrainBiEncoderRecipe):
         student = getattr(model, "student", None)
         if student is not None:
             # The projection wrapper has no config, and the source config does not record the attention and pooling
-            # modes the student was trained with. Write the student's own config, as bi-encoder checkpoints do.
-            _save_generated_hf_assets(
-                student,
-                metadata_reference_path=None,
-                hf_metadata_dir=str(student_dir),
-                tokenizer=None,
-                v4_compatible=False,
-                model_config=student.get_hf_export_config(),
-                save_custom_model_code=False,
-            )
+            # modes the student was trained with.
+            student.get_hf_export_config().save_pretrained(student_dir)
         if projection is not None:
             shutil.copy2(epoch_ckpt / "projection.pt", student_dir / "projection.pt")
 
