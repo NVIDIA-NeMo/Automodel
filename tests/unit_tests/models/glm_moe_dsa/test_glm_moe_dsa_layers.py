@@ -124,8 +124,10 @@ def test_to_additive_key_mask_converts_bool_and_keep_masks_without_inf():
     neg = torch.finfo(torch.bfloat16).min
 
     bool_mask = torch.tensor([[True, False]])
-    bool_out = _to_additive_key_mask(bool_mask, torch.bfloat16)
-    torch.testing.assert_close(bool_out, torch.tensor([[0.0, neg]], dtype=torch.bfloat16))
+    expected = torch.tensor([[0.0, neg]], dtype=torch.bfloat16)
+    for shape in ((1, 2), (1, 1, 1, 2)):
+        bool_out = _to_additive_key_mask(bool_mask.view(shape), torch.bfloat16)
+        torch.testing.assert_close(bool_out, expected.view(shape))
 
     keep_mask = torch.tensor([[1, 0]])
     keep_out = _to_additive_key_mask(keep_mask, torch.bfloat16)
