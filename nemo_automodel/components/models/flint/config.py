@@ -26,6 +26,7 @@ from transformers.modeling_rope_utils import RopeParameters
 if TYPE_CHECKING:
     from nemo_automodel.components.models.common import BackendConfig
     from nemo_automodel.components.models.flint.model import FlintForCausalLM
+    from nemo_automodel.components.moe.config import MoEOverrides
 
 
 @strict
@@ -174,15 +175,18 @@ class FlintConfig(PreTrainedConfig):
         if self.pad_token_id is not None and not 0 <= self.pad_token_id < self.vocab_size:
             raise ValueError("Flint pad_token_id must be within the vocabulary")
 
-    def build(self, *, backend: BackendConfig | None = None) -> FlintForCausalLM:
+    def build(
+        self, *, backend: BackendConfig | None = None, moe_overrides: MoEOverrides | None = None
+    ) -> FlintForCausalLM:
         """Construct a native model without changing these declarative settings.
 
         Args:
             backend: Runtime kernel choices; defaults to the verified eager/torch path.
+            moe_overrides: Optional enable_routing_replay switch for sparse layers.
 
         Returns:
             An initialized native causal language model.
         """
         from nemo_automodel.components.models.flint.model import FlintForCausalLM
 
-        return FlintForCausalLM(self, backend=backend)
+        return FlintForCausalLM(self, backend=backend, moe_overrides=moe_overrides)
