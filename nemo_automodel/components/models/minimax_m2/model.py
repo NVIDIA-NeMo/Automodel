@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common import (
     BackendConfig,
     get_rope_config,
@@ -36,7 +35,7 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding,
 from nemo_automodel.components.models.minimax_m2.layers import MiniMaxM2Attention
 from nemo_automodel.components.models.minimax_m2.state_dict_adapter import MiniMaxM2StateDictAdapter
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MoE, MoEConfig
+from nemo_automodel.components.moe.layers import MoE, MoEConfig, update_gate_biases
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -255,12 +254,7 @@ class MiniMaxM2Model(nn.Module):
 
     def update_moe_gate_bias(self) -> None:
         """Update correction biases only for gates with adaptation enabled."""
-        with torch.no_grad():
-            for block in self.layers.values():
-                # ``activation_checkpointing: moe`` wraps the MoE sub-block itself.
-                moe = unwrap_checkpoint_wrapper(block.mlp)
-                if isinstance(moe, MoE) and moe.gate.bias_update_factor > 0:
-                    moe.gate.update_bias()
+        update_gate_biases(self.layers.values())
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:

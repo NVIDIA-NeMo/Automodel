@@ -19,7 +19,6 @@ import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.tie_word_embeddings import (
@@ -39,7 +38,7 @@ from nemo_automodel.components.models.deepseek_v3.rope_utils import (
 )
 from nemo_automodel.components.models.glm4_moe.state_dict_adapter import Glm4MoeStateDictAdapter
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MLP, MoE, MoEConfig
+from nemo_automodel.components.moe.layers import MLP, MoE, MoEConfig, update_gate_biases
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -252,12 +251,7 @@ class Glm4MoeLiteModel(nn.Module):
 
     def update_moe_gate_bias(self) -> None:
         """Update correction biases only for gates with adaptation enabled."""
-        with torch.no_grad():
-            for block in self.layers.values():
-                # ``activation_checkpointing: moe`` wraps the MoE sub-block itself.
-                moe = unwrap_checkpoint_wrapper(block.mlp)
-                if isinstance(moe, MoE) and moe.gate.bias_update_factor > 0:
-                    moe.gate.update_bias()
+        update_gate_biases(self.layers.values())
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -430,11 +424,6 @@ class Glm4MoeLiteForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 )
 
         cast_model_to_dtype(self, dtype)
-        for layer in self.model.layers.values():
-            if isinstance(layer.mlp, MoE):
-                layer.mlp.gate.e_score_correction_bias = torch.zeros(
-                    (self.config.n_routed_experts), dtype=torch.float32
-                ).to(buffer_device)
 
 
 ModelClass = Glm4MoeLiteForCausalLM

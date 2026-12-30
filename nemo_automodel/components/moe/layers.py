@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
+from collections.abc import Iterable
 from functools import partial
 
 import torch
@@ -20,6 +21,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
+from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.moe.config import MoEConfig
@@ -1095,6 +1097,31 @@ class MoE(nn.Module):
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         init_weights_fn = partial(_init_weights, buffer_device=buffer_device, init_std=init_std)
         self.apply(init_weights_fn)
+
+
+@torch.no_grad()
+def update_gate_biases(blocks: Iterable[nn.Module]) -> None:
+    """Update the correction bias of every adaptive gate from the expert loads of all data replicas.
+
+    :meth:`Gate.update_bias` sums the loads over the ranks only for a DTensor bias. Without expert parallelism the
+    bias is a plain buffer, and updating it from local loads would let its copies drift apart. FSDP places the router
+    weight on the mesh of the data replicas of this pipeline stage, so the loads are summed over that mesh first.
+
+    Args:
+        blocks: Decoder blocks of one pipeline stage; blocks without a MoE ``mlp`` are skipped.
+    """
+    for block in blocks:
+        # ``activation_checkpointing: moe`` wraps the MoE sub-block itself.
+        moe = unwrap_checkpoint_wrapper(block.mlp)
+        if not isinstance(moe, MoE) or moe.gate.bias_update_factor <= 0:
+            continue
+        gate = moe.gate
+        load = gate._cumulative_expert_load
+        has_local_bias = isinstance(gate.weight, DTensor) and not isinstance(gate.e_score_correction_bias, DTensor)
+        if load is not None and has_local_bias:
+            mesh = gate.weight.device_mesh
+            gate._cumulative_expert_load = DTensor.from_local(load, mesh, [Partial()] * mesh.ndim).full_tensor()
+        gate.update_bias()
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
