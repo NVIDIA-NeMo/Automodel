@@ -32,7 +32,7 @@ import pathlib
 import time
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from nemo_automodel.components.moe.config import MoEMetricsConfig
 from nemo_automodel.components.training.batch import move_batch_to_device
@@ -480,6 +480,12 @@ def _build_partial_cuda_graph_manager(
 # ---------------------------------------------------------------------------
 #  Trainer class – orchestration only
 # ---------------------------------------------------------------------------
+
+
+class _DriftSettings(TypedDict, total=False):
+    router_update_ratio: bool
+    router_topk_overlap: bool
+    router_topk_overlap_interval: int
 
 
 class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
@@ -1012,7 +1018,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
 
-    def _setup_router_drift(self, cfg) -> None:
+    def _setup_router_drift(self, cfg: ConfigNode | _DriftSettings) -> None:
         """Enable optional drift metrics only for native gates with a compatible mesh."""
         options = MoEMetricsConfig(
             router_update_ratio=cfg.get("router_update_ratio", False),
@@ -1031,7 +1037,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             raise ValueError("Router drift metrics require native MoE Gate modules")
         self._router_update_ratio = options.router_update_ratio
         if options.router_topk_overlap:
-            if not hasattr(self.dataloader.dataset, "__getitem__") or not callable(self.dataloader.collate_fn):
+            if (
+                isinstance(self.dataloader.dataset, torch.utils.data.IterableDataset)
+                or not hasattr(self.dataloader.dataset, "__getitem__")
+                or not callable(self.dataloader.collate_fn)
+            ):
                 raise ValueError("Router overlap requires a map-style dataset with a collate function")
             self._router_interval = options.router_topk_overlap_interval
             self._router_reference = RoutingReference()
@@ -1054,7 +1064,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     )
 
                 return self._router_reference.measure(
-                    self._router_gates, batch["input_ids"], forward, self._get_dp_process_group()
+                    self._router_gates,
+                    batch["input_ids"],
+                    forward,
+                    self._get_dp_process_group(),
+                    device=self.dist_env.device,
                 )
             finally:
                 self._mtp_accept_metrics = previous
@@ -1870,7 +1884,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
 
         if update is not None:
-            metrics["moe/router_update_ratio"] = update.ratio()
+            metrics["moe/router_update_ratio"] = update.ratio(device=self.dist_env.device)
             del update
         if self._router_reference is not None and self.step_scheduler.step % self._router_interval == 0:
             metrics["moe/router_topk_overlap"] = self._probe_router()

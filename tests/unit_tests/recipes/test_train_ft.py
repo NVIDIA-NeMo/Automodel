@@ -2719,6 +2719,16 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
 
+    def test_router_overlap_rejects_iterable_dataset_at_setup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nemo_automodel.components.moe.layers import Gate
+
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        recipe.model_parts[0] = MagicMock(spec=Gate)
+        recipe.model_parts[0].modules.return_value = [recipe.model_parts[0]]
+        recipe.dataloader = SimpleNamespace(dataset=torch.utils.data.ChainDataset([]), collate_fn=list)
+        with pytest.raises(ValueError, match="map-style dataset"):
+            recipe._setup_router_drift({"router_topk_overlap": True})
+
     def test_router_drift_over_accumulated_steps(self, monkeypatch):
         """A probe runs only at initialization and the configured step boundary."""
         from nemo_automodel.components.moe.config import MoEConfig

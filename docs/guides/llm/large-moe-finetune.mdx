@@ -259,8 +259,10 @@ moe_metrics:
   router_topk_overlap_interval: 50
 ```
 
-- `moe/router_update_ratio` measures the L2 norm of the change in gate weights
-  and biases divided by their pre-update L2 norm. It snapshots local parameter
+- `moe/router_update_ratio` measures the L2 norm of the change in all direct
+  gate parameters divided by their pre-update L2 norm. This includes both
+  scoring matrices and the learned per-expert scale in ERNIE 5.5. Buffers
+  such as the score correction bias are excluded. It snapshots local parameter
   shards once per optimizer step, after gradient accumulation. It measures
   model-visible parameters at their stored precision.
 - `moe/router_topk_overlap` measures the fraction of initial expert assignments

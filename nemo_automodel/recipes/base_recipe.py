@@ -57,6 +57,7 @@ from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.models.common.utils import HAVE_TE, TEFp8Config, TENvfp4Config
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.moe.mxfp8 import uses_native_mxfp8_experts
+from nemo_automodel.components.moe.router_drift_metrics import RoutingReference
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.components.quantization.fp8 import uses_hardware_fp8
 from nemo_automodel.components.training.garbage_collection import GarbageCollection
@@ -168,11 +169,6 @@ def is_optimizer(object):
     return isinstance(object, Optimizer) or (
         isinstance(object, list) and len(object) > 0 and all(isinstance(item, Optimizer) for item in object)
     )
-
-
-def _uses_rank_local_checkpoint(obj: object) -> bool:
-    """Save distinct per-rank state (such as RNG or local routing references)."""
-    return isinstance(obj, StatefulRNG) or getattr(obj, "checkpoint_per_rank", False) is True
 
 
 def is_distributed_stateful(object):
@@ -421,7 +417,7 @@ class BaseRecipe:
                 scheduler = getattr(self, key)
             elif is_tokenizer(getattr(self, key)):
                 tokenizer = getattr(self, key)
-            elif _uses_rank_local_checkpoint(getattr(self, key)):
+            elif isinstance(getattr(self, key), (StatefulRNG, RoutingReference)):
                 self.checkpointer.save_on_global_ranks(getattr(self, key), key, path)
             elif is_dataloader(getattr(self, key)):
                 self.checkpointer.save_on_dp_ranks(getattr(self, key), key, path)
@@ -551,7 +547,7 @@ class BaseRecipe:
                 optimizer = obj
             elif is_lr_scheduler(obj):
                 scheduler = obj
-            elif _uses_rank_local_checkpoint(obj):
+            elif isinstance(obj, (StatefulRNG, RoutingReference)):
                 self.checkpointer.load_on_global_ranks(obj, key, ckpt_dir)
             elif is_dataloader(obj):
                 self.checkpointer.load_on_dp_ranks(obj, key, ckpt_dir)
