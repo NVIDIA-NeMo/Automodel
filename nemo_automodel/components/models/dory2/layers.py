@@ -417,6 +417,26 @@ class Dory2GatedDeltaProduct(nn.Module):
         """
         generation = stream.generation
         if generation is None:
+            if stream.gdp_partitions:
+                sizes = tuple(part.tokens for part in stream.gdp_partitions)
+                virtual_sizes = tuple(size * self.num_householder for size in sizes)
+                parts = zip(
+                    query.split(sizes),
+                    key.split(virtual_sizes),
+                    value.split(virtual_sizes),
+                    log_decay.split(sizes),
+                    beta.split(virtual_sizes),
+                    stream.gdp_partitions,
+                    strict=True,
+                )
+                return torch.cat(
+                    [
+                        gdp.gated_delta_product(
+                            q, k, v, g, b, part.cu_seqlens, kernel=self.kernel, cu_seqlens_cpu=part.cu_seqlens_cpu
+                        )[0]
+                        for q, k, v, g, b, part in parts
+                    ]
+                )
             cp = stream.cp.recurrence if stream.cp is not None else None
             output, _ = gdp.gated_delta_product(
                 query, key, value, log_decay, beta, stream.cu_seqlens, kernel=self.kernel, cp_context=cp

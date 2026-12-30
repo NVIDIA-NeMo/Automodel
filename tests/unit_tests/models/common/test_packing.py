@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -545,6 +546,82 @@ def test_compact_dense_mask_materializes_at_model_owned_entry(backend):
     assert not allowed[..., -1].any()
     assert output["position_ids"] is positions
     assert output["_packed_seq_ids"] is ids
+
+
+@pytest.mark.parametrize("keep_document_ids", [True, False])
+@pytest.mark.parametrize("by_layer_type", [False, True])
+def test_eager_entry_converts_collated_boolean_masks(keep_document_ids: bool, by_layer_type: bool) -> None:
+    """Boolean masks [batch, 1, sequence, sequence] become additive in the dtype of the inputs."""
+
+    class Capture(torch.nn.Module):
+        def forward(self, inputs_embeds: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+            """Return the received arguments; ``inputs_embeds`` has shape [batch, sequence, hidden]."""
+            return kwargs
+
+    model = Capture()
+    packing = configure_packing("eager", model=model)
+    ids = torch.tensor([[1, 1, 2, 2, 0]])
+    collated = packing.prepare_attention_inputs(ids)["attention_mask"]
+    original = collated.clone()
+    # Multimodal models hand their text decoder one mask per layer type and may drop the document IDs.
+    mask = {"full_attention": collated, "sliding_attention": None} if by_layer_type else collated
+    metadata = {"_packed_seq_ids": ids} if keep_document_ids else {}
+    output = model(torch.ones(1, 5, 4, dtype=torch.bfloat16), attention_mask=mask, **metadata)["attention_mask"]
+    if by_layer_type:
+        assert output["sliding_attention"] is None
+        output = output["full_attention"]
+    assert output.dtype == torch.bfloat16
+    torch.testing.assert_close(output == 0, original)
+    assert (output[~original] == torch.finfo(torch.bfloat16).min).all()
+    assert torch.equal(collated, original)
+
+
+def test_eager_entry_takes_the_mask_dtype_from_a_floating_point_parameter() -> None:
+    """With token IDs as input, an integer parameter in front does not decide the dtype."""
+
+    class Capture(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lookup = torch.nn.Parameter(torch.zeros(2, dtype=torch.int32), requires_grad=False)
+            self.weight = torch.nn.Parameter(torch.zeros(2, dtype=torch.float16))
+
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+            """Return the received arguments; ``input_ids`` has shape [batch, sequence]."""
+            return kwargs
+
+    model = Capture()
+    packing = configure_packing("eager", model=model)
+    ids = torch.tensor([[1, 1, 2, 2]])
+    mask = packing.prepare_attention_inputs(ids)["attention_mask"]
+    assert model(ids, attention_mask=mask)["attention_mask"].dtype == torch.float16
+
+
+def test_eager_entry_keeps_padding_and_additive_masks() -> None:
+    """Padding masks [batch, sequence] and additive 4D masks reach the model as they are."""
+
+    class Capture(torch.nn.Module):
+        def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
+            """Return the received arguments; ``input_ids`` has shape [batch, sequence]."""
+            return kwargs
+
+    model = Capture()
+    configure_packing("eager", model=model)
+    ids = torch.tensor([[1, 1, 1, 0]])
+    for mask in (ids.bool(), ids, torch.zeros(1, 1, 4, 4)):
+        assert model(ids, attention_mask=mask)["attention_mask"] is mask
+
+
+@pytest.mark.parametrize("backend,qkv_format", [("sdpa", "bshd"), ("flash_attention_2", "bshd"), ("eager", "thd")])
+def test_entry_preserves_explicit_bool_mask_outside_batched_eager(backend: str, qkv_format: str) -> None:
+    class Capture(torch.nn.Module):
+        def forward(self, attention_mask: torch.Tensor, **kwargs: str) -> torch.Tensor:
+            """Return the supplied [batch, 1, query, key] mask."""
+            return attention_mask
+
+    model = Capture()
+    configure_packing(backend, model=model)
+    mask = torch.eye(3, dtype=torch.bool)[None, None]
+    assert model(attention_mask=mask, qkv_format=qkv_format) is mask
 
 
 def test_model_owned_backend_gate_runs_before_generic_flash_validation():

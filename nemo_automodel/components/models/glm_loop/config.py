@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from typing import TypeAlias
+from typing import TypeAlias, TypedDict
 
 import torch
 
@@ -17,6 +17,14 @@ from nemo_automodel.components.models.glm_moe_dsa.config import GlmMoeDsaConfig
 _ConfigValue: TypeAlias = (
     str | int | float | bool | torch.dtype | list["_ConfigValue"] | dict[str, "_ConfigValue"] | None
 )
+
+
+class _LoopConfig(TypedDict):
+    """Decoder layers in ``[core_start, core_end)`` run once per pass."""
+
+    core_start: int
+    core_end: int
+    num_passes: int
 
 
 class GlmLoopTextConfig(GlmMoeDsaConfig):
@@ -146,9 +154,24 @@ class GlmLoopTextConfig(GlmMoeDsaConfig):
         self.head_dim = self.qk_rope_head_dim
 
     @property
+    def loop_config(self) -> _LoopConfig:
+        """Expose the loop schedule for routing replay while keeping the original checkpoint fields."""
+        return {
+            "core_start": self.loop_prelude_layers,
+            "core_end": self.loop_prelude_layers + self.loop_layers,
+            "num_passes": self.loop_cycles,
+        }
+
+    @property
+    def loop_core_layers(self) -> range:
+        """Physical decoder layers executed on every loop pass."""
+        loop = self.loop_config
+        return range(loop["core_start"], loop["core_end"])
+
+    @property
     def effective_num_hidden_layers(self) -> int:
         """Number of decoder block invocations per forward pass."""
-        return self.num_hidden_layers + (self.loop_cycles - 1) * self.loop_layers
+        return self.num_hidden_layers + (self.loop_config["num_passes"] - 1) * len(self.loop_core_layers)
 
 
 class GlmLoopVisionConfig(Glm5NextVisionConfig):
