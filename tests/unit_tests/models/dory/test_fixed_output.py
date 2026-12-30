@@ -197,8 +197,7 @@ def test_fixed_output_matches_packed_bf16_attention(compiled, fused, monkeypatch
         torch.testing.assert_close(param.grad, expected_param.grad, atol=3e-3, rtol=4e-2, msg=name)
 
 
-@pytest.fixture
-def pinned_inputs(monkeypatch):
+def _track_pinned_inputs(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record the actual pinned copies made by the checkpoint hooks."""
     original = torch.autograd.graph.save_on_cpu
     pinned_inputs = []
@@ -221,9 +220,10 @@ def pinned_inputs(monkeypatch):
     return pinned_inputs
 
 
-def test_checkpoint_input_budget_is_per_forward(device, pinned_inputs):
+def test_checkpoint_input_budget_is_per_forward(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each outstanding forward can pin one boundary across all recurrent visits."""
     torch.manual_seed(13)
+    pinned_inputs = _track_pinned_inputs(monkeypatch)
     target = torch.device("cuda" if device == "GPU" else "cpu")
     config = _config()
     ids = torch.arange(16, device=target).view(2, 8)
@@ -250,9 +250,7 @@ def test_checkpoint_input_budget_is_per_forward(device, pinned_inputs):
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.parametrize("offload", [False, True])
 @pytest.mark.parametrize("frozen_embeddings", [False, True], ids=["trainable", "frozen"])
-def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(
-    offload, frozen_embeddings, monkeypatch, pinned_inputs
-):
+def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, frozen_embeddings, monkeypatch):
     te = pytest.importorskip("transformer_engine.pytorch")
     from transformer_engine.common.recipe import DelayedScaling
     from transformer_engine.pytorch.quantization import FP8GlobalStateManager
@@ -269,6 +267,7 @@ def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(
     recipe = DelayedScaling(amax_history_len=8, reduce_amax=False)
     # One full BF16 boundary. Earlier groups take it, later groups remain on device.
     limit = ids.numel() * config.hidden_size * 2
+    pinned_inputs = _track_pinned_inputs(monkeypatch)
 
     def build(groups, budget=0):
         model = (
