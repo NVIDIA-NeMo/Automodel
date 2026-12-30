@@ -362,7 +362,9 @@ def test_sliding_window_restriction_matches_per_document_window(cached: int) -> 
     assert torch.equal(windowed, original & (distance < 3))
     assert torch.equal(allowed, original)
     assert torch.equal(windowed_additive == 0, windowed)
-    assert (windowed_additive[~windowed] == torch.finfo(torch.float32).min).all()
+    assert (windowed_additive[~windowed] <= torch.finfo(torch.float32).min).all()
+    # No query of a pack loses its last visible key, so no row is all -inf, not even for padding.
+    assert windowed_additive.isfinite().any(dim=-1).all()
 
 
 def test_sliding_window_restriction_blocks_later_tokens_and_reads_integer_masks() -> None:
@@ -374,3 +376,22 @@ def test_sliding_window_restriction_blocks_later_tokens_and_reads_integer_masks(
     assert torch.equal(restrict_4d_mask_to_sliding_window(ones.bool(), 3), expected)
     assert torch.equal(restrict_4d_mask_to_sliding_window(ones.long(), 3), expected)
     assert torch.equal(restrict_4d_mask_to_sliding_window(ones - 1, 3) == 0, expected)
+
+
+@pytest.mark.parametrize("excluded", [float("-inf"), torch.finfo(torch.float32).min], ids=["inf", "finite"])
+def test_sliding_window_restriction_hides_every_key_from_an_empty_query(excluded: float) -> None:
+    """A query must read nothing when its only visible key leaves the window, or when -inf hides every key.
+
+    The additive mask has shape [1, 1, 10, 10], and the values have shape [1, 1, 10, 4].
+    """
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 1
+    mask = torch.zeros(1, 1, 10, 10).masked_fill(~allowed, excluded)
+    mask[..., 7, :] = float("-inf")
+    mask[..., 9, 8] = -0.5
+    windowed = restrict_4d_mask_to_sliding_window(mask, 4)
+    query, key, value = torch.randn(3, 1, 1, 10, 4, generator=torch.Generator().manual_seed(0))
+    output = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=windowed)
+
+    assert torch.equal(output[0, 0, [5, 7]], torch.zeros(2, 4))
+    assert windowed[0, 0, 9, 8] == -0.5

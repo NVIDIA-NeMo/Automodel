@@ -189,15 +189,23 @@ def restrict_4d_mask_to_sliding_window(attention_mask: torch.Tensor, sliding_win
 
     Returns:
         New mask of the same shape that also blocks later keys and keys ``sliding_window``
-        or more tokens before the query. Additive masks keep their dtype, others are boolean.
+        or more tokens before the query. Additive masks keep their dtype and their values inside
+        the window, and get ``-inf`` outside it. A query that loses its last visible key gets
+        ``-inf`` for every key. Other masks are boolean.
     """
     query_length, key_length = attention_mask.shape[-2:]
     keys = torch.arange(key_length, device=attention_mask.device)
     queries = keys[key_length - query_length :, None]
     outside_window = (keys > queries) | (keys <= queries - sliding_window)
-    if attention_mask.is_floating_point():
-        return attention_mask.masked_fill(outside_window, torch.finfo(attention_mask.dtype).min)
-    return attention_mask.bool().masked_fill(outside_window, False)
+    if not attention_mask.is_floating_point():
+        return attention_mask.bool().masked_fill(outside_window, False)
+
+    windowed = attention_mask.masked_fill(outside_window, float("-inf"))
+    # Softmax ignores a value that all keys share. So a finite minimum does not hide the keys of a query that
+    # loses its last visible key. Padding queries have no visible key from the start and keep their finite values.
+    lowest = torch.finfo(attention_mask.dtype).min
+    emptied = (attention_mask > lowest).any(dim=-1, keepdim=True) & (windowed <= lowest).all(dim=-1, keepdim=True)
+    return windowed.masked_fill_(emptied, float("-inf"))
 
 
 def indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:

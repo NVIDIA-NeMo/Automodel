@@ -555,6 +555,33 @@ def test_packed_documents_keep_their_sliding_window(attn: str) -> None:
     torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "excluded", [None, float("-inf"), torch.finfo(torch.float32).min], ids=["boolean", "inf", "finite"]
+)
+def test_sliding_window_hides_every_key_from_an_emptied_query(excluded: float | None) -> None:
+    """Without full attention, a query whose only visible key leaves the window must read no other token.
+
+    The tokens have shape [1, 10] and the mask has shape [1, 1, 10, 10].
+    """
+    torch.manual_seed(0)
+    config = _tiny_config(sliding_window=4, layer_types=["sliding_attention"] * 4)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", enable_hf_state_dict_adapter=False)
+    model = MuseGlimmerForConditionalGeneration(config, backend=backend).eval()
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 1
+    mask = allowed[None, None]
+    if excluded is not None:
+        mask = torch.zeros(mask.shape).masked_fill(~mask, excluded)
+    tokens = torch.arange(3, 13)[None]
+    changed = torch.full_like(tokens, 2)
+    changed[0, 5] = tokens[0, 5]
+
+    with torch.no_grad():
+        before, after = (model(input_ids=ids, attention_mask=mask).logits[0, 5] for ids in (tokens, changed))
+
+    torch.testing.assert_close(after, before, rtol=0, atol=0)
+
+
 def test_packed_thd_selects_sliding_window_transport_for_long_documents():
     model = MuseGlimmerForConditionalGeneration(_tiny_config(), backend=BackendConfig(attn="sdpa"))
     model.cp_mesh = SimpleNamespace(size=lambda: 2)

@@ -124,11 +124,8 @@ def test_pipeline_stages_match_unsplit_forward_and_gradients(single_torch_thread
             torch.testing.assert_close(param.grad, reference_params[name].grad, rtol=1e-5, atol=1e-6)
 
 
-def test_packed_documents_keep_their_sliding_window(single_torch_thread: None) -> None:
-    """A packed document must give the same logits as the document alone.
-
-    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
-    """
+def _two_layer_model(hybrid_layer_pattern: list[int], sliding_window: int | None) -> MiMoV2ForCausalLM:
+    """Build a model whose layers have a sliding window where the pattern is 1, and full attention where it is 0."""
     config = MiMoV2Config(
         vocab_size=32,
         hidden_size=16,
@@ -143,31 +140,69 @@ def test_packed_documents_keep_their_sliding_window(single_torch_thread: None) -
         swa_num_key_value_heads=2,
         swa_head_dim=8,
         swa_v_head_dim=4,
-        hybrid_layer_pattern=[0, 1],
+        hybrid_layer_pattern=hybrid_layer_pattern,
         moe_layer_freq=[0, 0],
         n_routed_experts=4,
         num_experts_per_tok=2,
-        sliding_window=4,
+        sliding_window=sliding_window,
         torch_dtype="float32",
     )
     backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", enable_hf_state_dict_adapter=False)
     torch.manual_seed(0)
-    model = MiMoV2ForCausalLM.from_config(config, backend=backend).eval()
+    return MiMoV2ForCausalLM.from_config(config, backend=backend).eval()
+
+
+def _logits(model: MiMoV2ForCausalLM, **inputs: torch.Tensor) -> torch.Tensor:
+    """Return logits of shape [sequence, vocabulary] for one row."""
+    output = model(**inputs)
+    return (output if isinstance(output, torch.Tensor) else output.logits)[0]
+
+
+@pytest.mark.parametrize(("hybrid_layer_pattern", "sliding_window"), [([0, 1], 4), ([0, 0], None)])
+def test_packed_documents_keep_their_sliding_window(
+    single_torch_thread: None, hybrid_layer_pattern: list[int], sliding_window: int | None
+) -> None:
+    """A packed document must give the same logits as the document alone, with and without a window.
+
+    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
+    """
+    model = _two_layer_model(hybrid_layer_pattern, sliding_window)
     # Both documents are longer than the sliding window.
     documents = [torch.arange(1, 10), torch.arange(10, 17)]
     document_ids = torch.cat([torch.full_like(doc, index) for index, doc in enumerate(documents, 1)])[None]
 
-    def logits(**inputs: torch.Tensor) -> torch.Tensor:
-        """Return logits of shape [sequence, vocabulary] for one row."""
-        output = model(**inputs)
-        return (output if isinstance(output, torch.Tensor) else output.logits)[0]
-
     with torch.no_grad():
-        packed = logits(
+        packed = _logits(
+            model,
             input_ids=torch.cat(documents)[None],
             attention_mask=indexed_mask_to_4d_block_causal(document_ids),
             position_ids=torch.cat([torch.arange(len(doc)) for doc in documents])[None],
         )
-        alone = torch.cat([logits(input_ids=doc[None]) for doc in documents])
+        alone = torch.cat([_logits(model, input_ids=doc[None]) for doc in documents])
 
     torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("excluded", [None, float("-inf")], ids=["boolean", "inf"])
+def test_sliding_window_hides_every_key_from_an_emptied_query(
+    single_torch_thread: None, excluded: float | None
+) -> None:
+    """Without full attention, a query whose only visible key leaves the window must read no other token.
+
+    The tokens have shape [1, 10] and the mask has shape [1, 1, 10, 10].
+    """
+    model = _two_layer_model([1, 1], sliding_window=4)
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 1
+    mask = allowed[None, None]
+    if excluded is not None:
+        mask = torch.zeros(mask.shape).masked_fill(~mask, excluded)
+    tokens = torch.arange(3, 13)[None]
+    changed = torch.full_like(tokens, 2)
+    changed[0, 5] = tokens[0, 5]
+
+    before, after = (_logits(model, input_ids=ids, attention_mask=mask) for ids in (tokens, changed))
+    before.sum().backward()
+
+    torch.testing.assert_close(after[5], before[5], rtol=0, atol=0)
+    assert all(param.grad.isfinite().all() for param in model.parameters() if param.grad is not None)

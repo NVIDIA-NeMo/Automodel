@@ -691,8 +691,9 @@ class MuseGlimmerModel(MuseGlimmerPreTrainedModel):
             }
             causal_mask = create_causal_mask(**mask_kwargs)
             sliding_mask = create_sliding_window_causal_mask(**mask_kwargs)
-            if attention_mask is not None and attention_mask.ndim == 4:
-                sliding_mask = restrict_4d_mask_to_sliding_window(sliding_mask, self.config.sliding_window)
+            sliding_window = self.config.sliding_window
+            if sliding_window is not None and attention_mask is not None and attention_mask.ndim == 4:
+                sliding_mask = restrict_4d_mask_to_sliding_window(sliding_mask, sliding_window)
 
         all_hidden_states = () if output_hidden_states else None
         for layer_idx, layer in enumerate(self.layers):
