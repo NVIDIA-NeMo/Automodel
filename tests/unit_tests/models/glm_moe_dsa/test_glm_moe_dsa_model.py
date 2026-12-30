@@ -396,20 +396,24 @@ class TestGlmMoeDsaForCausalLM:
         call_args = mock_trunc.call_args
         assert call_args[1]["std"] == config.hidden_size**-0.5
 
-    def test_initialize_weights_cast_leaves_indexer_k_norm_dtype(self, config, backend_config):
-        # An fp32 indexer ``k_norm`` (GLM-5.4 keeps it fp32) must survive the model-wide bf16 cast untouched.
-        model = GlmMoeDsaForCausalLM(config, backend=backend_config)
-        k_norms = [m.k_norm for m in model.modules() if hasattr(m, "k_norm")]
-        assert k_norms
-        for k_norm in k_norms:
-            k_norm.float()
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_initialize_weights_casts_indexer_key_path(
+        self, config: GlmMoeDsaConfig, backend_config: BackendConfig, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        model = GlmMoeDsaForCausalLM(config, backend=backend_config).to(device)
+        indexer = model.model.layers["0"].self_attn.indexer
+        assert indexer.wk.weight.dtype == indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.bfloat16
 
-        with patch.object(model.model, "init_weights"):
-            model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
-
-        for k_norm in k_norms:
-            assert k_norm.weight.dtype == torch.float32
-            assert k_norm.bias.dtype == torch.float32
+        model.initialize_weights(buffer_device=device, dtype=dtype)
+        parameters = (indexer.wk.weight, indexer.k_norm.weight, indexer.k_norm.bias)
+        assert indexer.wk.weight.dtype == dtype
+        assert indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == dtype
+        x = torch.randn(2, config.hidden_size, device=device, dtype=dtype)
+        keys = indexer.k_norm(indexer.wk(x))
+        keys.backward(torch.randn_like(keys))
+        for parameter in parameters:
+            assert parameter.grad is not None and parameter.grad.dtype == dtype
+            assert torch.isfinite(parameter.grad).all() and parameter.grad.count_nonzero() > 0
 
     def test_initialize_weights_sets_e_score_correction_bias_for_moe_layers(self, config, backend_config):
         model = GlmMoeDsaForCausalLM(config, backend=backend_config)

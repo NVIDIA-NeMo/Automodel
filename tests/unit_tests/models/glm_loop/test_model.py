@@ -4,7 +4,7 @@
 """CPU tests for GLM-5.4's physical-layer recurrence and image rotary layout."""
 
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -74,6 +74,19 @@ def model() -> GlmLoopForConditionalGeneration:
     result = GlmLoopForConditionalGeneration(cfg, backend=backend)
     result.model.init_weights(torch.device("cpu"))
     return result
+
+
+def test_initialize_weights_keeps_indexer_k_norm_in_fp32(model: GlmLoopForConditionalGeneration) -> None:
+    indexer = model.model.layers["0"].self_attn.indexer
+    assert indexer.wk.weight.dtype == indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+
+    # A final dtype check alone would also pass if initialization cast the norm to BF16 and restored it.
+    with patch.object(indexer.k_norm, "_apply", wraps=indexer.k_norm._apply) as apply_norm:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+
+    apply_norm.assert_not_called()
+    assert indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+    assert indexer.wk.weight.dtype == indexer.wq_b.weight.dtype == torch.bfloat16
 
 
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):
