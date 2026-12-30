@@ -28,8 +28,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from nemo_automodel.components.models.common.utils import BackendConfig
+from nemo_automodel.components.models.inkling.configuration import InklingTextConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -256,7 +258,13 @@ class InklingGate(nn.Module):
     shared logits, scaled by ``route_scale * global_scale``.
     """
 
-    def __init__(self, config, gate_precision: torch.dtype | None = torch.float32) -> None:
+    def __init__(
+        self,
+        config: InklingTextConfig,
+        gate_precision: torch.dtype | None = torch.float32,
+        *,
+        enable_routing_replay: bool = False,
+    ) -> None:
         super().__init__()
         self.num_experts = config.n_routed_experts
         self.n_shared_experts = config.n_shared_experts
@@ -265,6 +273,7 @@ class InklingGate(nn.Module):
         self.route_scale = config.route_scale
         self.top_k = config.num_experts_per_tok
         self.gate_precision = gate_precision
+        self.router_replay = RouterReplay() if enable_routing_replay else None
 
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.weight = nn.Parameter(torch.empty(self.n_total_experts, config.hidden_size, dtype=model_dtype))
@@ -306,7 +315,8 @@ class InklingGate(nn.Module):
 
         routed_logits = router_logits[..., : -self.n_shared_experts]
         shared_logits = router_logits[..., -self.n_shared_experts :]
-        topk_logits = torch.cat([routed_logits.gather(-1, topk_indices), shared_logits], dim=-1)
+        selected_logits, topk_indices = replay_and_gather(self.router_replay, routed_logits, topk_indices)
+        topk_logits = torch.cat([selected_logits, shared_logits], dim=-1)
         topk_log_probs = F.logsigmoid(topk_logits)
         topk_weights = torch.exp(topk_log_probs - torch.logsumexp(topk_log_probs, dim=-1, keepdim=True))
 
@@ -426,12 +436,14 @@ class InklingMoE(MoE):
     generic ``__init__`` / ``forward`` are replaced to match Inkling's routing.
     """
 
-    def __init__(self, config, backend: BackendConfig, moe_config: MoEConfig | None = None) -> None:
+    def __init__(self, config: InklingTextConfig, backend: BackendConfig, moe_config: MoEConfig | None = None) -> None:
         self.moe_config = moe_config or build_inkling_moe_config(config, backend)
-        super().__init__(self.moe_config, backend)
-
-        gate_precision = backend.gate_precision if backend.gate_precision is not None else torch.float32
-        self.gate = InklingGate(config, gate_precision=gate_precision)
+        gate = InklingGate(
+            config,
+            gate_precision=backend.gate_precision or torch.float32,
+            enable_routing_replay=self.moe_config.enable_routing_replay,
+        )
+        super().__init__(self.moe_config, backend, gate=gate)
         self.shared_experts = InklingSharedExperts(config)
         self.shared_expert_gate = None
 

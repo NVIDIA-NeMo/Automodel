@@ -105,7 +105,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE, MoEConfig
-from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 from .attention import prepare_gemma4_document_mask
@@ -291,12 +291,7 @@ class Gemma4Gate(nn.Module):
         router_probs = F.softmax(expert_scores, dim=-1)
 
         weights, indices = torch.topk(router_probs, k=self.topk, dim=-1)
-        replayed = replay_selection(self.router_replay, indices)
-        if replayed is not indices:
-            # Replay swapped the selection: re-gather the probs for the replayed
-            # experts. Skipped (zero overhead) on the default path.
-            weights = router_probs.gather(-1, replayed)
-            indices = replayed
+        weights, indices = replay_and_gather(self.router_replay, router_probs, indices, topk_values=weights)
         weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-20)
         return weights.to(input_dtype), indices, None
 
@@ -313,14 +308,8 @@ class Gemma4MoE(MoE):
     which the EP parallelizer relies on."""
 
     def __init__(self, moe_config: MoEConfig, backend: BackendConfig, text_config: Gemma4TextConfig):
-        super().__init__(moe_config, backend)
-        # Replace the gate created by MoE.__init__ with Gemma4-specific gate.
-        # The shared Gate that MoE.__init__ built registered a RouterReplay handle
-        # when replay is enabled; drop it before the swap so it does not linger as a
-        # dangling, never-driven instance in the global registry.
-        if getattr(self.gate, "router_replay", None) is not None:
-            RouterReplay.instances().remove(self.gate.router_replay)
-        self.gate = Gemma4Gate(text_config, enable_routing_replay=moe_config.enable_routing_replay)
+        gate = Gemma4Gate(text_config, enable_routing_replay=moe_config.enable_routing_replay)
+        super().__init__(moe_config, backend, gate=gate)
 
     def forward(self, x, padding_mask=None, cp_mesh=None, *, gate_input=None):
         """Forward with optional separate gate input.
