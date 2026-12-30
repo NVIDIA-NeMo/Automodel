@@ -205,7 +205,7 @@ def _current_context_parallel(config: Dory2Config) -> _ContextParallel | None:
         return None
     available, build_cp_context = safe_import_from("fla.ops.cp", "build_cp_context")
     if not available:
-        raise ImportError("Dory2 context parallelism requires flash-linear-attention >= 0.5 (fla.ops.cp)")
+        raise ImportError("Dory2 context parallelism requires fla.ops.cp from nemo-automodel[fla]")
     m = config.linear_num_householder
     conv = build_cp_context(
         state.packed_cu_seqlens,

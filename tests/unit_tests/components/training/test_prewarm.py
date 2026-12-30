@@ -14,6 +14,8 @@
 
 import logging
 from datetime import timedelta
+from functools import wraps
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,7 +37,6 @@ from nemo_automodel.components.training.prewarm import (
     _prewarm_fla_gdn_autotune,
     _prewarm_fla_gdn_cp_kernels,
     _prewarm_fla_gdn_end_to_end,
-    _triton_kernel_accepts,
 )
 
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
@@ -278,18 +279,7 @@ def test_fla_end_to_end_prewarm_preserves_rng_with_stubbed_op(monkeypatch):
     assert all(output.grad is not None for output in outputs)
 
 
-def test_triton_kernel_accepts_unwraps_wrappers_and_validates_args():
-    jit_fn = SimpleNamespace(arg_names=["a", "b", "c"])
-    autotuner = SimpleNamespace(fn=SimpleNamespace(fn=jit_fn))  # Autotuner(Heuristics(JITFunction))
-
-    assert _triton_kernel_accepts(autotuner, frozenset(("a", "b")), "kernel") is True
-    assert _triton_kernel_accepts(autotuner, frozenset(("a", "missing")), "kernel") is False
-    # Objects exposing no arg_names anywhere in the fn chain are rejected.
-    assert _triton_kernel_accepts(object(), frozenset(("a",)), "kernel") is False
-
-
 def test_fla_cp_kernel_prewarm_skips_when_fla_unavailable(monkeypatch, caplog):
-    monkeypatch.setattr(prewarm, "safe_import", lambda name: (False, None))
     monkeypatch.setattr(prewarm, "safe_import_from", lambda module, name: (False, None))
 
     with caplog.at_level(logging.INFO, logger=prewarm.__name__):
@@ -299,26 +289,62 @@ def test_fla_cp_kernel_prewarm_skips_when_fla_unavailable(monkeypatch, caplog):
 
 
 def test_fla_cp_kernel_prewarm_skips_on_kernel_signature_mismatch(monkeypatch, caplog):
-    launches = []
+    def changed(required_new_arg):
+        pytest.fail("kernel launched despite signature drift")
 
-    class _DriftedKernel:
-        """Triton-like kernel whose parameter list no longer matches the launch contract."""
-
-        arg_names = ["q", "k", "renamed_everything_else"]
-
-        def __getitem__(self, grid):
-            return lambda **kwargs: launches.append(kwargs)
-
-    fake_triton = SimpleNamespace(next_power_of_2=lambda n: n, cdiv=lambda a, b: -(-a // b))
-    monkeypatch.setattr(prewarm, "safe_import", lambda name: (True, fake_triton))
-    monkeypatch.setattr(prewarm, "safe_import_from", lambda module, name: (True, _DriftedKernel()))
-
+    monkeypatch.setattr(prewarm, "safe_import_from", lambda module, name: (True, changed))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
     with caplog.at_level(logging.WARNING, logger=prewarm.__name__):
         _prewarm_fla_gdn_cp_kernels({(2, 8, 16, torch.float32): "gdn"}, torch.device("cpu"), seq_len=16)
+    assert "signature of changed has drifted" in caplog.text
 
-    assert launches == []  # nothing may be launched on signature drift
-    assert "pre_process_bwd_kernel_merged" in caplog.text
-    assert "merge_fwd_bwd_kernel" in caplog.text
+
+def test_fla_cp_kernel_prewarm_uses_local_summary_and_both_merge_directions(monkeypatch):
+    calls = []
+
+    def bwd(*, q, k, w, do, dv, dhm, g, scale, cu_seqlens, chunk_size):
+        assert q.shape == k.shape == w.shape == (1, 16, 2, 8)
+        assert do.shape == dv.shape == (1, 16, 2, 32)
+        assert dhm.shape == (2, 8, 40)
+        assert g.shape == (1, 16, 2)
+        assert cu_seqlens.tolist() == [0, 16]
+        calls.append("backward")
+
+    def merge(*, h, ag_hm, num_ranks, rank, forward):
+        assert h.shape == (2, 8, 32)
+        assert ag_hm.shape == (2, 2, 8, 40)
+        calls.append((num_ranks, rank, forward))
+
+    ops = {("fla.ops.cp.chunk_bwd", "chunk_cp_bwd_dh"): bwd, ("fla.ops.cp.chunk_merge", "chunk_cp_merge"): merge}
+    monkeypatch.setattr(prewarm, "safe_import_from", lambda module, name: (True, ops[module, name]))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    _prewarm_fla_gdn_cp_kernels({(2, 8, 32, torch.float32): "gdn"}, torch.device("cpu"), seq_len=16)
+    assert calls == ["backward", (1, 0, False), (1, 1, True)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_fla_cp_kernel_prewarm_launches_installed_ops(monkeypatch):
+    if find_spec("fla") is None:
+        pytest.skip("requires FLA")
+
+    from fla.ops.cp import chunk_bwd, chunk_merge
+
+    calls = []
+
+    def trace(op):
+        @wraps(op)
+        def launch(**kwargs):
+            result = op(**kwargs)
+            torch.cuda.synchronize()
+            calls.append((op.__name__, kwargs.get("forward")))
+            return result
+
+        return launch
+
+    monkeypatch.setattr(chunk_bwd, "chunk_cp_bwd_dh", trace(chunk_bwd.chunk_cp_bwd_dh))
+    monkeypatch.setattr(chunk_merge, "chunk_cp_merge", trace(chunk_merge.chunk_cp_merge))
+    _prewarm_fla_gdn_cp_kernels({(2, 64, 64, torch.bfloat16): "gdn"}, torch.device("cuda"), seq_len=128)
+    assert calls == [("chunk_cp_bwd_dh", None), ("chunk_cp_merge", False), ("chunk_cp_merge", True)]
 
 
 # ---------------------------------------------------------------------------
