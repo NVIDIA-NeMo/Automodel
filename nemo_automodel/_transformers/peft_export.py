@@ -194,6 +194,8 @@ def export_merged_peft_checkpoint(
     adapter_path: str | Path,
     output_dir: str | Path,
     max_shard_size: int | str = "5GB",
+    key_mapping: dict[str, str] | None = None,
+    original_model_path: str | None = None,
 ) -> Path:
     """Restore and merge an AutoModel PEFT checkpoint into sharded HF weights.
 
@@ -215,6 +217,11 @@ def export_merged_peft_checkpoint(
             Hugging Face safetensor shards.
         max_shard_size: Maximum shard size in bytes or a Hugging Face size string
             such as ``"5GB"``.
+        key_mapping: Regex replacements for the names of adapter tensors saved under other module names,
+            as in ``Checkpointer.load_model``. An adapter tensor whose name matches no module is not loaded.
+        original_model_path: Base checkpoint directory for the metadata export, as ``Checkpointer.save_model``
+            passes it: a model's own consolidated-metadata exporter may copy the base's files from it, and
+            custom model code is taken from it. ``None`` exports without a base.
 
     Returns:
         Path to ``output_dir``.
@@ -235,7 +242,7 @@ def export_merged_peft_checkpoint(
 
     checkpointer = CheckpointingConfig(is_peft=True, save_consolidated=False).build(0, 0, 0)
     try:
-        checkpointer.load_model(model, str(adapter_dir))
+        checkpointer.load_model(model, str(adapter_dir), key_mapping=key_mapping)
     finally:
         checkpointer.close()
 
@@ -252,7 +259,7 @@ def export_merged_peft_checkpoint(
             model_state=ModelState(model),
             hf_metadata_dir=metadata_dir,
             fqn_to_file_index_mapping={},
-            original_model_path=None,
+            original_model_path=original_model_path,
         )
         metadata.post_save(consolidated_path=str(destination), hf_metadata_path=metadata_dir)
 

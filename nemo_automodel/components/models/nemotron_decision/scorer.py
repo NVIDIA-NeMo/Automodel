@@ -25,7 +25,7 @@ from torch.distributed.tensor import DTensor
 from nemo_automodel.components.models.nemotron_decision.model import ARCHITECTURE
 from nemo_automodel.components.models.nemotron_decision.packed import PackedRead, allowed_attention
 
-FULL_FINETUNE_PREFIXES = ("encoder.layers.", "encoder.norm.")
+FULL_FINETUNE_PREFIXES = ("model.layers.", "model.norm.")
 _WRAPPER_SEGMENTS = ("_checkpoint_wrapped_module.", "_orig_mod.")
 
 
@@ -110,7 +110,7 @@ def option_logits(
 ) -> torch.Tensor:
     """Option logits of one question: one bidirectional read of ``prompt + [mask]``, head restricted to the codes.
 
-    Equivalent to ``diffusion_head(hidden[:, -1])[code_token_ids]``; the frozen head rows are used directly so the
+    Equivalent to ``lm_head(hidden[:, -1])[code_token_ids]``; the frozen head rows are used directly so the
     head never has to run under a sharded wrapper.
 
     Args:

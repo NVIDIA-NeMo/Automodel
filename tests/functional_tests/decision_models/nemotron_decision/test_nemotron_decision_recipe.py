@@ -76,22 +76,25 @@ def _tiny_checkpoint(root: Path, seed: int, *, current_checkpoint: bool) -> None
     torch.manual_seed(seed)
     NemotronForDecision(config).save_pretrained(root, safe_serialization=True)
     if current_checkpoint:
-        from safetensors.torch import load_file, save_file
-
         from tests.unit_tests.models.nemotron_decision.char_tokenizer import SEPARATOR_TEMPLATE
 
+        write_contract(root, template=SEPARATOR_TEMPLATE, state_end_token_id=101, readout_token_id=100)
+    else:
+        from safetensors.torch import load_file, save_file
+
+        # Earlier checkpoints store the weights as ``encoder.*`` and ``diffusion_head.*``.
         shard = root / "model.safetensors"
         weights = load_file(str(shard))
         save_file(
             {
-                k.replace("encoder.", "model.", 1).replace("diffusion_head.", "lm_head.", 1): v
+                k.replace("model.", "encoder.", 1)
+                if k.startswith("model.")
+                else k.replace("lm_head.", "diffusion_head.", 1): v
                 for k, v in weights.items()
             },
             str(shard),
             metadata={"format": "pt"},
         )
-        write_contract(root, template=SEPARATOR_TEMPLATE, state_end_token_id=101, readout_token_id=100)
-    else:
         write_contract(root)
 
 
@@ -191,7 +194,9 @@ def _reference_probabilities(
     contract = DecisionContract.from_pretrained(export_dir)
     config = AutoConfig.from_pretrained(export_dir)
     config.is_causal = False
-    weights = load_file(str(export_dir / "model.safetensors"))
+    weights = {
+        name: tensor for shard in export_dir.glob("*.safetensors") for name, tensor in load_file(str(shard)).items()
+    }
     encoder = Ministral3Model(config)
     for layer in encoder.layers:
         layer.self_attn.is_causal = False
@@ -283,7 +288,17 @@ def _check_selected_stage_and_export(root, run, method, selected, native, reposi
         ],
         check=True,
     )
-    assert (out / "decision.json").read_text() == (root / "base" / "decision.json").read_text()
+    if method == "full":
+        # A backbone fine-tuning stage is a complete checkpoint as saved; the export is a copy of it.
+        saved = Path(stage) / "model" / "consolidated"
+        for name in ("config.json", "decision.json", "decision_template.jinja", "tokenizer.json"):
+            assert (out / name).read_bytes() == (saved / name).read_bytes()
+    decision = json.loads((root / "base" / "decision.json").read_text())
+    if method == "packed":
+        decision["decision_attention_layout"] = "state_sees_no_questions"
+        assert json.loads((out / "decision.json").read_text()) == decision
+    else:
+        assert (out / "decision.json").read_text() == (root / "base" / "decision.json").read_text()
     exported = json.loads((out / "config.json").read_text())
     assert exported["architectures"] == ["NemotronForDecision"]
     data = root / ("data_packed" if method == "packed" else "data")
@@ -295,6 +310,7 @@ def _check_selected_stage_and_export(root, run, method, selected, native, reposi
             "prompt_format": "json-sep",
             "packed_read": True,
             "read_layout": exported["read_layout"],
+            "decision_attention_layout": "state_sees_no_questions",
         }
         layout = exported["read_layout"]
         assert (
@@ -381,7 +397,7 @@ def _worker(root: Path, method: str) -> None:
     if method in ("lora", "packed"):
         assert trainable and all("lora_" in name for name in trainable)
     else:
-        assert trainable and all(".layers." in name or "encoder.norm" in name for name in trainable)
+        assert trainable and all(".layers." in name or "model.norm" in name for name in trainable)
     assert not any(p.requires_grad for p in recipe.model.get_output_embeddings().parameters())
     assert not any(p.requires_grad for p in recipe.model.get_input_embeddings().parameters())
     optimized = {id(p) for o in recipe.optimizer for g in o.param_groups for p in g["params"]}

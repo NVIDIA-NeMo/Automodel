@@ -437,14 +437,14 @@ class _TinyNemotronDecision(torch.nn.Module):
             mask_token_id=mask_token_id,
             max_position_embeddings=max_position_embeddings,
         )
-        self.encoder = torch.nn.Module()
-        self.encoder.embed_tokens = torch.nn.Embedding(vocab, 4)
-        self.encoder.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
-        self.encoder.norm = torch.nn.LayerNorm(4)
+        self.model = torch.nn.Module()
+        self.model.embed_tokens = torch.nn.Embedding(vocab, 4)
+        self.model.layers = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+        self.model.norm = torch.nn.LayerNorm(4)
         self.head = torch.nn.Linear(4, vocab, bias=False)
 
     def get_input_embeddings(self) -> torch.nn.Module:
-        return self.encoder.embed_tokens
+        return self.model.embed_tokens
 
     def get_output_embeddings(self) -> torch.nn.Module:
         return self.head
@@ -478,7 +478,7 @@ def test_nemotron_reader_keeps_the_trainable_scope_read_limit_and_stage_identity
     checkpoint = write_contract(tmp_path / "ckpt")
     reader, model, tokenizer = _nemotron_reader(checkpoint, max_tokens=64, max_position_embeddings=64)
     trainable = {name for name, parameter in model.named_parameters() if parameter.requires_grad}
-    assert trainable == {"encoder.layers.0.weight", "encoder.layers.0.bias", "encoder.norm.weight", "encoder.norm.bias"}
+    assert trainable == {"model.layers.0.weight", "model.layers.0.bias", "model.norm.weight", "model.norm.bias"}
     contract = DecisionContract.from_pretrained(checkpoint)
     token_ids = list(readout_token_ids(tokenizer, contract))
     torch.testing.assert_close(torch.stack([reader.head_rows[t] for t in token_ids]), model.head.weight[token_ids])
