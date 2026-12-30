@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Protocol
 
 import torch
 from torch import Tensor
@@ -43,11 +43,20 @@ class _Inputs:
         return self.values[value] if isinstance(value, int) else value
 
 
+class _RestoreContext(Protocol):
+    """Autograd state shared by the two passes of :class:`_RestoreInputs`."""
+
+    inputs: weakref.ReferenceType[_Inputs]
+    saved_tensors: tuple[Tensor, Tensor, Tensor]
+
+    def save_for_backward(self, *tensors: Tensor) -> None: ...
+
+
 class _RestoreInputs(torch.autograd.Function):
     """Bridge TE's saved tensor hooks to the enclosing non-reentrant checkpoint."""
 
     @staticmethod
-    def forward(ctx: Any, out: Tensor, inputs: _Inputs, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+    def forward(ctx: _RestoreContext, out: Tensor, inputs: _Inputs, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
         # TE's hooks own the restored inputs until TE backward releases its saved tensors.
         # A strong reference on ctx would pin them while the result graph remains alive.
         ctx.inputs = weakref.ref(inputs)
@@ -55,7 +64,7 @@ class _RestoreInputs(torch.autograd.Function):
         return out
 
     @staticmethod
-    def backward(ctx: Any, *grads: Tensor) -> tuple[Tensor, None, None, None, None]:
+    def backward(ctx: _RestoreContext, *grads: Tensor) -> tuple[Tensor, None, None, None, None]:
         # Accessing saved_tensors triggers normal checkpoint replay if needed.
         # The original TE backward computes all three gradients from this point.
         if (inputs := ctx.inputs()) is not None:
