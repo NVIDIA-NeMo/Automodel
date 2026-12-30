@@ -544,29 +544,12 @@ class BeamMLP(MLP):
 
 
 class BeamGate(Gate):
-    """Normalize top-1 routing like HF, including its epsilon and gradients.
+    """Normalize even a single selected score, retaining HF's epsilon and gradients."""
 
-    The override also serves the CUDA-graph routing core via Gate._route_scores."""
-
-    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Route scores with HF's normalization for top-1 as well as larger top-k.
-
-        Args:
-            scores: Tensor of shape [tokens, experts], using the shared Gate score dtype.
-
-        Returns:
-            Routing weights [tokens, topk], integer expert indices [tokens, topk], and
-            optional original/normalized scores [tokens, experts], following Gate's
-            contract. Weights include route_scale; top-1 normalization retains HF's epsilon.
-        """
-        weights, indices, original_scores = super()._route_scores(scores)
+    def __init__(self, config: MoEConfig, gate_precision: torch.dtype | None = None) -> None:
+        super().__init__(config, gate_precision=gate_precision)
         if self.norm_topk_prob and self.topk == 1:
-            # ``original_scores`` are still the unnormalized (unbiased) scores here: gather the selected ones rather
-            # than undoing ``route_scale`` on the returned weights; then HF's normalization and the scale.
-            selected = original_scores.gather(1, indices)
-            weights = selected / (selected.sum(dim=-1, keepdim=True) + 1e-20) * self.route_scale
-            original_scores = original_scores / (original_scores.sum(dim=-1, keepdim=True) + 1e-20)
-        return weights, indices, original_scores
+            self._normalization_eps = 1e-20
 
 
 class BeamMoE(MoE):
@@ -577,11 +560,11 @@ class BeamMoE(MoE):
     the down projection and expert outputs accumulate in FP32."""
 
     def __init__(self, config: MoEConfig, backend: BackendConfig) -> None:
-        super().__init__(config, backend)
+        gate = None
         if not backend.fake_balanced_gate:
             gate = BeamGate(config, gate_precision=backend.gate_precision)
-            gate.use_routing_core = self.gate.use_routing_core
-            self.gate = gate
+            gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
+        super().__init__(config, backend, gate=gate)
         if config.expert_activation != "swiglu":
             raise NotImplementedError("Beam experts use SwiGLU")
 
