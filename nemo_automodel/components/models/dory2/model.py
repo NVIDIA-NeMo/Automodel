@@ -45,6 +45,7 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -57,7 +58,10 @@ from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
+from nemo_automodel.components.distributed.activation_checkpointing import (
+    CheckpointInputOffload,
+    unwrap_checkpoint_wrapper,
+)
 from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.packing import PackedMaskType
@@ -108,6 +112,7 @@ class Dory2Model(nn.Module):
         *,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        checkpoint_input_offload: CheckpointInputOffload | None = None,
     ) -> None:
         """Create the modules.
 
@@ -116,11 +121,13 @@ class Dory2Model(nn.Module):
             backend: Kernel selection, passed to every layer.
             checkpoint_group_size: See :class:`Dory2ForCausalLM`.
             checkpoint_free_layers: See :class:`Dory2ForCausalLM`.
+            checkpoint_input_offload: Shared pinned budget for the model's checkpoint inputs.
         """
         super().__init__()
         self.config = config
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
+        self._checkpoint_input_offload = checkpoint_input_offload
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Dory2DecoderLayer(config, i, backend) for i in range(config.num_hidden_layers)])
         self.norm_f = Dory2RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -329,12 +336,14 @@ class Dory2Model(nn.Module):
             return x
 
         first_free = len(self.layers) - self.checkpoint_free_layers
+        offload = self._checkpoint_input_offload
         for start in range(0, len(layers), group_size):
             group = layers[start : start + group_size]
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group, cond)
             else:
-                h = checkpoint(run_group, h, group, cond, use_reentrant=False)
+                with offload.save(h) if offload is not None else nullcontext():
+                    h = checkpoint(run_group, h, group, cond, use_reentrant=False)
             if all_hidden is not None:
                 all_hidden.append(h)
         return h
@@ -404,6 +413,10 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive layers of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-layer activation checkpointing.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` layers are never checkpointed.
+        max_pinned_checkpoint_bytes: Maximum live pinned CPU bytes for activations and conditioning saved by the
+            model's grouped checkpoints across all outstanding forwards on this rank. Zero (the default) uses
+            accelerator storage. Eligible tensors stay on the accelerator once the budget is exhausted. Copies
+            occur on the execution stream and inputs are restored when checkpoint replay requests them.
         fsdp_root_layers: Layers (``"14-37"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run with a ``loop_schedule``:
             ranks may draw different loop counts, and per-layer units would then issue mismatched collectives.
@@ -441,6 +454,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         loop_schedule: LoopSchedule | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        max_pinned_checkpoint_bytes: int = 0,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -449,7 +463,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For an invalid ``config`` (checked again here, since overrides can follow its own checks),
-                negative ``checkpoint_group_size`` / ``checkpoint_free_layers`` or unparsable ``fsdp_root_layers``.
+                negative checkpoint options, a pinned input budget without grouped checkpointing, or
+                unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         config.validate_layer_type()
@@ -457,6 +472,9 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         super().__init__(config)
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
+        input_offload = CheckpointInputOffload(max_pinned_checkpoint_bytes) if max_pinned_checkpoint_bytes else None
+        if input_offload is not None and not checkpoint_group_size:
+            raise ValueError("Checkpoint input offload requires grouped activation checkpointing")
         self.backend = (
             backend
             if backend is not None
@@ -470,6 +488,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             self.backend,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            checkpoint_input_offload=input_offload,
         )
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()

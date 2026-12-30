@@ -17,9 +17,61 @@ from unittest.mock import patch
 
 import torch
 
+from nemo_automodel.components.datasets.utils import neat_packed_collater
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packing import configure_packing_for_models
 from nemo_automodel.components.models.deepseek_v32.config import DeepseekV32Config
 from nemo_automodel.components.models.deepseek_v32.model import DeepseekV32ForCausalLM
 from tests.unit_tests.models.passthrough_layers import run_with_passthrough_layers
+
+
+def test_indexer_respects_neat_document_mask() -> None:
+    torch.manual_seed(7)
+    config = DeepseekV32Config(
+        vocab_size=32,
+        hidden_size=32,
+        intermediate_size=32,
+        num_attention_heads=2,
+        num_hidden_layers=1,
+        first_k_dense_replace=1,
+        max_position_embeddings=16,
+        q_lora_rank=16,
+        kv_lora_rank=8,
+        qk_nope_head_dim=8,
+        qk_rope_head_dim=4,
+        qk_head_dim=12,
+        v_head_dim=8,
+        index_n_heads=2,
+        index_head_dim=8,
+        index_topk=2,
+        torch_dtype="float32",
+    )
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
+    model = DeepseekV32ForCausalLM(config, backend=backend).eval()
+    contract = configure_packing_for_models([model])
+    row = dict(
+        input_ids=list(range(8)),
+        labels=list(range(8)),
+        position_ids=[0, 1, 2, 3] * 2,
+        attention_mask=[1, 1, 1, 1, 2, 2, 2, 2],
+    )
+    batch = neat_packed_collater([row], packing=contract)
+    indexer = model.model.layers["0"].self_attn.indexer
+    # Ensure score differences exceed one: adding a raw bool must not act as a hard exclusion.
+    with torch.no_grad():
+        indexer.weights_proj.weight.mul_(1000)
+        selections = []
+        with indexer.register_forward_hook(lambda module, args, indices: selections.append(indices)):
+            model(
+                batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                padding_mask=batch["padding_mask"],
+                position_ids=batch["position_ids"],
+                _packed_seq_ids=batch["_packed_seq_ids"],
+            )
+    visible = batch["attention_mask"][:, 0]
+    # Only queries with at least top-k legal keys can fill every slot with a legal key.
+    assert visible.gather(-1, selections[0])[visible.sum(-1) >= config.index_topk].all()
 
 
 class TestDeepseekV32ModelUpdates:

@@ -118,7 +118,8 @@ def test_full_tiny_ced_model_trains_after_meta_initialization() -> None:
     assert model(inputs, labels=inputs).loss.item() < initial_loss
 
 
-def test_routing_replay_registers_only_the_installed_vision_gates() -> None:
+@pytest.mark.parametrize("use_overrides", [False, True])
+def test_routing_replay_registers_only_the_installed_vision_gates(use_overrides: bool) -> None:
     """With routing replay on, each MoE layer owns exactly one ``RouterReplay`` handle, that of the
     ``DeepseekV4VisionGate`` it routes through, so a recorded selection replays bit for bit."""
     torch.manual_seed(8)
@@ -128,7 +129,10 @@ def test_routing_replay_registers_only_the_installed_vision_gates() -> None:
     try:
         with torch.device("meta"):
             model = DeepseekV41ForCausalLM(
-                _tiny_config(), replace(moe_config, enable_routing_replay=True), backend=_backend()
+                _tiny_config(),
+                None if use_overrides else replace(moe_config, enable_routing_replay=True),
+                backend=_backend(),
+                moe_overrides={"enable_routing_replay": True} if use_overrides else None,
             )
         gates = [layer.ffn.gate for layer in model.model.layers.values()]
         assert all(isinstance(gate, DeepseekV4VisionGate) for gate in gates)

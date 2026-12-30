@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -49,7 +50,7 @@ class TestWanProperties:
         assert processor.quantization == 16
 
     def test_max_sequence_length(self, processor):
-        assert processor.MAX_SEQUENCE_LENGTH == 226
+        assert processor.MAX_SEQUENCE_LENGTH == 512
 
     def test_frame_constraint_default(self, processor):
         # Wan doesn't override frame_constraint, inherits None from base
@@ -270,7 +271,7 @@ class TestEncodeText:
     def test_encode_text_output_shape(self, processor):
         models, hidden_dim = self._make_mock_models(seq_len=15)
         result = processor.encode_text("hello world", models, device="cpu")
-        assert result["text_embeddings"].shape == (1, 226, hidden_dim)
+        assert result["text_embeddings"].shape == (1, 512, hidden_dim)
 
     def test_encode_text_trims_and_repads(self, processor):
         """Verify the trim-and-repad logic: positions beyond seq_len should be zero."""
@@ -283,6 +284,28 @@ class TestEncodeText:
         assert (embeddings[0, seq_len:, :] == 0).all()
         # Positions within seq_len should NOT all be zero (very unlikely for random data)
         assert not (embeddings[0, :seq_len, :] == 0).all()
+
+    def test_encode_text_keeps_long_captions(self, processor: WanProcessor) -> None:
+        """A 300-token caption is encoded whole and padded to the 512 slots Wan always attends to."""
+
+        def tokenizer(text: str, *, max_length: int, **_: object) -> dict[str, torch.Tensor]:
+            """Number the words from 1 and return ids and mask of shape [1, max_length]."""
+            ids = torch.arange(1, len(text.split()) + 1)[:max_length]
+            pad = max_length - len(ids)
+            return {
+                "input_ids": torch.nn.functional.pad(ids, (0, pad))[None],
+                "attention_mask": torch.nn.functional.pad(torch.ones_like(ids), (0, pad))[None],
+            }
+
+        def text_encoder(input_ids: torch.Tensor, attention_mask: torch.Tensor) -> SimpleNamespace:
+            """Turn ids of shape [batch, sequence] into hidden states of shape [batch, sequence, 1]."""
+            return SimpleNamespace(last_hidden_state=input_ids[..., None].float())
+
+        models = {"tokenizer": tokenizer, "text_encoder": text_encoder}
+        result = processor.encode_text("word " * 300, models, device="cpu")
+
+        expected = torch.nn.functional.pad(torch.arange(1.0, 301.0), (0, 212))[None, :, None]
+        torch.testing.assert_close(result["text_embeddings"], expected)
 
     def test_encode_text_on_cpu(self, processor):
         models, _ = self._make_mock_models()
@@ -304,7 +327,7 @@ class TestEncodeText:
 
         models["tokenizer"].assert_called_once_with(
             "test prompt",
-            max_length=226,
+            max_length=512,
             padding="max_length",
             truncation=True,
             return_tensors="pt",
@@ -319,7 +342,7 @@ class TestGetCacheData:
     def test_cache_data_structure(self, processor):
         latent = torch.randn(1, 16, 3, 8, 8)
         text_encodings = {
-            "text_embeddings": torch.randn(1, 226, 1024),
+            "text_embeddings": torch.randn(1, 512, 1024),
         }
         first_frame = np.random.randint(0, 255, (64, 64, 3), dtype=np.uint8)
         metadata = {
@@ -355,7 +378,7 @@ class TestGetCacheData:
 
     def test_cache_data_none_first_frame(self, processor):
         latent = torch.randn(1, 16, 3, 8, 8)
-        text_encodings = {"text_embeddings": torch.randn(1, 226, 1024)}
+        text_encodings = {"text_embeddings": torch.randn(1, 512, 1024)}
         metadata = {"first_frame": None}
 
         result = processor.get_cache_data(latent, text_encodings, metadata)
@@ -363,7 +386,7 @@ class TestGetCacheData:
 
     def test_cache_data_missing_optional_metadata(self, processor):
         latent = torch.randn(1, 16, 3, 8, 8)
-        text_encodings = {"text_embeddings": torch.randn(1, 226, 1024)}
+        text_encodings = {"text_embeddings": torch.randn(1, 512, 1024)}
         # first_frame key missing entirely
         metadata = {}
 
@@ -377,7 +400,7 @@ class TestGetCacheData:
 
     def test_cache_data_frames_mode(self, processor):
         latent = torch.randn(1, 16, 3, 8, 8)
-        text_encodings = {"text_embeddings": torch.randn(1, 226, 1024)}
+        text_encodings = {"text_embeddings": torch.randn(1, 512, 1024)}
         metadata = {"mode": "frames", "first_frame": None}
 
         result = processor.get_cache_data(latent, text_encodings, metadata)
@@ -462,7 +485,7 @@ class TestWan22CacheData:
         """The whole point of the subclass: cache entries must be tagged wan2.2 so
         a downstream consumer can tell a Wan2.1 cache apart from a Wan2.2 cache."""
         latent = torch.randn(1, 16, 3, 8, 8)
-        text_encodings = {"text_embeddings": torch.randn(1, 226, 1024)}
+        text_encodings = {"text_embeddings": torch.randn(1, 512, 1024)}
         metadata = {"first_frame": None, "prompt": "test prompt"}
 
         result = wan22_processor.get_cache_data(latent, text_encodings, metadata)
