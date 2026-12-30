@@ -70,16 +70,16 @@ class MockSequenceClassificationDataset(Dataset):
         seed: int = 0,
         tokenizer=None,
     ):
-        random.seed(seed)
+        rng = random.Random(seed)
         self.samples = []
         for _ in range(num_samples):
-            seq_len = random.randint(4, max_seq_len)
-            input_ids = [random.randint(2, vocab_size - 1) for _ in range(seq_len)]
+            seq_len = rng.randint(4, max_seq_len)
+            input_ids = [rng.randint(2, vocab_size - 1) for _ in range(seq_len)]
             self.samples.append(
                 {
                     "input_ids": input_ids,
                     "attention_mask": [1] * seq_len,
-                    "labels": [random.randint(0, num_labels - 1)],
+                    "labels": [rng.randint(0, num_labels - 1)],
                 }
             )
 

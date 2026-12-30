@@ -34,13 +34,14 @@ def make_vocab(vocab_size: int = 100):
     return vocab
 
 
-def gen_sentence_ids(vocab, mean_len: float, std_len: float, max_len: int):
+def gen_sentence_ids(vocab, mean_len: float, std_len: float, max_len: int, rng: random.Random | None = None):
     """
-    Sentence generator with Gaussian length control.
+    Sentence generator with Gaussian length control. Draws from the global RNG if ``rng`` is None.
     """
+    rng = rng or random
     words = list(vocab.values())[2:]  # exclude <pad>, <eos>
-    L = max(1, min(max_len, int(random.gauss(mean_len, std_len))))
-    return random.choices(words, k=L) + [vocab["<eos>"]]
+    L = max(1, min(max_len, int(rng.gauss(mean_len, std_len))))
+    return rng.choices(words, k=L) + [vocab["<eos>"]]
 
 
 def build_unpacked_dataset(
@@ -63,13 +64,13 @@ def build_unpacked_dataset(
           labels:        Sequence(int64)
           position_ids:  Sequence(int64)
     """
-    random.seed(seed)
+    rng = random.Random(seed)
     vocab = make_vocab(vocab_size)
     eos_id = vocab["<eos>"]
 
     examples = []
     for _ in range(num_sentences):
-        sent = gen_sentence_ids(vocab, mean_len, std_len, max_sentence_len)
+        sent = gen_sentence_ids(vocab, mean_len, std_len, max_sentence_len, rng)
         # build position_ids just like flush_block would
         pos_ids = []
         pos = 0
