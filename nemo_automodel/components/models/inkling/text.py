@@ -24,6 +24,7 @@ import torch.nn.functional as F
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -303,12 +304,12 @@ def _build_attention_mask(
     layer_idx: int,
     sliding_window: int | None,
 ) -> torch.Tensor:
-    """Build an additive causal mask for Inkling eager attention.
+    """Build an additive causal mask for Inkling attention.
 
     Args:
         inputs_embeds: Tensor of shape ``[batch, query, hidden]``.
         attention_mask: Optional tensor of shape ``[batch, total_sequence]`` where nonzero
-            entries are valid keys, or a prepared tensor of shape ``[batch, 1, query, key]``.
+            entries are valid keys.
         past_key_values: Optional model-owned decoding cache.
         layer_idx: Decoder-layer index used to size a hybrid cache.
         sliding_window: Optional number of visible tokens for local attention.
@@ -316,9 +317,6 @@ def _build_attention_mask(
     Returns:
         Additive tensor of shape ``[batch, 1, query, key]`` in ``inputs_embeds.dtype``.
     """
-    if attention_mask is not None and attention_mask.ndim == 4:
-        return attention_mask.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-
     batch, query_length = inputs_embeds.shape[:2]
     if past_key_values is None:
         key_length = attention_mask.shape[-1] if attention_mask is not None else query_length
@@ -340,8 +338,7 @@ def _build_attention_mask(
         key_valid = key_valid[:, key_offset : key_offset + key_length]
         allowed = allowed & key_valid[:, None, None, :]
 
-    additive_mask = torch.zeros(allowed.shape, device=inputs_embeds.device, dtype=inputs_embeds.dtype)
-    return additive_mask.masked_fill(~allowed, torch.finfo(inputs_embeds.dtype).min)
+    return convert_bool_4d_mask_to_additive(allowed, inputs_embeds.dtype)
 
 
 def _build_conv_mask(attention_mask: torch.Tensor | None, query_length: int) -> torch.Tensor | None:
@@ -633,9 +630,9 @@ class InklingTextModel(nn.Module):
             input_ids: Optional tensor of shape ``[batch, sequence]``. Pipeline stages
                 without embeddings may instead receive floating hidden states of shape
                 ``[batch, sequence, hidden]`` through this argument.
-            attention_mask: Optional padding tensor of shape ``[batch, total_sequence]``
-                or a mapping from attention type to additive masks of shape
-                ``[batch, 1, query, key]``.
+            attention_mask: Optional padding tensor of shape ``[batch, total_sequence]``,
+                a prepared boolean keep-mask or additive bias of shape ``[batch, 1, query, key]``,
+                or a mapping of prepared masks by layer type.
             position_ids: Optional long tensor of shape ``[batch, sequence]``.
             past_key_values: Optional model-owned decoding cache.
             inputs_embeds: Optional tensor of shape ``[batch, sequence, hidden]``.
@@ -670,6 +667,11 @@ class InklingTextModel(nn.Module):
         if isinstance(attention_mask, dict):
             masks = attention_mask
             conv_mask = masks.get("linear_attention")
+        elif attention_mask is not None and attention_mask.ndim == 4:
+            # A prepared mask already specifies the visible keys for both layer types.
+            bias = convert_bool_4d_mask_to_additive(attention_mask, inputs_embeds.dtype).to(inputs_embeds)
+            masks = {"full_attention": bias, "sliding_attention": bias}
+            conv_mask = None
         else:
             conv_mask = _build_conv_mask(attention_mask, inputs_embeds.shape[1])
             full_layer_idx = next(

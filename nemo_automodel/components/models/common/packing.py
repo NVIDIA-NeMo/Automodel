@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from nemo_automodel.components.models.common.packed_seq import (
     FLASH_VARLEN_KWARGS,
+    convert_bool_4d_mask_to_additive,
     indexed_mask_to_4d_block_causal,
     packed_seq_params_from_doc_ids,
     to_flash_attention_kwargs,
@@ -595,32 +596,6 @@ def _allows_ordinary_causal_attention(document_ids: torch.Tensor) -> bool:
     return not bool((allowed & ((document_ids != document_ids[:, :1]) | (~allowed).cumsum(dim=-1).gt(0))).any())
 
 
-def _to_eager_attention_mask(
-    attention_mask: torch.Tensor | dict[str, torch.Tensor | None] | None, dtype: torch.dtype
-) -> torch.Tensor | dict[str, torch.Tensor | None] | None:
-    """Convert boolean 4D masks to the additive form eager attention requires.
-
-    Eager attention adds the mask to its scores, so a boolean mask raises the
-    allowed scores by one and blocks nothing.
-
-    Args:
-        attention_mask: Tensor of shape [batch, 1, sequence, sequence], True where
-            attention is allowed; a mapping from layer type to such tensors; or any
-            other mask, such as a padding mask of shape [batch, sequence].
-        dtype: Floating point dtype of the additive masks.
-
-    Returns:
-        The same structure with each boolean 4D mask replaced by a new tensor of
-        the same shape, zero where attention is allowed and the dtype minimum
-        elsewhere. Other masks are returned unchanged.
-    """
-    if isinstance(attention_mask, dict):
-        return {layer_type: _to_eager_attention_mask(mask, dtype) for layer_type, mask in attention_mask.items()}
-    if attention_mask is None or attention_mask.dtype != torch.bool or attention_mask.ndim != 4:
-        return attention_mask
-    return torch.zeros_like(attention_mask, dtype=dtype).masked_fill(~attention_mask, torch.finfo(dtype).min)
-
-
 def _prepare_packed_attention_at_model_entry(
     module: torch.nn.Module,
     args: tuple[Any, ...],
@@ -681,7 +656,13 @@ def _prepare_packed_attention_at_model_entry(
     updated = dict(kwargs)
     if attention_mask is not None:
         # Collators emit boolean masks because the model dtype is known only here.
-        updated["attention_mask"] = _to_eager_attention_mask(attention_mask, dtype)
+        if isinstance(attention_mask, dict):
+            updated["attention_mask"] = {
+                layer_type: convert_bool_4d_mask_to_additive(mask, dtype) if mask is not None else None
+                for layer_type, mask in attention_mask.items()
+            }
+        else:
+            updated["attention_mask"] = convert_bool_4d_mask_to_additive(attention_mask, dtype)
         return args, updated
     if not isinstance(document_ids, torch.Tensor) or document_ids.ndim != 2:
         raise ValueError("_packed_seq_ids must be a tensor of shape [batch, sequence]")
@@ -721,7 +702,7 @@ def _prepare_packed_attention_at_model_entry(
         else:
             allowed = indexed_mask_to_4d_block_causal(document_ids.to(device=device, non_blocking=True))
             updated["attention_mask"] = (
-                _to_eager_attention_mask(allowed, dtype) if attn_implementation == "eager" else allowed
+                convert_bool_4d_mask_to_additive(allowed, dtype) if attn_implementation == "eager" else allowed
             )
     else:
         raise ValueError(f"Unsupported compact attention contract: {packed_mask_type}")

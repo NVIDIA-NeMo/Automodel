@@ -276,9 +276,8 @@ class DeepseekV32ForCausalLM(DeepseekV3ForCausalLM):
                 [batch, sequence, hidden] or [1, tokens, hidden].
             position_ids: Optional positions of shape [batch, sequence], or [1, tokens] for packed input, which
                 requires them.
-            attention_mask: Optional additive mask of shape [batch, 1, sequence, sequence], 0 to attend and -inf
-                to mask, for unpacked input with SDPA. The sparse indexer also adds it to its top-k scores, and
-                padding_mask should accompany it. Packed input ignores it.
+            attention_mask: Optional boolean keep-mask or additive bias of shape [batch, 1, sequence, sequence]
+                for batched input with SDPA. Supply padding_mask separately for routing. THD input ignores it.
             padding_mask: Optional bool Tensor of shape [batch, sequence], or [1, tokens] when packed, true at
                 padding.
             logits_to_keep: ``0`` keeps every position, a positive int keeps the last N positions, and an integer

@@ -611,6 +611,19 @@ def test_eager_entry_keeps_padding_and_additive_masks() -> None:
         assert model(ids, attention_mask=mask)["attention_mask"] is mask
 
 
+@pytest.mark.parametrize("backend,qkv_format", [("sdpa", "bshd"), ("flash_attention_2", "bshd"), ("eager", "thd")])
+def test_entry_preserves_explicit_bool_mask_outside_batched_eager(backend: str, qkv_format: str) -> None:
+    class Capture(torch.nn.Module):
+        def forward(self, attention_mask: torch.Tensor, **kwargs: str) -> torch.Tensor:
+            """Return the supplied [batch, 1, query, key] mask."""
+            return attention_mask
+
+    model = Capture()
+    configure_packing(backend, model=model)
+    mask = torch.eye(3, dtype=torch.bool)[None, None]
+    assert model(attention_mask=mask, qkv_format=qkv_format) is mask
+
+
 def test_model_owned_backend_gate_runs_before_generic_flash_validation():
     class UnsupportedVision(torch.nn.Module):
         def validate_packed_attention_backend(self, backend):
