@@ -91,7 +91,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 _FLA_MSG = "Kimi K3 requires the flash-linear-attention/fla extra. Install with `uv sync --extra fla`."
 _SHORT_CONV_OK, ShortConvolution = safe_import_from("fla.modules", "ShortConvolution", msg=_FLA_MSG)
-_CAUSAL_CONV_OK, causal_conv1d = safe_import_from("fla.modules.conv.causal_conv1d", "causal_conv1d", msg=_FLA_MSG)
+_CAUSAL_CONV_OK, causal_conv1d = safe_import_from("fla.modules.causal_conv1d", "causal_conv1d", msg=_FLA_MSG)
 _FUSED_RMSNORM_GATED_OK, FusedRMSNormGated = safe_import_from(
     "fla.modules",
     "FusedRMSNormGated",
