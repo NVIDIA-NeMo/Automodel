@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Storage-orientation contract between grouped-GEMM modules and layout-aware optimizers."""
+"""Storage and role contracts between model modules and layout-aware optimizers."""
 
 
 class TransposedMatrixModule:
@@ -25,3 +25,30 @@ class TransposedMatrixModule:
     ``isinstance(module, TransposedMatrixModule)`` to normalize along that axis. Biases are not
     matrices and are routed by the optimizer's own rules. The class carries no state or methods.
     """
+
+
+class RoutingMatrixModule:
+    """Marker base class for modules whose matrix parameter scores routing choices (the MoE ``Gate``).
+
+    The norm of a routing matrix sets the sharpness of the routing distribution, so optimizers that fix the
+    Frobenius norm of hidden matrices (AdamH, MuonH) check ``isinstance(module, RoutingMatrixModule)`` and leave
+    these parameters to their auxiliary optimizer. The class carries no state or methods.
+    """
+
+
+class PackedMatrixModule:
+    """Interface of modules that store several logical matrices side by side in one parameter.
+
+    ``GroupedExperts`` and ``GroupedExpertsDeepEP`` store the gate and up projections of a gated activation as
+    one ``[experts, input, 2 * intermediate]`` parameter. Optimizers that act on whole matrices (AdamH, MuonH)
+    call :meth:`packed_matrix_counts` to treat each logical matrix separately.
+    """
+
+    def packed_matrix_counts(self) -> dict[str, int]:
+        """Return how many equal-width logical matrices each packed parameter holds along its last axis.
+
+        Returns:
+            Parameter name (as registered on this module) to matrix count. Parameters that are not listed hold
+            one matrix.
+        """
+        raise NotImplementedError
