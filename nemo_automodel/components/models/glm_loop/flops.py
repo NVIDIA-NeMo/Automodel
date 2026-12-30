@@ -37,13 +37,12 @@ def model_flops(config: GlmLoopConfig | GlmLoopTextConfig, *, gbs: int = 1, seq_
     text = config.get_text_config()
     length = text.max_position_embeddings if seq_len is None else seq_len
     first_pass = physical_stack_flops(text, gbs=gbs, seq_len=length)
-    loop = range(text.loop_prelude_layers, text.loop_prelude_layers + text.loop_layers)
+    core = text.loop_core_layers
+    passes = text.loop_config["num_passes"]
     # A repeated query attends to both the selected first-pass rows and current-window rows.
     # Even if a token position is present in both, the two banks contain different activations.
     pairs = _causal_capped_pairs(length, text.index_topk) + _causal_capped_pairs(length, text.loop_swa_window)
     head_macs = text.num_attention_heads * (text.qk_nope_head_dim + text.qk_rope_head_dim + text.v_head_dim)
-    repeated_macs = (text.loop_cycles - 1) * (
-        length * _decoder_projection_macs(text, loop) + len(loop) * pairs * head_macs
-    )
-    gate_macs = text.loop_cycles * length * text.hidden_size
+    repeated_macs = (passes - 1) * (length * _decoder_projection_macs(text, core) + len(core) * pairs * head_macs)
+    gate_macs = passes * length * text.hidden_size
     return first_pass + 6.0 * gbs * (repeated_macs + gate_macs)
