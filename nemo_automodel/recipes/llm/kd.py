@@ -64,6 +64,7 @@ from nemo_automodel.components.loss.utils import (
     calculate_loss,
 )
 from nemo_automodel.components.models.common.packing import PackingCapabilities
+from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG
@@ -908,7 +909,11 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             opt.zero_grad()
 
         if hasattr(self.model_parts[0], "update_moe_gate_bias"):
+            dp_group = self._get_dp_group(include_cp=True)
             for mp in self.model_parts:
+                for module in mp.modules():
+                    if isinstance(module, Gate):
+                        module.expert_load_group = dp_group
                 mp.update_moe_gate_bias()
 
         if self.lr_scheduler is not None:

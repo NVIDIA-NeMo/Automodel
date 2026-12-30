@@ -14,12 +14,14 @@
 
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate
@@ -339,14 +341,8 @@ def _make_deepseek_v3() -> DeepseekV3ForCausalLM:
     return model
 
 
-def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
-    """Each non-PP KD step moves the student's gate correction bias toward the experts it used least."""
-    torch.manual_seed(0)
-    student = _make_deepseek_v3().train()
-    gate = student.model.layers["0"].mlp.gate
-    routed_experts = []
-    gate.register_forward_hook(lambda _module, _args, output: routed_experts.append(output[1]))
-
+def _make_moe_recipe(student: DeepseekV3ForCausalLM) -> llm_kd.KnowledgeDistillationRecipeForNextTokenPrediction:
+    """Build a KD recipe that distills a DeepSeek-V3 teacher into ``student`` on the CPU."""
     recipe = _make_recipe(student, None, None)
     recipe.teacher_model = _make_deepseek_v3().eval()
     recipe._offload_teacher_model = False
@@ -355,6 +351,18 @@ def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
     recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
     recipe.kd_loss_fn = KDLoss()
     recipe._get_dp_group = lambda include_cp=False: None
+    return recipe
+
+
+@pytest.mark.cpu_only
+def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
+    """Each non-PP KD step moves the student's gate correction bias toward the experts it used least."""
+    torch.manual_seed(0)
+    student = _make_deepseek_v3().train()
+    gate = student.model.layers["0"].mlp.gate
+    routed_experts = []
+    gate.register_forward_hook(lambda _module, _args, output: routed_experts.append(output[1]))
+    recipe = _make_moe_recipe(student)
 
     bias_before = gate.e_score_correction_bias.clone()
     tokens = torch.randint(1, 32, (2, 8))
@@ -366,3 +374,44 @@ def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
     torch.testing.assert_close(
         gate.e_score_correction_bias, bias_before + gate.bias_update_factor * torch.sign(load.mean() - load)
     )
+
+
+def _gate_bias_worker(rank: int, world_size: int, init_file: str) -> None:
+    """Run one KD step on this rank's own row of tokens and compare the gate bias with the load of all ranks.
+
+    Args:
+        rank: Global rank.
+        world_size: Number of ranks.
+        init_file: Path of the file used for the process-group rendezvous.
+    """
+    dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world_size)
+    try:
+        torch.manual_seed(0)
+        student = _make_deepseek_v3().train()
+        gate = student.model.layers["0"].mlp.gate
+        gate._track_load_balance = True
+        recipe = _make_moe_recipe(student)
+        recipe._get_dp_group = lambda include_cp=False: dist.group.WORLD if include_cp else None
+
+        tokens = torch.randint(1, 32, (world_size, 32), generator=torch.Generator().manual_seed(1))[rank : rank + 1]
+        recipe._run_train_optim_step([{"input_ids": tokens, "labels": tokens}], max_grad_norm=None)
+
+        # The balance metrics sum this load themselves, so the step has to leave it local: 32 tokens, two experts each.
+        local_load = gate._last_expert_load
+        assert local_load.sum() == 64
+        load = local_load.clone()
+        dist.all_reduce(load)
+        expected = gate.bias_update_factor * torch.sign(load.float().mean() - load)
+        assert not torch.equal(expected, gate.bias_update_factor * torch.sign(local_load.float().mean() - local_load))
+        torch.testing.assert_close(gate.e_score_correction_bias, expected)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.runtime_budget(
+    30, hard_timeout=60, reason="Two spawned CPU ranks import the recipe stack and run one step each"
+)
+def test_llm_kd_non_pp_step_uses_the_expert_load_of_all_ranks(tmp_path: Path) -> None:
+    """Without expert parallelism each rank has its own copy of the gate bias, and all copies get the same update."""
+    mp.spawn(_gate_bias_worker, args=(2, str(tmp_path / "init")), nprocs=2, join=True)
