@@ -85,6 +85,11 @@ class PackedSequenceContract(Protocol):
         ...
 
     @property
+    def pad_each_document_to_multiple_of(self) -> int | None:
+        """Token multiple per document under CP. None keeps the default partition."""
+        ...
+
+    @property
     def max_sequence_length(self) -> int | None:
         """Decoder input-token limit, or None when the model does not declare one."""
         ...
@@ -98,6 +103,7 @@ class _DefaultPackedSequenceContract:
     return_packed_sequence_metadata: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
+    pad_each_document_to_multiple_of: int | None = None
     # Model-independent defaults serve unpacked/THD and compact streaming paths.
     # Native mask collation requires the model-derived runtime contract.
     prepare_attention_inputs: Callable[[torch.Tensor], dict[str, torch.Tensor | int]] | None = None

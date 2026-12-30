@@ -43,6 +43,7 @@ import torch.utils.data
 from datasets import Dataset as HfDataset
 from PIL import Image
 
+from nemo_automodel.components.datasets.packing import DEFAULT_PACKED_SEQUENCE_CONTRACT, PackedSequenceContract
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.media import pad_image_tensors
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
@@ -439,7 +440,7 @@ def _build_packed_vlm_sample(
 ) -> dict:
     """Concatenate shifted VLM samples, including per-document alignment padding."""
     if has_mrope and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
 
     all_input_ids: list[int] = []
     all_labels: list[int] = []
@@ -672,7 +673,7 @@ class PackedDatasetWrapper(torch.utils.data.Dataset):
         self.get_rope_index = get_rope_index
         self.has_mrope = get_rope_index is not None
         if self.has_mrope and self.sequence_alignment > 1:
-            raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+            raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
         self.max_retries = max_retries
 
     def __len__(self):
@@ -772,7 +773,7 @@ class NeatPackConfig:
     attn_implementation: str | None = None
     """Deprecated packed-mask backend override retained for Python compatibility."""
     packing_format: Literal["neat", "thd"] = "neat"
-    """Packed collator format. ``thd`` emits Transformer Engine sequence metadata."""
+    """Packed collator format. ``thd`` emits real and padded document lengths."""
 
     raw_image_token_budget: int | None = None
     """Optional fixed planning cost for a raw image without precomputed media metadata."""
@@ -790,6 +791,7 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
+        packing_contract: PackedSequenceContract = DEFAULT_PACKED_SEQUENCE_CONTRACT,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -800,20 +802,26 @@ class NeatPackConfig:
                 ``len(dataset)`` when ``None``.
             get_rope_index: Optional ``model.get_rope_index`` callable for mRoPE support.
             processor: Optional HuggingFace processor for accurate media token estimation.
-            cp_size: Runtime context-parallel size. THD packing aligns every
-                document to ``2 * cp_size`` when greater than one.
+            cp_size: Runtime context-parallel size.
+            packing_contract: Model requirements for packing under CP.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-        sequence_alignment = 2 * cp_size if self.packing_format == "thd" and cp_size > 1 else 1
+        sequence_alignment = 1
+        if self.packing_format == "thd" and cp_size > 1:
+            alignment = packing_contract.pad_each_document_to_multiple_of
+            sequence_alignment = 2 * cp_size if alignment is None else alignment
         if sequence_alignment > 1:
             if get_rope_index is not None:
-                raise NotImplementedError(
-                    "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented."
-                )
+                raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
             if self.collate_max_length is not None and self.collate_max_length % sequence_alignment != 0:
+                multiple = (
+                    "2 * cp_size"
+                    if packing_contract.pad_each_document_to_multiple_of is None
+                    else str(sequence_alignment)
+                )
                 raise ValueError(
-                    "VLM THD collate_max_length must be divisible by 2 * cp_size, "
+                    f"VLM THD collate_max_length must be divisible by {multiple}, "
                     f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
                 )
         return neat_pack_dataset_vlm(
@@ -891,7 +899,7 @@ def neat_pack_dataset_vlm(
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if get_rope_index is not None and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
 
     # A processor may count its own token expansion exactly using image headers.
     # Keep the generic resize/character heuristic for processors without it.

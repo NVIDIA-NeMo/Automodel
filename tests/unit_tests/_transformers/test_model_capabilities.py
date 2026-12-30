@@ -340,6 +340,16 @@ def test_neither_pattern_is_rejected():
         query_capabilities(_FakeNeitherModel)
 
 
+def test_default_applies_only_to_missing_capability_declarations():
+    fallback = ModelCapabilities()
+    assert query_capabilities(_FakeNeitherModel(), default=fallback) is fallback
+    assert query_capabilities(_FakeStaticModel(), default=fallback).supports_tp
+    with pytest.raises(TypeError, match="declares both"):
+        query_capabilities(_FakeBothModel(), default=fallback)
+    with pytest.raises(ValueError, match="dynamic capability dispatch"):
+        query_capabilities(_FakeDynamicModel(), default=fallback)
+
+
 def test_unsupported_target_type_raises():
     with pytest.raises(TypeError):
         query_capabilities(42)

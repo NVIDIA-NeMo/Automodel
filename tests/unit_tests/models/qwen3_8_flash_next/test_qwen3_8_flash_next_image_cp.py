@@ -42,6 +42,7 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     set_cp_vision_group,
 )
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
 from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen4MoeConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from tests.unit_tests.models.qwen3_8_flash_next.test_qwen3_8_flash_next_packed_vision import _Layout, _pack
@@ -108,6 +109,9 @@ def _build_model() -> Qwen3_8_FlashNextForConditionalGeneration:
 def test_packed_mrope_cp_capability_on_attached_model() -> None:
     model = attach_capabilities_and_validate(_build_model(), None)
     assert model.supports.supports_packed_mrope_cp
+    wrapped = torch.nn.Module()
+    wrapped.module = model
+    assert get_packing_capabilities_for_models([wrapped]).pad_each_document_to_multiple_of == 1
     assert query_capabilities(model) == ModelCapabilities(
         supports_cp=True,
         supports_pp=True,
@@ -115,6 +119,7 @@ def test_packed_mrope_cp_capability_on_attached_model() -> None:
         supports_mtp_cp=True,
         supports_cp_vision_frame_sharding=True,
         supports_packed_mrope_cp=True,
+        pad_each_document_to_multiple_of=1,
     )
 
 

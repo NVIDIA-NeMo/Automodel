@@ -878,6 +878,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
         supports_packed_mrope_cp: bool = True
+        pad_each_document_to_multiple_of: int = 1
 
     @classmethod
     def from_config(

@@ -35,9 +35,9 @@ the global routes directly on the same long row.
 
 The image case runs the whole image-text model in BF16: a GatedDeltaNet
 layer, two flex QSA layers with three-axis rotary sections and the vision
-tower. One packed row of image and text documents,
-with an image across the rank edge, is sharded by the production hook and
-sharder; logits match the whole row and parameter gradients, the tower's
+tower. The same packed image-text row, with an image across the rank edge,
+runs with document IDs and with the VLM THD collator's lengths. The production
+sharder slices the row; logits match the whole row and parameter gradients, the tower's
 included, match after the cross-rank sum.
 
 Run::
@@ -57,6 +57,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
+from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
 from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     CpVisionFrameShardingConfig,
@@ -72,6 +73,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
 from nemo_automodel.components.models.qwen3_8_flash_next.layers import Qwen3_8_FlashNextQSAAttention
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from nemo_automodel.components.moe.parallelizer import apply_cp
+from nemo_automodel.components.training.batch import move_batch_to_device
 
 WORLD_SIZE = 2
 DTYPE = torch.bfloat16
@@ -262,12 +264,13 @@ def _packed_image_row(model: Qwen3_8_FlashNextForConditionalGeneration) -> tuple
     return inputs, real
 
 
-def _check_packed_image_cp_parity(mesh: DeviceMesh, device: torch.device) -> None:
+def _check_packed_image_cp_parity(mesh: DeviceMesh, device: torch.device, *, thd: bool) -> None:
     """Compare this rank's slice of a packed image row with the whole row run in one process.
 
     Args:
         mesh: Device mesh with the ``cp`` dimension over the two ranks.
         device: This rank's CUDA device.
+        thd: Collate the same documents with the VLM THD collator.
     """
     rank = dist.get_rank()
     torch.manual_seed(1234)
@@ -276,10 +279,28 @@ def _check_packed_image_cp_parity(mesh: DeviceMesh, device: torch.device) -> Non
     whole = whole.to(device)
     sharded = copy.deepcopy(whole)
     apply_cp(sharded, mesh["cp"])
-    inputs = {name: value.to(device) for name, value in inputs.items()}
+    if thd:
+        document_ids = inputs["_packed_seq_ids"][0, :real]
+        lengths = torch.bincount(document_ids)[1:]
+        sample = {
+            "input_ids": inputs["input_ids"][0, :real],
+            "labels": inputs["input_ids"][0, :real],
+            "attention_mask": document_ids,
+            "position_ids": inputs["position_ids"][:, 0, :real],
+            "seq_lens": lengths,
+            "seq_lens_padded": lengths,
+            "pixel_values": inputs["pixel_values"],
+            "image_grid_thw": inputs["image_grid_thw"],
+            "n_images": len(inputs["image_grid_thw"]),
+        }
+        inputs = packed_sequence_thd_vlm_collater([sample], padding_idx=EOS, max_length=real + IMAGE_ROW_PADDING)
+        labels = inputs.pop("labels")
+    else:
+        labels = inputs["input_ids"].clone()
+        labels[:, real:] = -100
+    labels = labels.to(device)
+    inputs = move_batch_to_device(inputs, device)
     inputs["pixel_values"] = inputs["pixel_values"].to(DTYPE)
-    labels = inputs["input_ids"].clone()
-    labels[:, real:] = -100
 
     def token_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         """Sum the cross entropy of ``logits`` [1, slots, vocab] over ``targets`` [1, slots], per real slot."""
@@ -509,11 +530,12 @@ def main() -> None:
         dist.barrier()
         if rank == 0:
             print(f"[ok] Qwen3.8-Flash-Next packed CP2 {attn} forward/backward matches packed CP1")
-    _check_packed_image_cp_parity(mesh, device)
-    torch.cuda.synchronize()
-    dist.barrier()
-    if rank == 0:
-        print("[ok] Qwen3.8-Flash-Next packed image row CP2 forward/backward matches packed CP1")
+    for packing_format in ("neat", "thd"):
+        _check_packed_image_cp_parity(mesh, device, thd=packing_format == "thd")
+        torch.cuda.synchronize()
+        dist.barrier()
+        if rank == 0:
+            print(f"[ok] Qwen3.8-Flash-Next {packing_format} image row CP2 forward/backward matches packed CP1")
     dist.destroy_process_group()
 
 

@@ -199,6 +199,26 @@ def test_packed_boundaries_cannot_spill_into_another_batch_row(model):
         ContextParallelSharder(model=model, batch=data, device_mesh=None).shard(data)
 
 
+def test_thd_cp_keeps_per_document_alignment(model):
+    """GLM's custom CP sharder accepts padded document slots for either query layout."""
+    from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
+    from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+    ids = torch.tensor([2, 39, 39, 3])
+    sample = {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)}
+    for layout in ("contiguous", "head_tail"):
+        model.backend.cp_query_layout = layout
+        packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
+            dataset=[sample],
+            ds_raw=[{"_text_tokens": 4, "conversation": []}],
+            padding_idx=0,
+            cp_size=4,
+            packing_contract=get_packing_capabilities_for_models([model]),
+        )
+        assert packed[0]["seq_lens"] == [3]
+        assert packed[0]["seq_lens_padded"] == [8]
+
+
 def test_packed_image_documents_match_unpacked_and_isolate_gradients(model):
     # Images touch the end/start of adjacent documents and differ in aspect ratio. Global placeholder
     # counting alone cannot distinguish these two image runs or reset the second document's MRoPE.

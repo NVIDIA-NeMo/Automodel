@@ -418,9 +418,10 @@ class VlmDataloaderConfig:
                 get_rope_index=get_rope_index,
                 processor=processor,
                 cp_size=cp_size,
+                packing_contract=packing_contract,
             )
             if self.packing.packing_format == "thd":
-                logger.info("Configured VLM THD packing (Transformer Engine, qkv_format=thd)")
+                logger.info("Configured VLM THD packing with document lengths")
                 collate_fn = partial(
                     packed_sequence_thd_vlm_collater,
                     padding_idx=padding_idx,
