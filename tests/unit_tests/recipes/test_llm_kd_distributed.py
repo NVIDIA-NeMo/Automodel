@@ -23,8 +23,13 @@ import torch.distributed as dist
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate
+from transformers.models.deepseek_v3.configuration_deepseek_v3 import DeepseekV3Config
 
+from nemo_automodel.components.distributed import ParallelismSizes
+from nemo_automodel.components.loss.kd_loss import KDLoss
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.deepseek_v3.model import DeepseekV3ForCausalLM
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.recipes.llm import kd as llm_kd
@@ -291,3 +296,133 @@ def test_llm_kd_step_passes_the_students_drawn_loop_count(single_rank_gloo):
     assert model.draws == [(1, 0, 1)]  # once per step: the recipe's step, one rank
     assert [call.kwargs["num_loops"] for call in recipe._forward_backward_step.call_args_list] == [2, 2]
     assert metrics.metrics["num_loops"] == 2.0
+
+
+def _make_deepseek_v3(*, num_layers: int = 1) -> DeepseekV3ForCausalLM:
+    """Build a tiny DeepSeek-V3 in float32 on CPU, with four routed experts and two active per token."""
+    config = DeepseekV3Config(
+        vocab_size=32,
+        hidden_size=64,
+        num_hidden_layers=num_layers,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        intermediate_size=128,
+        moe_intermediate_size=32,
+        n_routed_experts=4,
+        n_shared_experts=0,
+        num_experts_per_tok=2,
+        n_group=1,
+        topk_group=1,
+        routed_scaling_factor=1.0,
+        norm_topk_prob=False,
+        max_position_embeddings=32,
+        q_lora_rank=32,
+        kv_lora_rank=16,
+        qk_head_dim=16,
+        qk_nope_head_dim=12,
+        qk_rope_head_dim=4,
+        v_head_dim=16,
+        first_k_dense_replace=0,
+        rope_parameters={"rope_theta": 10000.0, "rope_type": "default"},
+        torch_dtype="float32",
+    )
+    backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        rope_fusion=False,
+        experts="torch_mm",
+        dispatcher="torch",
+        fake_balanced_gate=False,
+    )
+    model = DeepseekV3ForCausalLM(config, backend=backend)
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
+    return model
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("sizes", "rank", "case", "warning_count"),
+    [
+        (ParallelismSizes(dp_size=2), 0, "moe", 1),
+        (ParallelismSizes(cp_size=2), 0, "moe", 1),
+        (ParallelismSizes(dp_size=2), 1, "moe", 0),
+        (ParallelismSizes(), 0, "moe", 0),
+        (ParallelismSizes(), 0, "separate_teacher", 0),
+        (ParallelismSizes(tp_size=2), 0, "moe", 0),
+        (ParallelismSizes(dp_size=2, ep_size=2), 0, "moe", 0),
+        (ParallelismSizes(dp_size=2, pp_size=2), 0, "moe", 0),
+        (ParallelismSizes(dp_size=2), 0, "dense", 0),
+        (ParallelismSizes(dp_size=2), 0, "fixed_bias", 0),
+    ],
+)
+def test_llm_kd_setup_warns_once_for_local_gate_bias(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    sizes: ParallelismSizes,
+    rank: int,
+    case: str,
+    warning_count: int,
+) -> None:
+    """Only the first student rank warns, once even with two gates."""
+    monkeypatch.setattr(llm_kd, "_verify_tokenizer_compatibility", Mock())
+    monkeypatch.setattr(llm_kd.TrainFinetuneRecipeForNextTokenPrediction, "setup", Mock())
+    monkeypatch.setattr(llm_kd, "_build_teacher_model", Mock(return_value=nn.Identity()))
+    monkeypatch.setattr(llm_kd, "_build_teacher_model_with_pp", Mock())
+    student = nn.Linear(1, 1) if case == "dense" else _make_deepseek_v3(num_layers=2)
+    if case == "fixed_bias":
+        for block in student.model.layers.values():
+            block.mlp.gate.bias_update_factor = 0.0
+
+    dp_size = sizes.dp_size or 1
+    student_size = dp_size * sizes.cp_size * sizes.tp_size * sizes.pp_size
+    recipe = _make_recipe(student, None, None)
+    recipe.cfg = SimpleNamespace(dataloader=None, get={}.get, checkpoint=SimpleNamespace(load_metadata_with_gloo=False))
+    recipe.separate_meshes = case == "separate_teacher"
+    recipe.kd_mesh_bridge = Mock(is_teacher=False)
+    recipe.kd_distributed_setups = SimpleNamespace(student_ranks=tuple(range(student_size)))
+    recipe.dist_env = SimpleNamespace(rank=rank, world_size=student_size + int(recipe.separate_meshes), device="cpu")
+    recipe.mesh_context = sizes
+    recipe.distributed_setup = None
+    recipe.pp_enabled = sizes.pp_size > 1
+    recipe.pp = Mock()
+    recipe.pipeline_config = None
+    recipe.activation_checkpointing = False
+    recipe._get_dp_group_size = lambda include_cp=False: dp_size * sizes.cp_size if include_cp else dp_size
+
+    recipe.setup()
+
+    warnings = [record for record in caplog.records if record.name == llm_kd.__name__ and record.levelname == "WARNING"]
+    assert len(warnings) == warning_count
+    if warnings:
+        assert "local expert counts" in warnings[0].message
+        assert "expert parallelism" in warnings[0].message
+
+
+@pytest.mark.cpu_only
+def test_llm_kd_non_pp_step_balances_the_experts_of_a_moe_student() -> None:
+    """Each non-PP KD step moves the student's gate correction bias toward the experts it used least."""
+    torch.manual_seed(0)
+    student = _make_deepseek_v3().train()
+    gate = student.model.layers["0"].mlp.gate
+    routed_experts = []
+    gate.register_forward_hook(lambda _module, _args, output: routed_experts.append(output[1]))
+
+    recipe = _make_recipe(student, None, None)
+    recipe.teacher_model = _make_deepseek_v3().eval()
+    recipe._offload_teacher_model = False
+    recipe.te_quantization = None
+    recipe.distributed_config = None
+    recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
+    recipe.kd_loss_fn = KDLoss()
+
+    bias_before = gate.e_score_correction_bias.clone()
+    tokens = torch.randint(1, 32, (2, 8))
+    recipe._run_train_optim_step([{"input_ids": tokens, "labels": tokens}], max_grad_norm=None)
+
+    (expert_ids,) = routed_experts
+    load = torch.bincount(expert_ids.flatten(), minlength=4).float()
+    assert load.min() < load.max()
+    torch.testing.assert_close(
+        gate.e_score_correction_bias, bias_before + gate.bias_update_factor * torch.sign(load.mean() - load)
+    )

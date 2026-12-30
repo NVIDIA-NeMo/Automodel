@@ -31,7 +31,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
-from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.utils.compile_utils import configure_torch_dynamo
 
 from .config import Inkling2TextConfig
@@ -810,35 +810,6 @@ class Inkling2MoE(MoE):
             self.experts.expert_activation = activation
         else:
             cast(GroupedExperts, self.experts).expert_activation_grouped = activation
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        padding_mask: torch.Tensor | None = None,
-        cp_mesh: DeviceMesh | None = None,
-        *,
-        visit: int = 0,
-    ) -> torch.Tensor:
-        """Route tokens through Inkling2's experts for the given loop visit.
-
-        Args:
-            x: Tensor of shape [..., hidden], with arbitrary leading dimensions.
-            padding_mask: Optional boolean tensor matching ``x.shape[:-1]`` where true
-                entries mark padded positions.
-            cp_mesh: Optional context-parallel mesh used by the router.
-            visit: Zero-based run index of this layer in the current forward pass (loop
-                pass index for a core layer). Stored on ``self.gate.router_replay`` inside
-                this call so submodule activation checkpointing repeats the assignment on
-                backward recomputation.
-
-        Returns:
-            Tensor of shape [..., hidden] with the same shape and dtype as ``x``.
-        """
-        if isinstance(self.gate, Gate) and self.gate.router_replay is not None:
-            # Bound to the MoE call so submodule checkpointing (wrapping layer.mlp)
-            # as well as whole-layer checkpointing sees the same visit on recompute.
-            self.gate.router_replay.visit = visit
-        return super().forward(x, padding_mask=padding_mask, cp_mesh=cp_mesh)
 
 
 class Inkling2LMHead(LMHead):

@@ -33,6 +33,7 @@ from torch.distributed.fsdp import MixedPrecisionPolicy
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.mtp import MTPConfig
+from nemo_automodel.components.models.common.packing import configure_packing_for_models
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.deepseek_v4 import fsdp as dsv4_fsdp
 from nemo_automodel.components.models.deepseek_v4 import model as dsv4_model_module
@@ -118,6 +119,21 @@ def _make_model(config: DeepseekV4Config) -> DeepseekV4ForCausalLM:
                 p.zero_()
     model.eval()
     return model
+
+
+def test_prepared_keep_mask_blocks_other_documents() -> None:
+    torch.manual_seed(7)
+    config = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[0])
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"))
+    contract = configure_packing_for_models([model])
+    doc_ids = torch.tensor([[1, 1, 2, 2]])
+    mask = contract.prepare_attention_inputs(doc_ids)["attention_mask"]
+    inputs = torch.tensor([[4, 5, 6, 7]])
+    with torch.no_grad():
+        packed = model(inputs, attention_mask=mask).logits
+        alone = model(inputs[:, :2]).logits
+    torch.testing.assert_close(packed[:, :2], alone, rtol=1e-4, atol=1e-5)
 
 
 def test_fp32_config_constructs_all_floating_parameters_in_fp32():

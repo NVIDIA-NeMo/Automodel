@@ -27,7 +27,7 @@ Context parallelism shards the packed row and gathers keys per layer. Pipeline p
 from __future__ import annotations
 
 import itertools
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import TypedDict
 
@@ -73,7 +73,7 @@ from nemo_automodel.components.models.hy_v4_flash.layers import (
 )
 from nemo_automodel.components.models.hy_v4_flash.state_dict_adapter import HYV4FlashStateDictAdapter
 from nemo_automodel.components.models.hy_v4_flash.vision import HYV4FlashVisionTower
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MLP, MoE
 
@@ -450,6 +450,7 @@ class HYV4FlashForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMix
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         engram_process_group: dist.ProcessGroup | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
     ) -> HYV4FlashForCausalLM:
@@ -458,6 +459,7 @@ class HYV4FlashForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMix
             config,
             moe_config,
             backend,
+            moe_overrides=moe_overrides,
             engram_process_group=engram_process_group,
             logits_dtype=logits_dtype,
         )
@@ -468,6 +470,7 @@ class HYV4FlashForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMix
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         engram_process_group: dist.ProcessGroup | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
     ) -> None:
@@ -480,7 +483,11 @@ class HYV4FlashForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMix
         )
         if engram_process_group is None and dist.is_available() and dist.is_initialized():
             engram_process_group = dist.group.WORLD
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         moe_config = moe_config or build_moe_config(text, torch.bfloat16)
+        if moe_overrides:
+            moe_config = replace(moe_config, **moe_overrides)
         self.moe_config = moe_config
         if self.backend.compile_hc:
             compile_hc_cores()

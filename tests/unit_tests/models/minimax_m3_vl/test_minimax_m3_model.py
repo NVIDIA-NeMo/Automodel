@@ -79,3 +79,17 @@ def test_non_per_head_qk_norm_rejected(backend):
     cfg = MiniMaxM3VLTextConfig(torch_dtype="float32", **{**TINY_CFG, "qk_norm_type": "per_layer"})
     with pytest.raises(AssertionError):
         MiniMaxM3SparseForCausalLM(cfg, backend=backend)
+
+
+@pytest.mark.parametrize("fixture", ["model", "vlm_model"])
+def test_moe_overrides_reach_backbone_gates(fixture, request, backend, clean_router_replay_registry: None):
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    original = request.getfixturevalue(fixture)
+    config = original.config
+    overrides = {"enable_routing_replay": True}
+    model = type(original).from_config(config, backend=backend, moe_overrides=overrides)
+    gates = [layer.mlp.gate for layer in model.model.layers.values() if isinstance(layer.mlp, MoE)]
+    assert gates and RouterReplay.instances() == [gate.router_replay for gate in gates]
+    with pytest.raises(ValueError, match="both moe_config and moe_overrides"):
+        type(original).from_config(config, model.model.moe_config, backend, moe_overrides={})

@@ -74,6 +74,7 @@ The nGPT renormalization after each optimizer step stays correct for every TP an
 | `loop_schedule` | A `LoopSchedule` that draws the number of recurrent loops per step, optionally one loop on a rotating group of data-parallel ranks. The recipe draws each step's count and passes it to the forward as `num_loops`. With more than one data-parallel rank, `fsdp_root_layers` must cover the recurrent block (otherwise FSDP2 parallelization raises an error), even when every rank draws the same count. |
 | `truncation_depth` | Backpropagates through the last loops only. |
 | `checkpoint_group_size`, `checkpoint_free_layers` | Grouped activation checkpointing. Replaces `distributed.activation_checkpointing`. |
+| `max_pinned_checkpoint_bytes` | Per-forward budget for saving grouped checkpoint inputs in pinned CPU memory. The default `0` keeps those inputs on the device. This also works for whole-pack training with delayed FP8. |
 | `fsdp_root_layers` | Blocks kept in the root FSDP unit, for example `16-55` for the recurrent block. |
 
 `loop_schedule` is built from its own `_target_`:
@@ -90,6 +91,59 @@ model:
 ```
 
 Packed sequences need `model.backend.attn: te`. Unpacked batches use SDPA.
+
+### Fixed Output Groups in a Custom Trainer
+
+Fixed output groups run the output blocks and loss one group at a time to reduce peak accelerator memory. The caller supplies packed THD inputs, shifted targets in the original packed order, and `-100` for ignored targets.
+
+Use float32 or bfloat16 with one microbatch per optimizer step and no gradient scaling. Use a single device or world-size FSDP2/HSDP without tensor or context parallelism. For FSDP, wrap each output block and the LM head separately on the root's mesh before wrapping the model. Keep the recurrent blocks in the root unit.
+
+Every participating rank must enter exactly one session per optimizer update, including ranks with partial packs or no supervised targets. The step uses whole-pack execution if any rank cannot form the requested equal-row groups of complete documents. An active FP8 autocast, configured Transformer Engine FP8 or NVFP4, or other incompatible precision selects whole-pack execution. Grouped activation checkpointing and its pinned input budget are available on the whole-pack path, including with delayed FP8.
+
+The following step assumes the model is in training mode and the optimizer has the nGPT projection hook described above. The packed batch supplies `qkv_format="thd"`, positions, and cumulative sequence lengths. The loss runs the head on every participating rank for each group, including groups with no supervised targets.
+
+```python
+import torch.distributed as dist
+import torch.nn.functional as F
+
+
+def packed_step(model, optimizer, batch, targets, group_rows):
+    optimizer.zero_grad(set_to_none=True)
+    count = targets.ne(-100).sum()
+    dp_size = 1
+    if dist.is_initialized():
+        dist.all_reduce(count)
+        dp_size = dist.get_world_size()
+    scale = dp_size / count.clamp_min(1).float()
+
+    def loss_sum(hidden, labels):
+        logits = model.lm_head(hidden)
+        return F.cross_entropy(logits.float(), labels.reshape(-1), reduction="sum", ignore_index=-100)
+
+    with model.fixed_output_step(group_rows=group_rows) as step:
+        output = model(**batch, compute_logits=False, fixed_output_step=step)
+        split = "fixed_output_prefix" in output
+        if split:
+            grouped = step.backward_tails(
+                output["fixed_output_prefix"], targets=targets, scale=scale, loss_sum=loss_sum
+            )
+            local_loss = grouped.local_loss_sum
+        else:
+            step.finish_full_forward()
+            local_loss = loss_sum(output["hidden_states"][-1], targets)
+
+    if split:
+        with step.outer_backward():
+            grouped.prefix_loss.backward()
+    else:
+        (local_loss * scale).backward()
+    optimizer.step()
+    return local_loss.detach()
+```
+
+A distributed FSDP2 regression checks the summed loss, input gradients, reduced parameter gradients, and weights after SGD across split, whole-pack fallback, and split again. It compares against whole-pack execution with absolute tolerance `3e-6` and relative tolerance `3e-5`.
+
+In an isolated Blackwell test with 4,096 packed rows, hidden size 128, vocabulary size 4,096, BF16 compute, and FP32 cross-entropy, four fixed groups reduced peak incremental PyTorch allocation from 261 MiB to 75 MiB. Forward-plus-backward time rose from 10.4 ms to 15.6 ms, and summed loss differed by 0.0039 on a sum of 34,083.
 
 ## Model Reference
 
