@@ -51,6 +51,7 @@ from nemo_automodel.components.moe import layers as shared_moe_layers
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.parallelizer import apply_ac
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.components.utils import model_utils
 from tests.unit_tests.models.ernie5_5.conftest import checkpoint_config, checkpoint_style_config
 
@@ -180,6 +181,34 @@ def test_framework_constructor_parallelizer_and_expert_parallel_capability():
     keys = model.state_dict_adapter.get_hf_state_dict_keys(model.state_dict())
     assert len(keys) == len(set(keys)) == _expected_hf_keys(model.config) == 1611
     assert not model.backend.enable_fsdp_optimizations
+
+
+def test_decoder_replays_before_gathering_per_expert_scales(clean_router_replay_registry: None) -> None:
+    model = Ernie5_5_MoeForCausalLM.from_config(
+        _tiny_config(), _eager_backend(), moe_overrides={"enable_routing_replay": True}
+    )
+    model.initialize_weights()
+    gates = [layer.moe.gate for layer in model.model.layers if layer.is_moe]
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+    gate = gates[0]
+    with torch.no_grad(), RouterReplay.record():
+        gate.routed_scaling_factor_param.copy_(torch.arange(1.0, 5.0))
+        model(_tokens(8))
+    targets = [(ids + 1) % 4 for ids in RouterReplay.collect()]
+    x = torch.randn(8, gate.dim)
+    with RouterReplay.replay([target.short() for target in targets]):
+        weights, indices, _ = gate(x, torch.ones(8, dtype=torch.bool), None)
+        torch.testing.assert_close(indices, targets[0])
+        scores = (x @ gate.weight.T).sigmoid() + (x @ gate.weight_1.T).sigmoid()
+        selected = scores.gather(1, targets[0])
+        expected = selected / selected.sum(1, keepdim=True) * (targets[0] + 1)
+        torch.testing.assert_close(weights, expected)
+        weights.sum().backward()
+    assert gate.weight.grad.abs().sum() > 0 and gate.weight_1.grad.abs().sum() > 0
+    torch.testing.assert_close(
+        gate.routed_scaling_factor_param.grad,
+        torch.zeros(4).scatter_add_(0, indices.flatten(), (selected / selected.sum(1, keepdim=True)).flatten()),
+    )
 
 
 def test_from_config_and_default_backend():

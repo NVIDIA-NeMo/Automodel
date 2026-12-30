@@ -100,7 +100,7 @@ from nemo_automodel.components.models.ernie5_5.mtp_router import Ernie5_5MTPRout
 from nemo_automodel.components.models.ernie5_5.parallelization import PARALLELIZER
 from nemo_automodel.components.models.ernie5_5.state_dict_adapter import Ernie5_5StateDictAdapter
 from nemo_automodel.components.models.glm_moe_dsa.kernels.cudnn_dsa import CudnnDsaPackedMetadata
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides, routing_replay_enabled
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str
 
@@ -670,21 +670,31 @@ class Ernie5_5_MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin)
         supports_thd: bool = True
 
     @classmethod
-    def from_config(cls, config: Ernie5_5Config, backend: BackendConfig | None = None) -> Ernie5_5_MoeForCausalLM:
+    def from_config(
+        cls, config: Ernie5_5Config, backend: BackendConfig | None = None, *, moe_overrides: MoEOverrides | None = None
+    ) -> Ernie5_5_MoeForCausalLM:
         """Construct the model through AutoModel's configuration entry point.
 
         Args:
             config: Model configuration with ``num_nextn_predict_layers == 0``. It is not modified.
             backend: Backend selection. None selects cuDNN DSA attention (the class docstring states what it
                 requires) with the torch expert, dispatcher and linear backends.
+            moe_overrides: Optional enable_routing_replay switch for decoder layers.
 
         Returns:
             The model, with parameters allocated and not initialized from a checkpoint.
         """
-        return cls(config, backend)
+        if moe_overrides is None:
+            return cls(config, backend)
+        return cls(config, backend, moe_overrides=moe_overrides)
 
     def __init__(
-        self, config: Ernie5_5Config, backend: BackendConfig | None = None, *, logits_dtype: torch.dtype | None = None
+        self,
+        config: Ernie5_5Config,
+        backend: BackendConfig | None = None,
+        *,
+        moe_overrides: MoEOverrides | None = None,
+        logits_dtype: torch.dtype | None = None,
     ) -> None:
         """Validate the configuration and the backend, then build the decoder and the checkpoint adapter.
 
@@ -692,6 +702,7 @@ class Ernie5_5_MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin)
             config: Model configuration with ``num_nextn_predict_layers == 0``. It is not modified.
             backend: Backend selection. None selects cuDNN DSA attention (the class docstring states what it
                 requires) with the torch expert, dispatcher and linear backends.
+            moe_overrides: Optional enable_routing_replay switch for decoder layers.
             logits_dtype: Dtype of the LM head's logits; None keeps the head's weight dtype.
 
         Raises:
@@ -721,6 +732,7 @@ class Ernie5_5_MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin)
             n_expert_groups=1,
             n_limited_groups=1,
             train_gate=True,
+            enable_routing_replay=routing_replay_enabled(moe_overrides),
             gate_bias_update_factor=0.0,
             aux_loss_coeff=0.0,
             score_func="sigmoid",

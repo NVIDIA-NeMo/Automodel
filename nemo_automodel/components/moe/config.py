@@ -14,12 +14,29 @@
 
 """MoE model configuration."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias
 
 import torch
 
 from nemo_automodel.shared.utils import dtype_from_str
+
+# Scalar MoEConfig fields accepted by model constructors via moe_overrides.
+MoEOverrides: TypeAlias = Mapping[str, bool | int | float | str | torch.dtype | None]
+
+
+def routing_replay_enabled(overrides: MoEOverrides | None) -> bool:
+    """Read the replay switch for models with otherwise fixed routing and expert settings."""
+    if not overrides:
+        return False
+    unsupported = set(overrides) - {"enable_routing_replay"}
+    if unsupported:
+        raise ValueError(f"This model only supports enable_routing_replay in moe_overrides, got {sorted(unsupported)}")
+    enabled = overrides["enable_routing_replay"]
+    if not isinstance(enabled, bool):
+        raise ValueError("enable_routing_replay must be a boolean")
+    return enabled
 
 
 @dataclass(kw_only=True)
