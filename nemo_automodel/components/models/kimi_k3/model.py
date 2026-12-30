@@ -41,6 +41,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.cudnn_sparse_attention import cudnn_sparse_attention
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.common.packing import (
     flatten_packed_sequence_metadata,
     is_indexed_packed_mask,
@@ -748,9 +749,7 @@ class KimiMLAAttention(nn.Module):
                 allowed = attention_mask[:, 0, :, :seq_length].eq(0)
             sparse_keep = self._select_sparse_keys(hidden_states, query_input, allowed).unsqueeze(1)
             if self.backend.attn == "eager":
-                attention_mask = torch.zeros(
-                    sparse_keep.shape, dtype=hidden_states.dtype, device=hidden_states.device
-                ).masked_fill_(~sparse_keep, torch.finfo(hidden_states.dtype).min)
+                attention_mask = convert_bool_4d_mask_to_additive(sparse_keep, hidden_states.dtype)
         q_pass, q_rot = torch.split(q_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states)

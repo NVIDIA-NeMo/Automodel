@@ -38,6 +38,7 @@ FLASH_VARLEN_KWARGS = ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_le
 __all__ = [
     "FLASH_VARLEN_KWARGS",
     "PackedSeqParams",
+    "convert_bool_4d_mask_to_additive",
     "indexed_mask_to_4d_block_causal",
     "packed_seq_params_from_doc_ids",
     "restrict_4d_mask_to_sliding_window",
@@ -65,6 +66,24 @@ class PackedSeqParams:
     cu_seqlens: torch.Tensor
     max_seqlen: int
     doc_ids: torch.Tensor
+
+
+def convert_bool_4d_mask_to_additive(attention_mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Convert a boolean attention keep-mask to an additive attention bias.
+
+    Args:
+        attention_mask: Tensor of shape [batch, heads, query, key], where True
+            allows attention. Other ranks and non-boolean tensors pass through.
+        dtype: Floating-point dtype for the additive bias.
+
+    Returns:
+        A new tensor on the same device and of the same shape, with zero for
+        allowed keys and the most negative finite value of ``dtype`` elsewhere.
+        Non-target inputs are returned by identity. The input is never modified.
+    """
+    if attention_mask.ndim != 4 or attention_mask.dtype != torch.bool:
+        return attention_mask
+    return torch.where(attention_mask, attention_mask.new_zeros((), dtype=dtype), torch.finfo(dtype).min)
 
 
 def packed_seq_params_from_doc_ids(doc_ids: torch.Tensor) -> PackedSeqParams:

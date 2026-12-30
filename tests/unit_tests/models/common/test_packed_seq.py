@@ -17,11 +17,38 @@ import torch
 
 from nemo_automodel.components.models.common.packed_seq import (
     PackedSeqParams,
+    convert_bool_4d_mask_to_additive,
     indexed_mask_to_4d_block_causal,
     packed_seq_params_from_doc_ids,
     restrict_4d_mask_to_sliding_window,
     to_flash_attention_kwargs,
 )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+@pytest.mark.parametrize("query,key", [(3, 3), (2, 5)])
+def test_convert_bool_4d_mask_to_additive(dtype: torch.dtype, query: int, key: int) -> None:
+    keep = (torch.arange(key) % 2 == 0).expand(2, 3, query, key)
+    before = keep.clone()
+    bias = convert_bool_4d_mask_to_additive(keep, dtype)
+    assert bias.shape == keep.shape and bias.device == keep.device and bias.dtype == dtype
+    assert (bias[before] == 0).all()
+    assert (bias[~before] == torch.finfo(dtype).min).all()
+    assert torch.equal(keep, before)
+
+
+@pytest.mark.parametrize(
+    "mask",
+    [
+        torch.tensor([[True, False]]),
+        torch.ones(1, 2, 3, dtype=torch.bool),
+        torch.tensor([[[[0, 1]]]], dtype=torch.int64),
+        torch.tensor([[[[0.0, 1.0]]]]),
+        torch.tensor([[[[0.0, -23.0]]]], dtype=torch.float16),
+    ],
+)
+def test_other_masks_pass_through_by_identity(mask: torch.Tensor) -> None:
+    assert convert_bool_4d_mask_to_additive(mask, torch.bfloat16) is mask
 
 
 def _block_causal_from_cu_seqlens(cu_seqlens: torch.Tensor, total: int) -> torch.Tensor:

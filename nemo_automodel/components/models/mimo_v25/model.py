@@ -34,7 +34,10 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
-from nemo_automodel.components.models.common.packed_seq import restrict_4d_mask_to_sliding_window
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    restrict_4d_mask_to_sliding_window,
+)
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -48,13 +51,6 @@ from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MLP, MoE
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
-
-
-def _convert_bool_4d_mask_to_additive(mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    if mask.ndim != 4 or mask.dtype != torch.bool:
-        return mask
-    additive = torch.zeros(mask.shape, dtype=dtype, device=mask.device)
-    return additive.masked_fill(~mask, torch.finfo(dtype).min)
 
 
 def _fallback_additive_mask(
@@ -90,7 +86,7 @@ def _ensure_additive_mask(
 ) -> torch.Tensor:
     if mask is None or not isinstance(mask, torch.Tensor):
         return _fallback_additive_mask(batch_size, seq_len, dtype, device, attention_mask, sliding_window)
-    return _convert_bool_4d_mask_to_additive(mask, dtype)
+    return convert_bool_4d_mask_to_additive(mask, dtype)
 
 
 def _derive_padding_mask(attention_mask: torch.Tensor) -> torch.Tensor:
