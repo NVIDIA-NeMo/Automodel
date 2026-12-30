@@ -33,6 +33,8 @@ import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
+from nemo_automodel._transformers.capabilities import attach_capabilities_and_validate
+from nemo_automodel._transformers.model_capabilities import ModelCapabilities, query_capabilities
 from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     CpVisionFrameShardingConfig,
@@ -101,6 +103,50 @@ def _build_model() -> Qwen3_8_FlashNextForConditionalGeneration:
     )
     model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.float32)
     return model.eval()
+
+
+def test_packed_mrope_cp_capability_on_attached_model() -> None:
+    model = attach_capabilities_and_validate(_build_model(), None)
+    assert model.supports.supports_packed_mrope_cp
+    assert query_capabilities(model) == ModelCapabilities(
+        supports_cp=True,
+        supports_pp=True,
+        supports_ep=True,
+        supports_mtp_cp=True,
+        supports_cp_vision_frame_sharding=True,
+        supports_packed_mrope_cp=True,
+    )
+
+
+def test_image_counts_keep_their_positional_slot_on_cp1() -> None:
+    model = _build_model()
+    layout, padding = _ROWS["placeholders_at_edges_and_text_rank"]
+    batch = _pack(model, layout, padding=padding).inputs
+    counts = torch.tensor([2])
+    assert batch["image_grid_thw"].shape == (2, 3)
+
+    with torch.no_grad(), torch.compiler.set_stance("force_eager"):
+        expected = model(**batch, n_images_per_sample=counts).logits
+        positional = model(
+            batch["input_ids"],
+            batch["attention_mask"],
+            batch["position_ids"],
+            None,  # inputs_embeds
+            None,  # labels
+            None,  # past_key_values
+            None,  # use_cache
+            0,  # logits_to_keep
+            None,  # output_hidden_states
+            batch["pixel_values"],
+            batch["image_grid_thw"],
+            batch["mm_token_type_ids"],
+            counts,
+            _packed_seq_ids=batch["_packed_seq_ids"],
+        ).logits
+    assert torch.equal(positional, expected)
+
+    with pytest.raises(ValueError, match="context-parallel sharder only"):
+        model(**batch, image_feature_index=torch.full_like(batch["input_ids"], -1))
 
 
 def _token_loss(logits: torch.Tensor, labels: torch.Tensor, supervised_tokens: int) -> torch.Tensor:

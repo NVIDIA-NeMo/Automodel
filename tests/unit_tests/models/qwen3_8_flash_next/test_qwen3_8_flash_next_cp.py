@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -34,7 +33,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 )
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareGatedDeltaNet
-from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
+from nemo_automodel.components.models.qwen3_8_flash_next.config import (
+    Qwen3_8_FlashNextConfig,
+    Qwen3_8_FlashNextTextConfig,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
     shard_batch_for_qwen3_8_flash_next_cp,
@@ -165,7 +167,7 @@ def _freqs(sequence_length: int) -> torch.Tensor:
 def test_model_advertises_and_returns_its_contiguous_cp_sharder() -> None:
     model = object.__new__(Qwen3_8_FlashNextForConditionalGeneration)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(text_config=SimpleNamespace(indexer_compress_ratio=4))
+    model.config = Qwen3_8_FlashNextConfig(text_config={"indexer_compress_ratio": 4})
 
     prepared = model.prepare_model_inputs_for_cp({}, num_chunks=1)
 

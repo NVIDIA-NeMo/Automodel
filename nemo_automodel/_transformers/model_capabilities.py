@@ -59,6 +59,8 @@ class ModelCapabilities:
         supports_mtp_cp_pp: MTP training with context and pipeline parallelism.
         supports_cp_vision_frame_sharding: Frame-level vision-tower sharding over
             context-parallel ranks.
+        supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
+            and boundaries for contiguous packed documents with no padding between them.
     """
 
     supports_tp: bool = False
@@ -69,6 +71,7 @@ class ModelCapabilities:
     supports_mtp_cp: bool = False
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
+    supports_packed_mrope_cp: bool = False
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -78,8 +81,6 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
     converts them to the canonical :class:`ModelCapabilities` so callers see a
     single, stable type.
     """
-    if isinstance(caps_obj, ModelCapabilities):
-        return caps_obj
     return ModelCapabilities(
         supports_tp=bool(caps_obj.supports_tp),
         supports_cp=bool(caps_obj.supports_cp),
@@ -89,6 +90,7 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp=bool(getattr(caps_obj, "supports_mtp_cp", False)),
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
+        supports_packed_mrope_cp=isinstance(caps_obj, ModelCapabilities) and caps_obj.supports_packed_mrope_cp,
     )
 
 

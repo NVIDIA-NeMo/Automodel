@@ -50,6 +50,7 @@ from torch.distributed.device_mesh import DeviceMesh
 from transformers.cache_utils import Cache
 from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutputWithPast
 
+from nemo_automodel._transformers.model_capabilities import ModelCapabilities as BaseModelCapabilities
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     contiguous_local_indices,
@@ -785,6 +786,9 @@ class Qwen3_8_FlashNextModel(nn.Module):
                 for text and 1 for image placeholders. It is read only with
                 ``pixel_values``; when omitted there, it is derived from the
                 image placeholder IDs.
+            image_feature_index: Optional ``torch.int64`` tensor of shape ``[batch, local_sequence]``.
+                The CP sharder slices it contiguously along the sequence with the tokens. Image placeholders
+                store global row indices into the merged features across documents. Text and padding hold -1.
             past_key_values: Cache state; unsupported for training.
             output_hidden_states: Capture decoder HC states.
             _qwen3_8_flash_next_cp_context: Internal contiguous CP metadata with replicated
@@ -850,7 +854,6 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     # so a frozen tower (or a fully frozen model) keeps the exact FP32 values
     # instead of their BF16 rounding.
     _keep_in_fp32_modules = ["rotary_emb", "rotary_pos_emb"]
-    supports_packed_mrope_cp = True
     _owns_cp_attention = True
     # The batched collaters hand packed documents over as document IDs.
     packed_mask_type: PackedMaskType = "document_ids"
@@ -865,7 +868,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     parallelizer = PARALLELIZER
 
     @dataclass(frozen=True)
-    class ModelCapabilities:
+    class ModelCapabilities(BaseModelCapabilities):
         """Validated distributed features for the QSA sparse-SFT path."""
 
         supports_tp: bool = False
@@ -874,6 +877,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_ep: bool = True
         supports_mtp_cp: bool = True
         supports_cp_vision_frame_sharding: bool = True
+        supports_packed_mrope_cp: bool = True
 
     @classmethod
     def from_config(
@@ -1177,16 +1181,13 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         del num_chunks
         # Image input is numbered on the whole rows by the batch sharder, which then slices the
         # numbering with the sequence; the forward reads this rank's slice of it.
-        vision_config = getattr(self.config, "vision_config", None)
         return {
             "cp_sharder": ContextParallelSharder(
                 shard_batch=partial(
                     shard_batch_for_qwen3_8_flash_next_cp,
                     pad_multiple=self.config.text_config.indexer_compress_ratio,
-                    image_token_id=getattr(self.config, "image_token_id", None),
-                    spatial_merge_size=(
-                        getattr(vision_config, "spatial_merge_size", None) if vision_config is not None else None
-                    ),
+                    image_token_id=self.config.image_token_id,
+                    spatial_merge_size=self.config.vision_config.spatial_merge_size,
                 ),
                 local_token_global_indices=contiguous_local_indices,
             )
@@ -1206,13 +1207,13 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
-        image_feature_index: torch.Tensor | None = None,
         n_images_per_sample: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
         mtp_per_depth_input_ids: tuple[torch.Tensor, ...] | None = None,
         mtp_per_depth_position_ids: tuple[torch.Tensor, ...] | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
+        image_feature_index: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Qwen3_8_FlashNextCausalLMOutput | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the decoder on text or image-text input and project final HC-mixed states.
@@ -1262,6 +1263,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 Unused: the head runs at the decoder's own positions.
             _qwen3_8_flash_next_cp_context: Internal contiguous CP metadata with replicated
                 raw-ID/padding tensors of shape ``[batch, global_sequence]``.
+            image_feature_index: Optional ``torch.int64`` tensor of shape ``[batch, local_sequence]``.
+                The CP sharder slices it contiguously along the sequence with the tokens. Image placeholders
+                store global row indices into the merged features across documents. Text and padding hold -1.
             **kwargs: Text-attention backend metadata.
 
         Returns:
@@ -1277,8 +1281,9 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             training) and int32 ``[batch, sequence]`` packed-document indices.
 
         Raises:
-            NotImplementedError: For video input, and for image input combined
-                with context parallelism or pipeline parallelism.
+            NotImplementedError: For video input, image input under pipeline parallelism, or image
+                input under context parallelism without the index from the model's batch sharder.
+            ValueError: If image input includes ``image_feature_index`` without context parallelism.
         """
         del labels, n_images_per_sample, mtp_per_depth_input_ids, mtp_per_depth_position_ids
         if use_cache:

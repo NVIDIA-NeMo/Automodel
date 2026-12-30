@@ -16,6 +16,7 @@ import logging
 import sys
 import types
 from contextlib import nullcontext
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,8 @@ import pytest
 import torch
 import torch.nn as nn
 
+from nemo_automodel._transformers.capabilities import attach_capabilities_and_validate
+from nemo_automodel._transformers.model_capabilities import ModelCapabilities
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
@@ -502,14 +505,28 @@ def test_run_train_step_supports_tensor_outputs(monkeypatch: pytest.MonkeyPatch,
     assert recipe.optimizer[0].zero_grad_called
 
 
+class _PackedMropeModel(_TensorModel):
+    @dataclass(frozen=True)
+    class ModelCapabilities(ModelCapabilities):
+        supports_packed_mrope_cp: bool = True
+
+
+class _FrameShardingModel(_TensorModel):
+    @dataclass(frozen=True)
+    class ModelCapabilities(ModelCapabilities):
+        supports_cp_vision_frame_sharding: bool = True
+
+
 @pytest.mark.cuda(False)
-def test_forward_backward_step_routes_thd_batch_through_te(monkeypatch):
+@pytest.mark.parametrize("packed_mrope", [False, True])
+def test_forward_backward_step_routes_thd_batch_to_sharder(monkeypatch: pytest.MonkeyPatch, packed_mrope: bool) -> None:
     recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
     recipe.dist_env = SimpleNamespace(device="cpu")
     recipe.device_mesh = None
     recipe.mesh_context = SimpleNamespace(cp_size=2)
     recipe.processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=7))
-    recipe.model_parts = [_TensorModel()]
+    model = _PackedMropeModel() if packed_mrope else _TensorModel()
+    recipe.model_parts = [attach_capabilities_and_validate(model, None)]
     recipe.pp_enabled = False
     recipe.magi = SimpleNamespace(enabled=False)
     recipe.distributed_config = None
@@ -530,13 +547,20 @@ def test_forward_backward_step_routes_thd_batch_through_te(monkeypatch):
         lambda *args, **kwargs: torch.tensor(1.0, requires_grad=True),
     )
 
+    batch = {
+        "input_ids": torch.tensor([[1, 2]]),
+        "labels": torch.tensor([[2, -100]]),
+        "qkv_format": "thd",
+    }
+    if packed_mrope:
+        batch.update(
+            position_ids=torch.zeros((3, 1, 2), dtype=torch.long),
+            seq_lens=torch.tensor([[1, 1]]),
+            seq_lens_padded=torch.tensor([[1, 1]]),
+        )
     recipe._forward_backward_step(
         idx=0,
-        batch={
-            "input_ids": torch.tensor([[1, 2]]),
-            "labels": torch.tensor([[2, -100]]),
-            "qkv_format": "thd",
-        },
+        batch=batch,
         loss_buffer=[],
         num_label_tokens=1,
         num_batches=1,
@@ -550,12 +574,13 @@ def test_forward_backward_step_routes_thd_batch_through_te(monkeypatch):
 
 
 @pytest.mark.cuda(False)
-def test_forward_backward_step_rejects_mrope_thd_with_context_parallelism():
+@pytest.mark.parametrize("model_cls", [_TensorModel, _FrameShardingModel])
+def test_forward_backward_step_rejects_mrope_thd_with_context_parallelism(model_cls: type[_TensorModel]) -> None:
     recipe = FinetuneRecipeForVLM.__new__(FinetuneRecipeForVLM)
     recipe.dist_env = SimpleNamespace(device="cpu")
     recipe.device_mesh = None
     recipe.mesh_context = SimpleNamespace(cp_size=2)
-    recipe.model_parts = [_TensorModel()]
+    recipe.model_parts = [attach_capabilities_and_validate(model_cls(), None)]
     recipe.pp_enabled = False
     recipe.magi = SimpleNamespace(enabled=False)
 
