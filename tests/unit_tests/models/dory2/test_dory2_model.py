@@ -167,8 +167,8 @@ def test_model_rechecks_a_config_changed_after_its_own_checks(field, value, matc
         Dory2ForCausalLM(config, backend=reference_backend())
 
 
-@pytest.mark.parametrize("version,ok", [(None, False), ("0.4.1", False), ("0.5.2", True)])
-def test_fla_kernel_requires_a_grouped_key_release(monkeypatch, version, ok):
+@pytest.mark.parametrize("version,ok", [(None, False), ("0.4.1", False), ("0.5.2", False), ("0.6.2", True)])
+def test_fla_kernel_requires_long_context_support(monkeypatch, version, ok):
     """The fla kernel is checked against the installed fla-core version, not its docstring (stripped by -OO)."""
     pytest.importorskip("fla.ops.gated_delta_rule")
     monkeypatch.setattr(gdp, "_fla_version", lambda: None if version is None else Version(version))
@@ -178,7 +178,7 @@ def test_fla_kernel_requires_a_grouped_key_release(monkeypatch, version, ok):
         if ok:
             assert callable(gdp._fla_gated_delta_rule())
         else:
-            with pytest.raises(ImportError, match="0.5.2"):
+            with pytest.raises(ImportError, match="0.6.2"):
                 gdp._fla_gated_delta_rule()
     finally:
         gdp._fla_gated_delta_rule.cache_clear()

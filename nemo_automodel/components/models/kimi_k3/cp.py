@@ -48,6 +48,7 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
 from nemo_automodel.components.distributed.cp_vision_frame_shard import all_gather_sequence as all_gather_sequence
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.glm_moe_dsa.kernels.cudnn_dsa import (
     CudnnDsaPackedMetadata,
     prepare_cudnn_dsa_packed_metadata,
@@ -343,8 +344,7 @@ def build_document_causal_mask(
         Additive mask tensor of shape [batch, 1, query_sequence, key_sequence].
     """
     allowed = document_causal_allowed(q_doc_ids, kv_doc_ids, q_global_start=q_global_start)
-    min_value = torch.finfo(dtype).min
-    return torch.zeros(allowed.shape, dtype=dtype, device=allowed.device).masked_fill_(~allowed, min_value).unsqueeze(1)
+    return convert_bool_4d_mask_to_additive(allowed.unsqueeze(1), dtype)
 
 
 def _document_causal_block_mask(
