@@ -45,6 +45,7 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -57,7 +58,10 @@ from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
+from nemo_automodel.components.distributed.activation_checkpointing import (
+    CheckpointInputOffload,
+    unwrap_checkpoint_wrapper,
+)
 from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.packing import PackedMaskType
@@ -108,6 +112,7 @@ class Dory2Model(nn.Module):
         *,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        checkpoint_input_offload: CheckpointInputOffload | None = None,
     ) -> None:
         """Create the modules.
 
@@ -116,11 +121,13 @@ class Dory2Model(nn.Module):
             backend: Kernel selection, passed to every layer.
             checkpoint_group_size: See :class:`Dory2ForCausalLM`.
             checkpoint_free_layers: See :class:`Dory2ForCausalLM`.
+            checkpoint_input_offload: Shared pinned budget for the model's checkpoint inputs.
         """
         super().__init__()
         self.config = config
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
+        self._checkpoint_input_offload = checkpoint_input_offload
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList([Dory2DecoderLayer(config, i, backend) for i in range(config.num_hidden_layers)])
         self.norm_f = Dory2RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -243,7 +250,7 @@ class Dory2Model(nn.Module):
         conditions = tuple(self.loop_conditions(depth) for depth in depths)
         active = len(depths)
         tokens = input_h.shape[0]
-        stream = layout.prefix_stream(active)
+        full_stream = stream = layout.prefix_stream(active)
         state = input_h
         finished = []
         for loop in range(depths[0]):
@@ -283,7 +290,7 @@ class Dory2Model(nn.Module):
 
         state = torch.cat([state, *reversed(finished)])
         cond = torch.stack([table[-1] for table in conditions])
-        h = self._run_segment(output_layers, state, layout.prefix_stream(len(depths)), cond, 0, None)
+        h = self._run_segment(output_layers, state, full_stream, cond, 0, None)
         return h if layout.inverse_order is None else h.index_select(0, layout.inverse_order)
 
     def _run_segment(
@@ -329,12 +336,14 @@ class Dory2Model(nn.Module):
             return x
 
         first_free = len(self.layers) - self.checkpoint_free_layers
+        offload = self._checkpoint_input_offload
         for start in range(0, len(layers), group_size):
             group = layers[start : start + group_size]
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group, cond)
             else:
-                h = checkpoint(run_group, h, group, cond, use_reentrant=False)
+                with offload.save(h) if offload is not None else nullcontext():
+                    h = checkpoint(run_group, h, group, cond, use_reentrant=False)
             if all_hidden is not None:
                 all_hidden.append(h)
         return h
@@ -404,6 +413,13 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive layers of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-layer activation checkpointing.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` layers are never checkpointed.
+        max_pinned_checkpoint_bytes: Maximum live pinned CPU bytes for activations and conditioning saved by the
+            model's grouped checkpoints across all outstanding forwards on this rank. Zero (the default) uses
+            accelerator storage. Eligible tensors stay on the accelerator once the budget is exhausted. Copies
+            occur on the execution stream and inputs are restored when checkpoint replay requests them.
+        gdp_workspace_tokens: Soft token limit per GDP call in local packed training. Splits at physical
+            document boundaries, from ``cu_seqlens_padded`` when supplied for THD or the per-token IDs of
+            multi-document rows. An oversized document runs intact. Zero keeps the whole-pack path.
         fsdp_root_layers: Layers (``"14-37"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run with a ``loop_schedule``:
             ranks may draw different loop counts, and per-layer units would then issue mismatched collectives.
@@ -441,6 +457,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         loop_schedule: LoopSchedule | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        max_pinned_checkpoint_bytes: int = 0,
+        gdp_workspace_tokens: int = 0,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -449,7 +467,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For an invalid ``config`` (checked again here, since overrides can follow its own checks),
-                negative ``checkpoint_group_size`` / ``checkpoint_free_layers`` or unparsable ``fsdp_root_layers``.
+                negative checkpoint options, a pinned input budget without grouped checkpointing, an invalid GDP workspace size,
+                or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         config.validate_layer_type()
@@ -457,11 +476,17 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
         super().__init__(config)
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
+        input_offload = CheckpointInputOffload(max_pinned_checkpoint_bytes) if max_pinned_checkpoint_bytes else None
+        if input_offload is not None and not checkpoint_group_size:
+            raise ValueError("Checkpoint input offload requires grouped activation checkpointing")
         self.backend = (
             backend
             if backend is not None
             else BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", rope_fusion=False)
         )
+        if type(gdp_workspace_tokens) is not int or gdp_workspace_tokens < 0:
+            raise ValueError("gdp_workspace_tokens must be a nonnegative integer")
+        self.gdp_workspace_tokens = gdp_workspace_tokens
         self.loop_schedule = loop_schedule
         self._uses_tensor_parallel = False
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
@@ -470,6 +495,7 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             self.backend,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            checkpoint_input_offload=input_offload,
         )
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         self.post_init()
@@ -665,14 +691,18 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if cp is not None:
                 stream = _Stream(cp.conv.cu_seqlens.to(torch.int32), 0, cp=cp, fp8_recipe=fp8_recipe)
             else:
+                workspace_tokens = self.gdp_workspace_tokens if self.training else 0
                 offsets = kwargs.get("cu_seqlens")
                 max_seqlen = kwargs.get("max_seqlen")
-                padded_offsets = kwargs.get("cu_seqlens_padded") if document_num_loops is not None else None
+                padded_offsets = (
+                    kwargs.get("cu_seqlens_padded") if document_num_loops is not None or workspace_tokens else None
+                )
                 if offsets is not None and padded_offsets is not None:
-                    # The packed tensor includes inter-document padding. Its physical spans determine both
-                    # document membership and the maximum passed to the packed kernels.
+                    # Physical spans include inter-document padding and determine the packed kernel bounds.
                     offsets, max_seqlen = padded_offsets, None
-                stream = _thd_stream(offsets, max_seqlen, flat.shape[0], fp8_recipe)
+                stream = _thd_stream(
+                    offsets, max_seqlen, flat.shape[0], fp8_recipe, gdp_workspace_tokens=workspace_tokens
+                )
             hidden, all_hidden = self.model(flat, stream, num_loops, bool(output_hidden_states), document_num_loops)
             hidden = hidden.view(*inputs_embeds.shape[:-1], -1)
             if all_hidden is not None:
@@ -682,9 +712,8 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
             if use_cache and past_key_values is None:
                 past_key_values = Dory2Cache()
             cache = past_key_values if use_cache else None
-            document_ids = _document_ids(
-                attention_mask, kwargs.get("_packed_seq_ids"), rows, new_tokens, inputs_embeds.device
-            )
+            packed_seq_ids = kwargs.get("_packed_seq_ids")
+            document_ids = _document_ids(attention_mask, packed_seq_ids, rows, new_tokens, inputs_embeds.device)
             valid = document_ids > 0
             if cache is not None:
                 incremental = cache.tokens > 0
@@ -698,7 +727,12 @@ class Dory2ForCausalLM(HFCheckpointingMixin, Dory2PreTrainedModel, GenerationMix
                         else torch.ones(rows, cache.tokens + new_tokens, dtype=torch.bool, device=valid.device)
                     )
                 generation = _Generation(cache, rows, incremental, new_tokens, valid, key_mask)
-            stream = _rows_stream(document_ids, generation, fp8_recipe)
+            workspace_tokens = (
+                self.gdp_workspace_tokens
+                if self.training and (packed_seq_ids is not None or attention_mask is not None)
+                else 0
+            )
+            stream = _rows_stream(document_ids, generation, fp8_recipe, gdp_workspace_tokens=workspace_tokens)
             flat_hidden, flat_all = self.model(inputs_embeds[valid], stream, num_loops, bool(output_hidden_states))
             hidden = _scatter_rows(flat_hidden, valid)
             all_hidden = tuple(_scatter_rows(h, valid) for h in flat_all) if flat_all is not None else None

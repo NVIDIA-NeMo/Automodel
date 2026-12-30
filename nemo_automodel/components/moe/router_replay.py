@@ -64,7 +64,7 @@ from typing import Iterator, List
 
 import torch
 
-__all__ = ["RouterReplayMode", "RouterReplay", "replay_selection"]
+__all__ = ["RouterReplayMode", "RouterReplay", "replay_selection", "replay_and_gather"]
 
 
 class RouterReplayMode(Enum):
@@ -112,7 +112,7 @@ class RouterReplay:
 
         Returns:
             ``indices`` unchanged when no mode is active or while recording; the
-            stored target indices (moved to ``indices.device``) while replaying.
+            stored target indices on the native selection's device and dtype while replaying.
         """
         if self.mode == RouterReplayMode.RECORD:
             # Indices are integer selection ids carrying no gradient; detach so the
@@ -130,7 +130,7 @@ class RouterReplay:
                     "RouterReplay is in REPLAY mode but no target indices were set for this layer. "
                     "Call RouterReplay.replay(indices) / set_replay_indices(...) with one tensor per MoE layer."
                 )
-            target = self.target_indices.to(indices.device)
+            target = self.target_indices
             if target.dim() == indices.dim() + 1:
                 target = target[self.visit]
             if target.shape != indices.shape:
@@ -138,7 +138,11 @@ class RouterReplay:
                     f"Replay indices shape {tuple(target.shape)} does not match the current "
                     f"selection shape {tuple(indices.shape)}; replay must run on the same tokens and topk."
                 )
-            return target
+            # Rollouts can store compact IDs. Restore the gate's index type once
+            # for gathering scores, counting expert loads and dispatching tokens.
+            if target.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+                raise TypeError(f"Replay indices must be integers, got {target.dtype}")
+            return target.to(indices)
         return indices
 
     # -- per-instance state -------------------------------------------------
@@ -265,3 +269,28 @@ def replay_selection(router_replay: RouterReplay | None, indices: torch.Tensor) 
     if router_replay is None:
         return indices
     return router_replay.apply(indices)
+
+
+def replay_and_gather(
+    router_replay: RouterReplay | None,
+    scores: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    topk_values: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replay expert IDs before reading their live scores.
+
+    Args:
+        router_replay: Gate's replay handle, or None when disabled.
+        scores: Live logits or probabilities of shape [..., experts], without selection-only bias.
+        indices: Native expert IDs of shape [..., topk].
+        topk_values: Optional values from topk on these same scores. Reuse them
+            when the selection has not changed, avoiding an extra gather.
+
+    Returns:
+        Live values and effective expert IDs, both of shape [..., topk].
+    """
+    selected = replay_selection(router_replay, indices)
+    if topk_values is None or selected is not indices:
+        topk_values = scores.gather(-1, selected)
+    return topk_values, selected
