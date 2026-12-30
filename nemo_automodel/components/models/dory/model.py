@@ -82,6 +82,7 @@ from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+    from transformer_engine.pytorch.attention import DotProductAttention as TEDotProductAttention
 
 # Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used, and everything else runs
 # on PyTorch.
@@ -685,7 +686,7 @@ class DoryAttention(nn.Module):
         if self.attn_impl == "te":
             self.te_attn = self._make_te_attention()
 
-    def _make_te_attention(self, partitions: int = 1) -> nn.Module:
+    def _make_te_attention(self, partitions: int = 1) -> TEDotProductAttention:
         """Match the head counts of the tensors consumed by local TE attention."""
         return DotProductAttention(
             num_attention_heads=self.num_heads // partitions,
