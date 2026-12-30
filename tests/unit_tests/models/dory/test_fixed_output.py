@@ -197,26 +197,9 @@ def test_fixed_output_matches_packed_bf16_attention(compiled, fused, monkeypatch
         torch.testing.assert_close(param.grad, expected_param.grad, atol=3e-3, rtol=4e-2, msg=name)
 
 
-@pytest.mark.run_only_on("GPU")
-@pytest.mark.parametrize("offload", [False, True])
-@pytest.mark.parametrize("frozen_embeddings", [False, True], ids=["trainable", "frozen"])
-def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, frozen_embeddings, monkeypatch):
-    te = pytest.importorskip("transformer_engine.pytorch")
-    from transformer_engine.common.recipe import DelayedScaling
-    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-
-    available, reason = FP8GlobalStateManager.is_fp8_available()
-    if not available:
-        pytest.skip(reason)
-    torch.manual_seed(13)
-    device = torch.device("cuda")
-    config = _config(attention=True)
-    backend = BackendConfig(attn="te", linear="te", rope_fusion=False)
-    ids = torch.arange(32, device=device).view(1, 32)
-    packed = _packed((16, 16), device)
-    recipe = DelayedScaling(amax_history_len=8, reduce_amax=False)
-    # One full BF16 boundary. Earlier groups take it, later groups remain on device.
-    limit = ids.numel() * config.hidden_size * 2
+@pytest.fixture
+def pinned_inputs(monkeypatch):
+    """Record the actual pinned copies made by the checkpoint hooks."""
     original = torch.autograd.graph.save_on_cpu
     pinned_inputs = []
 
@@ -235,6 +218,57 @@ def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, 
             self.pack_hook = pack
 
     monkeypatch.setattr(torch.autograd.graph, "save_on_cpu", TrackPinnedInputs)
+    return pinned_inputs
+
+
+def test_checkpoint_input_budget_is_per_forward(device, pinned_inputs):
+    """Each outstanding forward can pin one boundary across all recurrent visits."""
+    torch.manual_seed(13)
+    target = torch.device("cuda" if device == "GPU" else "cpu")
+    config = _config()
+    ids = torch.arange(16, device=target).view(2, 8)
+    reference = DoryForCausalLM(config, checkpoint_group_size=2)
+    limit = ids.numel() * config.hidden_size * reference.backbone.embeddings.weight.element_size()
+    model = DoryForCausalLM(config, checkpoint_group_size=2, max_pinned_checkpoint_bytes=limit)
+    model.load_state_dict(reference.state_dict(), strict=True)
+
+    def run(net):
+        net.to(target)
+        first = net(ids).logits
+        second = net(ids.flip(1)).logits
+        (first.square().mean() + second.square().mean()).backward()
+        return first.detach(), second.detach()
+
+    expected = run(reference)
+    assert pinned_inputs == []
+    torch.testing.assert_close(run(model), expected, atol=0, rtol=0)
+    assert pinned_inputs == ([limit, limit] if target.type == "cuda" else [])
+    for param, ref in zip(model.parameters(), reference.parameters(), strict=True):
+        torch.testing.assert_close(param.grad, ref.grad, atol=0, rtol=0)
+
+
+@pytest.mark.run_only_on("GPU")
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize("frozen_embeddings", [False, True], ids=["trainable", "frozen"])
+def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(
+    offload, frozen_embeddings, monkeypatch, pinned_inputs
+):
+    te = pytest.importorskip("transformer_engine.pytorch")
+    from transformer_engine.common.recipe import DelayedScaling
+    from transformer_engine.pytorch.quantization import FP8GlobalStateManager
+
+    available, reason = FP8GlobalStateManager.is_fp8_available()
+    if not available:
+        pytest.skip(reason)
+    torch.manual_seed(13)
+    device = torch.device("cuda")
+    config = _config(attention=True)
+    backend = BackendConfig(attn="te", linear="te", rope_fusion=False)
+    ids = torch.arange(32, device=device).view(1, 32)
+    packed = _packed((16, 16), device)
+    recipe = DelayedScaling(amax_history_len=8, reduce_amax=False)
+    # One full BF16 boundary. Earlier groups take it, later groups remain on device.
+    limit = ids.numel() * config.hidden_size * 2
 
     def build(groups, budget=0):
         model = (
