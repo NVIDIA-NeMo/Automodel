@@ -30,8 +30,8 @@ def _text_sample(size: int) -> dict:
 
 
 def test_mandatory_group_accepts_exact_limit() -> None:
-    # BOS and EOS make these samples 7, 6, 3 and 3 tokens long. A finite
-    # stream makes a skipped boundary sample visible without waiting for a timeout.
+    # Each text segment adds two special tokens, bringing the lengths to 7, 6, 3 and 3.
+    # A finite stream exposes a skipped boundary sample without waiting for a timeout.
     samples = [_text_sample(size) for size in (5, 4, 1, 1)]
     with patch.object(PackedDataset, "build_datasets", return_value=([samples], [True], [1])):
         dataset = PackedDataset(
