@@ -1041,6 +1041,29 @@ def test_retrieval_dataset_config_builds_inline_jsonl_for_both_model_types(tmp_p
     assert cross_batch["num_labels"] == [1, 1]
 
 
+@pytest.mark.cpu_only
+def test_retrieval_dataset_cycles_positives_with_persistent_workers(tmp_path):
+    from nemo_automodel.components.datasets.loader import ParallelAwareDataloader
+
+    f = tmp_path / "inline.jsonl"
+    f.write_text(json.dumps({"query": "Q", "pos_doc": ["P1", "P2"], "neg_doc": ["N"]}) + "\n")
+    dataset = rd.RetrievalDatasetConfig(data_dir_list=str(f), n_passages=2, cycle_positive_docs=True).build()
+    loader = ParallelAwareDataloader(
+        dataset, dp_rank=0, dp_world_size=1, batch_size=1, shuffle=False, num_workers=1, persistent_workers=True
+    )
+
+    positives = []
+    try:
+        for epoch in range(3):
+            loader.dataset.set_epoch(epoch)
+            positives.extend(batch["doc_text"][0][0] for batch in loader)
+    finally:
+        if loader._iterator is not None:
+            loader._iterator._shutdown_workers()
+
+    assert positives == ["P1", "P2", "P1"]
+
+
 def test_retrieval_dataset_config_rejects_instructions_without_corpus_metadata(tmp_path):
     """Pure inline records cannot resolve dataset instructions without corpus metadata."""
     f = tmp_path / "inline.jsonl"

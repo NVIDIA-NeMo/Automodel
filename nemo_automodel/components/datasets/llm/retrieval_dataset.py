@@ -23,6 +23,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, List, Tuple, TypedDict, Union, cast
 
+import torch
 from datasets import Dataset, concatenate_datasets, load_dataset
 from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image
@@ -801,12 +802,12 @@ class RetrievalTransform:
         self.corpus_dict = corpus_dict
         self.use_dataset_instruction = use_dataset_instruction
         self.model_type = model_type
-        self.cycle_positive_docs = cycle_positive_docs
         self.use_text_in_document = use_text_in_document
-        self.epoch = 0
+        # Persistent DataLoader workers must see epoch updates made by the parent.
+        self._epoch = torch.zeros((), dtype=torch.int64, device="cpu").share_memory_() if cycle_positive_docs else None
 
     def __call__(self, examples):
-        epoch = self.epoch if self.cycle_positive_docs else 0
+        epoch = int(self._epoch.item()) if self._epoch is not None else 0
         if self.model_type == "cross_encoder":
             return _cross_encoder_transform_func(
                 examples,
@@ -825,9 +826,10 @@ class RetrievalTransform:
             use_text_in_document=self.use_text_in_document,
         )
 
-    def set_epoch(self, epoch: int):
-        """Update the epoch for positive document cycling."""
-        self.epoch = epoch
+    def set_epoch(self, epoch: int) -> None:
+        """Update the epoch for positive document cycling before iterating the loader."""
+        if self._epoch is not None:
+            self._epoch.fill_(epoch)
 
 
 def make_retrieval_dataset(
