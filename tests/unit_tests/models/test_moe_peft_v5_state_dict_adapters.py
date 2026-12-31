@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+from dataclasses import replace
 from inspect import unwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,6 +33,7 @@ from nemo_automodel.components.models.minimax_m2.state_dict_adapter import MiniM
 from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import NemotronV3StateDictAdapter
 from nemo_automodel.components.models.qwen3_moe.state_dict_adapter import Qwen3MoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.layers import GroupedExperts
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _MINIMAX_RECIPE = _REPO_ROOT / "examples/llm_finetune/minimax_m2/minimax_m2.7_hellaswag_lora.yaml"
@@ -399,6 +402,64 @@ def test_peft_merges_the_same_delta_as_the_native_lora_math(family, tmp_path):
     assert set(restored_state_dict) == set(native_state_dict)
     for key, expected in native_state_dict.items():
         torch.testing.assert_close(restored_state_dict[key], expected)
+
+
+@pytest.mark.parametrize("family", sorted(_FAMILIES))
+def test_rank_scaled_expert_adapter_loads_and_merges_in_hf_peft(family: str, tmp_path: Path) -> None:
+    """``moe_rank_scaling`` adapters load in PEFT and merge the delta that was trained.
+
+    The experts train at ``dim // n_activated_experts`` next to linear adapters at ``dim``.
+    With only ``r: dim`` in adapter_config.json, PEFT built the experts at the linear rank
+    and failed to load the adapter with a size mismatch.
+    """
+    from peft import PeftModel
+    from safetensors.torch import save_file
+
+    torch.manual_seed(42)
+    adapter, moe_config, _ = _make_adapter_and_state(family, rank=1)
+    expert_path, input_projection = _FAMILIES[family]
+    hf_model = _make_transformers_model(family, moe_config.n_routed_experts, moe_config.dim, moe_config.moe_inter_dim)
+
+    # The native layout of the trained modules: grouped experts and a dense linear.
+    parent, leaf = expert_path.split(".")
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([nn.Module()])
+    setattr(model.model.layers[0], parent, nn.Module())
+    backend = BackendConfig(linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch")
+    model.model.layers[0].get_submodule(parent).add_module(
+        leaf, GroupedExperts(replace(moe_config, n_activated_experts=2), backend)
+    )
+    model.lm_head = nn.Linear(moe_config.dim, 32, bias=False)
+    model.state_dict_adapter = adapter
+
+    peft_config = PeftConfig(target_modules=["*"], dim=8, alpha=16, use_triton=False, moe_rank_scaling=True)
+    assert apply_lora_to_linear_modules(model, peft_config) == 2
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if "lora_" in name:
+                parameter.normal_(std=0.1)
+
+    model_state = ModelState(model, is_peft=True)
+    native = model_state.state_dict()
+    (tmp_path / "adapter_config.json").write_text(json.dumps(_get_hf_peft_config(peft_config, model_state)))
+    save_file(adapter.to_hf(dict(native)), str(tmp_path / "adapter_model.safetensors"))
+
+    model_parent = f"model.layers.0.{expert_path}"
+    base = {name: parameter.detach().clone() for name, parameter in hf_model.named_parameters()}
+    merged = dict(PeftModel.from_pretrained(hf_model, str(tmp_path)).merge_and_unload().named_parameters())
+
+    native_parent = f"base_model.model.{model_parent}"
+    for projection, factor in ((input_projection, "lora_gate_and_up"), ("down_proj", "lora_down")):
+        delta = _expected_hf_delta(
+            native[f"{native_parent}.{factor}_A"], native[f"{native_parent}.{factor}_B"], scale=16 / 4
+        )
+        name = f"{model_parent}.{projection}"
+        torch.testing.assert_close(merged[name], base[name] + delta, rtol=1e-5, atol=1e-6)
+    dense_delta = native["base_model.model.lm_head.lora_B.weight"] @ native["base_model.model.lm_head.lora_A.weight"]
+    torch.testing.assert_close(
+        merged["lm_head.weight"], base["lm_head.weight"] + dense_delta * (16 / 8), rtol=1e-5, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("family", sorted(_FAMILIES))
