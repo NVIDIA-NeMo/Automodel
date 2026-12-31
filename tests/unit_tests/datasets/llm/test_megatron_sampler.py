@@ -44,20 +44,22 @@ def test_epoch_budget_includes_complete_microbatches_after_last_global_batch(ran
 
 
 @pytest.mark.parametrize(
-    "drop_last,global_batch_size,pad,expected",
+    "rank,drop_last,global_batch_size,pad,expected",
     [
-        (True, None, False, [[0, 1], [4, 5]]),
-        (False, 8, False, [[0, 1], [4, 5], [8]]),
-        (False, 8, True, [[0, 1], [4, 5], [8, -1], [-4, -5]]),
+        (0, True, None, False, [[0, 1], [4, 5]]),
+        (0, False, 8, False, [[0, 1], [4, 5], [8]]),
+        (1, False, 8, False, [[2, 3], [6, 7], []]),
+        (0, False, 8, True, [[0, 1], [4, 5], [8, -1], [-4, -5]]),
+        (1, False, 8, True, [[2, 3], [6, 7], [-2, -3], [-6, -7]]),
     ],
 )
 def test_sequential_length_matches_tail_policy(
-    drop_last: bool, global_batch_size: int | None, pad: bool, expected: list[list[int]]
+    rank: int, drop_last: bool, global_batch_size: int | None, pad: bool, expected: list[list[int]]
 ) -> None:
     sampler = MegatronPretrainingSampler(
         total_samples=9,
         micro_batch_size=2,
-        data_parallel_rank=0,
+        data_parallel_rank=rank,
         data_parallel_size=2,
         global_batch_size=global_batch_size,
         drop_last=drop_last,
@@ -83,6 +85,18 @@ def test_random_length_tracks_remaining_microbatches(global_batch_size: int | No
     assert len(sampler) == 2
     assert sorted(first + [index for batch in sampler for index in batch]) == [0, 1, 2]
     assert len(sampler) == 3
+
+
+def test_cyclic_sampler_preserves_shuffle_after_partial_iteration() -> None:
+    """A new iterator continues at the next micro-batch even across list blocks."""
+    sampler = MegatronPretrainingRandomSampler(
+        total_samples=10_003, micro_batch_size=3, data_parallel_rank=1, data_parallel_size=2, seed=42
+    )
+    # Drop one sample, then give each rank 5,001 IDs. The last block is short.
+    expected = torch.randperm(5001, generator=torch.Generator().manual_seed(42)) + 5001
+    first = next(iter(sampler))
+    assert first == expected[:3].tolist()
+    assert list(sampler) == expected[3:].view(-1, 3).tolist()
 
 
 def test_random_sampler_drops_incomplete_first_microbatch() -> None:
