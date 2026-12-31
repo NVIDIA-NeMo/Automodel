@@ -247,7 +247,7 @@ def _gradient_chunks(gradients: list[torch.Tensor]) -> Iterator[list[torch.Tenso
 
     Args:
         gradients: Dense rank-local gradients of arbitrary shape on one device
-            with one dtype. Low-precision elements are budgeted at their FP32
+            with one reduction dtype. Low-precision elements are budgeted at their FP32
             communication size.
 
     Yields:
@@ -288,7 +288,7 @@ def synchronize_tp_replica_gradients(
     optimizer update. Modules explicitly marked as producing disjoint partial
     contributions are sum-reduced, which makes repeated synchronization within
     one update non-idempotent. Gradients are flattened into bounded buffers by
-    reduction, device, and dtype before communication. DTensor gradients are
+    reduction, device, and communication dtype. DTensor gradients are
     reduced through rank-local storage while retaining their global shape and
     placements. Model-owned shards and parameters or gradients sharded or partial
     on the TP axis are untouched. Low-precision gradients are reduced in FP32 and
@@ -385,11 +385,18 @@ def synchronize_tp_replica_gradients(
         gradient = _local_tensor(parameter.grad)
         if gradient.is_sparse:
             raise RuntimeError("Sparse gradients are not supported for tensor-parallel replicated parameters")
-        grouped_gradients.setdefault((reduction, gradient.device, gradient.dtype), []).append(gradient)
+        # FP16, BF16 and FP32 replicas all reduce in FP32. Keep offloaded
+        # buffers in their storage dtype for the transfer to the TP device.
+        dtype = gradient.dtype
+        if gradient.device.type == tp_mesh.device_type:
+            dtype = _gradient_reduce_dtype(dtype)
+        grouped_gradients.setdefault((reduction, gradient.device, dtype), []).append(gradient)
 
     synchronized = 0
     for (reduction, _, _), gradients in grouped_gradients.items():
         for chunk in _gradient_chunks(gradients):
+            # cat promotes mixed chunks to FP32. The per-gradient copy below
+            # restores the original storage dtype without replacing grad views.
             flat_gradient = torch.cat([gradient.detach().reshape(-1) for gradient in chunk])
             communication_tensor = flat_gradient.to(
                 device=tp_mesh.device_type,

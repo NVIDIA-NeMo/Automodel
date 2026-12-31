@@ -259,14 +259,22 @@ def _run_replica_sync_worker(rank: int, world_size: int, init_file: str) -> None
 
         bfloat_replica = _ParameterHolder(nn.Parameter(torch.tensor([120.0 + rank], dtype=torch.bfloat16)))
         bfloat_replica.weight.grad = torch.tensor([1.0 + rank], dtype=torch.bfloat16)
+        # These storage dtypes share a single FP32 payload. A half-precision
+        # sum would overflow before averaging, and the FP32 value must not round.
+        half_replica = _ParameterHolder(nn.Parameter(torch.zeros(1, dtype=torch.float16)))
+        half_replica.weight.grad = torch.tensor([60000.0], dtype=torch.float16)
+        float_replica = _ParameterHolder(nn.Parameter(torch.zeros(1)))
+        float_replica.weight.grad = torch.tensor([1.0001 + rank])
         original_all_reduce = torch.distributed.all_reduce
         with patch(
             "nemo_automodel.components.distributed.tp_replicas.dist.all_reduce",
             wraps=original_all_reduce,
         ) as all_reduce:
-            assert synchronize_tp_replica_gradients([bfloat_replica], tp_mesh) == 1
+            assert synchronize_tp_replica_gradients([bfloat_replica, half_replica, float_replica], tp_mesh) == 3
         assert [call.args[0].dtype for call in all_reduce.call_args_list] == [torch.int32, torch.float32]
         torch.testing.assert_close(bfloat_replica.weight.grad, torch.tensor([1.5], dtype=torch.bfloat16))
+        torch.testing.assert_close(half_replica.weight.grad, torch.tensor([60000.0], dtype=torch.float16))
+        torch.testing.assert_close(float_replica.weight.grad, torch.tensor([1.5001]))
         torch.distributed.barrier()
 
         rank_ordered_buffers = _RankOrderedBufferModel(rank)
