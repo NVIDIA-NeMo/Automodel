@@ -14,9 +14,11 @@
 
 """Unit tests for MoE load balance metrics."""
 
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
 from nemo_automodel.components.moe.load_balance_metrics import (
@@ -333,29 +335,33 @@ class TestDiversityMetrics:
         assert "moe/expert_diversity_mean" not in metrics
 
 
+def _make_gate(n_experts=4):
+    from nemo_automodel.components.moe.config import MoEConfig
+    from nemo_automodel.components.moe.layers import Gate
+
+    config = MoEConfig(
+        n_routed_experts=n_experts,
+        n_shared_experts=0,
+        n_activated_experts=2,
+        n_expert_groups=1,
+        n_limited_groups=1,
+        train_gate=False,
+        gate_bias_update_factor=0.0,
+        aux_loss_coeff=0.0,
+        score_func="softmax",
+        route_scale=1.0,
+        dim=16,
+        inter_dim=32,
+        moe_inter_dim=32,
+        norm_topk_prob=False,
+    )
+    return Gate(config)
+
+
 class TestEnableLoadBalanceTracking:
     def test_sets_flag_on_gate_modules(self):
         """enable_load_balance_tracking should set _track_load_balance on all Gates."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
+        gate = _make_gate()
         parent = nn.Module()
         parent.gate = gate
         assert gate._track_load_balance is False
@@ -367,26 +373,7 @@ class TestEnableLoadBalanceTracking:
 class TestCollectExpertLoads:
     def test_returns_correct_structure(self):
         """collect_expert_loads should return data from Gates with stored loads."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
+        gate = _make_gate()
         gate._track_load_balance = True
         gate._last_expert_load = torch.tensor([10.0, 20.0, 30.0, 40.0])
         gate._last_aux_loss = torch.tensor(0.5)
@@ -407,26 +394,7 @@ class TestCollectExpertLoads:
 
     def test_skips_gates_without_load(self):
         """Gates without stored expert_load should be skipped."""
-        from nemo_automodel.components.moe.config import MoEConfig
-        from nemo_automodel.components.moe.layers import Gate
-
-        config = MoEConfig(
-            n_routed_experts=4,
-            n_shared_experts=0,
-            n_activated_experts=2,
-            n_expert_groups=1,
-            n_limited_groups=1,
-            train_gate=False,
-            gate_bias_update_factor=0.0,
-            aux_loss_coeff=0.0,
-            score_func="softmax",
-            route_scale=1.0,
-            dim=16,
-            inter_dim=32,
-            moe_inter_dim=32,
-            norm_topk_prob=False,
-        )
-        gate = Gate(config)
+        gate = _make_gate()
         gate._track_load_balance = True
 
         parent = nn.Module()
@@ -434,3 +402,34 @@ class TestCollectExpertLoads:
 
         loads = collect_expert_loads(parent)
         assert len(loads) == 0
+
+
+def _check_distributed_loads(rank, init_method):
+    dist.init_process_group("gloo", init_method=init_method, rank=rank, world_size=2)
+    try:
+        model = nn.ModuleList([_make_gate(n) for n in (2, 4, 3, 2)])
+        local = [torch.tensor([rank, 4]), None, torch.tensor([3, 0, rank]), torch.tensor([0.5, float(rank)])]
+        for gate, counts in zip(model, local):
+            gate._last_expert_load = counts
+        model[0]._last_aux_loss = torch.tensor(float(rank))
+        with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+            loads = collect_expert_loads(model, dp_group=dist.group.WORLD)
+
+        assert list(loads) == ["0", "2", "3"]
+        torch.testing.assert_close(loads["0"]["expert_load"], torch.tensor([1, 8]))
+        torch.testing.assert_close(loads["2"]["expert_load"], torch.tensor([6, 0, 1]))
+        torch.testing.assert_close(loads["3"]["expert_load"], torch.tensor([1.0, 1.0]))
+        assert loads["0"]["aux_loss"].item() == rank
+        torch.testing.assert_close(model[0]._last_expert_load, torch.tensor([rank, 4]))
+        torch.testing.assert_close(model[3]._last_expert_load, torch.tensor([0.5, float(rank)]))
+        assert reduce.call_count == 2  # One collective per dtype.
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.timeout(90)
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_reduce_expert_loads_across_ranks(tmp_path):
+    """Sum uneven gate widths without changing the rank-local counts or auxiliary loss."""
+    torch.multiprocessing.spawn(_check_distributed_loads, args=((tmp_path / "store").as_uri(),), nprocs=2)
