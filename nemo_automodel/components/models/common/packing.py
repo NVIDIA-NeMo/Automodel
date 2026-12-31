@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from nemo_automodel.components.models.common.packed_seq import (
     FLASH_VARLEN_KWARGS,
+    convert_bool_4d_mask_to_additive,
     indexed_mask_to_4d_block_causal,
     packed_seq_params_from_doc_ids,
     to_flash_attention_kwargs,
@@ -624,7 +625,8 @@ def _prepare_packed_attention_at_model_entry(
         and integer maxima; SDPA/eager adds masks [batch, 1, sequence, sequence]
         on that device, or a boolean [batch, sequence] mask for ordinary causal
         attention. Existing masks, public Flash metadata and THD inputs pass
-        through. No input tensor is mutated.
+        through, except that boolean masks [batch, 1, sequence, sequence] become
+        additive for eager attention. No input tensor is mutated.
     """
     flash_kwargs = kwargs.get("_packed_flash_kwargs")
     if flash_kwargs is not None:
@@ -632,24 +634,18 @@ def _prepare_packed_attention_at_model_entry(
         kwargs.update(flash_kwargs)
         return args, kwargs
     document_ids = kwargs.get("_packed_seq_ids")
-    if document_ids is None or kwargs.get("qkv_format") == "thd":
+    attention_mask = kwargs.get("attention_mask")
+    if (document_ids is None and attention_mask is None) or kwargs.get("qkv_format") == "thd":
         return None
-    if kwargs.get("attention_mask") is not None or any(kwargs.get(key) is not None for key in FLASH_VARLEN_KWARGS):
+    if any(kwargs.get(key) is not None for key in FLASH_VARLEN_KWARGS):
         return None
-    if not isinstance(document_ids, torch.Tensor) or document_ids.ndim != 2:
-        raise ValueError("_packed_seq_ids must be a tensor of shape [batch, sequence]")
+    if attention_mask is not None and attn_implementation != "eager":
+        return None
     # Runtime token/hidden-state inputs determine the device even on PP stages
     # whose embedding or output modules have been removed.
     inputs = (*args, *(kwargs.get(key) for key in ("input_ids", "inputs_embeds", "hidden_states")))
     input_tensor = next((value for value in inputs if isinstance(value, torch.Tensor)), None)
-    parameter = next(module.parameters(), None)
-    device = (
-        input_tensor.device
-        if input_tensor is not None
-        else parameter.device
-        if parameter is not None
-        else document_ids.device
-    )
+    parameter = next((value for value in module.parameters() if value.is_floating_point()), None)
     dtype = (
         input_tensor.dtype
         if input_tensor is not None and input_tensor.is_floating_point()
@@ -658,6 +654,25 @@ def _prepare_packed_attention_at_model_entry(
         else torch.float32
     )
     updated = dict(kwargs)
+    if attention_mask is not None:
+        # Collators emit boolean masks because the model dtype is known only here.
+        if isinstance(attention_mask, dict):
+            updated["attention_mask"] = {
+                layer_type: convert_bool_4d_mask_to_additive(mask, dtype) if mask is not None else None
+                for layer_type, mask in attention_mask.items()
+            }
+        else:
+            updated["attention_mask"] = convert_bool_4d_mask_to_additive(attention_mask, dtype)
+        return args, updated
+    if not isinstance(document_ids, torch.Tensor) or document_ids.ndim != 2:
+        raise ValueError("_packed_seq_ids must be a tensor of shape [batch, sequence]")
+    device = (
+        input_tensor.device
+        if input_tensor is not None
+        else parameter.device
+        if parameter is not None
+        else document_ids.device
+    )
     updated["_packed_seq_ids"] = document_ids.to(device=device, non_blocking=True)
     if packed_mask_type == "flash_varlen":
         if document_ids.device.type != "cpu":
@@ -687,9 +702,7 @@ def _prepare_packed_attention_at_model_entry(
         else:
             allowed = indexed_mask_to_4d_block_causal(document_ids.to(device=device, non_blocking=True))
             updated["attention_mask"] = (
-                torch.zeros_like(allowed, dtype=dtype).masked_fill(~allowed, torch.finfo(dtype).min)
-                if attn_implementation == "eager"
-                else allowed
+                convert_bool_4d_mask_to_additive(allowed, dtype) if attn_implementation == "eager" else allowed
             )
     else:
         raise ValueError(f"Unsupported compact attention contract: {packed_mask_type}")

@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from packaging.version import Version
 
 from nemo_automodel.components.models.common import BackendConfig
@@ -32,6 +33,7 @@ from nemo_automodel.components.models.dory2 import gdp
 from nemo_automodel.components.models.dory2.config import Dory2Config
 from nemo_automodel.components.models.dory2.layers import Dory2LoopConditioning, ZeroInitLinear
 from nemo_automodel.components.models.dory2.model import Dory2ForCausalLM, LoopSchedule
+from nemo_automodel.components.models.dory2.streams import _gdp_partitions, _rows_stream
 
 FIXTURES = Path(__file__).parent / "fixtures"
 # CUDA-only tests (fla kernels, Transformer Engine, torch.compile): skipped on the CPU runners.
@@ -165,8 +167,8 @@ def test_model_rechecks_a_config_changed_after_its_own_checks(field, value, matc
         Dory2ForCausalLM(config, backend=reference_backend())
 
 
-@pytest.mark.parametrize("version,ok", [(None, False), ("0.4.1", False), ("0.5.2", True)])
-def test_fla_kernel_requires_a_grouped_key_release(monkeypatch, version, ok):
+@pytest.mark.parametrize("version,ok", [(None, False), ("0.4.1", False), ("0.5.2", False), ("0.6.2", True)])
+def test_fla_kernel_requires_long_context_support(monkeypatch, version, ok):
     """The fla kernel is checked against the installed fla-core version, not its docstring (stripped by -OO)."""
     pytest.importorskip("fla.ops.gated_delta_rule")
     monkeypatch.setattr(gdp, "_fla_version", lambda: None if version is None else Version(version))
@@ -176,7 +178,7 @@ def test_fla_kernel_requires_a_grouped_key_release(monkeypatch, version, ok):
         if ok:
             assert callable(gdp._fla_gated_delta_rule())
         else:
-            with pytest.raises(ImportError, match="0.5.2"):
+            with pytest.raises(ImportError, match="0.6.2"):
                 gdp._fla_gated_delta_rule()
     finally:
         gdp._fla_gated_delta_rule.cache_clear()
@@ -286,7 +288,7 @@ def test_packed_input_requires_cu_seqlens():
 @pytest.mark.parametrize("use_inputs_embeds", [False, True])
 def test_cached_generation_matches_full_recompute(use_inputs_embeds):
     """Greedy generation with the per-loop attention and GDP caches equals recomputing the whole prefix."""
-    model = conditioned_model().eval()
+    model = conditioned_model(gdp_workspace_tokens=5).eval()
     documents, _, _ = _documents([5, 9], 64)
     prompt = torch.zeros(2, 9, dtype=torch.long)
     mask = torch.zeros_like(prompt)
@@ -392,6 +394,233 @@ def test_grouped_activation_checkpointing_gives_identical_gradients(group_size, 
     expected, actual = gradients(0, 0), gradients(group_size, free_layers)
     for name, grad in expected.items():
         assert torch.equal(actual[name], grad), name
+
+
+@pytest.mark.parametrize(
+    "device_type,checkpoint_group_size",
+    [
+        pytest.param("cpu", 0, marks=pytest.mark.cpu_only),
+        pytest.param("cpu", 2, marks=pytest.mark.cpu_only),
+        pytest.param("cuda", 2, marks=requires_cuda),
+    ],
+)
+def test_packed_gdp_workspace_preserves_documents_outputs_and_gradients(
+    device_type, checkpoint_group_size, monkeypatch
+):
+    if device_type == "cuda":
+        pytest.importorskip("fla")
+    dtype = torch.float32 if device_type == "cpu" else torch.bfloat16
+    backend = reference_backend(gated_delta_product="torch" if device_type == "cpu" else "fla")
+    reference = conditioned_model(backend=backend).to(device=device_type, dtype=dtype)
+    model = conditioned_model(backend=backend, checkpoint_group_size=checkpoint_group_size, gdp_workspace_tokens=8).to(
+        device=device_type, dtype=dtype
+    )
+    model.load_state_dict(reference.state_dict())
+    _, ids, _ = _documents([3, 4, 13, 2, 2], model.config.vocab_size)
+    ids = ids.to(device_type)
+    offsets = torch.tensor([[0, 3, 7, 20, 22, -1000]], device=device_type, dtype=torch.int32)
+    residual = torch.randn(1, 24, model.config.hidden_size, device=device_type, dtype=dtype)
+    recurrence = gdp.gated_delta_product
+    calls = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        calls.append((query.shape[0], cu_seqlens))
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        inputs = residual.clone().requires_grad_()
+        output = model(inputs_embeds=model.model.embed_tokens(ids) + inputs, qkv_format="thd", cu_seqlens=offsets)
+    assert calls and len(calls) % 3 == 0
+    for index, (tokens, actual) in enumerate(calls):
+        lengths, expected = ((7, [0, 3, 7]), (13, [0, 13]), (4, [0, 2, 4]))[index % 3]
+        assert tokens == lengths
+        torch.testing.assert_close(actual, offsets.new_tensor(expected))
+    ref_inputs = residual.clone().requires_grad_()
+    expected = reference(
+        inputs_embeds=reference.model.embed_tokens(ids) + ref_inputs, qkv_format="thd", cu_seqlens=offsets
+    )
+    tolerance = dict(atol=2e-6, rtol=2e-5) if device_type == "cpu" else dict(atol=4e-3, rtol=3e-2)
+    torch.testing.assert_close(output.logits, expected.logits, **tolerance)
+    output.logits.float().square().mean().backward()
+    expected.logits.float().square().mean().backward()
+    tolerance = dict(atol=2e-6, rtol=2e-5) if device_type == "cpu" else dict(atol=3e-4, rtol=5e-2)
+    torch.testing.assert_close(inputs.grad, ref_inputs.grad, **tolerance)
+    reference_parameters = dict(reference.named_parameters())
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference_parameters[name].grad, **tolerance, msg=name)
+
+
+@pytest.mark.parametrize(
+    "device_type,mask_field",
+    [
+        pytest.param("cpu", "_packed_seq_ids", marks=pytest.mark.cpu_only, id="native-cpu"),
+        pytest.param("cpu", "attention_mask", marks=pytest.mark.cpu_only, id="mask-cpu"),
+        pytest.param("cuda", "_packed_seq_ids", marks=requires_cuda, id="native-cuda"),
+    ],
+)
+def test_row_packed_gdp_workspace_matches_whole_pack_with_checkpoint_replay(
+    device_type: str, mask_field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check the actual GDP call bounds during forward and checkpoint replay."""
+    if device_type == "cuda":
+        pytest.importorskip("fla")
+    dtype = torch.float32 if device_type == "cpu" else torch.bfloat16
+    backend = reference_backend(gated_delta_product="torch" if device_type == "cpu" else "fla")
+    reference = conditioned_model(backend=backend).to(device_type, dtype)
+    model = conditioned_model(backend=backend, checkpoint_group_size=2, gdp_workspace_tokens=7).to(device_type, dtype)
+    model.load_state_dict(reference.state_dict())
+    # ID 3 occurs on both sides of a row boundary. Empty rows make the number of documents equal to the number of rows.
+    document_ids = torch.tensor(
+        [[0, 7, 7, 7, 3, 3, 3, 3], [0] * 8, [3, 3, 3, 3, 3, 9, 9, 0], [0] * 8],
+        device=device_type,
+    )
+    inputs = torch.randint(model.config.vocab_size, document_ids.shape, device=device_type)
+    labels = inputs.masked_fill(document_ids == 0, -100)
+    labels[0, [1, 4]] = -100
+    labels[2, 5] = -100
+    metadata = {mask_field: document_ids}
+    recurrence = gdp.gated_delta_product
+    calls = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        calls.append((query.shape[0], cu_seqlens.tolist()))
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        output = model(inputs, labels=labels, **metadata)
+        forward_calls = len(calls)
+        assert calls == [(7, [0, 3, 7]), (7, [0, 5, 7])] * 5
+        output.loss.backward()
+        assert len(calls) > forward_calls
+        assert all(call in [(7, [0, 3, 7]), (7, [0, 5, 7])] for call in calls[forward_calls:])
+
+        calls.clear()
+        with torch.no_grad():
+            model.eval()(inputs, **metadata)
+        assert calls == [(14, [0, 3, 7, 12, 14])] * 5
+
+    expected = reference(inputs, labels=labels, **metadata)
+    expected.loss.backward()
+    output_tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=4e-3, rtol=3e-2)
+    grad_tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=3e-4, rtol=5e-2)
+    torch.testing.assert_close(output.logits, expected.logits, **output_tolerance)
+    torch.testing.assert_close(output.loss, expected.loss, **output_tolerance)
+    assert not output.logits[document_ids == 0].any()
+    reference_parameters = dict(reference.named_parameters())
+    for name, param in model.named_parameters():
+        torch.testing.assert_close(param.grad, reference_parameters[name].grad, **grad_tolerance, msg=name)
+
+
+@pytest.mark.parametrize(
+    "document_ids,limit,boundaries",
+    [
+        ([[5, 5, 5, 0]], 2, [0, 3]),
+        ([[7, 7, 0], [22, 22, 22], [0, 0, 0]], 2, [0, 2, 5]),
+        ([[0, 1, 1], [1, 1, 0]], 2, [0, 2, 4]),
+        ([[7, 7, 13], [0, 0, 22]], 4, [0, 2, 3, 4]),
+    ],
+)
+@pytest.mark.cpu_only
+def test_row_gdp_workspace_keeps_whole_stream_without_a_qualifying_pack(
+    document_ids: list[list[int]], limit: int, boundaries: list[int]
+) -> None:
+    stream = _rows_stream(torch.tensor(document_ids), None, None, gdp_workspace_tokens=limit)
+    assert stream.cu_seqlens.tolist() == boundaries
+    assert stream.gdp_workspace_tokens == 0
+    assert stream.gdp_partitions == ()
+
+
+@pytest.mark.cpu_only
+def test_partitioned_gdp_passes_virtual_offsets_and_releases_virtual_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the local workspace call at the FLA API boundary."""
+
+    def record_fla(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_cpu: torch.Tensor,
+        **_kwargs,
+    ) -> tuple[torch.Tensor, None]:
+        """Receive the virtual rows and return a virtual readout.
+
+        Args:
+            q: Tensor of shape [1, virtual_tokens, key_heads, key_dim].
+            k: Tensor of shape [1, virtual_tokens, key_heads, key_dim].
+            v: Tensor of shape [1, virtual_tokens, value_heads, value_dim].
+            g: Tensor of shape [1, virtual_tokens, value_heads].
+            beta: Tensor of shape [1, virtual_tokens, value_heads].
+            cu_seqlens: Tensor of shape [sequences + 1] with the virtual boundaries.
+            cu_seqlens_cpu: CPU tensor of shape [sequences + 1] with the same virtual boundaries.
+            **_kwargs: Unused FLA options.
+
+        Returns:
+            Tensor of shape [1, virtual_tokens, value_heads, value_dim] and no final state.
+        """
+        assert cu_seqlens.tolist() == cu_seqlens_cpu.tolist() == [0, 6, 15]
+        assert cu_seqlens_cpu.dtype == torch.int64 and cu_seqlens_cpu.device.type == "cpu"
+        assert not q[:, 0::3].any()
+        return v.clone(), None
+
+    monkeypatch.setattr(gdp, "_fla_gated_delta_rule", lambda: record_fla)
+    query = torch.ones(5, 2, 4, dtype=torch.bfloat16)
+    key = torch.ones(15, 2, 4, dtype=torch.bfloat16)
+    value = torch.arange(15 * 4 * 2, dtype=torch.bfloat16).reshape(15, 4, 2).requires_grad_()
+    offsets = torch.tensor([0, 2, 5], dtype=torch.int32)
+    output, state = gdp.gated_delta_product(
+        query,
+        key,
+        value,
+        torch.zeros(5, 4),
+        torch.ones(15, 4, dtype=torch.bfloat16),
+        offsets,
+        kernel="fla",
+        cu_seqlens_cpu=offsets.long(),
+    )
+    assert state is None
+    torch.testing.assert_close(output, value[2::3], rtol=0, atol=0)
+    assert output.is_contiguous()
+    assert output.untyped_storage().nbytes() == output.nbytes
+    output.sum().backward()
+    expected_grad = torch.zeros_like(value)
+    expected_grad[2::3] = 1
+    torch.testing.assert_close(value.grad, expected_grad, rtol=0, atol=0)
+
+
+@pytest.mark.cpu_only
+def test_packed_gdp_workspace_skips_empty_partitions() -> None:
+    offsets = torch.tensor([0, 0, 13, 13, 15, 15], dtype=torch.int32)
+    parts = _gdp_partitions(offsets, limit=8)
+    assert [(part.tokens, part.cu_seqlens.tolist()) for part in parts] == [(13, [0, 0, 13, 13]), (2, [0, 2, 2])]
+    assert all(part.cu_seqlens_cpu.tolist() == part.cu_seqlens.tolist() for part in parts)
+    assert _gdp_partitions(offsets[:4], limit=8) == ()
+    assert _gdp_partitions(offsets[:2], limit=8) == ()
+
+
+@pytest.mark.cpu_only
+def test_packed_gdp_workspace_uses_physical_padded_offsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = conditioned_model(gdp_workspace_tokens=6)
+    reference = conditioned_model()
+    _, ids, physical = _documents([4, 4, 4], 64)
+    logical = torch.tensor([[0, 1, 3, 5, -1000]], dtype=torch.int32)
+    recurrence = gdp.gated_delta_product
+    seen = []
+
+    def record(query, key, value, log_decay, beta, cu_seqlens, **kwargs):
+        seen.append(cu_seqlens.tolist())
+        return recurrence(query, key, value, log_decay, beta, cu_seqlens, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(gdp, "gated_delta_product", record)
+        out = model(ids, qkv_format="thd", cu_seqlens=logical, cu_seqlens_padded=physical, max_seqlen=2)
+    assert seen and all(boundaries == [0, 4] for boundaries in seen)
+    expected = reference(ids, qkv_format="thd", cu_seqlens=physical)
+    torch.testing.assert_close(out.logits, expected.logits, atol=2e-6, rtol=2e-5)
 
 
 def test_checkpoint_group_size_rejects_trainer_activation_checkpointing():
@@ -780,6 +1009,84 @@ def test_document_depths_match_independent_bf16_with_fla_and_te():
         assert param.grad is not None and expected_grad is not None, name
         error = (param.grad.float() - expected_grad.float()).norm()
         assert error <= 0.05 * expected_grad.float().norm() + 1e-6, name
+
+
+@pytest.mark.parametrize(
+    "device_type",
+    [pytest.param("cpu", marks=pytest.mark.cpu_only), pytest.param("cuda", marks=requires_cuda)],
+)
+def test_packed_gdp_workspace_and_document_depths_match_padded_checkpoint_replay(device_type: str) -> None:
+    """Keep limits on reordered and shortened streams and compare the source-order gradients."""
+    if device_type == "cuda":
+        pytest.importorskip("transformer_engine.pytorch")
+        pytest.importorskip("fla")
+        config = tiny_config(hidden_size=128, intermediate_size=256, num_attention_heads=4, head_dim=32)
+        backend = reference_backend(attn="te", linear="te", gated_delta_product="fla")
+        dtype = torch.bfloat16
+    else:
+        config, backend, dtype = tiny_config(), reference_backend(), torch.float32
+
+    model = conditioned_model(config, backend, checkpoint_group_size=2, gdp_workspace_tokens=8).to(device_type, dtype)
+    reference = conditioned_model(config, backend).to(device_type, dtype)
+    reference.load_state_dict(model.state_dict())
+    inputs = torch.randn(1, 26, config.hidden_size, device=device_type, dtype=dtype).requires_grad_()
+    separate_inputs = inputs.detach().clone().requires_grad_()
+    logical = torch.tensor([[0, 5, 9, 17, 20, -1000]], device=device_type, dtype=torch.int32)
+    physical = logical.new_tensor([[0, 6, 11, 20, 24, -1000]])
+    depths = (2, 4, 1, 4)
+    labels = torch.randint(config.vocab_size, (1, 26), device=device_type)
+    # Ignore targets at boundaries, inside each padded document, and throughout the implicit padding tail.
+    labels[:, [0, 5, 6, 10, 11, 19, 20, 23, 24, 25]] = -100
+
+    recurrent_streams, output_streams = [], []
+    recurrent_layer = model.model.layers[config.n_input_layers]
+    output_layer = model.model.layers[config.n_input_layers + config.n_recurrent_layers]
+    with (
+        recurrent_layer.register_forward_pre_hook(lambda _layer, args: recurrent_streams.append(args[1])),
+        output_layer.register_forward_pre_hook(lambda _layer, args: output_streams.append(args[1])),
+    ):
+        output = model(
+            inputs_embeds=inputs,
+            labels=labels,
+            qkv_format="thd",
+            cu_seqlens=logical,
+            cu_seqlens_padded=physical,
+            max_seqlen=8,
+            document_num_loops=depths,
+        )
+
+    assert [tuple(part.tokens for part in stream.gdp_partitions) for stream in recurrent_streams] == [
+        (5, 4, 6, 9, 2),
+        (5, 4, 6),
+        (5, 4),
+        (5, 4),
+    ]
+    assert recurrent_streams[2] is recurrent_streams[3] and output_streams[0] is recurrent_streams[0]
+
+    separate = torch.cat(
+        [
+            reference(inputs_embeds=document, num_loops=depth).logits
+            for document, depth in zip(separate_inputs.split((6, 5, 9, 4, 2), dim=1), (*depths, 1), strict=True)
+        ],
+        dim=1,
+    )
+    separate_loss = F.cross_entropy(separate[:, :-1].float().reshape(-1, config.vocab_size), labels[:, 1:].reshape(-1))
+    tolerance = dict(atol=2e-6, rtol=2e-5) if dtype == torch.float32 else dict(atol=4e-3, rtol=3e-2)
+    torch.testing.assert_close(output.logits, separate, **tolerance)
+    torch.testing.assert_close(output.loss, separate_loss, **tolerance)
+    output.loss.backward()
+    separate_loss.backward()
+
+    gradients = [(inputs.grad, separate_inputs.grad, "input")]
+    reference_parameters = dict(reference.named_parameters())
+    gradients.extend((param.grad, reference_parameters[name].grad, name) for name, param in model.named_parameters())
+    for actual, expected, name in gradients:
+        if dtype == torch.float32 or expected is None:
+            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5, msg=name)
+        else:
+            assert actual is not None, name
+            error = (actual.float() - expected.float()).norm()
+            assert error <= 0.05 * expected.float().norm() + 1e-6, name
 
 
 @pytest.mark.cpu_only

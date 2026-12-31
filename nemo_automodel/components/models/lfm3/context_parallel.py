@@ -40,7 +40,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     contiguous_local_indices,
     shard_batch_contiguous,
 )
-from nemo_automodel.components.models.common.packed_seq import packed_seq_params_from_doc_ids
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    packed_seq_params_from_doc_ids,
+)
 
 
 @dataclass(frozen=True)
@@ -278,7 +281,7 @@ def document_attention_inputs(
         allowed &= key_position > position[:, None] - sliding_window
     mask = allowed[:, None]
     if attn_implementation == "eager":
-        mask = torch.zeros_like(mask, dtype=key.dtype).masked_fill(~mask, torch.finfo(key.dtype).min)
+        mask = convert_bool_4d_mask_to_additive(mask, key.dtype)
     return key, value, mask, {}
 
 

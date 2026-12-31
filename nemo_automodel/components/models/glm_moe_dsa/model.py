@@ -891,7 +891,20 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     b=cutoff_factor * final_out_std,
                 )
 
-        cast_model_to_dtype(self, dtype)
+        # A post-shard cast can leave a BF16 local shard under an FP32 DTensor. Detach only
+        # the strict text indexer norms during the cast so the vision k_norm still follows the target dtype.
+        detached_norms = []
+        try:
+            if "indexer.k_norm" in self._keep_in_fp32_modules_strict:
+                for layer in self.model.layers.values():
+                    indexer = layer.self_attn.indexer
+                    if indexer is not None:
+                        detached_norms.append((indexer, indexer.k_norm))
+                        indexer._modules["k_norm"] = None
+            cast_model_to_dtype(self, dtype)
+        finally:
+            for indexer, norm in detached_norms:
+                indexer._modules["k_norm"] = norm
         for layer in self.model.layers.values():
             if layer.is_moe:
                 layer.mlp.gate.e_score_correction_bias = torch.zeros(

@@ -41,6 +41,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.cudnn_sparse_attention import cudnn_sparse_attention
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.common.packing import (
     flatten_packed_sequence_metadata,
     is_indexed_packed_mask,
@@ -82,8 +83,7 @@ from nemo_automodel.components.models.kimi_k3.state_dict_adapter import KimiK3St
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import GroupedExperts, GroupedExpertsDeepEP
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
-from nemo_automodel.components.moe.router_replay import replay_selection
+from nemo_automodel.components.moe.layers import FakeBalancedGate, FP32TopKGate, MoE
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.embedding_padding import zero_embedding_row_
 from nemo_automodel.shared.import_utils import UnavailableError, safe_import_from
@@ -91,7 +91,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 _FLA_MSG = "Kimi K3 requires the flash-linear-attention/fla extra. Install with `uv sync --extra fla`."
 _SHORT_CONV_OK, ShortConvolution = safe_import_from("fla.modules", "ShortConvolution", msg=_FLA_MSG)
-_CAUSAL_CONV_OK, causal_conv1d = safe_import_from("fla.modules.conv.causal_conv1d", "causal_conv1d", msg=_FLA_MSG)
+_CAUSAL_CONV_OK, causal_conv1d = safe_import_from("fla.modules.causal_conv1d", "causal_conv1d", msg=_FLA_MSG)
 _FUSED_RMSNORM_GATED_OK, FusedRMSNormGated = safe_import_from(
     "fla.modules",
     "FusedRMSNormGated",
@@ -748,9 +748,7 @@ class KimiMLAAttention(nn.Module):
                 allowed = attention_mask[:, 0, :, :seq_length].eq(0)
             sparse_keep = self._select_sparse_keys(hidden_states, query_input, allowed).unsqueeze(1)
             if self.backend.attn == "eager":
-                attention_mask = torch.zeros(
-                    sparse_keep.shape, dtype=hidden_states.dtype, device=hidden_states.device
-                ).masked_fill_(~sparse_keep, torch.finfo(hidden_states.dtype).min)
+                attention_mask = convert_bool_4d_mask_to_additive(sparse_keep, hidden_states.dtype)
         q_pass, q_rot = torch.split(q_states, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
 
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
@@ -1584,58 +1582,20 @@ class KimiDeltaAttention(nn.Module):
                 self.o_norm.reset_parameters()
 
 
-class KimiK3Gate(Gate):
+class KimiK3Gate(FP32TopKGate):
     """K3's fp32 sigmoid router with correction-bias-only expert selection."""
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        token_mask: torch.Tensor,
-        cp_mesh: Any = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, None]:
-        """Route local token states and return fp32 top-k weights.
-
-        Args:
-            hidden_states: Tensor of shape [tokens, hidden] containing this rank's
-                local token states.
-            token_mask: Boolean tensor of shape [tokens]. Kimi K3 currently routes
-                every supplied token, so this mask is unused.
-            cp_mesh: Optional context-parallel mesh. Kimi K3 currently operates on
-                already-local token states, so this mesh is unused.
-
-        Returns:
-            Tuple containing fp32 routing weights of shape
-            [tokens, activated_experts], expert indices of shape
-            [tokens, activated_experts], and ``None`` for auxiliary loss.
-        """
-        del token_mask, cp_mesh
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            logits = F.linear(hidden_states.float(), self.weight.float(), None)
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Use unsorted top-k for both K3 activations under the Gate._select_experts contract."""
         if self.score_func == "sigmoid_with_bias":
             scores = logits.sigmoid()
         elif self.score_func == "softmax_with_bias":
             scores = logits.softmax(dim=-1)
         else:
             raise ValueError(f"Kimi K3 requires a correction-bias router, got {self.score_func!r}.")
-
-        scores_for_choice = scores
-        correction_bias = self._local_score_correction_bias()
-        if correction_bias is not None:
-            scores_for_choice = scores_for_choice + correction_bias.unsqueeze(0)
-        if self.n_groups > 1 and self.n_groups > self.topk_groups:
-            grouped = scores_for_choice.view(hidden_states.shape[0], self.n_groups, -1)
-            group_scores = grouped.topk(2, dim=-1)[0].sum(dim=-1)
-            group_indices = group_scores.topk(self.topk_groups, dim=-1, sorted=False)[1]
-            group_mask = torch.zeros_like(group_scores).scatter_(1, group_indices, 1)
-            score_mask = group_mask.unsqueeze(-1).expand_as(grouped).reshape_as(scores_for_choice)
-            scores_for_choice = scores_for_choice.masked_fill(~score_mask.bool(), float("-inf"))
-
-        indices = scores_for_choice.topk(self.topk, dim=-1, sorted=False)[1]
-        indices = replay_selection(self.router_replay, indices)
-        weights = scores.gather(1, indices)
-        if self.topk > 1 and self.norm_topk_prob:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-        return weights * self.route_scale, indices, None
+        correction = self._local_score_correction_bias()
+        choice = scores if correction is None else scores + correction
+        return scores, self._grouped_topk(choice, sorted=False)
 
 
 class KimiK3MoE(MoE):

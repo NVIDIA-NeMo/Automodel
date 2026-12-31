@@ -411,7 +411,7 @@ class TestConv1dWithCP:
             assert x.shape == (1, S_local, conv_dim)
             return x, None
 
-        with patch("fla.modules.convolution.causal_conv1d", side_effect=fake_causal_conv1d):
+        with patch("fla.modules.causal_conv1d.causal_conv1d", side_effect=fake_causal_conv1d):
             result = module._conv1d_with_cp(mixed_qkv, MagicMock())
 
         assert result.shape == (B, conv_dim, S_local)
@@ -427,7 +427,7 @@ class TestConv1dWithCP:
         def fake_causal_conv1d(x, weight, bias, activation, cp_context):
             return x + 1, None
 
-        with patch("fla.modules.convolution.causal_conv1d", side_effect=fake_causal_conv1d) as mock_conv:
+        with patch("fla.modules.causal_conv1d.causal_conv1d", side_effect=fake_causal_conv1d) as mock_conv:
             result = module._conv1d_with_cp(mixed_qkv, MagicMock())
 
         assert mock_conv.call_count == B
@@ -445,7 +445,7 @@ class TestConv1dWithCP:
             assert cp_context is not None
             return x, None
 
-        with patch("fla.modules.convolution.causal_conv1d", side_effect=fake_causal_conv1d):
+        with patch("fla.modules.causal_conv1d.causal_conv1d", side_effect=fake_causal_conv1d):
             result = module._conv1d_with_cp(mixed_qkv, cp_context)
 
         assert result.shape == mixed_qkv.shape

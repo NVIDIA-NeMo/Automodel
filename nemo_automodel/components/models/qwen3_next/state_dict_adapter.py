@@ -111,6 +111,11 @@ class Qwen3NextStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter)
 
         return hf_state_dict
 
+    @property
+    def _v5_peft_target_parameters(self) -> tuple[str, ...]:
+        """Qwen3-Next exposes fused expert parameters under mlp in Transformers v5."""
+        return ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+
     def from_hf(
         self,
         hf_state_dict: dict[str, Any],
