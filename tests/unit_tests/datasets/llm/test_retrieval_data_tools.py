@@ -797,6 +797,18 @@ def test_prepare_normalized_vl_retrieval_data_preserves_source_bundles(tmp_path,
         dataset[idx]["question"] for idx in range(1, len(dataset))
     ]
 
+    shuffled_questions = dataset.with_format(None).shuffle(seed=42)["question"][:]
+    shuffled_dataset = nd.make_normalized_retrieval_dataset(
+        data_dir_list=str(output_dir), n_passages=2, seed=42, do_shuffle=True, train_data_select_offset=1
+    )
+    assert [shuffled_dataset[idx]["question"] for idx in range(len(shuffled_dataset))] == shuffled_questions[1:]
+
+    for offset in (-1, 4, 5):
+        with pytest.raises(ValueError, match="train_data_select_offset must be"):
+            nd.make_normalized_retrieval_dataset(
+                data_dir_list=str(output_dir), n_passages=2, train_data_select_offset=offset
+            )
+
     sampled_dataset = nd.make_normalized_retrieval_dataset(
         data_dir_list=[
             {"path": str(output_dir / "sources" / "source-00000"), "num_samples": 1},

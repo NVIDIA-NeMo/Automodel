@@ -361,6 +361,24 @@ def _create_cross_encoder_transform_func(num_neg_docs, corpus_dict, use_dataset_
     return transform
 
 
+def select_train_rows(dataset: Dataset, max_train_samples: int | None, train_data_select_offset: int) -> Dataset:
+    """Skip ``train_data_select_offset`` leading rows, then keep at most ``max_train_samples``.
+
+    Shared by the retrieval dataset builders. A non-zero offset must leave at least one row.
+    """
+    if max_train_samples is None and not train_data_select_offset:
+        return dataset
+    stop = len(dataset)
+    if train_data_select_offset and not 0 <= train_data_select_offset < stop:
+        raise ValueError(
+            f"train_data_select_offset must be >= 0 and less than the number of training rows ({stop}), "
+            f"got {train_data_select_offset}"
+        )
+    if max_train_samples is not None:
+        stop = min(train_data_select_offset + max_train_samples, stop)
+    return dataset.select(range(train_data_select_offset, stop))
+
+
 def make_retrieval_dataset(
     data_dir_list: Union[List[str], str],
     model_type: str = "bi_encoder",
@@ -420,11 +438,7 @@ def make_retrieval_dataset(
     if data_type == "train":
         if do_shuffle:
             dataset = dataset.shuffle(seed=seed)
-        if max_train_samples is not None or train_data_select_offset:
-            stop = len(dataset)
-            if max_train_samples is not None:
-                stop = min(train_data_select_offset + max_train_samples, stop)
-            dataset = dataset.select(range(train_data_select_offset, stop))
+        dataset = select_train_rows(dataset, max_train_samples, train_data_select_offset)
 
         negative_size = n_passages - 1
         dataset.set_transform(transform_factory(negative_size, corpus_dict, use_dataset_instruction))
@@ -673,11 +687,7 @@ class ContextAwareRetrievalDatasetConfig:
         if self.data_type == "train":
             if self.do_shuffle:
                 dataset = dataset.shuffle(seed=self.seed)
-            if self.max_train_samples is not None or self.train_data_select_offset:
-                stop = len(dataset)
-                if self.max_train_samples is not None:
-                    stop = min(self.train_data_select_offset + self.max_train_samples, stop)
-                dataset = dataset.select(range(self.train_data_select_offset, stop))
+            dataset = select_train_rows(dataset, self.max_train_samples, self.train_data_select_offset)
 
         context_columns = tuple(
             c for c in ((self.reasoning_column, "reasoning"), (self.global_query_column, "global_query")) if c[0]

@@ -921,12 +921,11 @@ def make_retrieval_dataset(
 
     if data_type == "train":
         if max_train_samples is not None or train_data_select_offset:
+            from nemo_automodel.components.datasets.llm.retrieval_dataset_inline import select_train_rows
+
             if do_shuffle:
                 dataset = dataset.shuffle(seed=seed)
-            stop = len(dataset)
-            if max_train_samples is not None:
-                stop = min(train_data_select_offset + max_train_samples, stop)
-            dataset = dataset.select(range(train_data_select_offset, stop))
+            dataset = select_train_rows(dataset, max_train_samples, train_data_select_offset)
 
         negative_size = n_passages - 1
         transform = RetrievalTransform(

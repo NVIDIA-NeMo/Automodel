@@ -41,6 +41,7 @@ from nemo_automodel.components.datasets.llm.retrieval_dataset import (
     CorpusInfo,
     RetrievalTransform,
 )
+from nemo_automodel.components.datasets.llm.retrieval_dataset_inline import select_train_rows
 from nemo_automodel.shared.import_utils import safe_import
 
 _VALID_MODEL_TYPES = ("bi_encoder", "cross_encoder")
@@ -381,9 +382,7 @@ def make_normalized_retrieval_dataset(
     if data_type == "train" and (max_train_samples is not None or train_data_select_offset):
         if do_shuffle:
             dataset = dataset.shuffle(seed=seed)
-        start = train_data_select_offset
-        stop = len(dataset) if max_train_samples is None else min(start + max_train_samples, len(dataset))
-        dataset = dataset.select(range(start, stop))
+        dataset = select_train_rows(dataset, max_train_samples, train_data_select_offset)
 
     corpus_dict = _merge_corpus_dicts(source_corpus_dicts)
     transform = _build_transform(
