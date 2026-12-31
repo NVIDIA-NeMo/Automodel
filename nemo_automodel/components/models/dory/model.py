@@ -32,7 +32,8 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 
 Training-only options are constructor arguments (``NeMoAutoModelForCausalLM.from_pretrained`` forwards them):
 ``loop_schedule`` (per-step loop count, :class:`LoopSchedule`), ``truncation_depth`` (backpropagate through the
-last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing) and
+last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing),
+``cache_full_attention`` (retain packed attention results during checkpoint replay) and
 ``fsdp_root_layers`` (blocks kept in the root FSDP unit, see ``parallelization.py``). The model keeps no per-step
 state: it is a :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`, whose trainer draws each
 step's loop count and passes it to the forward as ``num_loops``, and a
@@ -75,6 +76,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
 from nemo_automodel.components.models.dory._fixed_output_layout import _OutputGroup
+from nemo_automodel.components.models.dory.attention_replay import AttentionReplay
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.fixed_output import DoryFixedOutputStep
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
@@ -117,12 +119,14 @@ class PackedSequenceKwargs(TypedDict, total=False):
     """Packed-sequence (THD) metadata that :meth:`DoryForCausalLM.forward` passes to every attention block.
 
     Attributes:
+        attention_replay: Optional per-group full-attention cache indexed by physical layer.
         qkv_format: ``"thd"`` for packed input.
         cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
         cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
         max_seqlen: Longest (padded) document length.
     """
 
+    attention_replay: dict[int, AttentionReplay]
     qkv_format: str
     cu_seqlens: torch.Tensor
     cu_seqlens_padded: torch.Tensor
@@ -779,6 +783,15 @@ class DoryAttention(nn.Module):
     def _core_attention_te(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
     ) -> torch.Tensor:
+        """Apply packed full-attention replay, using the input and output layouts of :meth:`_call_te`."""
+        cache = kwargs.get("attention_replay")
+        if cache is not None and self.layer_idx in cache:
+            return cache[self.layer_idx](q, k, v, lambda: self._call_te(q, k, v, is_thd, kwargs))
+        return self._call_te(q, k, v, is_thd, kwargs)
+
+    def _call_te(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
+    ) -> torch.Tensor:
         """Causal (optionally sliding-window) attention with Transformer Engine.
 
         Args:
@@ -1189,6 +1202,7 @@ class DoryBackbone(nn.Module):
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        cache_full_attention: bool = False,
         fuse_packed_rotary_norm: bool = False,
     ) -> None:
         """Create the embedding, the blocks and the RoPE module.
@@ -1199,6 +1213,7 @@ class DoryBackbone(nn.Module):
             truncation_depth: See :class:`DoryForCausalLM`.
             checkpoint_group_size: See :class:`DoryForCausalLM`.
             checkpoint_free_layers: See :class:`DoryForCausalLM`.
+            cache_full_attention: See :class:`DoryForCausalLM`.
             fuse_packed_rotary_norm: See :class:`DoryForCausalLM`.
         """
         super().__init__()
@@ -1206,6 +1221,7 @@ class DoryBackbone(nn.Module):
         self.truncation_depth = truncation_depth
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
+        self.cache_full_attention = cache_full_attention
         self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
             [
@@ -1229,7 +1245,8 @@ class DoryBackbone(nn.Module):
         """Run consecutive blocks of one segment (input / one recurrent loop / output).
 
         With ``checkpoint_group_size = k > 0`` (training), every ``k`` consecutive blocks are one activation
-        checkpoint, so only 1/k of the block inputs stay resident; numerics are unchanged. Blocks with
+        checkpoint, so only 1/k of the block inputs stay resident. Full-attention outputs and backward
+        state are retained separately when ``cache_full_attention`` is enabled for packed inputs. Blocks with
         ``layer_idx >= num_hidden_layers - checkpoint_free_layers`` are never checkpointed.
 
         Args:
@@ -1260,20 +1277,24 @@ class DoryBackbone(nn.Module):
             return h
         from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-        def run_group(x: torch.Tensor, group: list[DoryBlock]) -> torch.Tensor:
+        def run_group(
+            x: torch.Tensor, group: list[DoryBlock], replay: dict[int, AttentionReplay] | None = None
+        ) -> torch.Tensor:
             """Run one checkpoint group (re-run in backward when checkpointed).
 
             Args:
                 x: Unit-norm group input with the layout of ``h`` (``[batch, sequence, hidden]`` or packed ``[tokens,
-                    hidden]``); the only activation a checkpointed group saves.
+                    hidden]``).
                 group: Consecutive :class:`DoryBlock` modules of the segment. ``rope``, ``cache_offset`` and ``kw``
                     come from the enclosing call.
+                replay: Optional cache specific to this invocation of the group.
 
             Returns:
                 Unit-norm output of the group's last block, with the shape and dtype of ``x``.
             """
+            group_kw: SegmentKwargs = kw if not replay else {**kw, "attention_replay": replay}
             for layer in group:
-                x = self._run(layer, x, rope, cache_offset, **kw)
+                x = self._run(layer, x, rope, cache_offset, **group_kw)
             return x
 
         recipe = kw.get("fp8_recipe")
@@ -1310,6 +1331,14 @@ class DoryBackbone(nn.Module):
             else:
                 storage = checkpoint_inputs.save(h) if checkpoint_inputs is not None else nullcontext()
                 with storage:
+                    # Each recurrent visit needs independent state, even for the same physical layers.
+                    attention_replay = None
+                    if self.cache_full_attention and kw.get("qkv_format") == "thd":
+                        attention_replay = {
+                            layer.layer_idx: AttentionReplay()
+                            for layer in group
+                            if layer.layer_type == "full_attention"
+                        }
                     if delayed:
                         # TE's saved weight layout depends on whether the input needs a gradient. A
                         # temporary leaf keeps the layout stable in replay for a frozen input while
@@ -1317,9 +1346,16 @@ class DoryBackbone(nn.Module):
                         boundary = h if h.requires_grad else h.detach().requires_grad_()
                         # TE restores its live metadata at the end of every replayed module.
                         with set_checkpoint_early_stop(False):
-                            h = checkpoint(run_group, boundary, group, use_reentrant=False, context_fn=replay_contexts)
+                            h = checkpoint(
+                                run_group,
+                                boundary,
+                                group,
+                                attention_replay,
+                                use_reentrant=False,
+                                context_fn=replay_contexts,
+                            )
                     else:
-                        h = checkpoint(run_group, h, group, use_reentrant=False)
+                        h = checkpoint(run_group, h, group, attention_replay, use_reentrant=False)
             if all_hidden is not None:
                 # Grouped training mode records the group outputs only (they are the checkpoint inputs, so no extra
                 # memory); the last entry is still the final hidden state (all fused-CE training needs).
@@ -1666,6 +1702,9 @@ class DoryForCausalLM(
             Only contiguous CUDA tensors in eager execution are eligible. Zero keeps the inputs on the accelerator.
             Returned hidden states can still hold device storage.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
+        cache_full_attention: With grouped activation checkpointing on packed TE inputs, retain each full-attention
+            output and TE backward state to avoid recomputing attention. Trades device memory for fewer quadratic
+            operations. Sliding attention, uncheckpointed layers and inference keep their usual behavior.
         fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
             training on the Transformer Engine attention path. Other layouts use the standard operators.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
@@ -1705,6 +1744,7 @@ class DoryForCausalLM(
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
         max_pinned_checkpoint_bytes: int = 0,
+        cache_full_attention: bool = False,
         fuse_packed_rotary_norm: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
@@ -1714,12 +1754,14 @@ class DoryForCausalLM(
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For ``truncation_depth < 1``, negative ``checkpoint_group_size`` / ``checkpoint_free_layers``,
-                or unparsable ``fsdp_root_layers``.
+                incompatible ``cache_full_attention`` options or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         if truncation_depth is not None and truncation_depth < 1:
             raise ValueError(f"truncation_depth must be >= 1 or None, got {truncation_depth}")
+        if cache_full_attention and (not checkpoint_group_size or backend is None or backend.attn != "te"):
+            raise ValueError("cache_full_attention requires checkpoint_group_size > 0 and backend.attn='te'")
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
         if max_pinned_checkpoint_bytes < 0 or (max_pinned_checkpoint_bytes and not checkpoint_group_size):
@@ -1737,6 +1779,7 @@ class DoryForCausalLM(
             truncation_depth=truncation_depth,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            cache_full_attention=cache_full_attention,
             fuse_packed_rotary_norm=fuse_packed_rotary_norm,
         )
         self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)

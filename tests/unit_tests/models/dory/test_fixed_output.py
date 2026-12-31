@@ -250,7 +250,10 @@ def test_checkpoint_input_budget_is_per_forward(device: str, monkeypatch: pytest
 @pytest.mark.run_only_on("GPU")
 @pytest.mark.parametrize("offload", [False, True])
 @pytest.mark.parametrize("frozen_embeddings", [False, True], ids=["trainable", "frozen"])
-def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, frozen_embeddings, monkeypatch):
+@pytest.mark.parametrize("cache_attention", [False, True], ids=["recompute", "cache"])
+def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(
+    offload: bool, frozen_embeddings: bool, cache_attention: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     te = pytest.importorskip("transformer_engine.pytorch")
     from transformer_engine.common.recipe import DelayedScaling
     from transformer_engine.pytorch.quantization import FP8GlobalStateManager
@@ -271,7 +274,13 @@ def test_delayed_fp8_consumes_checkpoint_inputs_without_advancing_amax(offload, 
 
     def build(groups, budget=0):
         model = (
-            DoryForCausalLM(config, backend, checkpoint_group_size=groups, max_pinned_checkpoint_bytes=budget)
+            DoryForCausalLM(
+                config,
+                backend,
+                checkpoint_group_size=groups,
+                max_pinned_checkpoint_bytes=budget,
+                cache_full_attention=cache_attention and groups > 0,
+            )
             .cuda()
             .bfloat16()
         )
