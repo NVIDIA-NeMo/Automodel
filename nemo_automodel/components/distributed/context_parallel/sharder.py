@@ -796,7 +796,7 @@ def _pad_cp_buffers_to_divisor(
         batch_buffer_keys: Map from buffer index to its batch key (buffers not
             sourced from the batch are omitted).
         seq_len: The pre-pad sequence length.
-        cp_divisor: ``2 * cp_size``.
+        cp_divisor: Multiple required by the CP layout and attention kernel.
         batch: The batch dict; padded batch-sourced buffers are mirrored back.
 
     Returns:
@@ -814,9 +814,14 @@ def _pad_cp_buffers_to_divisor(
         else:
             fill_val = _ROUND_ROBIN_PAD_FILL.get(batch_buffer_keys.get(i), 0)
             pad_val = torch.full(pad_shape, fill_val, dtype=buf.dtype, device=buf.device)
-        old_buf = buf
-        cp_buffers[i] = torch.cat([buf, pad_val], dim=dim)
-        if old_buf in cp_no_restore_buffers:
+        padded = torch.cat([buf, pad_val], dim=dim)
+        if i in batch_buffer_keys:
+            cp_buffers[i] = padded
+        else:
+            # The caller retains the external loss mask. Let CP shard that
+            # same tensor without resizing storage shared with other views.
+            buf.set_(padded)
+        if buf in cp_no_restore_buffers:
             new_no_restore.add(cp_buffers[i])
     # Mirror every batch-sourced cp_buffer back into ``batch`` so any downstream
     # consumer reading from the dict sees the padded shape.
@@ -973,8 +978,9 @@ def shard_batch_aux_only(
             [batch, sequence, hidden] also receive any FP32 kernel padding.
             Labels [batch, sequence] are required. Positions can be [batch,
             sequence] or [axes, batch, sequence].
-        loss_mask: Optional per-token loss mask ``[batch, sequence]``, sharded
-            alongside the batch.
+        loss_mask: Optional non-gradient weights [batch, sequence]. CP pads
+            and shards this tensor in place, leaving [batch, local_sequence]
+            on the caller's device after the context exits.
         padding_token_id: Token ID for extra kernel alignment padding.
         extra_seq_buffers: Additional batch keys mapped to their sequence axis,
             padded and sharded alongside the aux tensors.

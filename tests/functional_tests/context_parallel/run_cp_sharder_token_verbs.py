@@ -37,6 +37,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     round_robin_local_indices,
+    shard_batch_aux_only,
 )
 
 
@@ -88,6 +89,21 @@ def main() -> None:
         indices < seq_len, (indices + 1).float(), torch.tensor(0.0, device=device)
     ).unsqueeze(0)
     assert torch.equal(local_leaf.grad, expected_grad), (rank, local_leaf.grad.tolist(), expected_grad.tolist())
+
+    # FP32 SDPA pads 32 tokens per rank to 64. The caller keeps its own
+    # mask reference, which must follow the labels through padding and CP.
+    ids = torch.arange(1, 32 * world + 1, device=device).unsqueeze(0)
+    mask = ids.float()
+    ctx, batch, _ = shard_batch_aux_only(
+        cp_mesh, None, {"input_ids": ids, "labels": ids.clone()}, loss_mask=mask, sdpa_dtype=torch.float32
+    )
+    expected = torch.cat((ids[:, rank * 32 : (rank + 1) * 32].float(), mask.new_zeros(1, 32)), dim=1)
+    with ctx():
+        torch.testing.assert_close(
+            mask, expected, msg=f"{rank=}, got {mask.sum().item()}, expected {expected.sum().item()}"
+        )
+        torch.testing.assert_close(mask, batch["labels"].clamp_min(0).float())
+    torch.testing.assert_close(mask, expected)
 
     dist.barrier()
     if rank == 0:
