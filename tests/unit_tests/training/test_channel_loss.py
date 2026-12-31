@@ -28,6 +28,7 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 import torch.nn.functional as F
 from datasets import Dataset as HFDataset
+from datasets import DatasetDict
 
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.llm.chat_dataset import (
@@ -101,6 +102,14 @@ def test_normalize_and_extract_channel_vocabulary():
     names2, mapping2 = extract_channel_vocabulary(no_col, channel_key="channel", default_channel="unknown")
     assert names2 == ("unknown",)
     assert mapping2 == {"unknown": 1}
+
+
+def test_channel_vocabulary_preserves_local_and_split_behavior():
+    names, _ = extract_channel_vocabulary([{"channel": "tool"}, None, 7, "text", ["other"]])
+    assert names == ("default", "tool")
+    splits = DatasetDict({"train": HFDataset.from_dict({"channel": ["agent"]})})
+    assert extract_channel_vocabulary(splits["train"])[0] == ("agent",)
+    assert extract_channel_vocabulary(splits)[0] == ("default",)
 
 
 def test_channel_loss_config_validation():
@@ -719,6 +728,41 @@ def test_malformed_host_metadata_defers_failure_until_reduction(metadata):
     with pytest.raises(ValueError, match="channel_loss"):
         tracker.reduce_and_format_metrics(reduce, expected_tokens=2)
     reduce.assert_called_once()
+
+
+@pytest.mark.parametrize("sizes", [(2, 2), (1, 3)])
+def test_prebatched_sample_channels_match_per_token_channels(sizes):
+    labels = torch.ones(4, 2, dtype=torch.long)
+    losses = torch.arange(8, dtype=torch.float32).reshape_as(labels)
+    channels = torch.tensor([1, 2, 1, 2], dtype=torch.int32)
+    for key, ids in (("channel_id", channels), ("channel_ids", channels[:, None].expand_as(labels))):
+        batch = default_collater(
+            [{"labels": y, key: c} for y, c in zip(labels.split(sizes), ids.split(sizes), strict=True)]
+        )
+        torch.testing.assert_close(batch[key], ids)
+        tracker = ChannelLossTracker(["a", "b"])
+        tracker.accumulate(losses, tracker.training_ids(batch), batch["labels"])
+        assert tracker.reduce_and_format_metrics(expected_tokens=8) == {
+            "tokens_a": 4,
+            "tokens_b": 4,
+            "loss_a": 2.5,
+            "loss_b": 4.5,
+        }
+
+
+def test_prebatched_channel_lengths_cannot_cancel_across_records():
+    labels = torch.ones(2, 2, dtype=torch.long)
+    batch = default_collater(
+        [
+            {"labels": labels, "channel_id": torch.tensor([1])},
+            {"labels": labels, "channel_id": torch.tensor([1, 2, 2])},
+        ]
+    )
+    tracker = ChannelLossTracker(["a", "b"])
+    targets = batch["labels"]
+    tracker.accumulate(torch.ones_like(targets), tracker.training_ids(batch), targets)
+    with pytest.raises(ValueError, match="8 supervised token"):
+        tracker.reduce_and_format_metrics(expected_tokens=8)
 
 
 def test_default_collater_keeps_prebatched_channel_shapes_and_rejects_bool_promotion():

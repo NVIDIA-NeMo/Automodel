@@ -20,12 +20,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, TypeAlias, Union
 
+from datasets import Dataset as HFDataset
 from datasets import DatasetDict, ReadInstruction, VerificationMode, load_dataset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from nemo_automodel.components.datasets.llm.packed_cache import TokenizedSample
 from torch.utils.data import Dataset
 
 from nemo_automodel.components.datasets.llm.formatting_utils import (
@@ -35,6 +38,8 @@ from nemo_automodel.components.datasets.llm.formatting_utils import (
     _validate_chat_template_kwargs,
     format_chat_template,
 )
+
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
 
 
 def normalize_channel_name(value: Any, default_channel: str = "default") -> str:
@@ -46,7 +51,7 @@ def normalize_channel_name(value: Any, default_channel: str = "default") -> str:
 
 
 def extract_channel_vocabulary(
-    raw_dataset: Any,
+    raw_dataset: HFDataset | DatasetDict | Sequence[JsonValue],
     *,
     channel_key: str = "channel",
     default_channel: str = "default",
@@ -57,7 +62,7 @@ def extract_channel_vocabulary(
     tensors can pad safely with zeros.
 
     Args:
-        raw_dataset: Underlying Hugging Face ``Dataset`` or sequence of row mappings.
+        raw_dataset: Hugging Face dataset or split mapping, or a sequence of local JSON values.
         channel_key: Column/field name holding per-sample string channel labels.
         default_channel: Channel name used when the field is absent, ``None``, or blank.
 
@@ -66,9 +71,8 @@ def extract_channel_vocabulary(
         deterministically across ranks and ``channel_to_id[name]`` is in ``1..len(names)``.
     """
     names_set: set[str] = set()
-    column_names = getattr(raw_dataset, "column_names", None)
-    if isinstance(column_names, (list, tuple, set)):
-        if channel_key in column_names:
+    if isinstance(raw_dataset, HFDataset):
+        if channel_key in raw_dataset.column_names:
             for value in raw_dataset[channel_key]:
                 names_set.add(normalize_channel_name(value, default_channel))
         elif len(raw_dataset) > 0:
@@ -609,7 +613,7 @@ class ChatDataset(Dataset):
     def __len__(self) -> int:
         return len(self.dataset)
 
-    def __getitem__(self, idx: int) -> dict[str, list[int] | int]:
+    def __getitem__(self, idx: int) -> TokenizedSample:
         row = self.dataset[idx]
         messages = row.get("messages")
         if messages is None and row.get("conversations") is not None:
@@ -656,7 +660,8 @@ class ChatDataset(Dataset):
             mask_generation_prompt=self.mask_generation_prompt,
             chat_template_kwargs=self.chat_template_kwargs,
         )
+        result: TokenizedSample = {**sample}
         channel_id = self._row_channel_id(row)
         if channel_id is not None:
-            return {**sample, "channel_id": channel_id}
-        return dict(sample)
+            result["channel_id"] = channel_id
+        return result

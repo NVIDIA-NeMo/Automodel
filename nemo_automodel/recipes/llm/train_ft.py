@@ -1348,11 +1348,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if key not in ("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k")
             }
         batch = move_batch_to_device(batch, self.dist_env.device)
-        tracker = getattr(self, "channel_loss", None) if is_train else None
+        tracker = self.channel_loss if is_train else None
         channel_ids = None
         if tracker is not None:
             channel_ids = tracker.training_ids(batch)
-        elif getattr(self, "channel_loss", None) is not None:
+        elif self.channel_loss is not None:
             batch.pop("channel_ids", None)
             batch.pop("channel_id", None)
         model = self.model_parts[0] if hasattr(self, "model_parts") else None

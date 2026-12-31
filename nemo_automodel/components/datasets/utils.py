@@ -254,6 +254,20 @@ def default_collater(
                     v if v.dtype in (torch.int32, torch.int64) else torch.zeros_like(v, dtype=torch.long)
                     for v in values
                 ]
+                if key == "channel_id" and all(v.ndim == 1 for v in values):
+                    # Each vector already indexes the rows of one prebatched record.
+                    # Keep the concatenated IDs flat through the final batchify pass.
+                    # A short vector must not shift IDs across record boundaries
+                    # when another record happens to supply extra IDs.
+                    for i, (row, vector) in enumerate(zip(batch, values, strict=True)):
+                        labels = row.get("labels")
+                        if isinstance(labels, torch.Tensor):
+                            size = labels.shape[0] if labels.ndim > 1 else 1
+                            if vector.numel() != size:
+                                values[i] = vector.new_zeros(size)
+                    ans[key] = torch.cat(values)
+                    scalar_keys.add(key)
+                    continue
             elif key == "channel_id":
                 values = [channel_id_or_zero(v) for v in values]
             else:

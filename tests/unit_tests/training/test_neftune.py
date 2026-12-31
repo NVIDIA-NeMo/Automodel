@@ -115,6 +115,7 @@ class TestNEFTune:
         recipe = SimpleNamespace(
             model_parts=[SimpleModel()],
             neftune=neftune,
+            channel_loss=None,
             loss_fn=None,
             dist_env=SimpleNamespace(device=torch.device("cpu")),
             pp_enabled=False,
