@@ -492,6 +492,8 @@ class Gate(nn.Module):
         Returns:
             Weighting and selection scores of shape [tokens, experts]. The first
             includes a correction only when the gate uses it for weights.
+            Treat both tensors as read-only. They may share storage when
+            the gate uses the same scores for selection and weighting.
         """
         if self.score_func in ("softmax", "softmax_with_bias"):
             scores = logits.softmax(dim=-1, dtype=self.score_dtype)
@@ -508,7 +510,7 @@ class Gate(nn.Module):
             scores = choice
         return scores, choice
 
-    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Compute live scores and the native selection, before routing replay.
 
         Args:
@@ -516,9 +518,13 @@ class Gate(nn.Module):
 
         Returns:
             Scores used for weighting of shape [tokens, experts] and native expert
-            IDs of shape [tokens, topk]. Selection-only biases never enter the weights.
+            IDs of shape [tokens, topk]. During explicit replay a selector may
+            return None for the IDs to skip ranking. Custom selectors that
+            consume token metadata can still return their native IDs.
         """
         scores, choice = self._expert_scores(logits)
+        if self.router_replay is not None and self.router_replay.mode == RouterReplayMode.REPLAY:
+            return scores, None
         # Keep the saved tensors identical if a recorded forward recomputes
         # under replay. Only the live score gather needs gradients.
         if self.router_replay is not None:
@@ -532,7 +538,7 @@ class Gate(nn.Module):
         return scores, indices
 
     def _route_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Reuse recorded expert IDs only for the stock selector.
+        """Gather live weights from native or replayed expert IDs.
 
         Args:
             logits: Local router logits of shape [tokens, experts].
@@ -542,17 +548,14 @@ class Gate(nn.Module):
             of shape [tokens, experts] for the auxiliary loss.
         """
         replay = self.router_replay
-        # Custom selectors may consume per-token metadata or change the scores.
-        if (
-            replay is not None
-            and replay.mode == RouterReplayMode.REPLAY
-            and type(self)._select_experts is Gate._select_experts
-        ):
-            indices = replay.target_for(logits.shape[:-1] + (self.topk,), logits.device, torch.long)
-            scores, _ = self._expert_scores(logits)
-            return scores.gather(-1, indices), indices, scores
         scores, indices = self._select_experts(logits)
-        weights, indices = replay_and_gather(replay, scores, indices)
+        if indices is None:
+            if replay is None or replay.mode != RouterReplayMode.REPLAY:
+                raise RuntimeError("Skipping expert selection requires an active replay target")
+            indices = replay.target_for(logits.shape[:-1] + (self.topk,), logits.device, torch.long)
+            weights = scores.gather(-1, indices)
+        else:
+            weights, indices = replay_and_gather(replay, scores, indices)
         return weights, indices, scores
 
     def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -839,8 +842,7 @@ class FP32TopKGate(Gate):
         """
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             logits = F.linear(hidden_states.float(), self.weight.float())
-        scores, indices = self._select_experts(logits)
-        weights, indices = replay_and_gather(self.router_replay, scores, indices)
+        weights, indices, _ = self._route_experts(logits)
         if self._normalization_eps is not None:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + self._normalization_eps)
         return weights * self.route_scale, indices, None

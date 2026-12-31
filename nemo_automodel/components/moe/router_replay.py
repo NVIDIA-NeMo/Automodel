@@ -138,6 +138,9 @@ class RouterReplay:
 
         Returns:
             Integer expert IDs of shape [tokens, topk] for this visit.
+            Treat them as read-only. Matching device and dtype can return the
+            original target or a view of this visit. Conversion may allocate
+            new storage. In-place changes can corrupt subsequent replays.
         """
         if self.target_indices is None:
             raise RuntimeError(

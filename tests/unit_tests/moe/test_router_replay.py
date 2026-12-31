@@ -216,6 +216,26 @@ def test_record_replay_roundtrip(score_func):
 
 
 @pytest.mark.cpu_only
+def test_replay_uses_custom_selector_scores_and_recorded_ids() -> None:
+    """A selector can consume metadata even when replay replaces its choices."""
+
+    class MetadataGate(Gate):
+        def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            scores = self.pending_scores.pop()
+            return scores, torch.tensor([[0, 1]])
+
+    gate = MetadataGate(make_config("sigmoid"))
+    scores = torch.arange(8, dtype=torch.float32).unsqueeze(0)
+    gate.pending_scores = [scores]
+    target = torch.tensor([[5, 2]])
+    with RouterReplay.replay([target]):
+        weights, ids, _ = run(gate, torch.randn(1, 16))
+    assert not gate.pending_scores
+    assert torch.equal(ids, target)
+    assert torch.equal(weights, torch.tensor([[5.0, 2.0]]))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("score_func", SCORE_FUNCS)
 def test_replay_skips_expert_selection(score_func: str) -> None:
     """Replaying existing choices still computes live scores, without ranking them."""
