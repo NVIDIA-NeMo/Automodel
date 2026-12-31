@@ -95,3 +95,21 @@ def test_te_sliding_window_key_coverage(layout: str) -> None:
     key, query = torch.arange(seq, device="cuda")[:, None], torch.arange(seq, device="cuda")[None, :]
     expected = (key <= query) & (key > query - WINDOW)
     assert (attended != expected).nonzero().tolist() == []  # [key, query] pairs that differ
+
+
+@pytest.mark.cpu_only
+def test_sdpa_window_preserves_document_boundaries() -> None:
+    from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
+
+    torch.manual_seed(42)
+    config = MockStep3p5Config(sliding_window=4)
+    attention = Step3p5Attention(
+        config, layer_idx=1, backend=BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
+    ).float()
+    x = torch.randn(1, 14, config.hidden_size)
+    positions = torch.arange(7)[None]
+    ids = torch.tensor([[1] * 7 + [2] * 7])
+    mask = indexed_mask_to_4d_block_causal(ids)
+    packed = attention(x, freqs_cis=None, attention_mask=mask, _packed_seq_ids=ids, position_ids=positions.repeat(1, 2))
+    alone = torch.cat([attention(doc, freqs_cis=None, position_ids=positions) for doc in x.chunk(2, dim=1)], dim=1)
+    torch.testing.assert_close(packed, alone)

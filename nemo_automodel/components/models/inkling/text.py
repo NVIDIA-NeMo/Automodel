@@ -24,7 +24,11 @@ import torch.nn.functional as F
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    guard_empty_rows,
+    restrict_4d_mask_to_sliding_window,
+)
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -457,11 +461,11 @@ class InklingAttention(nn.Module):
         position_bias = self.rel_logits_proj(relative_states, query_positions, key_positions)
 
         if not self.is_sliding and self.config.log_scaling_n_floor is not None:
-            effective_n = (query_positions + 1).float()
+            effective_n = (kwargs.get("_packed_positions", query_positions) + 1).float()
             tau = 1.0 + self.config.log_scaling_alpha * torch.log(
                 (effective_n / self.config.log_scaling_n_floor).clamp(min=1.0)
             )
-            tau = tau.view(1, 1, -1, 1)
+            tau = tau.reshape(-1, 1, query_length, 1)
             query_states = (query_states.float() * tau).to(query_states.dtype)
             position_bias = (position_bias.float() * tau).to(position_bias.dtype)
 
@@ -590,6 +594,8 @@ class InklingTextModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        attention = config._attn_implementation
+        self.attention_backend = attention if attention in {"eager", "sdpa"} else backend.attn
         model_dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
         self.embed_tokens = nn.Embedding(
             config.vocab_size,
@@ -670,10 +676,19 @@ class InklingTextModel(nn.Module):
             masks = attention_mask
             conv_mask = masks.get("linear_attention")
         elif attention_mask is not None and attention_mask.ndim == 4:
-            # A prepared mask already specifies the visible keys for both layer types.
             bias = convert_bool_4d_mask_to_additive(attention_mask, inputs_embeds.dtype).to(inputs_embeds)
             masks = {"full_attention": bias, "sliding_attention": bias}
             conv_mask = None
+            documents = kwargs.get("_packed_seq_ids")
+            if documents is not None and past_key_values is None:
+                sliding = restrict_4d_mask_to_sliding_window(bias, self.config.sliding_window_size)
+                eager = self.attention_backend != "sdpa"
+                masks["full_attention"] = guard_empty_rows(bias, eager=eager)
+                masks["sliding_attention"] = guard_empty_rows(sliding, eager=eager)
+                # Convolution history and log scaling restart at each document boundary.
+                starts = F.pad(documents[:, 1:] != documents[:, :-1], (1, 0), value=True)
+                index = torch.arange(documents.shape[1], device=documents.device)
+                kwargs["_packed_positions"] = index - (starts * index).cummax(dim=1).values
         else:
             conv_mask = _build_conv_mask(attention_mask, inputs_embeds.shape[1])
             full_layer_idx = next(

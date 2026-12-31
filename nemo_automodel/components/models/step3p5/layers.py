@@ -28,6 +28,7 @@ from nemo_automodel.components.models.common import (
     BackendConfig,
     initialize_linear_module,
 )
+from nemo_automodel.components.models.common.packed_seq import guard_empty_rows, restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -358,8 +359,19 @@ class Step3p5Attention(nn.Module):
         if self.use_head_wise_attn_gate:
             gate_states = self.g_proj(x)
 
-        # Backend-specific attention
-        if self.sliding_window is None:
+        # SDPA's window_size builds a new mask, so supply the intersection instead.
+        if (
+            qkv_format == "bshd"
+            and self.backend.attn == "sdpa"
+            and attn_kwargs.get("_packed_seq_ids") is not None
+            and attention_mask is not None
+            and attention_mask.ndim == 4
+        ):
+            if self.sliding_window is not None:
+                attention_mask = restrict_4d_mask_to_sliding_window(attention_mask, self.sliding_window)
+            attention_mask = guard_empty_rows(attention_mask, eager=False)
+            window_size = (-1, 0)
+        elif self.sliding_window is None:
             window_size = (-1, 0)
         elif self.backend.attn == "te":
             # TE takes a left distance: sliding_window visible keys including the query is sliding_window - 1.

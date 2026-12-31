@@ -136,7 +136,15 @@ class _InklingShortConvolutionFP32(nn.Module):
         use_precomputed_states = past_key_values is not None and past_key_values.has_previous_state(
             self.layer_idx, self.conv_idx
         )
-        if use_precomputed_states and seq_len == 1 and not past_key_values.layers[self.layer_idx].record_past:
+        positions = kwargs.get("_packed_positions")
+        if positions is not None:
+            # Give each document the left zero padding of an isolated convolution.
+            width = self.conv_kernel_size
+            history = F.pad(hidden_states, (width - 1, 0)).unfold(-1, width, 1)
+            lag = torch.arange(width - 1, -1, -1, device=hidden_states.device)
+            history = history.masked_fill(lag > positions[:, None, :, None], 0.0)
+            hidden_states = (history * weight).sum(dim=-1)
+        elif use_precomputed_states and seq_len == 1 and not past_key_values.layers[self.layer_idx].record_past:
             conv_state = past_key_values.layers[self.layer_idx].conv_states[self.conv_idx]
             hidden_states = _causal_conv1d_update(hidden_states, conv_state, weight)
         else:

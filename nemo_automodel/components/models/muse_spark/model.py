@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -25,6 +25,7 @@ from nemo_automodel.components.distributed.context_parallel.utils import cp_disp
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import guard_empty_rows, restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -238,9 +239,16 @@ class MuseSparkTextModel(nn.Module):
         position_embeddings = self.rotary_emb(branch_states, position_ids)
         all_hidden_states = () if output_hidden_states else None
         full_mask = sliding_mask = None
+        packed_windows = {}
         if not is_thd and self.backend.attn != "te":
             full_mask = _causal_mask(branch_states, attention_mask, None)
-            if self.config.sliding_window:
+            if kwargs.get("_packed_seq_ids") is not None and attention_mask is not None and attention_mask.ndim == 4:
+                eager = self.backend.attn == "eager"
+                full_mask = guard_empty_rows(attention_mask, eager=eager)
+                for window in set(self.config.layer_sliding_windows) - {0}:
+                    local = restrict_4d_mask_to_sliding_window(attention_mask, window)
+                    packed_windows[window] = guard_empty_rows(local, eager=eager)
+            elif self.config.sliding_window:
                 sliding_mask = _causal_mask(branch_states, attention_mask, self.config.sliding_window)
 
         layer_iter = self.layers.values() if isinstance(self.layers, nn.ModuleDict) else self.layers
@@ -251,6 +259,9 @@ class MuseSparkTextModel(nn.Module):
             if not is_thd:
                 if self.backend.attn == "te":
                     layer_mask = attention_mask
+                elif packed_windows and layer.layer_type == "sliding_attention":
+                    window = self.config.layer_sliding_windows[cast(MuseSparkDecoderLayer, layer).layer_idx]
+                    layer_mask = packed_windows[window]
                 else:
                     layer_mask = sliding_mask if layer.layer_type == "sliding_attention" else full_mask
             stream = layer(

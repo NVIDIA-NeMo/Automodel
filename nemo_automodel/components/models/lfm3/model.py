@@ -44,6 +44,11 @@ from transformers.utils import TransformersKwargs, can_return_tuple
 from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 from nemo_automodel.components.models.common import LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.packed_seq import (
+    guard_empty_rows,
+    packed_seq_params_from_doc_ids,
+    restrict_4d_mask_to_sliding_window,
+)
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -392,8 +397,27 @@ class Lfm3Model(Lfm3PreTrainedModel):
 
         documents = None if cu_seq_lens_q is None else PackedDocuments(cu_seq_lens_q, max_length_q, halo)
         masks = attention_mask
+        conv_documents = documents
+        document_ids = kwargs.get("_packed_seq_ids")
         if documents is not None:
             masks = dict.fromkeys(self.config.layer_types)
+        elif (
+            document_ids is not None
+            and past_key_values is None
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 4
+        ):
+            masks = dict.fromkeys(self.config.layer_types)
+            # Reuse the existing segmented convolution, but keep the explicit attention bias.
+            if "conv" in masks:
+                params = packed_seq_params_from_doc_ids(document_ids)
+                conv_documents = PackedDocuments(params.cu_seqlens, params.max_seqlen)
+            eager = self.config._attn_implementation == "eager"
+            for kind in masks.keys() - {"conv"}:
+                mask = attention_mask
+                if kind == "sliding_attention" and self.config.sliding_window:
+                    mask = restrict_4d_mask_to_sliding_window(mask, self.config.sliding_window)
+                masks[kind] = guard_empty_rows(mask, eager=eager)
         elif not isinstance(masks, dict):
             masks = self._layer_masks(inputs_embeds, attention_mask, past_key_values, position_ids)
         position_embeddings = {
@@ -409,7 +433,7 @@ class Lfm3Model(Lfm3PreTrainedModel):
                 position_embeddings=position_embeddings.get(layer_type),
                 attention_mask=masks[layer_type],
                 past_key_values=past_key_values,
-                documents=documents,
+                documents=conv_documents if layer_type == "conv" else documents,
                 **kwargs,
             )
         return BaseModelOutputWithPast(

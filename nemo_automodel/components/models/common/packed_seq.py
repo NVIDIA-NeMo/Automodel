@@ -39,6 +39,7 @@ __all__ = [
     "FLASH_VARLEN_KWARGS",
     "PackedSeqParams",
     "convert_bool_4d_mask_to_additive",
+    "guard_empty_rows",
     "indexed_mask_to_4d_block_causal",
     "packed_seq_params_from_doc_ids",
     "restrict_4d_mask_to_sliding_window",
@@ -225,6 +226,28 @@ def restrict_4d_mask_to_sliding_window(attention_mask: torch.Tensor, sliding_win
     lowest = torch.finfo(attention_mask.dtype).min
     emptied = (attention_mask > lowest).any(dim=-1, keepdim=True) & (windowed <= lowest).all(dim=-1, keepdim=True)
     return windowed.masked_fill_(emptied, float("-inf"))
+
+
+def guard_empty_rows(mask: torch.Tensor, *, eager: bool) -> torch.Tensor:
+    """Prevent an empty packed query from attending to other tokens.
+
+    Args:
+        mask: Boolean SDPA mask or additive bias [batch, heads_or_one, sequence, sequence].
+        eager: Whether the consumer applies an ordinary softmax to the biased scores.
+
+    Returns:
+        Mask of the same shape and dtype. Boolean masks already encode empty rows
+        for SDPA and pass through unchanged. The input is never modified.
+    """
+    if not mask.is_floating_point():
+        return mask
+    # A finite minimum across a whole row gives uniform attention. SDPA
+    # handles -inf rows, whereas ordinary softmax needs one finite score.
+    empty = mask.amax(dim=-1) <= torch.finfo(mask.dtype).min
+    safe = mask.masked_fill(empty.unsqueeze(-1), float("-inf"))
+    if eager:
+        safe.diagonal(offset=mask.size(-1) - mask.size(-2), dim1=-2, dim2=-1).masked_fill_(empty, 0.0)
+    return safe
 
 
 def indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:

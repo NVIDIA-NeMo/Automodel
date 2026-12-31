@@ -36,6 +36,7 @@ from nemo_automodel.components.models.common import (
     initialize_linear_module,
     initialize_rms_norm_module,
 )
+from nemo_automodel.components.models.common.packed_seq import guard_empty_rows, restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.models.step5.cp import gather_halo, gather_sequence
 from nemo_automodel.components.moe.config import MoEConfig
@@ -450,7 +451,17 @@ class BeamAttention(nn.Module):
         if attn_impl == "te":
             self._set_sliding_cp_transport(qkv_format)
         call_kwargs = {key: val for key, val in attn_kwargs.items() if key != "window_size"}
-        if self.window_size is not None:
+        # SDPA's window_size builds a new mask, so supply the intersection instead.
+        if (
+            attn_impl == "sdpa"
+            and attn_kwargs.get("_packed_seq_ids") is not None
+            and attention_mask is not None
+            and attention_mask.ndim == 4
+        ):
+            if self.sliding_window is not None:
+                attention_mask = restrict_4d_mask_to_sliding_window(attention_mask, self.sliding_window)
+            attention_mask = guard_empty_rows(attention_mask, eager=False)
+        elif self.window_size is not None:
             call_kwargs["window_size"] = self.window_size
         packed_fa4 = attn_impl == "fa4" and "cu_seqlens_halo" in call_kwargs
         if packed_fa4:

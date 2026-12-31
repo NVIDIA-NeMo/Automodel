@@ -1112,3 +1112,15 @@ def test_optimized_pretrain_collation_preserves_grouped_compressor_input_contrac
     assert padded_batch["padding_mask"][0, -1]
     with pytest.raises(ValueError, match="complete local window"):
         model.model(input_ids=padded_batch["input_ids"], padding_mask=padded_batch["padding_mask"])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("ratio", [0, 4])
+def test_neat_window_matches_separate_documents(ratio: int) -> None:
+    from tests.unit_tests.models.common.neat_windows import assert_neat_matches_documents
+
+    torch.manual_seed(7)
+    config = _tiny_config(num_hidden_layers=1, num_hash_layers=0, compress_ratios=[ratio], sliding_window=4)
+    model = _make_model(config)
+    model.initialize_weights(buffer_device=torch.device("cpu"))
+    assert_neat_matches_documents(model)

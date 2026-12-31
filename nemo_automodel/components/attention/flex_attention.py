@@ -18,6 +18,7 @@ import torch
 from torch.nn.attention.flex_attention import (
     BlockMask,
     _mask_mod_signature,
+    _score_mod_signature,
     create_block_mask,
     flex_attention,
 )
@@ -64,6 +65,7 @@ class FlexAttention(torch.nn.Module):
         sink_weights: torch.Tensor | None = None,
         sliding_window: int = 0,
         enable_gqa: bool = False,
+        score_mod: _score_mod_signature | None = None,
     ) -> torch.Tensor:
         """Apply FlexAttention with a cached causal or sliding-window mask.
 
@@ -77,6 +79,7 @@ class FlexAttention(torch.nn.Module):
             sink_weights: Optional attention-sink weights with shape ``[Hq]``.
             sliding_window: Number of causal tokens available to each query. ``0`` uses the full causal history.
             enable_gqa: Whether to enable grouped-query attention when ``Hq`` differs from ``Hkv``.
+            score_mod: Optional per-call score modifier inside the cached causal window.
 
         Returns:
             Attention output with shape ``[B, Hq, Sq, Dv]`` on the same device and with the same dtype as ``q``.
@@ -105,7 +108,7 @@ class FlexAttention(torch.nn.Module):
 
         if sink_weights is None:
             result: torch.Tensor = FlexAttention.flex_attn(
-                q, k, v, block_mask=block_mask, scale=scale, enable_gqa=enable_gqa
+                q, k, v, score_mod=score_mod, block_mask=block_mask, scale=scale, enable_gqa=enable_gqa
             )
             return result
 
@@ -115,6 +118,7 @@ class FlexAttention(torch.nn.Module):
             k,
             v,
             block_mask=block_mask,
+            score_mod=score_mod,
             enable_gqa=enable_gqa,
             return_lse=True,
         )
