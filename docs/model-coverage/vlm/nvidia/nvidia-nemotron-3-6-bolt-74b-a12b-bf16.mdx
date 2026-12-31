@@ -1,0 +1,162 @@
+---
+title: "NVIDIA-Nemotron-3.6-Bolt-74B-A12B-BF16"
+checkpoint_source: local
+checkpoint_publisher: nvidia
+description: "Fine-tune NVIDIA-Nemotron-3.6-Bolt-74B-A12B-BF16 on MedPix-VQA, Tulu-3 or Riemann-8K with NeMo AutoModel and inspect four training loss curves."
+slug: model-coverage/vision-language-models/nvidia/NVIDIA-Nemotron-3.6-Bolt-74B-A12B-BF16
+---
+
+Use a local BF16 export of Nemotron 3.6 Bolt to train a MedPix adapter on one GPU,
+fine-tune the full image-text model, or train the language model on packed conversations.
+The recipes use the Nemotron Omni V3 architecture.
+
+<Note>
+The runs below used a folded BF16 export. Direct fine-tuning of the 24 GB quantized checkpoint
+has not been validated. The recipes execute checkpoint code with `trust_remote_code: true`.
+Review the code before loading it.
+</Note>
+
+## Choose a Workflow
+
+| Recipe | GB200 GPUs | Global batch | Learning rate | Schedule |
+| --- | ---: | ---: | ---: | --- |
+| [MedPix-VQA LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml) | 1 | 1 example | 2e-4 | 100 steps |
+| [MedPix-VQA full SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_full.yaml) | 16 | 16 examples | 1e-5 | 100 steps |
+| [Tulu-3 SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_tulu3_packed_256k_cp8_ep8.yaml) | 32 | 8 packs | 1e-5 | 100 steps |
+| [Riemann math SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_riemann_packed_256k_cp8_ep8.yaml) | 32 | 4 packs | 2e-5 peak | 1 epoch |
+
+## Fine-Tune Nemotron 3.6 Bolt
+
+Follow the [installation instructions](/get-started/installation). From the repository root,
+set the same variables on each node. The model directory must contain the BF16 weights,
+configuration, tokenizer, processor and checkpoint Python files. For distributed training,
+use a shared working directory so every rank can write its checkpoint shards.
+
+```bash
+export OMNI_MODEL=/shared/models/bolt-bf16
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export WANDB_PROJECT=nemo_automodel
+```
+
+The commands enable Weights & Biases (W&B). Authenticate with `wandb login` before launching,
+or omit `--wandb.enable true` to use the recipes' default of local logging.
+
+### MedPix-VQA LoRA
+
+Start with [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) on one GPU.
+Set `MEDPIX_DATASET` to use a local copy. Both MedPix recipes dynamically pad each batch
+to preserve expanded image tokens.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 automodel examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml \
+  --nproc-per-node 1 --wandb.enable true
+```
+
+LoRA uses the Hugging Face implementation with eager attention, rank 8 and alpha 32.
+It freezes the vision encoder and projector. Check the recipe's `model.key_mapping` against
+your export. It expects legacy `language_model.backbone.` and `mlp1.` prefixes.
+The fused Mamba kernel reads the output projection weight directly, so the recipe
+targets the Mamba input projection and leaves its output projection unchanged.
+
+### Distributed SFT
+
+Choose one command and run it once per node with four GPUs per node. Set `NODE_RANK` to the
+zero-based node index and `MASTER_ADDR` to the hostname of node zero.
+
+**MedPix-VQA full SFT on 4 nodes**
+
+```bash
+torchrun --nnodes=4 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}" \
+  -m nemo_automodel.cli.app \
+  examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_full.yaml --wandb.enable true
+```
+
+**Tulu-3 SFT on 8 nodes**
+
+```bash
+torchrun --nnodes=8 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}" \
+  -m nemo_automodel.cli.app \
+  examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_tulu3_packed_256k_cp8_ep8.yaml --wandb.enable true
+```
+
+**Riemann math SFT on 8 nodes**
+
+```bash
+torchrun --nnodes=8 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port="${MASTER_PORT:-29500}" \
+  -m nemo_automodel.cli.app \
+  examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_riemann_packed_256k_cp8_ep8.yaml --wandb.enable true
+```
+
+MedPix full SFT trains the vision encoder, projector and language model with FSDP2 and
+expert parallelism (EP) of 4. The two text recipes freeze the media towers and use
+context parallelism (CP) of 8 and EP of 8. They require HybridEP and Transformer Engine
+support for packed THD attention. Each pack has 262,144 positions, or 32,768 per CP rank.
+
+- [Tulu-3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) uses a constant learning rate.
+  The 100-step schedule consumes 800 shuffled packs from a pool of 3,703.
+- [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT) follows the
+  [Dory reasoning example](/recipes-e2e-examples/dory2-riemann). The template supervises
+  the assistant's reasoning, answer and end-of-turn token. The learning rate warms up for
+  11 steps and then follows a cosine schedule.
+
+<Warning>
+The text recipes use the VLM packer. With this processor it estimates lengths from
+message characters before formatting and tokenization. It skips conversations that do
+not fit after tokenization and per-conversation alignment. At a packing ratio of 0.9,
+eight Tulu-3 packs skipped 5,141 examples in total. Two packs of short conversations
+accounted for 4,503 of those skips. One additional example was filtered during planning.
+Check the pack warnings when changing data or tokenizer. Lowering `packed_sequence.packing_ratio`
+reserves more space. Riemann used 0.8 and logged no pack overflows across 866 planned packs.
+</Warning>
+
+## Training Results
+
+These charts show the W&B `loss` history from four runs on a development checkout.
+The light line shows each optimizer step and the dark line shows the mean of the
+latest ten steps. Steps start at one and each panel uses its own loss scale.
+Compare trends within a run because batch sizes and supervised tokens differ.
+
+### MedPix-VQA
+
+![MedPix training loss over 100 steps. The ten-step mean fell from 2.0493 to 1.4858 for LoRA and from 1.8075 to 1.3846 for full SFT.](./bolt-3-6-medpix-loss.png)
+
+Both runs evaluated the first 16 validation examples. The recipes default to the full
+validation split. Restoring the final adapter reproduced the LoRA validation loss of
+1.8201. Full SFT validation loss was 1.2547 before saving and 1.2561 after reload.
+The cause of that difference is unresolved.
+
+### Packed Text
+
+![Tulu-3 training loss fluctuates across 100 steps. Riemann loss declines most rapidly in the first 50 of 217 steps.](./bolt-3-6-text-loss.png)
+
+| Workflow | Steps | First 10 mean loss | Last 10 mean loss |
+| --- | ---: | ---: | ---: |
+| MedPix-VQA LoRA | 100 | 2.0493 | 1.4858 |
+| MedPix-VQA full SFT | 100 | 1.8075 | 1.3846 |
+| Tulu-3 SFT | 100 | 0.6788 | 0.6351 |
+| Riemann math SFT | 217 | 0.9243 | 0.7475 |
+
+The text runs used zero data loader workers. The example YAMLs use four workers.
+To reproduce the runs, set `dataloader.num_workers` to 0 and `dataloader.persistent_workers`
+to `false`. Neither text run included held-out evaluation or a checkpoint reload.
+The distributed recipes save sharded safetensors under `vlm_checkpoints/` and omit optimizer state.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Image-text-to-text |
+| Architecture | Nemotron Omni V3 |
+| Language backbone | 88 hybrid layers with Mamba, attention and mixture-of-experts blocks |
+| Checkpoint | Local BF16 export |
+| Training strategy | FSDP2 with activation checkpointing |
+
+### Related Resources
+
+- [Bolt 3.5 74B BF16](/model-coverage/vision-language-models/nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-BF16)
+- [Slurm launcher guide](/job-launchers/slurm-cluster)
