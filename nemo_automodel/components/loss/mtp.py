@@ -14,7 +14,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, TypeAlias, overload
 
 import torch
 import torch.distributed as dist
@@ -30,6 +30,10 @@ from nemo_automodel.components.loss.utils import (
     prepare_lm_weight,
 )
 from nemo_automodel.components.models.common.mtp import get_mtp_loss_scaling_factor, resolve_mtp_seq_idx, roll_tensor
+
+# What the last pipeline stage hands to the loss: bare hidden states, a Hugging Face model output, or the MTP tuple
+# ``(logits, *mtp_per_depth_h[, seq_idx])``.
+_PipelineOutput: TypeAlias = torch.Tensor | tuple[torch.Tensor, ...] | ModelOutput
 
 
 @dataclass(frozen=True)
@@ -391,7 +395,7 @@ class PipelineCausalLMLoss(nn.Module):
         scaling_factor: float | None = None,
         ignore_index: int | None = None,
         grad_reduce_group: dist.ProcessGroup | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.loss_fn = loss_fn
         self.model = model
@@ -408,9 +412,7 @@ class PipelineCausalLMLoss(nn.Module):
         self.is_packed: bool = False
 
     @staticmethod
-    def _extract_seq_idx_tail(
-        output,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | tuple[torch.Tensor, ...] | ModelOutput]:
+    def _extract_seq_idx_tail(output: _PipelineOutput) -> tuple[torch.Tensor | None, _PipelineOutput]:
         """Detect and strip a trailing per-microbatch seq_idx from output.
 
         Convention: with MTP enabled the last-stage output is
@@ -423,7 +425,9 @@ class PipelineCausalLMLoss(nn.Module):
                 return last, output[:-1]
         return None, output
 
-    def forward(self, output, labels: torch.Tensor) -> torch.Tensor:
+    def forward(  # ty: ignore[invalid-mutable-override]
+        self, output: _PipelineOutput, labels: torch.Tensor
+    ) -> torch.Tensor:
         """Last-stage pipeline loss (main CE plus optional MTP aux CE).
 
         B=microbatch, S=seq, H=hidden, V=vocab.
