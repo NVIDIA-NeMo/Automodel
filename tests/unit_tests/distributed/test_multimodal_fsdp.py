@@ -184,6 +184,7 @@ class TestVisionTower:
         torch.testing.assert_close(embeddings.grad, upstream, rtol=0, atol=0)
 
     def test_frozen_prefetch_uses_decoder_exposed_by_non_module_proxy(self, monkeypatch):
+        from copy import deepcopy
         from types import SimpleNamespace
 
         from nemo_automodel.components.distributed import multimodal_fsdp
@@ -192,10 +193,15 @@ class TestVisionTower:
             def set_modules_to_backward_prefetch(self, modules):
                 self.prefetch = modules
 
-        monkeypatch.setattr(multimodal_fsdp, "FSDPModule", Unit)
+        def prefetch_modules(stage):
+            text = stage.model.language_model
+            return next(text.layers.children(), None), text.embed_tokens
+
         model = nn.Module()
         model.visual = Unit().requires_grad_(False)
-        register_vision_tower(model.visual)
+        states = {model.visual: object()}
+        monkeypatch.setattr(multimodal_fsdp.fully_shard, "state", states.get)
+        register_vision_tower(model.visual, prefetch_modules=prefetch_modules)
         configure_vision_fsdp(model.visual)
         decoder = nn.Module()
         model.language_model = nn.Module()
@@ -203,9 +209,20 @@ class TestVisionTower:
         model.model = SimpleNamespace(language_model=decoder)
         decoder.layers = nn.ModuleList([Unit()])
         decoder.embed_tokens = Unit()
+        states.update({decoder.layers[0]: object(), decoder.embed_tokens: object()})
 
         assert multimodal_fsdp.configure_vision_schedule(model)
         assert decoder.layers[0].prefetch == [decoder.embed_tokens]
+
+        # Resolve the local layer at setup, even after partitioning and EP wrapping.
+        stage = deepcopy(model)
+        local = stage.model.language_model
+        local.layers = nn.ModuleDict({"4": Unit()})
+        first = local.layers["4"]
+        first.experts = Unit()
+        states.update({first: object(), first.experts: object(), local.embed_tokens: object()})
+        assert multimodal_fsdp.configure_vision_schedule(stage)
+        assert first.experts.prefetch == [local.embed_tokens]
 
     def test_frozen_empty_forward_keeps_text_graph(self):
         tower = _Leaf().requires_grad_(False)
@@ -249,6 +266,7 @@ class TestPipelineVision:
 
         monkeypatch.setattr(multimodal_fsdp, "FSDPModule", RecordingFSDP)
         tower = RecordingFSDP()
+        monkeypatch.setattr(multimodal_fsdp.fully_shard, "state", {tower: object()}.get)
         register_vision_tower(tower)
         configure_vision_fsdp(tower)
         reductions.clear()

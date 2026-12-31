@@ -1314,7 +1314,6 @@ def apply_fsdp(
         not wrap_outer_model
         and embed_tokens is not None
         and any(supports_empty_forward(module) for _, module, _, _ in multimodal_modules)
-        and callable(getattr(_model, "embed_for_vision", None))
     ):
         from torch.distributed.fsdp import register_fsdp_forward_method
 

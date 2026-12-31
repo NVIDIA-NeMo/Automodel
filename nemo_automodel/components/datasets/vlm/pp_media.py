@@ -16,14 +16,17 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, MutableMapping
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import torch
 
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
 if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch
     from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
+
+    _HookKwargs = dict[str, torch.Tensor | VisionBatch | None]
 
 VLM_PP_MEDIA_KEY: Final = "_vlm_pp_media_chunks"
 
@@ -434,10 +437,24 @@ def stage_vlm_media_for_pp(
         raise ValueError("PP media and vision plans must have the same number of microbatches")
     first = model_parts[0]
 
-    def select_microbatch(module, args, kwargs):
+    def select_microbatch(
+        module: torch.nn.Module, args: tuple[torch.Tensor, ...], kwargs: _HookKwargs
+    ) -> tuple[tuple[torch.Tensor, ...], _HookKwargs]:
+        """Select the media for one local pipeline forward.
+
+        Args:
+            module: Pipeline stage about to run.
+            args: Unchanged local inputs, typically token IDs [batch, sequence]
+                or hidden states [batch, sequence, hidden].
+            kwargs: Stage inputs including a CPU int64 [1] microbatch ID.
+
+        Returns:
+            The same inputs with the ID removed and the first stage's vision
+            plan inserted when present. All other tensor layouts are unchanged.
+        """
         # All local virtual stages receive the same keyword inputs. Only
         # stage zero owns pixels, and no model should see the scheduler ID.
-        index = kwargs.pop("_vlm_microbatch_id", None)
+        index = cast(torch.Tensor | None, kwargs.pop("_vlm_microbatch_id", None))
         if module is first:
             if index is None or index.device.type != "cpu" or index.dtype != torch.long or index.numel() != 1:
                 raise ValueError(
@@ -457,8 +474,14 @@ def stage_vlm_media_for_pp(
     hooks = []
     try:
         batch["_vlm_microbatch_id"] = torch.arange(count, device="cpu")
-        for key, chunks in media.items():
-            setattr(first, f"_vlm_{key}_chunks", chunks)
+        if media:
+            first._vlm_pixel_values_chunks = media.get("pixel_values")
+            first._vlm_image_grid_hws_chunks = media.get("image_grid_hws")
+            first._vlm_pixel_values_videos_chunks = media.get("pixel_values_videos")
+            first._vlm_video_grid_thw_chunks = media.get("video_grid_thw")
+            first._vlm_patch_pixel_values_chunks = media.get("patch_pixel_values")
+            first._vlm_num_patches_chunks = media.get("num_patches")
+            first._vlm_patch_newline_mask_chunks = media.get("patch_newline_mask")
         for part in model_parts:
             hooks.append(part.register_forward_pre_hook(select_microbatch, with_kwargs=True, prepend=True))
         yield
@@ -466,9 +489,14 @@ def stage_vlm_media_for_pp(
         for hook in hooks:
             hook.remove()
         batch.pop("_vlm_microbatch_id", None)
-        for key in media:
-            setattr(first, f"_vlm_{key}_chunks", None)
         if media:
+            first._vlm_pixel_values_chunks = None
+            first._vlm_image_grid_hws_chunks = None
+            first._vlm_pixel_values_videos_chunks = None
+            first._vlm_video_grid_thw_chunks = None
+            first._vlm_patch_pixel_values_chunks = None
+            first._vlm_num_patches_chunks = None
+            first._vlm_patch_newline_mask_chunks = None
             first._vlm_chunk_idx = None
 
 

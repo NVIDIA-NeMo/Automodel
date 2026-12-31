@@ -17,11 +17,11 @@
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, cast
+from typing import Literal, TypeGuard, cast
 
 import torch
 import torch.nn as nn
-from torch.distributed.fsdp import FSDPModule, register_fsdp_forward_method
+from torch.distributed.fsdp import FSDPModule, fully_shard, register_fsdp_forward_method
 
 FrozenMultimodalSharding = Literal["tower", "root", "per_layer", "replicate"]
 
@@ -238,10 +238,14 @@ def _empty_frozen_layer() -> None:
     """Enter one frozen block's FSDP hooks without invoking its attention or MLP."""
 
 
+_PrefetchModules = Callable[[nn.Module], tuple[nn.Module | None, nn.Module | None]]
+
+
 @dataclass
 class _VisionState:
     """Runtime state of a tower whose real and empty calls share an FSDP boundary."""
 
+    prefetch_modules: _PrefetchModules | None = None
     trainable: bool | None = None
     frozen_layers: tuple[FSDPModule, ...] = ()
     restore_unused: bool = False
@@ -255,7 +259,7 @@ def _empty_vision_forward(state: _VisionState, device: torch.device, dtype: torc
     return torch.empty(0, device=device, dtype=dtype, requires_grad=bool(state.trainable)).clone()
 
 
-def register_vision_tower(visual: nn.Module) -> None:
+def register_vision_tower(visual: nn.Module, *, prefetch_modules: _PrefetchModules | None = None) -> None:
     """Install an empty call on a tower used through the shared vision entry point.
 
     Call once during construction. This preserves the original class, module
@@ -264,21 +268,29 @@ def register_vision_tower(visual: nn.Module) -> None:
 
     Args:
         visual: Encoder called in the same logical slots on every rank.
+        prefetch_modules: Resolve the first decoder block and token embedding
+            from the local stage after pipeline partitioning and FSDP wrapping.
     """
     if supports_empty_forward(visual):
         return
-    visual._vision_state = _VisionState()
+    visual._vision_state = _VisionState(prefetch_modules=prefetch_modules)
     visual.empty_vision_forward = partial(_empty_vision_forward, visual._vision_state)
 
 
 def supports_empty_forward(module: nn.Module) -> bool:
     """Return whether the module has registered the shared empty forward."""
+    # External encoders have no registration API. Only this adapter probes
+    # for the marker installed by register_vision_tower.
     return isinstance(getattr(module, "_vision_state", None), _VisionState)
 
 
 def is_empty_forward_bound_to_fsdp(visual: nn.Module) -> bool:
     """Return whether the module or its frozen layers use FSDP hooks for the empty forward."""
     return supports_empty_forward(visual) and visual._vision_state.trainable is not None
+
+
+def _is_sharded(module: nn.Module | None) -> TypeGuard[FSDPModule]:
+    return module is not None and fully_shard.state(module) is not None
 
 
 def configure_vision_fsdp(visual: nn.Module) -> None:
@@ -290,8 +302,8 @@ def configure_vision_fsdp(visual: nn.Module) -> None:
     state = visual._vision_state
     if state.trainable is not None:
         return
-    if not isinstance(visual, FSDPModule):
-        state.frozen_layers = tuple(m for m in visual.modules() if isinstance(m, FSDPModule))
+    if not _is_sharded(visual):
+        state.frozen_layers = tuple(m for m in visual.modules() if _is_sharded(m))
         if not state.frozen_layers:
             return
         state.trainable = False
@@ -325,25 +337,20 @@ def _restore_unused_grads(visual: nn.Module) -> None:
 
 def configure_vision_schedule(model: nn.Module) -> bool:
     """Select the standalone path and bypass backward prefetch of a frozen tower."""
-    from nemo_automodel.components.distributed.pipelining.hf_utils import get_text_module
-
     for visual in model.modules():
-        if is_empty_forward_bound_to_fsdp(visual):
-            if not visual._vision_state.trainable:
-                # FSDP's implicit reverse-order prefetch would gather the frozen
-                # tower again after the first decoder block, with no consumer.
-                # Some models expose the decoder via a non-module proxy.
-                text = get_text_module(getattr(model, "model", model))
-                layers = text._modules.get("layers")
-                first_layer = next(layers.children(), None) if layers is not None else None
-                if isinstance(first_layer, FSDPModule) and isinstance(text._modules.get("embed_tokens"), FSDPModule):
-                    # With EP the experts may be nested FSDP units. They finish
-                    # forward before their parent, immediately after the ViT.
-                    first_unit = next(
-                        unit for unit in reversed(list(first_layer.modules())) if isinstance(unit, FSDPModule)
-                    )
-                    first_unit.set_modules_to_backward_prefetch([text.embed_tokens])
+        if not is_empty_forward_bound_to_fsdp(visual):
+            continue
+        state: _VisionState = visual._vision_state
+        if state.trainable or state.prefetch_modules is None:
             return True
+
+        # Skip the frozen tower in FSDP's reverse-order backward prefetch.
+        first_layer, embedding = state.prefetch_modules(model)
+        if _is_sharded(first_layer) and _is_sharded(embedding):
+            # With EP a nested expert unit can finish before its parent.
+            first_unit = next(unit for unit in reversed(list(first_layer.modules())) if _is_sharded(unit))
+            first_unit.set_modules_to_backward_prefetch([embedding])
+        return True
     return False
 
 

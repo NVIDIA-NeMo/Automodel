@@ -18,7 +18,7 @@ import copy
 import inspect
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Union
+from typing import Any, Union, cast
 
 import torch
 import torch.nn as nn
@@ -1238,6 +1238,14 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
     # parallelism is active; None means the forward embeds and shards nothing for CP.
     cp_mesh = None
 
+    @staticmethod
+    def _vision_prefetch_modules(stage: nn.Module) -> tuple[nn.Module | None, nn.Module | None]:
+        """Resolve this stage's first decoder block and embedding after PP splits the model."""
+        text = cast(Qwen3_5MoeForConditionalGeneration, stage).model.language_model
+        if text is None:
+            return None, None
+        return next(text.layers.children(), None), text.embed_tokens
+
     def validate_packed_attention_backend(self, attn_implementation: str) -> None:
         """Reject packed TE before loading data: this model lacks TE token gathering."""
         if attn_implementation == "te":
@@ -1320,7 +1328,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
         # Swap HF model wrapper with our NeMo-aware version
         self.model.__class__ = Qwen3_5MoeModel
-        register_vision_tower(self.model.visual)
+        register_vision_tower(self.model.visual, prefetch_modules=self._vision_prefetch_modules)
 
         # Replace HF text decoder with our NeMo backend
         text_config = config.text_config if hasattr(config, "text_config") else config
@@ -1667,7 +1675,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
         **kwargs: Any,
-    ):
+    ) -> CausalLMOutputWithPast:
         """Run Qwen3.5-MoE VLM generation with model-owned CP embedding.
 
         Args:
