@@ -28,10 +28,14 @@ from nemo_automodel.components._peft.lora_experts import GroupedExpertsLoRA
 from nemo_automodel.components.checkpoint.addons import _get_hf_peft_config, _get_paramwrapper_layout_stamp
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.glm4_moe.state_dict_adapter import Glm4MoeStateDictAdapter
+from nemo_automodel.components.models.glm4_moe_lite.model import Glm4MoeLiteForCausalLM as NeMoGlm4MoeLiteForCausalLM
+from nemo_automodel.components.models.glm_moe_dsa.state_dict_adapter import GlmMoeDsaStateDictAdapter
 from nemo_automodel.components.models.minimax_m2.model import MiniMaxM2ForCausalLM as NeMoMiniMaxM2ForCausalLM
 from nemo_automodel.components.models.minimax_m2.state_dict_adapter import MiniMaxM2StateDictAdapter
 from nemo_automodel.components.models.nemotron_v3.state_dict_adapter import NemotronV3StateDictAdapter
 from nemo_automodel.components.models.qwen3_moe.state_dict_adapter import Qwen3MoeStateDictAdapter
+from nemo_automodel.components.models.qwen3_next.state_dict_adapter import Qwen3NextStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
 
@@ -41,10 +45,39 @@ _MINIMAX_RECIPE = _REPO_ROOT / "examples/llm_finetune/minimax_m2/minimax_m2.7_he
 # Families validated for fused PEFT v5 ParamWrapper export, mapped to their HF
 # expert module path and the name of the fused input projection parameter.
 _FAMILIES = {
+    "glm4_moe": ("mlp.experts", "gate_up_proj"),
+    "glm4_moe_lite": ("mlp.experts", "gate_up_proj"),
+    "glm_moe_dsa": ("mlp.experts", "gate_up_proj"),
     "nemotron_v3": ("mixer.experts", "up_proj"),
     "minimax_m2": ("mlp.experts", "gate_up_proj"),
     "qwen3_moe": ("mlp.experts", "gate_up_proj"),
+    "qwen3_next": ("mlp.experts", "gate_up_proj"),
 }
+
+
+def _glm_config_kwargs(num_experts: int, dim: int, inter_dim: int) -> dict[str, int | bool]:
+    """Config fields shared by the GLM families: one sparse layer without expert groups."""
+    return dict(
+        vocab_size=32,
+        hidden_size=dim,
+        intermediate_size=2 * dim,
+        moe_intermediate_size=inter_dim,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        n_routed_experts=num_experts,
+        num_experts_per_tok=1,
+        first_k_dense_replace=0,
+        n_group=1,
+        topk_group=1,
+        max_position_embeddings=32,
+        use_cache=False,
+    )
+
+
+def _glm_mla_kwargs(dim: int) -> dict[str, int]:
+    """Latent-attention sizes shared by GLM-4.7-Flash and GLM-5."""
+    return dict(q_lora_rank=dim, kv_lora_rank=dim, qk_rope_head_dim=4, qk_nope_head_dim=4, v_head_dim=4)
 
 
 def _make_transformers_model(family: str, num_experts: int, dim: int, inter_dim: int) -> nn.Module:
@@ -90,6 +123,56 @@ def _make_transformers_model(family: str, num_experts: int, dim: int, inter_dim:
             use_cache=False,
         )
         return Qwen3MoeForCausalLM(config)
+    elif family == "qwen3_next":
+        from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
+        from transformers.models.qwen3_next.modeling_qwen3_next import Qwen3NextForCausalLM
+
+        config = Qwen3NextConfig(
+            vocab_size=32,
+            hidden_size=dim,
+            intermediate_size=2 * dim,
+            moe_intermediate_size=inter_dim,
+            shared_expert_intermediate_size=inter_dim,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=dim // 2,
+            num_experts=num_experts,
+            num_experts_per_tok=1,
+            decoder_sparse_step=1,
+            mlp_only_layers=[],
+            layer_types=["full_attention"],
+            max_position_embeddings=32,
+            use_cache=False,
+        )
+        return Qwen3NextForCausalLM(config)
+    elif family == "glm4_moe":
+        from transformers.models.glm4_moe.configuration_glm4_moe import Glm4MoeConfig
+        from transformers.models.glm4_moe.modeling_glm4_moe import Glm4MoeForCausalLM
+
+        return Glm4MoeForCausalLM(Glm4MoeConfig(**_glm_config_kwargs(num_experts, dim, inter_dim), head_dim=dim // 2))
+    elif family == "glm4_moe_lite":
+        from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
+        from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
+
+        return Glm4MoeLiteForCausalLM(
+            Glm4MoeLiteConfig(
+                **_glm_config_kwargs(num_experts, dim, inter_dim), **_glm_mla_kwargs(dim), mlp_layer_types=["sparse"]
+            )
+        )
+    elif family == "glm_moe_dsa":
+        from transformers.models.glm_moe_dsa.configuration_glm_moe_dsa import GlmMoeDsaConfig
+        from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import GlmMoeDsaForCausalLM
+
+        return GlmMoeDsaForCausalLM(
+            GlmMoeDsaConfig(
+                **_glm_config_kwargs(num_experts, dim, inter_dim),
+                **_glm_mla_kwargs(dim),
+                index_topk=4,
+                index_head_dim=dim // 2,
+                index_n_heads=2,
+            )
+        )
     else:
         from transformers.models.minimax_m2.configuration_minimax_m2 import MiniMaxM2Config
         from transformers.models.minimax_m2.modeling_minimax_m2 import MiniMaxM2ForCausalLM
@@ -146,6 +229,12 @@ def _make_adapter_and_state(family: str, rank: int):
     backend = BackendConfig(linear="torch", attn="sdpa", rms_norm="torch", dispatcher="torch")
     if family == "minimax_m2":
         adapter = MiniMaxM2StateDictAdapter(SimpleNamespace(), moe_config, backend, dtype=torch.float32)
+    elif family in ("glm4_moe", "glm4_moe_lite"):
+        adapter = Glm4MoeStateDictAdapter(SimpleNamespace(), moe_config, backend, dtype=torch.float32)
+    elif family == "glm_moe_dsa":
+        adapter = GlmMoeDsaStateDictAdapter(SimpleNamespace(), moe_config, backend, dtype=torch.float32)
+    elif family == "qwen3_next":
+        adapter = Qwen3NextStateDictAdapter(SimpleNamespace(), moe_config, backend, dtype=torch.float32)
     elif family == "qwen3_moe":
         adapter = Qwen3MoeStateDictAdapter(
             SimpleNamespace(num_hidden_layers=1), moe_config, backend, dtype=torch.float32
@@ -254,6 +343,84 @@ def test_nemotron_linear_adapter_export_loads_into_hf(tmp_path: Path, monkeypatc
         expected_logits = model(input_ids, use_cache=False).logits
         actual_logits = loaded(input_ids, use_cache=False).logits
     torch.testing.assert_close(actual_logits, expected_logits, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("moe_rank_scaling", [False, True], ids=["one-rank", "mixed-ranks"])
+def test_glm_expert_lora_export_changes_hf_logits_like_the_native_model(tmp_path: Path, moe_rank_scaling: bool) -> None:
+    """A native GLM adapter on routed experts must act the same through HF PEFT.
+
+    Transformers v5 has no per-expert modules for GLM. An export that names them in
+    ``target_modules`` loads with warnings only, and the expert update is lost. With
+    ``moe_rank_scaling`` the experts train at half the rank of the attention projection.
+    """
+    pytest.importorskip("peft", minversion="0.19.1")
+    from peft import LoraConfig, PeftModel
+    from safetensors.torch import save_file
+    from transformers.models.glm4_moe_lite.configuration_glm4_moe_lite import Glm4MoeLiteConfig
+    from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteForCausalLM
+
+    torch.manual_seed(42)
+    config = Glm4MoeLiteConfig(
+        **(_glm_config_kwargs(num_experts=4, dim=16, inter_dim=8) | {"num_experts_per_tok": 2}),
+        **_glm_mla_kwargs(16),
+        mlp_layer_types=["sparse"],
+        torch_dtype="float32",
+    )
+    backend = BackendConfig(
+        linear="torch",
+        attn="sdpa",
+        rms_norm="torch",
+        experts="torch_mm",
+        dispatcher="torch",
+        rope_fusion=False,
+        enable_hf_state_dict_adapter=True,
+    )
+    model = NeMoGlm4MoeLiteForCausalLM(config, backend=backend).eval()
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.normal_(std=0.05) if parameter.ndim > 1 else parameter.fill_(1.0)
+        for name, buffer in model.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buffer.zero_()
+
+    base_path, adapter_path = tmp_path / "base", tmp_path / "adapter"
+    config.save_pretrained(base_path)
+    base_weights = model.state_dict_adapter.to_hf(dict(model.state_dict()))
+    save_file(
+        {name: tensor.contiguous().clone() for name, tensor in base_weights.items()},
+        str(base_path / "model.safetensors"),
+        metadata={"format": "pt"},
+    )
+
+    input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
+    with torch.no_grad():
+        base_logits = model(input_ids).logits
+    # Attention targets keep PEFT from raising for lack of any match, as in the GLM LoRA recipes.
+    peft_config = PeftConfig(
+        target_modules=["*.self_attn.o_proj", "*.mlp.experts"],
+        dim=4,
+        alpha=8,
+        use_triton=False,
+        moe_rank_scaling=moe_rank_scaling,
+    )
+    apply_lora_to_linear_modules(model, peft_config)
+    with torch.no_grad():
+        for name, parameter in model.named_parameters():
+            if ".lora_" in name:
+                parameter.normal_(std=0.5)
+        expected_logits = model(input_ids).logits
+    assert (expected_logits - base_logits).abs().max() > 0.01
+
+    state = ModelState(model, is_peft=True)
+    LoraConfig(**_get_hf_peft_config(peft_config, state)).save_pretrained(adapter_path)
+    exported = model.state_dict_adapter.to_hf(dict(state.state_dict()))
+    save_file(exported, str(adapter_path / "adapter_model.safetensors"))
+
+    hf_model = Glm4MoeLiteForCausalLM.from_pretrained(base_path, dtype=torch.float32).eval()
+    with torch.no_grad():
+        torch.testing.assert_close(hf_model(input_ids).logits, base_logits, rtol=1e-5, atol=1e-5)
+        loaded = PeftModel.from_pretrained(hf_model, str(adapter_path), autocast_adapter_dtype=False)
+        torch.testing.assert_close(loaded(input_ids).logits, expected_logits, rtol=1e-5, atol=1e-5)
 
 
 def _expected_hf_delta(lora_a: torch.Tensor, lora_b: torch.Tensor, scale: float) -> torch.Tensor:
