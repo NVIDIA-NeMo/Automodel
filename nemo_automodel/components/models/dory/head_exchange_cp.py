@@ -35,6 +35,13 @@ class _HaloContext(Protocol):
 def exchange_heads(group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """Gather packed tokens and split heads in one differentiable all-to-all.
 
+    For a single pack with ``p`` CP ranks and ``n`` tokens per rank, group rank
+    ``r`` owns global rows ``[r*n, (r+1)*n)`` for all heads. Both the query
+    and KV head counts must be divisible by ``p``. After the exchange, rank
+    ``r`` owns all rows for the r-th equal, contiguous block of each head axis.
+
+    Q, K and V share the same rank-local device and model compute dtype.
+
     Args:
         group: CP ranks in token order.
         q: Local queries [tokens, query_heads, head_dim].
@@ -55,6 +62,10 @@ def exchange_heads(group: dist.ProcessGroup, q: Tensor, k: Tensor, v: Tensor) ->
 
 def exchange_tokens(group: dist.ProcessGroup, output: Tensor) -> Tensor:
     """Return all attention heads to the rank holding their residual and gate.
+
+    For a single pack, invert :func:`exchange_heads` by splitting the global
+    rows into ``p`` equal blocks and returning each block to its original
+    owner before gating. The exchange preserves device and compute dtype.
 
     Args:
         group: CP ranks in token order.
