@@ -227,6 +227,15 @@ class MegatronPretrainingRandomSampler(BaseMegatronSampler):
         self.seed = seed
         self.consumed_samples = 0
 
+    def set_epoch(self, epoch: int) -> None:
+        """Select the shuffle before StatefulDataLoader skips the saved micro-batches.
+
+        Args:
+            epoch: Zero-based epoch to start.
+        """
+        self.epoch = epoch
+        self.consumed_samples = epoch * (self.total_samples - self.last_batch_size)
+
     def __len__(self) -> int:
         """Count the remaining micro-batches, starting a new epoch at an exact boundary."""
         active_total_samples = self.total_samples - self.last_batch_size
