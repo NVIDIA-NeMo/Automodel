@@ -270,7 +270,9 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
             normalized_function = dict(function)
             if not isinstance(function_arguments, str):
-                normalized_function["arguments"] = json.dumps(function_arguments)
+                arguments_json = json.dumps(function_arguments, ensure_ascii=False)
+                # The tokenizer rejects lone surrogates, so keep those as JSON escapes.
+                normalized_function["arguments"] = arguments_json.encode("utf-8", "backslashreplace").decode("utf-8")
 
             normalized_tool_call = dict(tool_call)
             normalized_tool_call["id"] = tool_call_id
