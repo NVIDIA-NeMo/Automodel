@@ -486,12 +486,7 @@ class Ministral3Model(Ministral3PreTrainedModel):
             position_ids=position_ids,
         )
 
-        if (
-            packed
-            and self.config.sliding_window
-            and isinstance(attention_mask, torch.Tensor)
-            and attention_mask.ndim == 4
-        ):
+        if packed and self.config.sliding_window and attention_mask is not None and attention_mask.ndim == 4:
             causal_mask = restrict_4d_mask_to_sliding_window(attention_mask, self.config.sliding_window)
             causal_mask = guard_empty_rows(causal_mask, eager=self.config._attn_implementation == "eager")
 
