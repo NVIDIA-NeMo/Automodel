@@ -369,3 +369,37 @@ def test_image_edit_cache_metadata_matches_variable_prompt_length(tmp_path, monk
     assert sample["prompt_attention_mask"].numel() == sequence_length
     index = json.loads((output / "metadata_shard_0000.json").read_text())
     assert index[0]["text_token_length"] == sequence_length
+
+
+def test_image_edit_applies_exif_orientation(tmp_path, monkeypatch):
+    import json
+
+    from PIL import Image
+
+    from nemo_automodel.components.models.flux3 import preprocessing
+
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored sideways: rotate 90 degrees clockwise to display
+    Image.new("RGB", (64, 32)).save(tmp_path / "source.jpg", exif=exif)
+    Image.new("RGB", (32, 64)).save(tmp_path / "target.png")
+    media = [{"role": "target", "file_name": "target.png"}, {"role": "context", "file_name": "source.jpg"}]
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text(json.dumps({"id": "photo", "prompt": "", "media": media, "metadata": {}}) + "\n")
+    encoded = []
+    encoder = preprocessing.Flux3ImageEditCacheEncoder(model_name="test-model", device="cpu")
+    monkeypatch.setattr(encoder, "_load_models", lambda device: {})
+    monkeypatch.setattr(
+        encoder, "_encode_latent", lambda models, image, device: encoded.append(image.size) or torch.zeros(128, 2, 2)
+    )
+    monkeypatch.setattr(preprocessing, "encode_text_qwen3vl", lambda prompt, models, device: torch.ones(8, 16))
+
+    encoder.encode_manifest(
+        manifest_path=manifest,
+        output_dir=tmp_path / "cache",
+        max_pixels=64 * 32,
+        resolution_preset=None,
+        num_gpus=1,
+        verify=True,
+    )
+
+    assert encoded == [(32, 64), (32, 64)]

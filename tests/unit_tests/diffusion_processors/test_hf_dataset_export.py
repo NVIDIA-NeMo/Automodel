@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for Hugging Face diffusion dataset materialization."""
 
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,6 +63,29 @@ def test_materialize_hf_image_dataset_writes_jsonl_captions(tmp_path, monkeypatc
         "file_name": "hf_sample_00000000.png",
         "internvl": "red square",
     }
+
+
+@pytest.mark.parametrize(
+    "wrap", [lambda data: {"bytes": data, "path": "photo.jpg"}, lambda data: data], ids=["mapping", "bytes"]
+)
+def test_materialize_hf_image_dataset_applies_exif_orientation(tmp_path, monkeypatch, wrap):
+    photo = Image.new("RGB", (64, 32), color="blue")
+    photo.paste("red", (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # stored sideways: rotate 90 degrees clockwise to display
+    buffer = io.BytesIO()
+    photo.save(buffer, format="JPEG", exif=exif)
+    rows = [{"image": wrap(buffer.getvalue()), "text": "red above blue"}]
+    monkeypatch.setattr(hf_dataset_export, "_load_hf_dataset", lambda *args, **kwargs: FakeDataset(rows))
+
+    hf_dataset_export.materialize_hf_dataset("org/photos", tmp_path, media_type="image")
+
+    (exported,) = tmp_path.glob("hf_sample_*")
+    with Image.open(exported) as image:
+        assert image.size == (32, 64)
+        assert image.getexif().get(0x0112) is None
+        red, _, blue = image.getpixel((16, 8))
+        assert red > 200 and blue < 50
 
 
 def test_materialize_hf_video_dataset_writes_sidecar_captions(tmp_path, monkeypatch):

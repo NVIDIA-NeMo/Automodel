@@ -216,6 +216,31 @@ def test_encoder_writes_dataset_compatible_cache(tmp_path: Path, monkeypatch: py
     assert pipeline.condition_sizes == [[(256, 544)]]
 
 
+def test_encoder_applies_exif_orientation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A source photo that is stored sideways is encoded the way it is displayed."""
+    output_dir = tmp_path / "cache"
+    manifest_path = _make_materialized_manifest(output_dir)
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    Image.new("RGB", (160, 80)).save(manifest_path.parent / "media" / "source.png", exif=exif)
+    pipeline = _FakePipeline()
+    encoder = QwenImageEditCacheEncoder(max_sequence_length=5, device="cpu", torch_dtype="float32")
+    monkeypatch.setattr(encoder, "_load_pipeline", lambda device: pipeline)
+
+    encoder.encode_manifest(
+        manifest_path=manifest_path,
+        output_dir=output_dir,
+        max_pixels=64 * 64,
+        resolution_preset=None,
+        num_gpus=1,
+        verify=True,
+    )
+
+    sample = ImageEditDataset(cache_dir=str(output_dir), quantization=32)[0]
+    assert [tuple(latent.shape) for latent in sample["context_latents"]] == [(4, 8, 4)]
+    assert pipeline.condition_sizes == [[(256, 544)]]
+
+
 def test_resize_modes_separate_aspect_buckets_from_fixed_square_benchmark() -> None:
     """Keep normal aspect ratio while making named presets exact square crops."""
     image = Image.new("RGB", (160, 80))
