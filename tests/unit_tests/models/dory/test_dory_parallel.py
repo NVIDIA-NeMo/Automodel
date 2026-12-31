@@ -585,3 +585,74 @@ def test_context_parallel_with_packing_is_declared_for_te_attention():
     assert supports.supports_tp and supports.supports_cp and supports.supports_cp_with_sequence_packing
     model.backend = SimpleNamespace(attn="sdpa")
     assert not supports.supports_cp and not supports.supports_cp_with_sequence_packing
+
+
+def _paired_head_worker(rank: int, rendezvous: str) -> None:
+    """Compare two independent packs against shared full attention with grouped replay."""
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", init_method=rendezvous, world_size=8, rank=rank)
+    try:
+        config = tiny_config(
+            num_attention_heads=8, num_key_value_heads=4, head_dim=64, hidden_size=512, intermediate_size=768
+        )
+        reference, model = _model_pair(
+            config,
+            BackendConfig(attn="te", linear="te", rope_fusion=False),
+            "cuda",
+            torch.bfloat16,
+            head_exchange_cp=True,
+            pair_full_attention_min_delta=100,
+            checkpoint_group_size=2,
+            truncation_depth=1,
+            fsdp_root_layers="2-5",
+        )
+        model, mesh = _parallelize(model, 8, torch.bfloat16, tp_size=1, cp_size=4)
+        cp = mesh["cp"].get_local_rank()
+        lengths = [64, 32] if rank < 4 else [16] * 4
+        ids = torch.arange(sum(lengths), device="cuda")
+        positions = torch.cat([torch.arange(n, device="cuda") for n in lengths])
+        offsets = torch.tensor([0, *lengths], device="cuda").cumsum(0, dtype=torch.int32)
+        rows = ids.chunk(4)[cp]
+        # The output block shares both packs even when recurrent visits differ.
+        # Guard against a false pass from silently staying in independent CP.
+        query_shapes: list[torch.Size] = []
+
+        def record_shape(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+            query_shapes.append(args[0].shape)
+
+        model.backbone.layers[-2].mixer.paired_te_attn.register_forward_pre_hook(record_shape)
+        for loops in (2, 1 if rank < 4 else 2):
+            query_shapes.clear()
+            reference.zero_grad(set_to_none=True)
+            model.zero_grad(set_to_none=True)
+            batch = dict(qkv_format="thd", cu_seqlens=offsets, max_seqlen=max(lengths), num_loops=loops)
+            expected = reference(input_ids=ids, position_ids=positions, **batch).logits[0]
+            actual = model(input_ids=ids[rows], position_ids=positions[rows], head_exchange_cp=True, **batch).logits[0]
+            assert query_shapes == [(160, 1, 64)]
+            torch.testing.assert_close(actual.float(), expected[rows].float(), atol=8e-3, rtol=0)
+            targets = ids.roll(-1)
+            targets[offsets[1:].long() - 1] = -100
+            targets[:20] = -100
+            loss = F.cross_entropy(actual.float(), targets[rows], reduction="sum")
+            full_loss = F.cross_entropy(expected.float(), targets, reduction="sum")
+            (4 * loss).backward()
+            full_loss.backward()
+            reduced = loss.detach().clone()
+            dist.all_reduce(reduced, group=mesh["cp"].get_group())
+            torch.testing.assert_close(reduced, full_loss.detach(), rtol=2e-3, atol=0)
+            for name, p in model.named_parameters():
+                grad = _full(p.grad).float()
+                ref = reference.get_parameter(name).grad.float()
+                dist.all_reduce(ref)
+                ref.div_(8)
+                assert (grad - ref).norm() <= 0.03 * ref.norm(), name
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.run_only_on("GPU")
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="Requires two CP4 packs")
+def test_paired_heads_with_fsdp_and_different_loop_counts(tmp_path: Path) -> None:
+    """Exercise TE forward, loss and FSDP gradients with matched and unmatched recurrent visits."""
+    pytest.importorskip("transformer_engine.pytorch")
+    mp.spawn(_paired_head_worker, args=((tmp_path / "rendezvous").as_uri(),), nprocs=8)

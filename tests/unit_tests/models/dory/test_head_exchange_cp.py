@@ -22,7 +22,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import Tensor
 
-from nemo_automodel.components.models.dory.head_exchange_cp import Halo, exchange_heads, exchange_tokens
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, PairedHeads, exchange_heads, exchange_tokens
 
 pytestmark = pytest.mark.cpu_only
 
@@ -41,7 +41,14 @@ def _attention(q: Tensor, k: Tensor, v: Tensor, offsets: Tensor, window: int | N
     return torch.einsum("hts,shd->thd", probs, v.repeat_interleave(ratio, 1))
 
 
-def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None) -> None:
+def _compare(
+    group: dist.ProcessGroup,
+    boundaries: list[int],
+    window: int | None,
+    pair: PairedHeads | None = None,
+    kv: int = 4,
+    replay: bool = False,
+) -> None:
     """Check contiguous token ownership, projection gradients and an optimizer update against CP1."""
     torch.manual_seed(31)
     p, rank = group.size(), group.rank()
@@ -53,17 +60,28 @@ def _compare(group: dist.ProcessGroup, boundaries: list[int], window: int | None
     # A suffix and a masked document exercise uneven label ownership.
     upstream[: boundaries[1] + 1].zero_()
     torch.manual_seed(83)
-    weight = torch.randn(7, 64, requires_grad=True)
+    weight = torch.randn(7, (8 + 2 * kv) * 4, requires_grad=True)
     ref = weight.detach().clone().requires_grad_()
     local = x[rows].clone().requires_grad_()
     full = x.clone().requires_grad_()
-    expected = _attention(*(full @ ref).view(-1, 16, 4).split((8, 4, 4), 1), offsets, window)
+    expected = _attention(*(full @ ref).view(-1, 8 + 2 * kv, 4).split((8, kv, kv), 1), offsets, window)
     expected.backward(upstream)
 
-    q, k, v = (local @ weight).view(-1, 16, 4).split((8, 4, 4), 1)
+    q, k, v = (local @ weight).view(-1, 8 + 2 * kv, 4).split((8, kv, kv), 1)
     if window is None:
-        heads = exchange_heads(group, q, k, v)
-        output = exchange_tokens(group, _attention(*heads, offsets, None))
+
+        def full_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
+            selected_group = pair.group if pair is not None else group
+            cuts = pair.offsets if pair is not None else offsets
+            heads = exchange_heads(selected_group, pair, query, key, value)
+            return exchange_tokens(selected_group, pair, _attention(*heads, cuts, None))
+
+        if replay:
+            from torch.utils.checkpoint import checkpoint
+
+            output = checkpoint(full_attention, q, k, v, use_reentrant=False)
+        else:
+            output = full_attention(q, k, v)
     else:
         halo = Halo(group, boundaries, window, torch.device("cpu"))
         output = halo.trim(_attention(*halo.expand(q, k, v), halo.offsets, window).flatten(1)).view_as(q)
@@ -98,6 +116,23 @@ def _worker(rank: int, url: str) -> None:
         mesh = dist.init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "cp"))
         for window in (None, 5):
             _compare(mesh["cp"].get_group(), [0, 6, 32] if rank < 2 else [0, 8, 16, 20], window)
+        for ranks in ([[0, 1], [2, 3]], [[0, 2], [1, 3]], [[0, 3], [1, 2]]):
+            layout = dist.device_mesh.DeviceMesh("cpu", ranks, mesh_dim_names=("dp", "cp"))
+            cp = layout["cp"].get_group()
+            boundaries = [0, 6, 32] if rank in ranks[0] else [0, 8, 16, 20]
+            cuts = torch.tensor(boundaries, dtype=torch.int32)
+            assert PairedHeads.plan(group, cp, cuts, boundaries, 2, 1000) is None
+            pair = PairedHeads.plan(group, cp, cuts, boundaries, 2, 500)
+            assert pair is not None and pair.same_loops
+            assert pair.offsets.tolist() == [0, 6, 32, 40, 48, 52]
+            assert pair.splits == [16 if i in ranks[0] else 10 for i in range(4)]
+            for kv in (2, 4):
+                for replay in (False, True):
+                    _compare(cp, boundaries, None, pair, kv, replay)
+            mismatch = PairedHeads.plan(group, cp, cuts, boundaries, 1 if rank in ranks[0] else 2, 500)
+            assert mismatch is not None and not mismatch.same_loops
+            with pytest.raises(ValueError, match="CP peers"):
+                PairedHeads.plan(group, cp, cuts, boundaries, 1 + rank, 500)
     finally:
         dist.destroy_process_group()
 
