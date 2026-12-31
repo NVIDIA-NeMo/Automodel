@@ -61,7 +61,10 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
 from typing_extensions import NotRequired, Unpack
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
+from nemo_automodel.components.distributed.activation_checkpointing import (
+    CheckpointInputOffload,
+    unwrap_checkpoint_wrapper,
+)
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead
@@ -132,26 +135,6 @@ class _DoryFusedOutput(TypedDict):
     hidden_states: tuple[torch.Tensor, ...] | None
     past_key_values: None
     fixed_output_prefix: NotRequired[torch.Tensor]
-
-
-@dataclass
-class _CheckpointInputs:
-    remaining_bytes: int
-
-    def store(self, hidden: torch.Tensor) -> AbstractContextManager[None]:
-        """Select storage for one local checkpoint input within the remaining budget.
-
-        Args:
-            hidden: Packed [tokens, hidden] or batched [batch, sequence, hidden] activations.
-
-        Returns:
-            A context that saves eligible CUDA inputs in pinned CPU memory and restores them
-            to their original device and dtype for replay. Other inputs stay on their device.
-        """
-        if not hidden.is_cuda or not self.remaining_bytes or hidden.nbytes > self.remaining_bytes:
-            return nullcontext()
-        self.remaining_bytes -= hidden.nbytes
-        return torch.autograd.graph.save_on_cpu(pin_memory=True)
 
 
 class _BlockInputs(PackedSequenceKwargs, total=False):
@@ -1240,7 +1223,7 @@ class DoryBackbone(nn.Module):
         cache_offset: int,
         all_hidden: list[torch.Tensor] | None,
         *,
-        checkpoint_inputs: _CheckpointInputs | None = None,
+        checkpoint_inputs: CheckpointInputOffload | None = None,
         **kw: Unpack[SegmentKwargs],
     ) -> torch.Tensor:
         """Run consecutive blocks of one segment (input / one recurrent loop / output).
@@ -1325,7 +1308,7 @@ class DoryBackbone(nn.Module):
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group)
             else:
-                storage = checkpoint_inputs.store(h) if checkpoint_inputs is not None else nullcontext()
+                storage = checkpoint_inputs.save(h) if checkpoint_inputs is not None else nullcontext()
                 with storage:
                     if delayed:
                         # TE's saved weight layout depends on whether the input needs a gradient. A
@@ -1398,7 +1381,7 @@ class DoryBackbone(nn.Module):
         output_hidden_states: bool = False,
         *,
         prefix_only: bool = False,
-        checkpoint_inputs: _CheckpointInputs | None = None,
+        checkpoint_inputs: CheckpointInputOffload | None = None,
         **kwargs: Unpack[PackedSequenceKwargs],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Input block, ``num_loops`` recurrent loops and output block.
@@ -1680,7 +1663,8 @@ class DoryForCausalLM(
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive blocks of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-block activation checkpointing.
         max_pinned_checkpoint_bytes: Per-forward limit for storing grouped checkpoint inputs in pinned CPU memory.
-            Zero keeps the inputs on the accelerator. Returned hidden states can still hold device storage.
+            Only contiguous CUDA tensors in eager execution are eligible. Zero keeps the inputs on the accelerator.
+            Returned hidden states can still hold device storage.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
         fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
             training on the Transformer Engine attention path. Other layouts use the standard operators.
@@ -2094,9 +2078,10 @@ class DoryForCausalLM(
                     )
                 ),
             )
-        checkpoint_inputs = (
-            _CheckpointInputs(self.max_pinned_checkpoint_bytes) if self.max_pinned_checkpoint_bytes else None
-        )
+        # Dory's budget spans all checkpoint groups in this forward, including recurrent visits.
+        checkpoint_inputs = None
+        if self.max_pinned_checkpoint_bytes and inputs_embeds.is_cuda and not torch.compiler.is_compiling():
+            checkpoint_inputs = CheckpointInputOffload(self.max_pinned_checkpoint_bytes)
         hidden, all_hidden = self.backbone(
             inputs_embeds,
             positions,

@@ -57,11 +57,6 @@ class GlmLoopStateDictAdapter(GlmMoeDsaStateDictAdapter):
     ) -> None:
         super().__init__(config, moe_config, backend, dtype)
 
-    @property
-    def _v5_peft_target_parameters(self) -> tuple[str, ...]:
-        """HF's native GLM-5.4 experts use the fused Transformers-v5 parameter layout."""
-        return ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
-
     def from_hf(
         self,
         hf_state_dict: dict[str, torch.Tensor],

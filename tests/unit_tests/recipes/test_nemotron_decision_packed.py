@@ -232,6 +232,39 @@ def test_option_shuffle_recodes_each_question_and_keeps_the_shared_state(recipe)
     assert recipe._train_prompts(rows[0], 0, 1.0) == rows[0].prompts
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["single", "packed"])
+def test_option_shuffle_keeps_the_ordinal_loss_in_level_order(recipe, monkeypatch, packed):
+    """Scores that depend only on an option's meaning get the same loss in every option order, also for ``score``."""
+    recipe.packed_read = packed
+    recipe.loss_config = dataclasses.replace(recipe.loss_config, ordinal_weight=1.0)
+    recipe.loss_fn = recipe.loss_config.build()
+    scale = torch.nn.Parameter(torch.ones(()))
+    meaning = {"0": 2.0, "1": 0.5, "2": -1.0, "billing": 1.0, "tech": 0.0, "true": 0.3, "false": -0.3}
+    orders = set()
+
+    def score(prompt):
+        orders.add(prompt.labels)
+        return scale * torch.tensor([meaning[label] for label in prompt.labels])
+
+    monkeypatch.setattr(recipe, "_logits", score)
+    monkeypatch.setattr(recipe, "_packed_logits", lambda row, prompts=None: [score(p) for p in prompts or row.prompts])
+    encode, run_window = (
+        (recipe._encode_packed_split, recipe._packed_window)
+        if packed
+        else (recipe._encode_split, recipe._single_window)
+    )
+    reads, _ = encode(_records(), train=True)
+    losses, grads = [], []
+    for canonical_fraction in (1.0, 0.0):
+        scale.grad = None
+        window = list(range(len(reads)))
+        losses.append(run_window(reads, window, rank=0, world=1, epoch=0, canonical_fraction=canonical_fraction))
+        grads.append(scale.grad)
+    assert len({order for order in orders if set(order) == {"0", "1", "2"}}) > 1  # the shuffle moved the levels
+    torch.testing.assert_close(losses[1], losses[0])
+    torch.testing.assert_close(grads[1], grads[0])
+
+
 def test_reads_default_to_one_question_per_read_with_json_prompts():
     recipe = TrainNemotronDecisionRecipe.__new__(TrainNemotronDecisionRecipe)
     assert (recipe.packed_read, recipe.read_layout) == (False, None)

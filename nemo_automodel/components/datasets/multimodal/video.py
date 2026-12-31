@@ -106,8 +106,8 @@ def read_frames_decord(video_path, num_frames, sample="rand", fix_start=None, cl
 
 
 def extract_frame_number(filename):
-    """Extract the numeric frame suffix used by BAGEL frame-folder samples."""
-    match = re.search(r"_(\d+).jpg$", filename)
+    """Return the number right before the file extension, or -1 if there is none."""
+    match = re.search(r"(\d+)\.[^.]+$", filename)
     return int(match.group(1)) if match else -1
 
 
