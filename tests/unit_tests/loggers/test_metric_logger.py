@@ -94,6 +94,30 @@ def test_thread_safe_logging(tmp_path):
     assert seen == expected
 
 
+def test_record_logged_during_a_write_is_kept(tmp_path: Path) -> None:
+    """A second thread logs while the first one is converting a full buffer."""
+    logfile = tmp_path / "metrics.jsonl"
+    logger = MetricLogger(str(logfile), append=False, buffer_size=2)
+    move_to_cpu = logger._move_to_cpu
+    second = threading.Thread(target=logger.log, args=(metric_logger_mod.MetricsSample(step=2, epoch=0),))
+
+    def slow_move_to_cpu(buffer: list[metric_logger_mod.MetricsSample]) -> list[str]:
+        lines = move_to_cpu(buffer)
+        if second.ident is None:
+            second.start()
+            # Returns early without the lock. With it, the thread waits until this write is done.
+            second.join(timeout=0.5)
+        return lines
+
+    logger._move_to_cpu = slow_move_to_cpu
+    for step in range(2):
+        logger.log(metric_logger_mod.MetricsSample(step=step, epoch=0))
+    second.join()
+    logger.close()
+
+    assert [row["step"] for row in _read_jsonl(logfile)] == [0, 1, 2]
+
+
 def test_flush_fsync_behavior(tmp_path, monkeypatch):
     logfile = tmp_path / "metrics.jsonl"
     # Use buffer_size=1 to force a save (and thus fsync) on each log call

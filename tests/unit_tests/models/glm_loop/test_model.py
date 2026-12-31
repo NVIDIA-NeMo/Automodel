@@ -4,7 +4,7 @@
 """CPU tests for GLM-5.4's physical-layer recurrence and image rotary layout."""
 
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -119,6 +119,20 @@ def test_loop_blocks_record_one_route_per_cycle(
         assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("layer_id", ["0", "2"])
+def test_initialize_weights_keeps_indexer_k_norm_in_fp32(model: GlmLoopForConditionalGeneration, layer_id: str) -> None:
+    indexer = model.model.layers[layer_id].self_attn.indexer
+    assert indexer.wk.weight.dtype == indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+
+    # A final dtype check alone would also pass if initialization cast the norm to BF16 and restored it.
+    with patch.object(indexer.k_norm, "_apply", wraps=indexer.k_norm._apply) as apply_norm:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+
+    apply_norm.assert_not_called()
+    assert indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+    assert indexer.wk.weight.dtype == indexer.wq_b.weight.dtype == torch.bfloat16
+
+
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):
     # Explicitly unroll the four physical layers. Each recurrent layer receives its own first-pass KV and
     # indices, the second gate sees the first blend, and the shared coda sees the *first* pass's final indices.
@@ -171,18 +185,26 @@ def test_loop_attention_combines_selected_prefix_and_local_window(model):
         torch.testing.assert_close(actual[-1], expected)
 
 
-def test_image_features_reach_the_decoder_and_vision_gradients(model):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_image_features_reach_the_decoder_and_vision_gradients(
+    model: GlmLoopForConditionalGeneration, dtype: torch.dtype
+) -> None:
+    if dtype == torch.bfloat16:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=dtype)
     ids = torch.tensor([[1, 39, 39, 39, 39, 2]])
     grid = torch.tensor([[1, 4, 4]])
     positions = torch.tensor([[[0, 1, 1, 1, 1, 3]], [[0, 1, 1, 2, 2, 3]], [[0, 1, 2, 1, 2, 3]]])
-    pixels = torch.randn(16, 12, requires_grad=True)
+    pixels = torch.randn(16, 12, dtype=dtype, requires_grad=True)
     output = model(ids, pixel_values=pixels, image_grid_thw=grid)
-    with torch.no_grad():
+    # Compare BF16 positions on the same grad-mode-dependent compilation path.
+    with torch.set_grad_enabled(dtype == torch.bfloat16):
         explicit = model(ids, position_ids=positions, pixel_values=pixels, image_grid_thw=grid)
     torch.testing.assert_close(output.logits, explicit.logits)
     output.logits[..., -1, :].square().sum().backward()
     assert pixels.grad.abs().sum() > 0
     assert model.model.visual.patch_embed.proj.weight.grad.abs().sum() > 0
+    attn = model.model.visual.blocks[0].attn
+    assert attn.k_norm.weight.dtype == attn.q_norm.weight.dtype == attn.qkv.weight.dtype == dtype
 
 
 def test_released_mrope_frequencies_and_axes(model):
