@@ -924,7 +924,12 @@ class RecipeConfig:
     @cached_property
     def domain_mixture(self) -> "DomainMixtureConfig | None":
         """Resolve the optional named-domain objective configuration."""
-        from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig, DomainWeightConfig
+        from nemo_automodel.components.training.domain_mixture import (
+            DomainMixtureConfig,
+            DomainMixtureMilestoneConfig,
+            DomainMixtureScheduleConfig,
+            DomainWeightConfig,
+        )
 
         node = self._raw.get("domain_mixture", None)
         if node is None:
@@ -933,8 +938,20 @@ class RecipeConfig:
         domains = kwargs.pop("domains", None)
         if domains is None:
             raise ValueError("domain_mixture.domains is required")
+        raw_schedule = kwargs.pop("schedule", None)
+        schedule = None
+        if raw_schedule is not None:
+            schedule_kwargs = _as_dict(raw_schedule)
+            milestones = schedule_kwargs.pop("milestones", None)
+            if milestones is None:
+                raise ValueError("domain_mixture.schedule.milestones is required")
+            schedule = DomainMixtureScheduleConfig(
+                milestones=tuple(DomainMixtureMilestoneConfig(**_as_dict(m)) for m in milestones),
+                **schedule_kwargs,
+            )
         return DomainMixtureConfig(
             domains=tuple(DomainWeightConfig(**_as_dict(domain)) for domain in domains),
+            schedule=schedule,
             **kwargs,
         )
 

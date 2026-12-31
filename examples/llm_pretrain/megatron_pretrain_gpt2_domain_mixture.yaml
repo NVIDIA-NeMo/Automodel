@@ -63,6 +63,15 @@ domain_mixture:
       path: /data/code/processed_text_document
       sampling_weight: 0.3
       objective_weight: 0.5
+  # Uncomment to anneal the training objective across steps while keeping
+  # dataset sampling fixed and `weighted` validation comparable on `domains`.
+  # schedule:
+  #   style: cosine  # step | linear | cosine
+  #   milestones:
+  #     - step: 60
+  #       objective_weights: {web: 0.7, code: 0.3}
+  #     - step: 90
+  #       objective_weights: {web: 0.5, code: 0.5}
 
 dataset:
   _target_: nemo_automodel.components.datasets.llm.megatron_dataset.MegatronPretraining

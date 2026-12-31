@@ -368,9 +368,55 @@ For a domain with normalized sampling weight \(q_i\) and objective weight
 \(w_i\), the recipe multiplies each supervised token loss by \(w_i / q_i\).
 This keeps one optimizer and learning-rate schedule while making the expected
 training loss equal to the requested weighted domain objective. The recipe
-logs achieved supervised-token fractions for each domain, reports every
-per-domain validation loss, and reports their objective-weighted aggregate as
-`weighted`.
+logs achieved supervised-token fractions, active objective weights, and the
+nominal Kish `domain_mixture/effective_sample_fraction`
+\(\bigl(\sum_i w_i^2 / q_i\bigr)^{-1}\) computed from configured sampling
+weights, reports every per-domain validation loss, and reports their stationary
+objective-weighted aggregate as `weighted`.
+
+When rebuilding the dataset blend between stages is practical, changing
+`sampling_weight` directly increases token coverage on upweighted domains
+(`effective_sample_fraction = 1.0` when `objective_weight` matches
+`sampling_weight`). To shift the expected domain objective across training
+steps (for example, stage-wise curriculum shifts or late-stage annealing
+aligned with `lr_decay_style: WSD`) while keeping one `MegatronPretraining`
+blend and `StatefulDataLoader` resume state fixed, add
+`domain_mixture.schedule`. This reweights per-token losses in expectation
+without changing which tokens are sampled, and `effective_sample_fraction`
+tracks nominal importance-weight concentration:
+
+```yaml
+domain_mixture:
+  domains:
+    - name: web
+      path: /data/web/processed_text_document
+      sampling_weight: 0.70
+      objective_weight: 0.50
+    - name: code
+      path: /data/code/processed_text_document
+      sampling_weight: 0.30
+      objective_weight: 0.50
+  schedule:
+    style: cosine  # step | linear | cosine
+    milestones:
+      - step: 600
+        objective_weights: {web: 0.70, code: 0.30}
+      - step: 999
+        objective_weights: {web: 0.50, code: 0.50}
+```
+
+Milestones are strictly increasing 0-indexed optimizer steps (matching
+`step_scheduler.step` and `WSD` decay windows starting at
+`lr_decay_steps - wsd_decay_steps`), clamping before the first and after the
+final milestone. In a run with `max_steps: N` (steps `0..N - 1`), place the
+final milestone at `<= N - 1` so the run reaches and holds the final target
+under all interpolation styles. Because active weights are a pure function of
+`step_scheduler.step`, checkpoint and preemption resume preserve the exact
+schedule with no extra checkpoint state. During a ramp, raw training loss
+tracks a moving objective; validation keeps `val_losses["weighted"]` anchored
+to `domains[*].objective_weight` (typically set to the final target mixture) so
+`best_metric_key: weighted` compares checkpoints on a fixed objective across
+steps, while also logging `active_val_loss` under `weighted` validation metrics.
 
 The normalized `sampling_weight` values must match the explicit weights in
 the `MegatronPretraining` dataset's `dataset.paths`. Each domain must also declare
