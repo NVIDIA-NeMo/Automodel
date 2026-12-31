@@ -629,8 +629,7 @@ class Gate(nn.Module):
 
     def update_bias(self) -> None:
         """
-        Updates the correction bias used in the gate based on the popularity of experts.
-        This function is a NoOp if the gate is not trained.
+        Update the routing bias using expert loads summed across data replicas.
 
         To avoid routing collapse, and to promote better load balance of experts,
         DeepSeek-V3 uses a correction mechanism to adjust the scores of experts using
@@ -652,15 +651,15 @@ class Gate(nn.Module):
         expert_load = self._cumulative_expert_load
         self._cumulative_expert_load = None
 
-        # Place the expert load on the same device mesh as the score correction
-        # bias parameter, and sum across all ranks.
+        # Without expert parallelism, FSDP shards the router weight but leaves the bias as a local buffer.
+        mesh = None
         if isinstance(self.e_score_correction_bias, DTensor):
-            expert_load = DTensor.from_local(
-                expert_load,
-                device_mesh=self.e_score_correction_bias.device_mesh,
-                placements=[Partial()] * self.e_score_correction_bias.device_mesh.ndim,
-            )
-            expert_load = expert_load.full_tensor()
+            mesh = self.e_score_correction_bias.device_mesh
+        elif isinstance(self.weight, DTensor):
+            mesh = self.weight.device_mesh
+        if mesh is not None:
+            expert_load = DTensor.from_local(expert_load, mesh, [Partial()] * mesh.ndim).full_tensor()
+
         # 2) Compute the bias update by comparing the expert load to the average expert load.
         expert_load = expert_load.float()
         average_expert_load = expert_load.mean()
@@ -1104,11 +1103,7 @@ class MoE(nn.Module):
 
 @torch.no_grad()
 def update_gate_biases(blocks: Iterable[nn.Module]) -> None:
-    """Update the correction bias of every adaptive gate from the expert loads of all data replicas.
-
-    :meth:`Gate.update_bias` sums the loads over the ranks only for a DTensor bias. Without expert parallelism the
-    bias is a plain buffer, and updating it from local loads would let its copies drift apart. FSDP places the router
-    weight on the mesh of the data replicas of this pipeline stage, so the loads are summed over that mesh first.
+    """Update the correction bias of each adaptive MoE gate in the given blocks.
 
     Args:
         blocks: Decoder blocks of one pipeline stage; blocks without a MoE ``mlp`` are skipped.
@@ -1118,13 +1113,7 @@ def update_gate_biases(blocks: Iterable[nn.Module]) -> None:
         moe = unwrap_checkpoint_wrapper(block.mlp)
         if not isinstance(moe, MoE) or moe.gate.bias_update_factor <= 0:
             continue
-        gate = moe.gate
-        load = gate._cumulative_expert_load
-        has_local_bias = isinstance(gate.weight, DTensor) and not isinstance(gate.e_score_correction_bias, DTensor)
-        if load is not None and has_local_bias:
-            mesh = gate.weight.device_mesh
-            gate._cumulative_expert_load = DTensor.from_local(load, mesh, [Partial()] * mesh.ndim).full_tensor()
-        gate.update_bias()
+        moe.gate.update_bias()
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):

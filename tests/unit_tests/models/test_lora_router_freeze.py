@@ -91,6 +91,7 @@ RECIPE_CASES = [
 
 # Config, model and expert-parallel size of each two-rank case.
 GATE_BIAS_CASES = [
+    (DeepseekV3Config, DeepseekV3ForCausalLM, 1),  # Calls Gate.update_bias() directly.
     (MiniMaxM2Config, MiniMaxM2ForCausalLM, 1),
     (Glm4MoeConfig, Glm4MoeForCausalLM, 2),
     (Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM, 2),
