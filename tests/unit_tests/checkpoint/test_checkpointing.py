@@ -1760,6 +1760,50 @@ def test_load_model_uses_state_dict_adapter_from_ddp_module(tmp_path):
     torch.testing.assert_close(encoder.model.weight, checkpoint_weight)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model_save_format", ["safetensors", "torch_save"])
+def test_load_model_resumes_tied_lm_head_through_ddp(tmp_path, model_save_format):
+    """A DDP-wrapped tied model loads the checkpoint its unwrapped module saved without ``lm_head.weight``."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    def build():
+        return LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=16,
+                hidden_size=8,
+                intermediate_size=8,
+                num_hidden_layers=1,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                tie_word_embeddings=True,
+            )
+        )
+
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format=model_save_format,
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/model",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    with patch("torch.distributed.is_initialized", return_value=False):
+        checkpointer = Checkpointer(config, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+
+    saved, resumed = build(), build()
+    ddp_model = object.__new__(DistributedDataParallel)
+    torch.nn.Module.__init__(ddp_model)
+    ddp_model.module = resumed
+
+    checkpointer.save_model(saved, str(tmp_path / "step"))
+    checkpointer.load_model(ddp_model, model_path=str(tmp_path / "step" / "model"))
+
+    assert resumed.lm_head.weight is resumed.model.embed_tokens.weight
+    for name, parameter in saved.named_parameters():
+        torch.testing.assert_close(resumed.get_parameter(name), parameter, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("checkpoint_weight_key", "key_mapping"),
     [

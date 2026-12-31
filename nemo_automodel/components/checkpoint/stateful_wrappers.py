@@ -938,7 +938,9 @@ class ModelState:
                 the same path across pipeline ranks, including stages without a
                 local expert module.
         """
-        self.model = [model] if isinstance(model, torch.nn.Module) else model
+        # DDP hides the config of the module it wraps, so a tied model would look untied here.
+        parts = model if isinstance(model, (list, tuple)) else [model]
+        self.model = [unwrap_ddp_model(part) for part in parts]
         self.uses_tied_lm_head = is_tied_word_embeddings(self.model[0])
         self.has_local_tied_lm_head = has_local_tied_lm_head(self.model[0])
 
