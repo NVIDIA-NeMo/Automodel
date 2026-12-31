@@ -295,7 +295,8 @@ def test_router_updates_reach_a_checkpointed_moe() -> None:
     before = gate.e_score_correction_bias.clone()
     block.mlp = checkpoint_wrapper(block.mlp)
     model.train()
-    model(torch.tensor([[1, 2, 3, 4]]))
+    # Six selections cannot be spread evenly over four experts, so the bias has to change.
+    model(torch.tensor([[1, 2, 3]]))
     model.update_moe_gate_bias()
     assert not torch.equal(gate.e_score_correction_bias, before)
 
