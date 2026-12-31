@@ -905,11 +905,6 @@ class GlmMoeDsaForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         finally:
             for indexer, norm in detached_norms:
                 indexer._modules["k_norm"] = norm
-        for layer in self.model.layers.values():
-            if layer.is_moe:
-                layer.mlp.gate.e_score_correction_bias = torch.zeros(
-                    (self.config.get_text_config().n_routed_experts), dtype=torch.float32
-                ).to(buffer_device)
 
 
 ModelClass = GlmMoeDsaForCausalLM
