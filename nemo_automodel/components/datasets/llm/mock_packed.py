@@ -65,15 +65,17 @@ def make_vocab(vocab_size: int = 100):
     return vocab
 
 
-def gen_sentence_ids(vocab, mean_len: float, std_len: float, max_len: int, rng: random.Random | None = None):
+def gen_sentence_ids(
+    vocab: dict[str, int], mean_len: float, std_len: float, max_len: int, rng: random.Random | None = None
+) -> list[int]:
     """
     Sentence generator with Gaussian length control. Draws from the global RNG if ``rng`` is None.
     """
-    rng = rng or random
+    source = random if rng is None else rng
     words = list(vocab.values())[2:]  # exclude <pad>, <eos>
     # truncated Gaussian
-    L = max(1, min(max_len, int(rng.gauss(mean_len, std_len))))
-    return rng.choices(words, k=L) + [vocab["<eos>"]]
+    L = max(1, min(max_len, int(source.gauss(mean_len, std_len))))
+    return source.choices(words, k=L) + [vocab["<eos>"]]
 
 
 def flush_block(block, block_size):
