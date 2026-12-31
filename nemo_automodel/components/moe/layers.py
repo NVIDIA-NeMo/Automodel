@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import warnings
-from functools import partial
+from functools import lru_cache, partial
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -169,23 +171,56 @@ def _clamped_swiglu_act(gate: torch.Tensor, up: torch.Tensor, limit: float) -> t
     return (F.silu(gate_f) * up_f).to(gate.dtype)
 
 
+@lru_cache(maxsize=4)
+def _shuffled_expert_indices(
+    tokens: int, experts: int, top_k: int, offset: int, seed: int, device: torch.device
+) -> torch.Tensor:
+    """Cache a small number of routing tables shared by all benchmark layers on this rank."""
+    # The shortest block ending at both an expert cycle and a token boundary
+    # has lcm(experts, top_k) slots. Repeat one permutation within a block so
+    # a token straddling two cycles cannot pick an expert twice.
+    block = math.lcm(experts, top_k)
+    slots = tokens * top_k
+    blocks = (slots + block - 1) // block
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    keys = torch.rand((blocks, experts), generator=generator, device="cpu", dtype=torch.float32)
+    permutations = keys.argsort(dim=1)
+    indices = permutations.repeat(1, block // experts).flatten()[:slots]
+    return (indices + offset).view(tokens, top_k).to(device)
+
+
 class FakeBalancedGate(nn.Module):
     """
     Load balanced gate implementation, spreads tokens uniformly across all experts.
     The rationale for this class is to do performance experiments to understand
     how the load imbalance with real data is impacting end-to-end performance.
 
+    The default sequential pattern cycles over contiguous expert IDs.
+    The shuffled pattern changes the permutation at each complete block,
+    keeping expert counts within one assignment before padding is masked.
+    Tables repeat across forwards and checkpoint recomputation.
+
     When ``noise > 0``, random perturbation is added to mimic realistic routing
     imbalance.  A noise value of 0.0 gives perfectly balanced assignment, while
     1.0 gives fully random expert selection and non-uniform weights.
     """
 
-    def __init__(self, config: MoEConfig, skip_first_n_experts: int = 0, noise: float = 0.0):
+    def __init__(
+        self,
+        config: MoEConfig,
+        skip_first_n_experts: int = 0,
+        noise: float = 0.0,
+        pattern: Literal["sequential", "shuffled"] = "sequential",
+    ) -> None:
         super().__init__()
         self.n_routed_experts = config.n_routed_experts
         self.n_activated_experts = config.n_activated_experts
         self.skip_first_n_experts = skip_first_n_experts
         self.noise = noise
+        self.pattern = pattern
+        self.routing_seed = 0
+        if pattern == "shuffled" and not 0 < self.n_activated_experts <= self.n_routed_experts - skip_first_n_experts:
+            raise ValueError("Shuffled routing requires top-k between one and the number of available experts")
         self.bias_update_factor = 0.0
 
     def forward(
@@ -242,9 +277,17 @@ class FakeBalancedGate(nn.Module):
             indices = indices + self.skip_first_n_experts
         else:
             weights = torch.ones(n_tokens, a_exp, device=x.device) / a_exp
-            indices = (
-                torch.arange(n_tokens * a_exp, device=x.device).view(-1, a_exp) % available_experts
-            ) + self.skip_first_n_experts
+            if self.pattern == "shuffled":
+                # Nearby packed lengths share a power-of-two table. Clone only the active prefix
+                # so in-place masking by the dispatcher cannot modify the cached IDs.
+                capacity = 1 << (max(1, n_tokens) - 1).bit_length()
+                indices = _shuffled_expert_indices(
+                    capacity, available_experts, a_exp, self.skip_first_n_experts, self.routing_seed, x.device
+                )[:n_tokens].clone()
+            else:
+                indices = (
+                    torch.arange(n_tokens * a_exp, device=x.device).view(-1, a_exp) % available_experts
+                ) + self.skip_first_n_experts
 
         return weights.type_as(x), indices, None
 
@@ -897,7 +940,7 @@ class MoE(nn.Module):
         if gate is not None:
             self.gate = gate
         elif backend.fake_balanced_gate:
-            self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
+            self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise, pattern=backend.fake_gate_pattern)
         else:
             self.gate = Gate(config, gate_precision=backend.gate_precision)
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules

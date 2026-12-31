@@ -1611,7 +1611,7 @@ class KimiK3MoE(MoE):
             # Mirror the base MoE: with random-init weights the learned gate's
             # near-equal scores make topk pick experts [0..topk) for every token,
             # collapsing all traffic onto each EP group's first rank.
-            self.gate = FakeBalancedGate(moe_config, noise=backend.fake_gate_noise)
+            self.gate = FakeBalancedGate(moe_config, noise=backend.fake_gate_noise, pattern=backend.fake_gate_pattern)
         else:
             self.gate = KimiK3Gate(moe_config, gate_precision=torch.float32)
         if backend.compile_situ:

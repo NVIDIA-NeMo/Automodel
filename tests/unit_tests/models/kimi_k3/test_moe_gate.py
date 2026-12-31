@@ -110,6 +110,12 @@ def test_kimi_k3_moe_honors_fake_balanced_gate():
     assert moe.gate.noise == 0.25
 
 
+def test_kimi_k3_uses_shuffled_gate():
+    moe = _build_moe(_torch_backend(fake_balanced_gate=True, fake_gate_pattern="shuffled"))
+    assert isinstance(moe.gate, FakeBalancedGate)
+    assert moe.gate.pattern == "shuffled"
+
+
 def test_kimi_k3_fake_balanced_gate_spreads_tokens_across_experts():
     moe = _build_moe(_torch_backend(fake_balanced_gate=True))
     hidden_states = torch.randn(8, moe.dim)

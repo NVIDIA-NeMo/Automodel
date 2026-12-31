@@ -216,6 +216,7 @@ PERF_TESTING_KEYS = (
     "warmup_steps",
     "fake_balanced_gate",
     "fake_gate_noise",
+    "fake_gate_pattern",
     "benchmark_static_routing",
     "dispatcher_equal_token_counts",
     "validation",
@@ -245,6 +246,7 @@ def _lint_ci_perf_testing(
     - ``warmup_steps``: optional integer from 0 to ``PERF_TESTING_STEPS - 1``. It does not change the run;
       Core Models leaves that many leading steps out of the averages it reports.
     - ``fake_balanced_gate``: optional boolean; sets ``model.backend.fake_balanced_gate``.
+    - ``fake_gate_pattern``: optional "sequential" or "shuffled" expert order for balanced routing.
     - ``fake_gate_noise``: optional number from 0 to 1; sets ``model.backend.fake_gate_noise``. It requires
       ``fake_balanced_gate: true``, the only gate it shapes.
     - ``benchmark_static_routing``: optional boolean; sets ``model.backend.benchmark_static_routing``.
@@ -337,6 +339,15 @@ def _lint_perf_testing_values(
             "the cached routing metadata is only valid under the balanced gate.",
             section_lines.get("benchmark_static_routing"),
         )
+    if "fake_gate_pattern" in section:
+        pattern = section["fake_gate_pattern"]
+        line = section_lines.get("fake_gate_pattern")
+        if pattern not in ("sequential", "shuffled"):
+            error("`fake_gate_pattern` must be 'sequential' or 'shuffled'.", line)
+        elif pattern == "shuffled" and section.get("fake_balanced_gate") is not True:
+            error("`fake_gate_pattern` requires `fake_balanced_gate: true`.", line)
+        elif pattern == "shuffled" and section.get("fake_gate_noise", 0) != 0:
+            error("`fake_gate_pattern: shuffled` requires `fake_gate_noise: 0`.", line)
     if "fake_gate_noise" in section:
         errors.extend(_lint_fake_gate_noise(path, section, section_lines.get("fake_gate_noise") or default_line))
     return errors

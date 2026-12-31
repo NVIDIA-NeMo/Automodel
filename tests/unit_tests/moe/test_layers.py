@@ -217,6 +217,93 @@ class TestFakeBalancedGate:
         assert indices.shape == expected_shape
         assert aux_loss is None
 
+    @pytest.mark.parametrize(
+        "experts, top_k, tokens, skip",
+        [(128, 8, 8192, 0), (10, 3, 23, 0), (12, 3, 11, 2), (8, 2, 1, 0), (8, 8, 3, 0), (8, 2, 0, 0)],
+    )
+    def test_shuffled_balance(self, moe_config, device, experts, top_k, tokens, skip):
+        moe_config.n_routed_experts = experts
+        moe_config.n_activated_experts = top_k
+        gate = FakeBalancedGate(moe_config, skip_first_n_experts=skip, pattern="shuffled")
+        x = torch.empty(tokens, 1, device=device, dtype=torch.bfloat16)
+        weights, ids, aux = gate(x, torch.ones(tokens, dtype=torch.bool, device=device), None)
+        assert ids.shape == weights.shape == (tokens, top_k)
+        assert ids.device == x.device and ids.dtype == torch.long
+        assert aux is None
+        torch.testing.assert_close(weights, x.new_full(ids.shape, 1 / top_k))
+        ids = ids.cpu()
+        assert ((ids >= skip) & (ids < experts)).all()
+        assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        counts = torch.bincount(ids.flatten() - skip, minlength=experts - skip)
+        assert counts.max() - counts.min() <= 1
+
+    @pytest.mark.cpu_only
+    def test_shuffled_gate_breaks_periodic_gpu_destinations(self, moe_config):
+        # Qwen3-30B-A3B on EP16, eight contiguous experts per rank.
+        moe_config.n_routed_experts = 128
+        moe_config.n_activated_experts = 8
+        x = torch.empty(8192, 1)
+        mask = torch.ones(len(x), dtype=torch.bool)
+        sequential = FakeBalancedGate(moe_config)(x, mask, None)[1]
+        shuffled = FakeBalancedGate(moe_config, pattern="shuffled")(x, mask, None)[1]
+        assert torch.equal(sequential, torch.arange(8192 * 8).view(-1, 8) % 128)
+        # Every 16-token block is a permutation, not just balanced in aggregate.
+        blocks = shuffled.view(-1, 128).sort(dim=1).values
+        assert torch.equal(blocks, torch.arange(128).expand_as(blocks))
+        destinations = shuffled // 8
+        fanout = 1 + (destinations.sort(dim=1).values.diff(dim=1) != 0).sum(dim=1)
+        assert fanout.float().mean() > 6
+        # At 20 SMs x 8 channels, each strided sequence used to send to one rank.
+        assert (sequential[::160] // 8).unique().numel() == 1
+        assert all(destinations[i::160].unique().numel() == 16 for i in range(160))
+
+    @pytest.mark.cpu_only
+    def test_shuffled_gate_replay_and_rank(self, moe_config):
+        from torch.utils.checkpoint import checkpoint
+
+        backend = BackendConfig(
+            fake_balanced_gate=True,
+            fake_gate_pattern="shuffled",
+            benchmark_static_routing=True,
+            experts="torch",
+            linear="torch",
+            attn="sdpa",
+        )
+        gate = MoE(moe_config, backend).gate
+        x = torch.ones(32, moe_config.dim, requires_grad=True)
+        mask = torch.ones(32, dtype=torch.bool)
+        seen = []
+
+        def route(hidden):
+            ids = gate(hidden, mask, None)[1]
+            seen.append(ids)
+            return hidden.gather(1, ids)
+
+        state = torch.get_rng_state()
+        checkpoint(route, x, use_reentrant=False, preserve_rng_state=False).sum().backward()
+        assert len(seen) == 2 and torch.equal(seen[0], seen[1])
+        assert torch.equal(torch.get_rng_state(), state)
+        assert not gate.state_dict()
+        for length in (0, 13, 18, 27, 31):
+            assert torch.equal(gate(x[:length], mask[:length], None)[1], seen[0][:length])
+        gate.routing_seed = 1
+        route(x)
+        assert not torch.equal(seen[0], seen[-1])
+        gate.routing_seed = 0
+        seen[1].fill_(-1)
+        assert torch.equal(gate(x.detach() + 1, mask, None)[1], seen[0])
+
+    @pytest.mark.cpu_only
+    def test_invalid_fake_gate_pattern(self, moe_config):
+        with pytest.raises(ValueError, match="fake_gate_pattern"):
+            BackendConfig(fake_gate_pattern="random")
+        with pytest.raises(ValueError, match="fake_balanced_gate"):
+            BackendConfig(fake_gate_pattern="shuffled")
+        with pytest.raises(ValueError, match="fake_gate_noise"):
+            BackendConfig(fake_balanced_gate=True, fake_gate_pattern="shuffled", fake_gate_noise=0.1)
+        with pytest.raises(ValueError, match="top-k"):
+            FakeBalancedGate(moe_config, skip_first_n_experts=7, pattern="shuffled")
+
     def test_fake_balanced_gate_uniform_weights(self, moe_config, device):
         """Test that FakeBalancedGate produces uniform weights."""
         gate = FakeBalancedGate(moe_config)

@@ -112,6 +112,7 @@ ci:
     time: "00:40:00"              # Optional. Wall time of the performance run (HH:MM:SS, same format as ci.time)
     warmup_steps: 10              # Optional. 0-49: leading steps of the 50 that the reported averages leave out
     fake_balanced_gate: false     # Optional boolean. Omit to use the recipe's own MoE routing setting
+    fake_gate_pattern: sequential # Optional. shuffled needs fake_balanced_gate: true and zero noise
     fake_gate_noise: 0.0          # Optional number, 0-1. Needs fake_balanced_gate: true; > 0 unbalances routing
     benchmark_static_routing: false # Optional boolean. true needs fake_balanced_gate: true and fixed-shape batches
     dispatcher_equal_token_counts: false # Optional boolean. true needs dispatcher: hybridep and fixed-shape batches
@@ -123,10 +124,14 @@ sequence packing, batch sizes, model/backend settings, precision, optimizer, and
 settings in the recipe itself when changing the workload users should run. Generic `config_overrides` are
 not supported in `ci.perf_testing`.
 
-The optional model changes are `fake_balanced_gate`, `fake_gate_noise`, `benchmark_static_routing` and
-`dispatcher_equal_token_counts`, which map to the `model.backend` fields of the same names. Omitting any of them
-preserves the recipe's setting. Results with a fake gate must be identified as balanced-routing measurements, not
-presented as the throughput of real routing. `fake_gate_noise` requires `fake_balanced_gate: true`: 0 routes tokens
+The optional model changes are `fake_balanced_gate`, `fake_gate_pattern`, `fake_gate_noise`,
+`benchmark_static_routing` and `dispatcher_equal_token_counts`. Each maps to the `model.backend` field of
+the same name. Omitting a field preserves the recipe's setting. Identify fake-gate measurements as synthetic
+and include the routing pattern when reporting throughput.
+`fake_gate_pattern` defaults to `sequential`. Set it to `shuffled` with `fake_balanced_gate: true` and zero noise
+to spread a token's choices across GPUs while keeping pre-mask expert counts balanced.
+See the [benchmark example](../../examples/llm_benchmark/README.md) for the traffic difference.
+`fake_gate_noise` requires `fake_balanced_gate: true`: 0 routes tokens
 evenly, and larger values route them unevenly to imitate a learned gate. A nonzero noise also reads one value back
 to the host in every MoE layer to seed the routing. `benchmark_static_routing: true` requires
 `fake_balanced_gate: true` and a noise of 0. It caches the first microbatch's routing metadata to skip
