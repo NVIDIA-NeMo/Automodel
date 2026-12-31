@@ -36,7 +36,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
     MoEAuxLossAutoScaler,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.router_replay import RouterReplay, RouterReplayMode, replay_and_gather
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 
 
 def sqrt_softplus_stable(scores: torch.Tensor) -> torch.Tensor:
@@ -595,16 +595,7 @@ class Gate(nn.Module):
             original_scores = original_scores.to(dtype=original_dtype)
 
         if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or self._track_load_balance:
-            # Only the stock top-k selector guarantees distinct IDs. Replays and
-            # custom selectors (e.g. text hash routing) can repeat an expert.
-            replaying = self.router_replay is not None and self.router_replay.mode == RouterReplayMode.REPLAY
-            unique_topk = (
-                not replaying
-                and type(self)._route_scores is Gate._route_scores
-                and type(self)._select_experts is Gate._select_experts
-                and type(self)._grouped_topk is Gate._grouped_topk
-            )
-            expert_load = self._compute_expert_load(indices, token_mask, assume_unique=unique_topk)
+            expert_load = self._compute_expert_load(indices, token_mask)
 
         if self._track_load_balance:
             self._last_expert_load = expert_load.detach()
@@ -699,8 +690,6 @@ class Gate(nn.Module):
         self,
         indices: torch.Tensor,
         token_mask: torch.Tensor,
-        *,
-        assume_unique: bool = False,
     ) -> torch.Tensor:
         """Compute expert loads from this rank's local tokens.
 
@@ -710,14 +699,15 @@ class Gate(nn.Module):
             token_mask: Tensor of shape [tokens] on the same device as ``indices``.
                 Boolean values select valid tokens; numeric values are converted
                 to the indices' dtype before contributing to the load.
-            assume_unique: Whether each row is known to contain distinct expert IDs.
 
         Returns:
             Int64 tensor of shape [n_experts] on the same device as ``indices``,
             containing each expert's load from the local tokens.
         """
         contribution = token_mask.to(dtype=indices.dtype).unsqueeze(1).expand_as(indices)
-        if not assume_unique and indices.shape[1] > 1:
+        # Replays and custom selectors can repeat IDs. Apply the same per-token
+        # counting rule regardless of how the routes were selected.
+        if indices.shape[1] > 1:
             # A repeated pair is already adjacent.
             if indices.shape[1] > 2:
                 indices = indices.sort(dim=1).values
