@@ -160,3 +160,18 @@ def test_main_holds_at_most_prefetch_chunks_per_worker(
 
     assert load_bin_shard(tmp_path / "out_max_tokens_1K" / "dataset.bin").tolist() == [1, 2, 3] * 20
     assert executor.max_waiting == max_waiting
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("dataset", ["missing", "malformed"])
+def test_main_fails_when_the_dataset_reader_fails(
+    local_tokenizer: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str
+) -> None:
+    """A real reader process fails before (missing) or while (malformed) it streams the dataset."""
+    (tmp_path / "malformed").mkdir()
+    (tmp_path / "malformed" / "train.jsonl").write_text('{"text": "a b"}\n{"text": broken\n')
+    monkeypatch.setattr(nanogpt_data_processor.concurrent.futures, "ProcessPoolExecutor", _RecordingExecutor())
+    options = ["--tokenizer", str(local_tokenizer), "--output-dir", str(tmp_path / "out"), "--set-name", "default"]
+
+    with pytest.raises(SystemExit, match="dataset reader failed"):
+        nanogpt_data_processor.main(make_parser().parse_args([*options, "--dataset", str(tmp_path / dataset)]))
