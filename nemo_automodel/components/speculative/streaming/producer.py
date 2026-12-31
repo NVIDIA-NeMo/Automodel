@@ -32,7 +32,7 @@ touching the trainer.
 from __future__ import annotations
 
 import logging
-from typing import Callable
+from typing import Callable, Protocol
 
 import torch
 import torch.nn as nn
@@ -54,7 +54,51 @@ from nemo_automodel.components.speculative.streaming.store import FeatureStore
 logger = logging.getLogger(__name__)
 
 
-def _resolve_algorithm(backend: Eagle3TargetBackend) -> FeatureAlgorithm:
+class PackedEagle3Target(Protocol):
+    """What :class:`FeatureProducer` calls on a target.
+
+    ``generate_batch`` must accept the packing inputs, which
+    :class:`~nemo_automodel.components.speculative.eagle.backend.Eagle3TargetBackend` does not require
+    and its runner and remote backends reject.
+    """
+
+    def generate_batch(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        loss_mask: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        doc_remaining: torch.Tensor | None = None,
+    ) -> Eagle3TargetBatch:
+        """Run the target once.
+
+        Args:
+            input_ids: Tensor of shape [batch, sequence].
+            attention_mask: Tensor of shape [batch, sequence].
+            loss_mask: Tensor of shape [batch, sequence].
+            position_ids: Per-document positions of shape [batch, sequence]; ``None`` without packing.
+            seq_lens: Document lengths of shape [batch, max_docs], zero-padded to the row with the
+                most documents; ``None`` without packing.
+            doc_remaining: Tensor of shape [batch, sequence]; ``None`` without packing.
+
+        Returns:
+            The supervision; ``produce`` needs its ``logits`` of shape [batch, sequence, vocab].
+        """
+
+    def get_input_embeddings(self) -> nn.Module:
+        """Return the target's input-embedding module."""
+
+    def set_vocab_mapping(self, selected_token_ids: torch.Tensor, selected_token_mask: torch.Tensor) -> None:
+        """Receive the draft-vocab mapping.
+
+        Args:
+            selected_token_ids: Target token IDs of shape [draft_vocab].
+            selected_token_mask: Mask of shape [target_vocab].
+        """
+
+
+def _resolve_algorithm(backend: PackedEagle3Target) -> FeatureAlgorithm:
     """Pick the producer-side :class:`FeatureAlgorithm` for a backend.
 
     Dispatch on the backend's base class, not its class-name string: every
@@ -74,11 +118,8 @@ class FeatureProducer:
     """Run a target backend once and put the supervision into a :class:`FeatureStore`.
 
     Args:
-        target_backend: an object exposing ``generate_batch(input_ids,
-            attention_mask, loss_mask, ...) -> Eagle3TargetBatch`` plus
-            the ``get_input_embeddings`` and ``set_vocab_mapping``
-            accessors from
-            :class:`~nemo_automodel.components.speculative.eagle.backend.Eagle3TargetBackend`.
+        target_backend: The target to run, for example
+            :class:`~nemo_automodel.components.speculative.eagle.target.HFEagle3TargetModel`.
         store: The :class:`FeatureStore` every ``produce`` call writes
             into.
         run_id: Stable across the whole training run; mirrored onto every
@@ -100,7 +141,7 @@ class FeatureProducer:
 
     def __init__(
         self,
-        target_backend: Eagle3TargetBackend,
+        target_backend: PackedEagle3Target,
         store: FeatureStore,
         *,
         run_id: str,
