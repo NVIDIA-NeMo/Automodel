@@ -468,6 +468,14 @@ class DeepseekV4HashGate(nn.Module):
             expert_offsets = torch.arange(self.topk, device=self.tid2eid.device).unsqueeze(0)
             self.tid2eid.copy_((token_ids * self.topk + expert_offsets) % self.n_experts)
 
+    def _routing_scores(self, logits: torch.Tensor) -> torch.Tensor:
+        """Return FP32 scores for the supplied expert logits without modifying them."""
+        if self.score_func == "sqrtsoftplus":
+            return sqrt_softplus_stable(logits)
+        if self.score_func == "sigmoid":
+            return logits.sigmoid()
+        return logits.softmax(dim=-1)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -493,21 +501,23 @@ class DeepseekV4HashGate(nn.Module):
         self._pending_input_ids = None
 
         with torch.autocast(device_type=x.device.type, enabled=False):
-            scores = F.linear(x.float(), self.weight.float())
-        if self.score_func == "sqrtsoftplus":
-            scores = sqrt_softplus_stable(scores)
-        elif self.score_func == "sigmoid":
-            scores = scores.sigmoid()
-        else:
-            scores = scores.softmax(dim=-1)
+            logits = F.linear(x.float(), self.weight.float())
 
         if input_ids is not None:
             indices = self.tid2eid[input_ids.flatten().to(torch.int64)]
+            if self.score_func in ("sqrtsoftplus", "sigmoid"):
+                # The table (or replay) fixes the choices. Pointwise scores
+                # need only the selected logits, including any repeated IDs.
+                selected, indices = replay_and_gather(self.router_replay, logits, indices)
+                weights = self._routing_scores(selected)
+            else:
+                # Softmax needs the denominator over all experts.
+                weights, indices = replay_and_gather(self.router_replay, self._routing_scores(logits), indices)
         else:
-            # Fallback to score-based topk — keeps the module usable in tests or
-            # PP stages where input_ids is not threaded through.
+            # PP stages without token IDs still select from all live scores.
+            scores = self._routing_scores(logits)
             indices = scores.topk(self.topk, dim=-1)[1]
-        weights, indices = replay_and_gather(self.router_replay, scores, indices)
+            weights, indices = replay_and_gather(self.router_replay, scores, indices)
         if self.score_func != "softmax":
             denom = weights.sum(dim=-1, keepdim=True) + 1e-20
             weights = weights / denom

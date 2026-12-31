@@ -133,6 +133,33 @@ def test_gate_replays_selection_with_live_weights(kind):
     assert gate.weight.grad is not None
 
 
+@pytest.mark.parametrize("score_func", ["sqrtsoftplus", "sigmoid", "softmax"])
+def test_hash_gate_weights_and_gradients_match_dense_scores(score_func: str) -> None:
+    """Repeated IDs accumulate gradients and softmax retains its full denominator."""
+    gate = _build_gate("hash", enable_routing_replay=False)
+    gate.score_func = score_func
+    gate.tid2eid[:2] = torch.tensor([[4, 4], [2, 7]])
+    x = torch.randn(2, 16, requires_grad=True)
+    weights, ids, _ = _route(gate, x, torch.tensor([[0, 1]]))
+    assert torch.equal(ids, gate.tid2eid[:2])
+
+    logits = x @ gate.weight.T
+    if score_func == "sqrtsoftplus":
+        scores = torch.nn.functional.softplus(logits).sqrt()
+    elif score_func == "sigmoid":
+        scores = logits.sigmoid()
+    else:
+        scores = logits.softmax(dim=-1)
+    reference = scores.gather(1, ids)
+    if score_func != "softmax":
+        reference = reference / (reference.sum(dim=-1, keepdim=True) + 1e-20)
+    torch.testing.assert_close(weights, reference)
+    upstream = torch.tensor([[1.0, -0.5], [0.25, -1.0]])
+    actual_grads = torch.autograd.grad(weights, (x, gate.weight), upstream)
+    reference_grads = torch.autograd.grad(reference, (x, gate.weight), upstream)
+    torch.testing.assert_close(actual_grads, reference_grads)
+
+
 def _tiny_model(**config_overrides) -> DeepseekV4ForCausalLM:
     torch.manual_seed(0)
     fields = dict(
