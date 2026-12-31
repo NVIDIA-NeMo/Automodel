@@ -117,13 +117,11 @@ class MetricLogger:
         self._fp = open(self.filepath, mode, encoding="utf-8")
 
     def log(self, record: MetricsSample) -> None:
-        self.buffer.append(record)
-        if len(self.buffer) < self.buffer_size:
-            return
-        lines = self._move_to_cpu(self.buffer)
-        self.buffer = []
+        # The buffer needs the lock too: a record added during a drain would be dropped with the old buffer.
         with self._lock:
-            self._save(lines)
+            self.buffer.append(record)
+            if len(self.buffer) >= self.buffer_size:
+                self._drain()
 
     def _move_to_cpu(self, buffer: List[MetricsSample]) -> List[str]:
         lines: List[str] = []

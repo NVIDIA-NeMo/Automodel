@@ -110,7 +110,7 @@ class GlmLoopTextModel(GlmMoeDsaModel):
         self.loop_damp_gates = nn.ModuleDict(
             {
                 str(cycle): nn.Linear(config.hidden_size, 1, dtype=self.embed_tokens.weight.dtype)
-                for cycle in range(config.loop_cycles)
+                for cycle in range(config.loop_config["num_passes"])
             }
         )
         self._reset_gates()
@@ -158,9 +158,10 @@ class GlmLoopTextModel(GlmMoeDsaModel):
 
     @torch.no_grad()
     def _reset_gates(self) -> None:
+        bias = -math.log(self.config.loop_config["num_passes"] - 1)
         for gate in self.loop_damp_gates.values():
             nn.init.zeros_(gate.weight)
-            nn.init.constant_(gate.bias, -math.log(self.config.loop_cycles - 1))
+            nn.init.constant_(gate.bias, bias)
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -206,13 +207,11 @@ class GlmLoopTextModel(GlmMoeDsaModel):
         angles = positions.float() * self.freqs.to(position_ids.device)
         return torch.polar(torch.ones_like(angles), angles)
 
-    def _check_loop_partition(self) -> None:
-        start = self.config.loop_prelude_layers
-        stop = start + self.config.loop_layers
-        local_count = sum(str(i) in self.layers for i in range(start, stop))
-        if local_count not in (0, self.config.loop_layers):
-            raise ValueError(f"Pipeline split divides the GLM-5.4 recurrent region [{start}, {stop}).")
-        gates = self.config.loop_cycles if local_count else 0
+    def _check_loop_partition(self, core: range) -> None:
+        local_count = sum(str(i) in self.layers for i in core)
+        if local_count not in (0, len(core)):
+            raise ValueError(f"Pipeline split divides the GLM-5.4 recurrent region [{core.start}, {core.stop}).")
+        gates = self.config.loop_config["num_passes"] if local_count else 0
         if len(self.loop_damp_gates) != gates:
             raise ValueError("The pipeline stage owning every GLM-5.4 loop layer must also own model.loop_damp_gates.")
 
@@ -232,26 +231,29 @@ class GlmLoopTextModel(GlmMoeDsaModel):
         Returns:
             Updated hidden states and the latest first-pass IndexShare tensor with the input layouts.
         """
-        self._check_loop_partition()
-        start = self.config.loop_prelude_layers
-        stop = start + self.config.loop_layers
+        core = self.config.loop_core_layers
+        self._check_loop_partition(core)
         topk = prev_topk_indices
         for name, layer in self.layers.items():
             layer_idx = int(name)
-            if layer_idx < start or layer_idx >= stop:
+            if layer_idx not in core:
                 h, topk, _ = layer(h, prev_topk_indices=topk, **block_kwargs)
-            elif layer_idx == start:
+            elif layer_idx == core.start:
                 prefix = []
                 for cycle, gate in enumerate(self.loop_damp_gates.values()):
                     cycle_input = h
-                    beta = torch.sigmoid(gate(F.rms_norm(cycle_input, (cycle_input.shape[-1],))))
-                    for offset, physical_idx in enumerate(range(start, stop)):
+                    gate_in = F.rms_norm(cycle_input, (cycle_input.shape[-1],))
+                    if gate_in.dtype != gate.weight.dtype:
+                        gate_in = gate_in.to(gate.weight.dtype)
+                    beta = torch.sigmoid(gate(gate_in))
+                    for offset, physical_idx in enumerate(core):
                         layer_topk, layer_kv = (topk, None) if cycle == 0 else prefix[offset]
                         h, selected, kv = self.layers[str(physical_idx)](
                             h,
                             prev_topk_indices=layer_topk,
                             loop_prefix_kv=layer_kv,
                             save_kv=cycle == 0,
+                            loop_visit=cycle,
                             **block_kwargs,
                         )
                         if cycle == 0:
@@ -472,9 +474,9 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
         """Assign physical layers in order, retaining the complete recurrent region and its gates on one stage."""
         prefix = layers_prefix + "layers."
         cfg = self.config.text_config
-        start, stop = cfg.loop_prelude_layers, cfg.loop_prelude_layers + cfg.loop_layers
+        core = cfg.loop_core_layers
         # Cut nearest each proposed boundary while reserving one unsplittable unit for each remaining stage.
-        boundaries = [*range(start + 1), *range(stop, cfg.num_hidden_layers + 1)]
+        boundaries = [*range(core.start + 1), *range(core.stop, cfg.num_hidden_layers + 1)]
         count = len(module_names_per_stage)
         if len(boundaries) <= count:
             raise ValueError(f"At most {len(boundaries) - 1} pipeline stages can keep the GLM-5.4 loop together.")
@@ -487,7 +489,7 @@ class GlmLoopForConditionalGeneration(GlmMoeDsaForCausalLM):
             end = boundaries[boundary_index]
             local_names = [name for name in names if not name.startswith(prefix)]
             local_names.extend(prefix + str(i) for i in range(begin, end))
-            if begin <= start < end:
+            if begin <= core.start < end:
                 local_names.append(layers_prefix + "loop_damp_gates")
             result.append(local_names)
             begin = end

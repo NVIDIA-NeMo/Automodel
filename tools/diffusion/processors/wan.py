@@ -74,11 +74,12 @@ class WanProcessor(BaseVideoProcessor):
 
     Wan2.1 uses:
     - AutoencoderKLWan for video/image encoding with latents_mean/latents_std normalization
-    - UMT5 text encoder with specific padding behavior (trim and re-pad to 226 tokens)
+    - UMT5 text encoder with specific padding behavior (trim and re-pad to 512 tokens)
     """
 
-    # Maximum sequence length for UMT5 text encoder
-    MAX_SEQUENCE_LENGTH = 226
+    # Wan attends to all of its text slots without a mask, zero padding included, so the cache needs the length
+    # the model was trained with (``text_len = 512``), which is also the ``WanPipeline`` default at inference.
+    MAX_SEQUENCE_LENGTH = 512
 
     @property
     def model_type(self) -> str:
@@ -278,7 +279,7 @@ class WanProcessor(BaseVideoProcessor):
         1. Tokenize with padding to max_length
         2. Encode with attention mask
         3. Trim embeddings to actual sequence length
-        4. Re-pad with zeros to max_sequence_length (226)
+        4. Re-pad with zeros to max_sequence_length (512)
 
         Args:
             prompt: Text prompt
@@ -287,7 +288,7 @@ class WanProcessor(BaseVideoProcessor):
 
         Returns:
             Dict containing:
-                - text_embeddings: UMT5 embeddings (1, 226, hidden_dim)
+                - text_embeddings: UMT5 embeddings (1, 512, hidden_dim)
         """
         tokenizer = models["tokenizer"]
         text_encoder = models["text_encoder"]
