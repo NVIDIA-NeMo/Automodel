@@ -340,7 +340,7 @@ class BaseRecipe:
         train_loss: float | None,
         val_loss: dict[str, float] | None = None,
         best_metric_key: str = "default",
-    ):
+    ) -> None:
         """
         Save the current training state as a checkpoint.
 

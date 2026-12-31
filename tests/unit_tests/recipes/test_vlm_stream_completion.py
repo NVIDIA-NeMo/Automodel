@@ -119,8 +119,39 @@ def test_vlm_closes_validation_loader_before_progress_bar(training_error):
 
 
 class _NativeStream(torch.utils.data.IterableDataset):
+    def __init__(self, size: int = 5) -> None:
+        self.size = size
+
     def __iter__(self):
-        yield from range(5)
+        yield from range(self.size)
+
+
+@pytest.mark.parametrize("size", [3, 4])
+@pytest.mark.parametrize(
+    ("validate_on_checkpoint", "val_every_steps", "expected_calls"),
+    [(False, None, 0), (True, None, 1), (False, 2, 1), (True, 2, 1)],
+)
+def test_native_terminal_validation(size, validate_on_checkpoint, val_every_steps, expected_calls):
+    """Full and partial final windows must honor the same validation policy."""
+    loader = torch.utils.data.DataLoader(_NativeStream(size), batch_size=None)
+    config = StepSchedulerConfig(
+        global_batch_size=2,
+        max_steps=10,
+        num_epochs=1,
+        ckpt_every_steps=10,
+        validate_on_checkpoint=validate_on_checkpoint,
+        val_every_steps=val_every_steps,
+        preemption_signal=None,
+    )
+    recipe = _recipe(loader=loader, config=config)
+    recipe.val_dataloader = [1]
+    recipe._run_validation_loader = MagicMock(return_value={"default": 0.25})
+    recipe.save_checkpoint = MagicMock()
+    recipe.run_train_validation_loop()
+    assert recipe._run_train_optim_step.call_count == 2
+    assert recipe._run_validation_loader.call_count == expected_calls
+    recipe.save_checkpoint.assert_called_once()
+    assert recipe.save_checkpoint.call_args.args[3] == ({"default": 0.25} if expected_calls else {})
 
 
 @pytest.mark.parametrize("every_epoch", [False, True])

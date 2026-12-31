@@ -852,9 +852,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                     )
                 ):
                     completed_step = self.step_scheduler.step - 1
-                    if last_validation_step != completed_step and (
-                        self.step_scheduler.is_last_step or self.step_scheduler.validate_on_checkpoint
-                    ):
+                    if last_validation_step != completed_step and self.step_scheduler.should_validate_on_stream_end:
                         val_loss = self._run_validation_loader(step=completed_step)
                     # The closed-pass frontier cannot overwrite a periodic checkpoint.
                     self.save_checkpoint(

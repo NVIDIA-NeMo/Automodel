@@ -412,6 +412,11 @@ class StepScheduler(Stateful):
         return (is_val or is_checkpoint_validation) and not self.sigterm_flag
 
     @property
+    def should_validate_on_stream_end(self) -> bool:
+        """Keep terminal validation for explicit streams and honor native checkpoint policy."""
+        return self.stream_exhausted and (self._synchronized_stream or self.validate_on_checkpoint)
+
+    @property
     def is_ckpt_step(self) -> bool:
         """
         Returns whether this step needs to call the checkpoint saving.
