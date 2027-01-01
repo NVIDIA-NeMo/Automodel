@@ -29,6 +29,7 @@ import logging
 import pathlib
 import time
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from nemo_automodel.components.training.batch import move_batch_to_device
@@ -258,8 +259,9 @@ def build_model(
             kwargs["distributed_setup"] = distributed_setup
 
         if cfg_fp8 is not None:
-            fp8_config = build_fp8_config(cfg_fp8)
-            kwargs["fp8_config"] = fp8_config
+            # Text, image patches and merged tokens have independent lengths. Pad only the
+            # weight-gradient reduction inside torchao so the model sees the original tokens.
+            kwargs["fp8_config"] = replace(build_fp8_config(cfg_fp8), pad_inner_dim=True)
         if cfg_compile is not None:
             kwargs["compile_config"] = build_compile_config(cfg_compile)
         if cfg_quantization is not None:

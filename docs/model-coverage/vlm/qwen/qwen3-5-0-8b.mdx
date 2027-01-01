@@ -1,0 +1,25 @@
+---
+title: "Qwen3.5-0.8B"
+description: "Fine-tune Qwen3.5-0.8B on packed MedPix-VQA examples with NeMo AutoModel, torchao FP8 and FSDP2 on two H100 GPUs. Save and resume distributed checkpoints."
+slug: model-coverage/vision-language-models/qwen/Qwen3.5-0.8B
+---
+
+Fine-tune [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) with the
+[packed MedPix-VQA recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/qwen3_5/qwen3_5_0p8b_medpix_fp8.yaml).
+Run this command from the repository root on two H100 GPUs.
+
+```bash
+automodel examples/vlm_finetune/qwen3_5/qwen3_5_0p8b_medpix_fp8.yaml --nproc-per-node 2
+```
+
+The recipe packs up to 4,096 tokens per sequence and trains the language model, vision tower and projector with torchao FP8.
+It validates and saves a distributed checkpoint after 200 optimizer updates.
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Image-text-to-text |
+| Architecture | `Qwen3_5ForConditionalGeneration` |
