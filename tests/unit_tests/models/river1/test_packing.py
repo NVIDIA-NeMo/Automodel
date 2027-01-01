@@ -48,16 +48,10 @@ def test_real_collator_model_isolation(
 
 
 @pytest.mark.parametrize("layout", ["neat", "thd", "thd_flat"])
-@pytest.mark.parametrize("attention", ["torch", "te"])
 @pytest.mark.skipif(not torch.cuda.is_available() or not tile_mhc_available(), reason="requires CUDA and TileKernels")
 def test_tile_mhc_varlen_collator_isolation(
-    layout: str, attention: str, tmp_path: Path, tiny_config: River1Config, monkeypatch: pytest.MonkeyPatch
+    layout: str, varlen_backend: str, tmp_path: Path, tiny_config: River1Config
 ) -> None:
-    if attention == "te":
-        pytest.importorskip("transformer_engine.pytorch")
-        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
-        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
-        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     torch.manual_seed(104)
     tiny_config.dtype = torch.bfloat16
     tiny_config.num_hidden_layers = 6
@@ -69,11 +63,13 @@ def test_tile_mhc_varlen_collator_isolation(
     tiny_config.sliding_window = 2048
     tiny_config.num_experts_per_token = 2
     backend = River1BackendConfig(
-        attn=attention, linear="torch", experts="torch", dispatcher="torch", mhc="tile_kernels"
+        attn=varlen_backend, linear="torch", experts="torch", dispatcher="torch", mhc="tile_kernels"
     )
     model = River1ForCausalLM(tiny_config, backend=backend).cuda().eval()
     model.model.layers["1"].engram.attach_asset(_asset(tmp_path / "engram.json"))
-    assert all((layer.attn.te_attention is not None) == (attention == "te") for layer in model.model.layers.values())
+    assert all(
+        (layer.attn.te_attention is not None) == (varlen_backend == "te") for layer in model.model.layers.values()
+    )
     assert all(layer.attn.mhc.use_tile and layer.mlp.mhc.use_tile for layer in model.model.layers.values())
     _check_documents(model, layout, "cuda", [3, 4, 5, 6, 7, 8] * 343, [8, 7, 6, 5, 4] * 413)
 

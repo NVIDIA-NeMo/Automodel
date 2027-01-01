@@ -96,7 +96,6 @@ def _varlen_attention(
         key_rows.append(k[row, key_start:end])
         value_rows.append(v[row, key_start:end])
 
-    # With microbatch size one both K and V are simple views of the gathered storage.
     keys = key_rows[0] if batch == 1 else torch.cat(key_rows)
     values = value_rows[0] if batch == 1 else torch.cat(value_rows)
     cu_q = torch.tensor(list(accumulate(q_lengths, initial=0)), dtype=torch.int32, device=q.device)

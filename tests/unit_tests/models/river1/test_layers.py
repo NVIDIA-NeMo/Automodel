@@ -28,6 +28,8 @@ from nemo_automodel.components.models.river1.layers import (
     River1ShortConv,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_short_conv_matches_independent_documents_and_gradients():
     torch.manual_seed(12)

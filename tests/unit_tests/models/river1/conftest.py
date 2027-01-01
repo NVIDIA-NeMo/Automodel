@@ -16,6 +16,7 @@
 import pytest
 
 from nemo_automodel.components.models.river1.config import River1Config
+from nemo_automodel.shared.import_utils import safe_import_from
 
 
 @pytest.fixture
@@ -45,3 +46,18 @@ def tiny_config() -> River1Config:
         sliding_window=3,
         engram_config={"dim": 3, "heads": 1, "max_ngram": 4, "layers": [1], "table_rows": {"1": 23}},
     )
+
+
+@pytest.fixture(params=["torch", "te"])
+def varlen_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Select an installed varlen backend and force cuDNN for the TE cases."""
+    if request.param == "torch":
+        available, _ = safe_import_from("torch.nn.attention.varlen", "varlen_attn")
+        if not available:
+            pytest.skip("PyTorch lacks varlen_attn")
+    else:
+        pytest.importorskip("transformer_engine.pytorch")
+        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    return request.param

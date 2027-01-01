@@ -21,6 +21,8 @@ from transformers import AutoConfig
 from nemo_automodel._transformers.registry import MODEL_ARCH_MAPPING
 from nemo_automodel.components.models.river1.config import River1Config
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_checkpoint_config_resolves_without_remote_code(tmp_path: Path) -> None:
     source = {

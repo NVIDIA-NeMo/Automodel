@@ -51,24 +51,18 @@ def _saved_output_vjp(q, k, v, output, weights, direction):
     return dq, dk, dv
 
 
-@pytest.mark.parametrize("backend", ["torch", "te"])
 @pytest.mark.parametrize("window", [2048, None], ids=["local-w2048", "global"])
 def test_varlen_packed_partial_query_forward_and_backward(
-    window: int | None, backend: str, tiny_config: River1Config, monkeypatch: pytest.MonkeyPatch
+    window: int | None, varlen_backend: str, tiny_config: River1Config
 ) -> None:
-    if backend == "te":
-        pytest.importorskip("transformer_engine.pytorch")
-        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
-        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
-        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     tiny_config.hidden_size = 512
     tiny_config.num_attention_heads = 4
     tiny_config.head_dim = tiny_config.global_mla_head_dim = 128
     tiny_config.local_kv_heads = tiny_config.global_mla_kv_heads = 2
     tiny_config.sliding_window = 2048
     # Final layer is global MLA, while the first is local GQA.
-    layer = attention.River1Attention(tiny_config, int(window is None), BackendConfig(attn=backend)).cuda()
-    assert layer.use_varlen and (layer.te_attention is not None) == (backend == "te")
+    layer = attention.River1Attention(tiny_config, int(window is None), BackendConfig(attn=varlen_backend)).cuda()
+    assert layer.use_varlen and (layer.te_attention is not None) == (varlen_backend == "te")
 
     # The shard sees four queries at the end of A and two at the start of B.
     start, end_a, total = 2051, 2055, 2062
@@ -143,21 +137,13 @@ def test_varlen_packed_partial_query_forward_and_backward(
             torch.testing.assert_close(solo, actual[:, q_slice], atol=0.01, rtol=0.01)
 
 
-@pytest.mark.parametrize("backend", ["torch", "te"])
-def test_cp_preserves_document_relative_key_blocks(
-    backend: str, tiny_config: River1Config, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_cp_preserves_document_relative_key_blocks(varlen_backend: str, tiny_config: River1Config) -> None:
     """A cropped CP shard must retain the document's softmax reduction boundaries."""
-    if backend == "te":
-        pytest.importorskip("transformer_engine.pytorch")
-        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
-        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
-        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     tiny_config.num_attention_heads = 4
     tiny_config.head_dim = 128
     tiny_config.local_kv_heads = 2
     tiny_config.sliding_window = 2048
-    te = attention.River1Attention(tiny_config, 0, BackendConfig(attn=backend)).cuda().te_attention
+    te = attention.River1Attention(tiny_config, 0, BackendConfig(attn=varlen_backend)).cuda().te_attention
     # The first CP16 shard after the window is full starts at 2176 in a 4352-token
     # document. A 17-token prefix distinguishes document alignment from pack alignment.
     prefix, start, length = 17, 2176, 272

@@ -1,6 +1,6 @@
 ---
 title: "River-1-Base"
-description: "Fine-tune River-1-Base on packed Tulu 3 with NeMo AutoModel. Compare full fine-tuning and LoRA layouts, Engram memory, and validation coverage."
+description: "Fine-tune River-1-Base on packed Tulu 3 with NeMo AutoModel. Compare parallel layouts and Engram memory for full fine-tuning and LoRA."
 slug: model-coverage/large-language-models/riverai-org/River-1-Base
 ---
 
@@ -10,7 +10,7 @@ River-1-Base is a 62-layer language model. Each token uses 16 of 1,536 routed ex
 
 The recipe trains with FSDP2 and activation checkpointing. Training disables the checkpoint's FP8 and NVFP4 evaluation quantization. The recipe loads model weights with `torch_dtype=bfloat16` and uses FP32 gradient reduction for FSDP2-managed parameters. Transformer Engine's `FusedAdam` runs in AdamW mode. It maintains FP32 master weights using a 16-bit remainder for each BF16 parameter and keeps both Adam moments in FP32. [Packed Tulu 3 recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/river1/river1_base_tulu3_packed.yaml)
 
-All three River recipes use HybridEP for token dispatch and combination, Transformer Engine for THD attention and TileKernels for residual mixing. Install DeepEP with HybridEP support on every node. See the backend settings below for cuDNN selection and tested package versions.
+Both River recipes use HybridEP for token dispatch and combination, Transformer Engine for THD attention and TileKernels for residual mixing. Install DeepEP with HybridEP support on every node. See the backend settings below for cuDNN selection and tested package versions.
 
 Full fine-tuning uses 256 GPUs across 64 four-GPU nodes, with eight pipeline stages and 32-way expert parallelism. The two stages that hold the n-gram tables each take six decoder layers to account for the additional memory.
 
@@ -26,14 +26,6 @@ The [LoRA recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/ll
 
 The recipe uses rank 8 and alpha 16. It adapts the attention query, key, value and output projections, the global MLA compression projection, both latent projections, and the gate, up and down projections of the shared and routed experts. Keep `use_lora_projections: true` when loading the recipe. This exposes the checkpoint's attention matrices as linear layers for adapter injection. The base weights stay frozen. The two frozen Engram shards together take about 6.83 GiB per GPU. Budget separately for activations and communication buffers.
 
-On 16 GB300 GPUs without pipeline parallelism, two earlier development checks exercised LoRA with the Torch dispatcher and four-way context parallelism. One used the first two full-width layers and the complete first table with EP16. The other used all 62 layers at reduced width, eight experts per layer and two smaller tables with EP8. Both verified gradients and updates for the attention, latent, shared and routed expert adapters. The base parameters had no gradients and remained outside the optimizer. These checks do not establish peak memory or throughput on the target 64-GPU layout.
-
-## Full fine-tuning on Riemann-8K
-
-The [128K SFT recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/river1/river1_base_riemann_8k_packed.yaml) updates all 62 decoder layers and both Engram tables. It packs shuffled [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT) documents into 131,072-token sequences. Loss covers the assistant's entire answer and EOS. Use a shared cache directory. The recipe processes eight packs per optimizer step and stops after 100 steps.
-
-The four pipeline stages cover layers 0-13, 14-29, 30-44 and 45-61. This places the two Engram tables on different stages. Each stage uses the same 64 GPUs for context and expert parallelism. The 1F1B schedule processes eight microbatches of one pack each. Each GPU handles 2,048 query positions per microbatch.
-
 ## Backend settings
 
 HybridEP rounds the weighted expert outputs to BF16 before combining them. In the earlier Tulu 3 runs, the Torch dispatcher summed the weighted outputs in FP32 before rounding. This difference can change training results.
@@ -46,19 +38,12 @@ The two tables contain 733,337,300 and 733,351,712 rows of 160 values each. Each
 
 Each owner accumulates its table gradients in BF16. The table needs 14 bytes per element for training state. This includes two bytes each for the BF16 parameter, its gradient, and the master-weight remainder, plus four bytes for each Adam moment. With 32 owners this amounts to about 47.8 GiB per owner for one table, before activations, temporary buffers, and allocator overhead.
 
-### Earlier validation with PyTorch AdamW
+### Full-model validation on Tulu 3
 
-On four GB300 GPUs a reduced four-layer model completed 100 HellaSwag steps with two pipeline stages and two-way expert parallelism. A separate test exported a reduced checkpoint with four-way expert parallelism and reloaded it with two pipeline stages and two-way expert parallelism.
+Full fine-tuning and LoRA each completed 100 optimizer steps on the same 6,400 packs with 15,646,458 supervised tokens. Both runs used eager attention, the Torch dispatcher and PyTorch residual mixing. The recipes now select Transformer Engine attention, HybridEP and TileKernels.
 
-On 16 GB300 GPUs, a two-layer checkpoint retained the original embeddings, output projection, first two decoder layers, and all 733,337,300 rows of the first Engram table. With 16-way expert parallelism and a global batch of 16, this model completed 100 HellaSwag steps. The maximum allocated memory reported by PyTorch across the 16 ranks was 190.8 GiB per GPU. All 16 table shards received gradients and parameter updates. A separate check used all 62 layers at reduced width and table sizes to exercise the planned eight-stage split with two-way expert parallelism.
-
-### Context parallelism with eager attention
-
-A separate check on 16 GB300 GPUs used the first six released layers, the full first Engram table, and 16-way expert parallelism. With equal token counts per rank, CP1, CP4, and CP16 produced identical hidden states, expert IDs, and logits on the first 4,352-token document. With one document per local batch, the mean sixth-layer KL divergence from CP1 was 6.71e-5 nats for CP4 and 6.66e-5 for CP16. Each layout ran one SGD step.
-
-### Full-model training with Transformer Engine
-
-The packed Tulu 3 run with the Torch dispatcher and eager attention completed 100 optimizer steps on 256 GB300 GPUs. It processed 6,400 packs with 15,646,458 supervised tokens. The native loader initialized all 62 layers and both full-size tables with PP8, EP32 and CP4. Checks against the checkpoint covered all 2,949 keys. The first packed Tulu 3 optimizer step produced finite, nonzero gradients on all 32 shards of each table and on each layer's routed expert projections. The master weights changed at sampled coordinates on every table shard. A small update may only change the 16-bit remainder until it crosses a BF16 rounding boundary.
+- Full fine-tuning used 256 GB300 GPUs with PP8, EP32 and CP4. The native loader mapped all 2,949 checkpoint keys. On the first step, all 32 shards of each Engram table received nonzero gradients. Sampled master weights changed on every shard.
+- LoRA used 64 GB300 GPUs with EP64 and CP4. On the first step, the LoRA B matrices for the routed gate, up and down projections received nonzero gradients and updates on every expert shard in all 62 layers. The base weights stayed frozen.
 
 [River-1 license](https://huggingface.co/riverai-org/River-1-Base/blob/ddbd2d063c14c2d8f905eba3088f02e3214776cc/LICENSE)
 

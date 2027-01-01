@@ -51,7 +51,6 @@ def _pack(layout: str):
         row = dict(input_ids=ids, labels=labels, attention_mask=[1] * 3 + [2] * 10 + [0] * 3)
         row["position_ids"] = [*range(3), *range(10), 0, 0, 0]
         batch = neat_packed_collater([row], packing=PackingCapabilities("block_causal"))
-        del batch["_packed_seq_ids"]
         return batch, slice(3, 13), {"attention_mask": batch["attention_mask"]}
     ids = a + [0] + b + [0, 0]
     row = dict(input_ids=ids, labels=[-100] * 8 + ids[8:14] + [-100, -100], position_ids=[*range(4), *range(12)])

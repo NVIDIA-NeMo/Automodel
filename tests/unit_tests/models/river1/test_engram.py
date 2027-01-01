@@ -26,6 +26,8 @@ from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_F
 from nemo_automodel.components.models.river1.config import River1Config
 from nemo_automodel.components.models.river1.engram import River1Engram
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _module(rows: int, *, smooth: bool = True) -> River1Engram:
     config = River1Config(

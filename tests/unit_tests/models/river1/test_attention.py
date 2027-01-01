@@ -24,6 +24,8 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.models.river1.attention import _rotary_angles, _rotate, _ssmax, _visible
 
+pytestmark = pytest.mark.cpu_only
+
 
 def test_released_rotary_table_and_adjacent_channels():
     positions = [0, 1, 4095, 32767, 1048575]

@@ -18,7 +18,7 @@ dist_env:
 model:
   _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
   pretrained_model_name_or_path: riverai-org/River-1-Base
-  revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc
+  revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc  # pragma: allowlist secret (public model commit SHA)
   torch_dtype: bfloat16
   # Transformers initialization only. River uses backend.attn for the actual attention kernel.
   attn_implementation: sdpa
@@ -87,7 +87,7 @@ dataset:
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: riverai-org/River-1-Base
-    revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc
+    revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc  # pragma: allowlist secret (public model commit SHA)
     split_special_tokens: false
     pad_token: "[EOS]"
 packed_sequence:

@@ -15,6 +15,8 @@ from nemo_automodel.components.models.river1.moe import River1Gate, River1MLP
 from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.shared.peft_config import PeftConfig
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _config(*, enable_routing_replay: bool = False) -> River1Config:
     return River1Config(

@@ -35,6 +35,8 @@ from nemo_automodel.components.models.river1.layers import River1FinalMHC, River
 from nemo_automodel.components.models.river1.model import River1ForCausalLM
 from nemo_automodel.components.models.river1.moe import River1Gate
 
+pytestmark = pytest.mark.cpu_only
+
 
 def _check_owner_placement(rank: int, rendezvous: str) -> None:
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
@@ -92,7 +94,6 @@ def test_fp32_units_preserve_activation_dtype() -> None:
     assert calls[stage].param_dtype is torch.bfloat16
 
 
-@pytest.mark.cpu_only
 def test_bf16_block_fsdp_keeps_only_initial_router_in_fp32(tiny_config: River1Config, tmp_path: Path) -> None:
     """Exercise EP's block-local dtype grouping after native River-1 mesh preparation."""
     tiny_config.dtype = torch.bfloat16
