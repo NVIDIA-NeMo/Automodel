@@ -13,6 +13,7 @@
 # limitations under the License.
 import math
 import warnings
+from contextlib import ExitStack
 from functools import lru_cache, partial
 from typing import Literal
 
@@ -21,6 +22,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
+from torch.utils._python_dispatch import _get_current_dispatch_mode_stack, _pop_mode, _pop_mode_temporarily, _push_mode
+from torch.utils.checkpoint import _CachedTorchDispatchMode, _CachingTorchDispatchMode
 
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
@@ -175,18 +178,39 @@ def _clamped_swiglu_act(gate: torch.Tensor, up: torch.Tensor, limit: float) -> t
 def _shuffled_expert_indices(
     tokens: int, experts: int, top_k: int, offset: int, seed: int, device: torch.device
 ) -> torch.Tensor:
-    """Cache a small number of routing tables shared by all benchmark layers on this rank."""
+    """Cache the shuffled routing table shared by layers with the same key.
+
+    Returns:
+        Rank-local ``torch.long`` table on ``device`` of shape [capacity, top_k],
+        where ``tokens`` specifies the capacity. Each row represents a token and
+        each column an expert choice. Layers must treat this storage as read-only.
+        For T active tokens the gate returns an independently writable [T, top_k]
+        clone of the prefix.
+    """
     # The shortest block ending at both an expert cycle and a token boundary
     # has lcm(experts, top_k) slots. Repeat one permutation within a block so
     # a token straddling two cycles cannot pick an expert twice.
     block = math.lcm(experts, top_k)
     slots = tokens * top_k
     blocks = (slots + block - 1) // block
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    keys = torch.rand((blocks, experts), generator=generator, device="cpu", dtype=torch.float32)
-    permutations = keys.argsort(dim=1)
-    indices = permutations.repeat(1, block // experts).flatten()[:slots]
-    return (indices + offset).view(tokens, top_k).to(device)
+    # Only cache misses build a table. Exclude that work from the router's
+    # selective checkpoint recording so eviction cannot change the replay.
+    modes = _get_current_dispatch_mode_stack()
+    sac_modes = (_CachingTorchDispatchMode, _CachedTorchDispatchMode)
+    first_sac = next((i for i, mode in enumerate(modes) if isinstance(mode, sac_modes)), len(modes))
+    with ExitStack() as restore:
+        # Leave lower modes in place and preserve any modes nested inside SAC.
+        for _ in modes[first_sac:]:
+            restore.enter_context(_pop_mode_temporarily())
+        for mode in modes[first_sac:]:
+            if not isinstance(mode, sac_modes):
+                _push_mode(mode)
+                restore.callback(_pop_mode)
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+        keys = torch.rand((blocks, experts), generator=generator, device="cpu", dtype=torch.float32)
+        permutations = keys.argsort(dim=1)
+        indices = permutations.repeat(1, block // experts).flatten()[:slots]
+        return (indices + offset).view(tokens, top_k).to(device)
 
 
 class FakeBalancedGate(nn.Module):
