@@ -345,6 +345,90 @@ class TestGptOssModel:
             assert model.rotary_emb.device == device
 
 
+def _gpt_oss_gates(backend_config, **kwargs):
+    config = GptOssConfig(num_hidden_layers=24, num_local_experts=32, num_experts_per_tok=4)
+    # The rotary embedding records a CUDA device even for meta initialization.
+    with torch.device("meta"), patch("torch.cuda.current_device", return_value=0):
+        model = GptOssForCausalLM.from_config(config, backend=backend_config, **kwargs)
+    return [layer.mlp.gate for layer in model.model.layers.values()]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "reference,precision,fp32_output,selected_dtype,aux_dtype",
+    [
+        (False, None, False, torch.float32, torch.float32),
+        (True, None, False, torch.bfloat16, torch.float32),
+        (True, torch.float32, False, torch.float32, torch.float32),
+        (True, torch.bfloat16, False, torch.bfloat16, torch.bfloat16),
+        (True, None, True, torch.float32, torch.float32),
+    ],
+)
+def test_selected_softmax_precision(backend_config, reference, precision, fp32_output, selected_dtype, aux_dtype):
+    """Check GPT-OSS-20B routing dtypes without allocating the checkpoint."""
+    backend_config.gate_precision = precision
+    gates = _gpt_oss_gates(
+        backend_config,
+        hf_reference_selected_softmax=reference,
+        moe_overrides={"router_weights_fp32": fp32_output},
+    )
+    scores = torch.empty((1, 32), dtype=precision or torch.bfloat16, device="meta")
+    for gate in gates:
+        weights, _, aux_scores = gate._route_scores(scores)
+        assert weights.dtype == selected_dtype
+        assert aux_scores.dtype == aux_dtype
+
+
+@pytest.mark.cpu_only
+def test_selected_softmax_fake_gate(backend_config):
+    from nemo_automodel.components.moe.layers import FakeBalancedGate
+
+    backend_config.fake_balanced_gate = True
+    gates = _gpt_oss_gates(backend_config, hf_reference_selected_softmax=True)
+    assert len(gates) == 24
+    assert all(type(gate) is FakeBalancedGate for gate in gates)
+
+
+@pytest.mark.cpu_only
+def test_selected_softmax_backward(backend_config):
+    """Match HF's BF16 pullback even when both scoring paths dispatch identical weights."""
+    # openai/gpt-oss-20b@6cee5e81, HellaSwag train[4], layer 22, token 7.
+    # CPU projection of the recorded hidden state. The incoming gradient is from an L4 training step.
+    logits = (
+        torch.tensor(
+            [
+                [0.867188, 0.041504, -0.390625, -1.257812, 1.117188, -0.494141, -0.402344, -0.158203],
+                [0.902344, -0.237305, -0.412109, 0.081543, -0.149414, -0.324219, -0.257812, -0.871094],
+                [-0.558594, -0.40625, -0.683594, -0.206055, 0.144531, 0.109863, -1.570312, 0.231445],
+                [-0.147461, 1.210938, -0.984375, 0.298828, -0.308594, -0.125977, -0.351562, 0.095703],
+            ],
+            dtype=torch.bfloat16,
+        )
+        .reshape(1, 32)
+        .requires_grad_()
+    )
+    request = torch.tensor([[-0.00714111, -0.00216675, -0.00476074, -0.00357056]], dtype=torch.bfloat16)
+    # Use the recorded expert order and the HF GPT-OSS selected-logit dtype.
+    ids = torch.tensor([[25, 4, 8, 0]])
+    expected = logits.gather(1, ids).softmax(dim=-1)
+    default = _gpt_oss_gates(backend_config)[22]
+    reference = _gpt_oss_gates(backend_config, hf_reference_selected_softmax=True)[22]
+    wide, default_ids, default_aux = default._route_scores(logits)
+    weights, indices, aux = reference._route_scores(logits)
+    assert torch.equal(indices, ids) and torch.equal(default_ids, ids)
+    assert torch.equal(weights, expected) and torch.equal(wide.bfloat16(), expected)
+    assert torch.equal(aux, default_aux)
+    assert torch.equal(aux, logits.softmax(dim=-1, dtype=torch.float32))
+    (expected_grad,) = torch.autograd.grad(expected, logits, request)
+    (grad,) = torch.autograd.grad(weights, logits, request)
+    (wide_grad,) = torch.autograd.grad(wide.bfloat16(), logits, request)
+    assert torch.equal(grad, expected_grad)
+    # Check the default contract independently of whether these kernels round differently on this CPU.
+    expected_wide = logits.gather(1, ids).softmax(dim=-1, dtype=torch.float32)
+    (expected_wide_grad,) = torch.autograd.grad(expected_wide.bfloat16(), logits, request)
+    assert torch.equal(wide_grad, expected_wide_grad)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 class TestGptOssForCausalLM:
     """Test GptOssForCausalLM."""

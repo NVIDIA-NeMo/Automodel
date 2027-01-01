@@ -338,6 +338,7 @@ class Gate(nn.Module):
         # reference routers require (AM-821: Qwen3-MoE, GPT-OSS, DSV4,
         # Laguna project in bf16 while scoring in fp32).
         self.score_dtype = gate_precision if gate_precision is not None else torch.float32
+        self.selected_softmax_in_input_dtype = False
 
         if self.bias_update_factor > 0:
             assert self.train_gate, "Require train_gate to be set to True to apply the bias update"
@@ -538,7 +539,9 @@ class Gate(nn.Module):
             if self.topk == 1 and self._normalization_eps is not None:
                 weights = original_scores.gather(1, indices)
             else:
-                weights = values.softmax(dim=1, dtype=self.score_dtype)
+                # Only selected weights use the reference dtype. Keep the auxiliary softmax unchanged.
+                selected_dtype = values.dtype if self.selected_softmax_in_input_dtype else self.score_dtype
+                weights = values.softmax(dim=1, dtype=selected_dtype)
         else:
             original_scores, indices = self._select_experts(scores)
             weights, indices = replay_and_gather(self.router_replay, original_scores, indices)
@@ -872,7 +875,14 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig, *, gate: nn.Module | None = None) -> None:
+    def __init__(
+        self,
+        config: MoEConfig,
+        backend: BackendConfig,
+        *,
+        gate: nn.Module | None = None,
+        selected_softmax_in_input_dtype: bool = False,
+    ) -> None:
         """Construct the experts and install a single router.
 
         Args:
@@ -880,6 +890,8 @@ class MoE(nn.Module):
             backend: Kernel and dispatch settings.
             gate: Model-owned router. Pass it here so only the active gate registers
                 for routing replay. If omitted, use the backend's default or fake gate.
+            selected_softmax_in_input_dtype: Use the logits dtype for selected softmax in the default
+                learned gate unless router precision is explicit.
         """
         super().__init__()
         self.backend = backend
@@ -900,6 +912,8 @@ class MoE(nn.Module):
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
             self.gate = Gate(config, gate_precision=backend.gate_precision)
+            if selected_softmax_in_input_dtype and backend.gate_precision is None and not config.router_weights_fp32:
+                self.gate.selected_softmax_in_input_dtype = True
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
         if backend.dispatcher == "mok":
             world_size = get_world_size_safe()
