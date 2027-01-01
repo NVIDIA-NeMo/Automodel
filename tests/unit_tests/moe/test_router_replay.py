@@ -184,6 +184,20 @@ def test_record_mode_does_not_change_output():
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("score_func", SCORE_FUNCS)
+def test_native_topk_load_matches_masked_routes(score_func):
+    gate = make_gate(score_func, n_routed_experts=16, n_activated_experts=8, gate_bias_update_factor=0.1)
+    mask = torch.tensor([2.75, 0.0, 1.0])
+    with RouterReplay.record():
+        _, indices, _ = gate(torch.randn(3, 16), mask, None)
+
+    expected = torch.zeros(16, dtype=torch.int64)
+    expected[indices[0]] += 2
+    expected[indices[2]] += 1
+    torch.testing.assert_close(gate._cumulative_expert_load, expected)
+
+
+@pytest.mark.cpu_only
 def test_replay_counts_each_expert_once_per_token():
     gate = make_gate(n_activated_experts=3, gate_bias_update_factor=0.1)
     routes = torch.tensor([[2, 0, 2], [0, 1, 4], [2, 2, 2]])
