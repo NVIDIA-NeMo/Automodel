@@ -141,3 +141,35 @@ def test_varlen_packed_partial_query_forward_and_backward(
                 layer.te_attention,
             )
             torch.testing.assert_close(solo, actual[:, q_slice], atol=0.01, rtol=0.01)
+
+
+@pytest.mark.parametrize("backend", ["torch", "te"])
+def test_cp_preserves_document_relative_key_blocks(
+    backend: str, tiny_config: River1Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cropped CP shard must retain the document's softmax reduction boundaries."""
+    if backend == "te":
+        pytest.importorskip("transformer_engine.pytorch")
+        monkeypatch.setenv("NVTE_FLASH_ATTN", "0")
+        monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
+        monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
+    tiny_config.num_attention_heads = 4
+    tiny_config.head_dim = 128
+    tiny_config.local_kv_heads = 2
+    tiny_config.sliding_window = 2048
+    te = attention.River1Attention(tiny_config, 0, BackendConfig(attn=backend)).cuda().te_attention
+    # The first CP16 shard after the window is full starts at 2176 in a 4352-token
+    # document. A 17-token prefix distinguishes document alignment from pack alignment.
+    prefix, start, length = 17, 2176, 272
+    end = start + length
+    generator = torch.Generator(device="cuda").manual_seed(1027)
+
+    def draw(heads: int) -> torch.Tensor:
+        return torch.randn(1, prefix + end, heads, 128, device="cuda", dtype=torch.bfloat16, generator=generator)
+
+    q, k, v = draw(4), draw(2), draw(2)
+    positions = torch.cat((torch.arange(prefix), torch.arange(end))).cuda()[None, :]
+    docs = torch.arange(prefix + end, device="cuda").ge(prefix).long()[None, :]
+    full = attention._varlen_attention(q, k, v, positions, docs, 0, 2048, te)
+    local = attention._varlen_attention(q[:, -length:], k, v, positions, docs, prefix + start, 2048, te)
+    torch.testing.assert_close(local, full[:, -length:], rtol=0, atol=0)

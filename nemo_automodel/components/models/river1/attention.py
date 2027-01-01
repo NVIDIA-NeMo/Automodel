@@ -67,10 +67,9 @@ def _varlen_attention(
         raise ImportError("River1 CUDA torch attention requires torch.nn.attention.varlen.varlen_attn")
     batch, length, heads, width = q.shape
     end = start + length
-    left = 0 if window is None else max(0, start - window + 1)
-    document_ids = docs[:, left:end]
+    document_ids = docs[:, :end]
     same_document = document_ids[:, 1:] == document_ids[:, :-1]
-    steps = positions[:, left + 1 : end] - positions[:, left : end - 1]
+    steps = positions[:, 1:end] - positions[:, : end - 1]
     invalid = steps <= 0 if window is None else steps != 1
     if (same_document & invalid).any():
         raise ValueError("River1 varlen attention needs increasing positions, with unit strides for sliding attention")
@@ -79,11 +78,18 @@ def _varlen_attention(
     k_lengths: list[int] = []
     key_rows, value_rows = [], []
     for row in range(batch):
-        cuts = ((~same_document[row]).nonzero().flatten() + left + 1).tolist()
+        cuts = ((~same_document[row]).nonzero().flatten() + 1).tolist()
         # Each Q fragment ends at the same document position as its K fragment.
         # Bottom-right causal masking therefore includes the preceding CP ranks' history.
         first = bisect_right(cuts, start)
-        key_start = cuts[first - 1] if first else left
+        key_start = cuts[first - 1] if first else 0
+        if window is not None:
+            # Keep fused attention's 128-key blocks aligned to the document even
+            # when a CP shard starts mid-window. Cropping at the first visible
+            # key can change BF16 rounding. The window mask still excludes any
+            # extra keys (at most 127) at the front of this fragment.
+            discard = max(0, start - key_start - window + 1)
+            key_start += discard // 128 * 128
         ends = [*cuts[first:], end]
         q_lengths.extend(b - a for a, b in zip([start, *ends[:-1]], ends, strict=True))
         k_lengths.extend(b - a for a, b in zip([key_start, *ends[:-1]], ends, strict=True))
