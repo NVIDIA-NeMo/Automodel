@@ -469,7 +469,17 @@ class DeepseekV4HashGate(nn.Module):
             self.tid2eid.copy_((token_ids * self.topk + expert_offsets) % self.n_experts)
 
     def _routing_scores(self, logits: torch.Tensor) -> torch.Tensor:
-        """Return FP32 scores for the supplied expert logits without modifying them."""
+        """Score local expert logits without modifying them.
+
+        Args:
+            logits: Local FP32 tensor of shape [tokens, K] for pointwise scoring
+                after selection, where K counts selected slots in routing order
+                and expert IDs may repeat. Softmax normalization and ranking
+                without token IDs require all E experts in shape [tokens, E].
+
+        Returns:
+            FP32 scores with the same shape, axis order, and device as logits.
+        """
         if self.score_func == "sqrtsoftplus":
             return sqrt_softplus_stable(logits)
         if self.score_func == "sigmoid":
