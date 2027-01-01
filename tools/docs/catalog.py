@@ -208,6 +208,7 @@ PROVIDER_ORGS = {
     "qwen": "Qwen",
     "recursivesi": "RecursiveSI",
     "reflection": "reflection",
+    "riverai-org": "riverai-org",
     "runwayml": "runwayml",
     "stabilityai": "stabilityai",
     "stepfun-ai": "stepfun-ai",
