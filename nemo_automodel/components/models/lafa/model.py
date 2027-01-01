@@ -26,10 +26,13 @@
 
 """Lafa: a Qwen2 or Qwen3 causal LM trained by block-wise flow matching in embedding space.
 
+``forward`` is the training forward; ``decode`` is the cached inference pass that
+:func:`~nemo_automodel.components.models.lafa.generate.generate_lafa` drives.
+
 A training forward packs the clean sequence and a noised copy of it, ``[clean L | noisy L]``, into one backbone pass.
 Every decoder layer is modulated by the flow time of each position through adaLN, one per layer or one shared by all
-layers; the clean half is at time 1. The forward returns the packed logits and the clean token embeddings; the losses
-belong to the training code.
+layers; the clean half is at time 1. The forward returns the packed logits, the clean token embeddings and, on request,
+the expected embeddings; :class:`~nemo_automodel.components.models.lafa.loss.LafaLoss` computes the losses from them.
 
 Parameter names follow the original checkpoints (``backbone.model.*``, ``backbone.lm_head``, ``time_embed``,
 ``adaln_layers.<i>``, ``sc_lin_a``, ``sc_lin_b``, ``_embed_init_norm``), so they load without a state-dict adapter. A
@@ -41,12 +44,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import Qwen2Config, Qwen3Config
+from transformers.cache_utils import Cache
 from transformers.modeling_utils import PreTrainedModel
 
 from nemo_automodel.components.models.common import (
@@ -65,6 +69,7 @@ from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSet
 from nemo_automodel.components.models.lafa.layers import (
     LafaAdaLN,
     LafaDecoderLayer,
+    LafaEmbedding,
     LafaModulation,
     LafaQwen3DecoderLayer,
     LafaRotaryEmbedding,
@@ -100,7 +105,7 @@ class LafaModel(nn.Module):
             rotary_buffer_dtype: ``LafaConfig.rotary_buffer_dtype``, the rounding of the RoPE frequencies.
         """
         super().__init__()
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
+        self.embed_tokens = LafaEmbedding(config.vocab_size, config.hidden_size, config.pad_token_id)
         layers: list[LafaDecoderLayer | LafaQwen3DecoderLayer]
         if config.model_type == "qwen3":
             layers = [LafaQwen3DecoderLayer(config, index, backend) for index in range(config.num_hidden_layers)]
@@ -119,6 +124,7 @@ class LafaModel(nn.Module):
         modulations: Sequence[LafaModulation],
         attention_mask: torch.Tensor,
         position_ids: torch.Tensor,
+        past_key_values: Cache | None = None,
     ) -> torch.Tensor:
         """Run the decoder layers on embeddings.
 
@@ -129,6 +135,8 @@ class LafaModel(nn.Module):
                 adaLN shared by every layer passes the same modulation for each.
             attention_mask: Additive attention mask, Tensor of shape [1, 1, sequence, sequence].
             position_ids: Position ids, Long Tensor of shape [batch, sequence].
+            past_key_values: KV cache of the tokens before these, which every layer appends to; None for none. The
+                mask then has [batch, 1, sequence, cached + sequence].
 
         Returns:
             The final-normed hidden states, Tensor of shape [batch, sequence, hidden].
@@ -150,6 +158,8 @@ class LafaModel(nn.Module):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=past_key_values is not None,
             )
         return self.norm(hidden_states)
 
@@ -184,6 +194,7 @@ class LafaBackbone(nn.Module):
         modulations: Sequence[LafaModulation],
         attention_mask: torch.Tensor,
         position_ids: torch.Tensor,
+        past_key_values: Cache | None = None,
     ) -> torch.Tensor:
         """Compute logits from embeddings; the arguments are those of ``LafaModel.forward``.
 
@@ -191,29 +202,38 @@ class LafaBackbone(nn.Module):
             Logits, Tensor of shape [batch, sequence, vocab].
         """
         hidden_states = self.model(
-            inputs_embeds, modulations=modulations, attention_mask=attention_mask, position_ids=position_ids
+            inputs_embeds,
+            modulations=modulations,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
         )
         return self.lm_head(hidden_states)
 
 
-@dataclass(frozen=True)
-class LafaOutput:
-    """Output of a Lafa training forward.
+class LafaOutput(NamedTuple):
+    """Output of a Lafa training forward: what the Lafa losses need.
+
+    A tuple, not a dataclass: before torch 2.13, FSDP2 does not look inside a dataclass for a module's output tensors.
 
     Attributes:
         logits: Tensor of shape [batch, 2 * sequence, vocab]: the packed sequence's logits, clean half first.
         clean_embeddings: Tensor of shape [batch, sequence, hidden]: the clean tokens' embeddings, in the graph.
+        expected_embeddings: Tensor of shape [batch, sequence, hidden]: the softmax of the noisy half's logits times
+            the embedding table, in the graph; ``None`` unless the forward was asked for it.
     """
 
     logits: torch.Tensor
     clean_embeddings: torch.Tensor
+    expected_embeddings: torch.Tensor | None
 
 
 class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
     """Lafa on a Qwen2 or Qwen3 backbone, with one adaLN per decoder layer or one shared by all of them.
 
     The released checkpoints cover the combinations: lafa-0.5B (Qwen2, per layer), lafa-7B (Qwen2, shared) and
-    lafa-8B (Qwen3, shared). ``forward`` is the training forward. Two-time distilled students are not ported yet.
+    lafa-8B (Qwen3, shared). ``forward`` is the training forward and ``decode`` the inference pass. Two-time distilled
+    students are not ported yet.
     """
 
     config_class = LafaConfig
@@ -340,6 +360,14 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         else:
             super()._init_weights(module)
 
+    @property
+    def embed_init_norm(self) -> torch.Tensor:
+        """The captured row norms of the token embedding: Tensor of shape [vocab, 1], all zero until captured.
+
+        A persistent buffer, so the checkpoint saves it. FSDP2 replicates it; it is not sharded like the embedding.
+        """
+        return self._embed_init_norm
+
     def get_input_embeddings(self) -> nn.Module:
         """Return the token embedding."""
         return self.backbone.model.embed_tokens
@@ -382,6 +410,56 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             raise ValueError("Lafa self-conditioning needs `flow_config.enable_self_cond`, which this model has off.")
         return self.sc_lin_a, self.sc_lin_b
 
+    def decode(
+        self,
+        inputs_embeds: torch.Tensor,
+        t: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        past_key_values: Cache,
+    ) -> torch.Tensor:
+        """Run one inference pass over new positions, after the cached ones.
+
+        The cache grows by these positions; a caller that only wants a prediction crops it afterwards. For a single
+        process: under FSDP2 use ``forward``.
+
+        Args:
+            inputs_embeds: Embeddings of the new positions, Tensor of shape [batch, sequence, hidden].
+            t: Flow time of each of them, Tensor of shape [batch, sequence], in [0, 1]; 1 is clean.
+            attention_mask: Additive mask, Tensor of shape [batch, 1, sequence, cached + sequence]. The attention
+                layers add no causal mask of their own.
+            position_ids: Position ids, Long Tensor of shape [batch, sequence].
+            past_key_values: The KV cache.
+
+        Returns:
+            Logits, Tensor of shape [batch, sequence, vocab].
+        """
+        modulations = self._layer_modulations(self.time_embed(t.to(inputs_embeds.dtype)))
+        return self.backbone(
+            inputs_embeds,
+            modulations=modulations,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+        )
+
+    def self_condition(self, noisy: torch.Tensor, previous: torch.Tensor) -> torch.Tensor:
+        """Add the previous prediction to noisy embeddings, as the training forward's self-conditioning does.
+
+        Args:
+            noisy: Noisy embeddings, Tensor of shape [batch, sequence, hidden].
+            previous: The previous expected embeddings, of the same shape.
+
+        Returns:
+            Tensor of the same shape.
+
+        Raises:
+            ValueError: If the model was built without self-conditioning.
+        """
+        sc_lin_a, sc_lin_b = self._self_conditioning_layers()
+        return noisy + sc_lin_a(noisy) + sc_lin_b(previous)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -390,6 +468,7 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
         t: torch.Tensor,
         noise: torch.Tensor,
         self_condition: bool = False,
+        expected_embeddings: bool = False,
     ) -> LafaOutput:
         """Run one training forward on the packed ``[clean | noisy]`` sequence.
 
@@ -407,9 +486,11 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             self_condition: Run the self-conditioning pass: a no-grad forward whose noisy-half predictions are fed
                 back through ``sc_lin_a`` and ``sc_lin_b`` before the main forward. The caller decides per step. Under FSDP2
                 the pass gathers the sharded embedding, a collective, so every rank must pass the same value.
+            expected_embeddings: Also return the noisy half's expected embeddings, for the denoising error. Under
+                FSDP2 this is a second forward of the embedding, so every rank must pass the same value.
 
         Returns:
-            The packed logits and the clean embeddings; see :class:`LafaOutput`.
+            The packed logits and the embeddings; see :class:`LafaOutput`.
 
         Raises:
             ValueError: If the shapes disagree, ``answer_mask`` is not bool, ``sequence`` is not a positive multiple
@@ -471,7 +552,11 @@ class LafaForCausalLM(HFCheckpointingMixin, PreTrainedModel):
             attention_mask=attention_mask,
             position_ids=position_ids,
         )
-        return LafaOutput(logits=logits, clean_embeddings=clean)
+        expected = None
+        if expected_embeddings:
+            # Through the embedding's own forward, so that FSDP2 reduces the table's gradient like any other.
+            expected = embed_tokens(probs=F.softmax(logits[:, length:], dim=-1))
+        return LafaOutput(logits=logits, clean_embeddings=clean, expected_embeddings=expected)
 
 
 ModelClass = LafaForCausalLM

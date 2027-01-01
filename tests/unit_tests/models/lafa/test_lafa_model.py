@@ -18,9 +18,11 @@
 # self-conditioning, one at step 1 with it. They were written by running that original code, with the settings, seeds
 # and versions recorded in the .json files; the script that ran it imports the original code, so it is not part of
 # this repository. The checks mirror src/lafa/flow_model.py
-# (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917, the training forward lines 1258-1326).
+# (_prepare_flow_input lines 601-667, the self-conditioning pass lines 868-917, the training forward lines 1258-1326)
+# and src/lafa/loss.py (cross_entropy_loss, lines 5-35).
 
-"""LafaForCausalLM against the original's logits; its initialisation, checks and registration."""
+"""LafaForCausalLM against the original's logits, and with LafaLoss its losses; its initialisation, checks and
+registration."""
 
 import json
 from pathlib import Path
@@ -32,6 +34,7 @@ import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor
+from torch.utils._pytree import tree_leaves
 from transformers import AutoConfig
 
 from nemo_automodel._transformers.model_capabilities import ModelCapabilities, query_capabilities
@@ -41,6 +44,7 @@ from nemo_automodel.components.distributed.parallelizer import get_model_layer_g
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaModulation
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 
 pytestmark = pytest.mark.cpu_only
@@ -49,6 +53,7 @@ FIXTURES = Path(__file__).with_name("fixtures")
 REFERENCE = np.load(FIXTURES / "reference.npz", allow_pickle=False)
 METADATA = json.loads((FIXTURES / "reference.json").read_text())
 SELF_COND = np.load(FIXTURES / "reference_self_cond.npz", allow_pickle=False)
+SELF_COND_METADATA = json.loads((FIXTURES / "reference_self_cond.json").read_text())
 FLOW = METADATA["flow_settings"]
 BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
 TOLERANCE = {"atol": 1e-5, "rtol": 0.0}
@@ -106,8 +111,47 @@ def _inputs(archive: np.lib.npyio.NpzFile) -> dict[str, torch.Tensor]:
     }
 
 
-def _assert_matches(output: LafaOutput, archive: np.lib.npyio.NpzFile) -> None:
+def _losses(model: LafaForCausalLM, inputs: dict[str, torch.Tensor], output: LafaOutput) -> LafaLossOutput:
+    """Return the losses as the original computes them: each divided by the micro-batch's own count.
+
+    ``inputs`` and ``output`` hold Tensors of shape [batch, sequence, ...].
+    """
+    flow = model.flow
+    loss = LafaLoss(
+        flow_ce_weight=flow.flow_ce_weight,
+        flow_ce_enable=flow.flow_ce_enable,
+        ar_loss=flow.ar_loss,
+        ar_loss_weight=flow.ar_loss_weight,
+        denoise_mse_weight=flow.denoise_mse_weight,
+    )
+    return loss(
+        output.logits,
+        target_ids=inputs["input_ids"],
+        answer_mask=inputs["answer_mask"],
+        flow_mask=lafa_flow_mask(inputs["answer_mask"], flow.bd_size),
+        clean_embeddings=output.clean_embeddings,
+        expected_embeddings=output.expected_embeddings,
+    )
+
+
+def _forward(
+    model: LafaForCausalLM, archive: np.lib.npyio.NpzFile, *, self_condition: bool = False
+) -> tuple[LafaOutput, LafaLossOutput]:
+    """Run the model on ``archive``'s batch and draws, then LafaLoss on its output."""
+    inputs = _inputs(archive)
+    output = model(**inputs, self_condition=self_condition, expected_embeddings=True)
+    return output, _losses(model, inputs, output)
+
+
+def _assert_matches(
+    output: LafaOutput, losses: LafaLossOutput, archive: np.lib.npyio.NpzFile, loss_total: float
+) -> None:
     torch.testing.assert_close(output.logits, torch.from_numpy(archive["logits"]), **TOLERANCE)
+    torch.testing.assert_close(losses.flow_ce_loss, torch.tensor(archive["loss_flow_ce"]), **TOLERANCE)
+    assert losses.ar_loss is not None and losses.denoise_mse_loss is not None
+    torch.testing.assert_close(losses.ar_loss, torch.tensor(archive["loss_ar"]), **TOLERANCE)
+    torch.testing.assert_close(losses.denoise_mse_loss, torch.tensor(archive["loss_denoise_mse"]), **TOLERANCE)
+    torch.testing.assert_close(losses.total_loss, torch.tensor(loss_total, dtype=torch.float32), **TOLERANCE)
 
 
 def test_module_tree_matches_original_checkpoint():
@@ -126,9 +170,9 @@ def test_module_tree_matches_original_checkpoint():
 def test_forward_matches_reference(attn):
     model = _reference_model(REFERENCE, attn)
 
-    output = model(**_inputs(REFERENCE))
+    output, losses = _forward(model, REFERENCE)
 
-    _assert_matches(output, REFERENCE)
+    _assert_matches(output, losses, REFERENCE, METADATA["loss_total"])
 
 
 @pytest.mark.parametrize("attn", ["eager", "sdpa"])
@@ -138,9 +182,9 @@ def test_self_conditioned_forward_matches_reference(attn):
     model.backbone.register_forward_pre_hook(lambda module, args: backbone_inputs.append(args[0].detach()))
     length = SELF_COND["input_ids"].shape[1]
 
-    output = model(**_inputs(SELF_COND), self_condition=True)
+    output, losses = _forward(model, SELF_COND, self_condition=True)
 
-    _assert_matches(output, SELF_COND)
+    _assert_matches(output, losses, SELF_COND, SELF_COND_METADATA["loss_total"])
     # One no-grad bootstrap pass, then the main pass on the self-conditioned noisy half.
     assert len(backbone_inputs) == 2
     torch.testing.assert_close(
@@ -149,6 +193,18 @@ def test_self_conditioned_forward_matches_reference(attn):
     # Without self-conditioning, the forward is the original's bootstrap pass.
     bootstrap = model(**_inputs(SELF_COND), self_condition=False)
     torch.testing.assert_close(bootstrap.logits, torch.from_numpy(SELF_COND["bootstrap_logits"]), **TOLERANCE)
+    # The expected embeddings are computed only on request.
+    assert bootstrap.expected_embeddings is None
+
+
+def test_the_forward_output_exposes_its_tensors():
+    # FSDP2 hooks the tensors it finds in a module's output; before torch 2.13 it finds none inside a dataclass, and a
+    # sharded model whose root alone returns it then gets no gradients, without an error.
+    output = _reference_model(REFERENCE)(**_inputs(REFERENCE), expected_embeddings=True)
+
+    leaves = tree_leaves(output)
+
+    assert len(leaves) == 3 and all(torch.is_tensor(leaf) for leaf in leaves)
 
 
 def test_building_a_model_leaves_the_callers_backbone_config_alone():
@@ -207,8 +263,12 @@ def _logits_with_rotary_policy(policy: str, dtype: torch.dtype) -> torch.Tensor:
 def test_rotary_buffer_dtype_reaches_the_forward():
     # "model" rounds the RoPE frequencies to the weight dtype, so bf16 weights see different tables under the two
     # policies; fp32 weights see the same ones.
-    assert not torch.equal(_logits_with_rotary_policy("model", torch.bfloat16), _logits_with_rotary_policy("float32", torch.bfloat16))
-    assert torch.equal(_logits_with_rotary_policy("model", torch.float32), _logits_with_rotary_policy("float32", torch.float32))
+    assert not torch.equal(
+        _logits_with_rotary_policy("model", torch.bfloat16), _logits_with_rotary_policy("float32", torch.bfloat16)
+    )
+    assert torch.equal(
+        _logits_with_rotary_policy("model", torch.float32), _logits_with_rotary_policy("float32", torch.float32)
+    )
 
 
 @pytest.fixture
@@ -241,6 +301,38 @@ def test_self_conditioning_runs_with_a_sharded_embedding(single_rank_mesh, param
         torch.testing.assert_close(logits.float(), expected, atol=5e-2, rtol=0)
 
 
+@pytest.mark.parametrize("param_dtype", [None, torch.bfloat16], ids=["same-dtype", "bf16-compute-fp32-weights"])
+def test_expected_embeddings_with_a_sharded_embedding(single_rank_mesh, param_dtype):
+    # The denoising error reads the sharded table outside the embedding lookup, and sends it a gradient.
+    inputs = _inputs(SELF_COND)
+    with torch.no_grad():
+        reference = _reference_model(SELF_COND)(**inputs, self_condition=True, expected_embeddings=True)
+    model = _reference_model(SELF_COND)
+    policy = MixedPrecisionPolicy(param_dtype=param_dtype)
+    fully_shard(model.backbone.model.embed_tokens, mesh=single_rank_mesh, mp_policy=policy)
+    fully_shard(model, mesh=single_rank_mesh, mp_policy=policy)
+
+    output = model(**inputs, self_condition=True, expected_embeddings=True)
+    _losses(model, inputs, output).total_loss.backward()
+
+    assert output.expected_embeddings is not None and reference.expected_embeddings is not None
+    atol = 1e-6 if param_dtype is None else 5e-2
+    torch.testing.assert_close(output.expected_embeddings.float(), reference.expected_embeddings, atol=atol, rtol=0)
+    gradient = model.backbone.model.embed_tokens.weight.grad
+    assert isinstance(gradient, DTensor)
+    assert torch.isfinite(gradient.full_tensor()).all() and gradient.full_tensor().abs().sum() > 0
+
+
+def test_embedding_takes_exactly_one_input():
+    embedding = _model().backbone.model.embed_tokens
+    ids = torch.zeros(1, 2, dtype=torch.long)
+
+    with pytest.raises(ValueError, match="exactly one"):
+        embedding()
+    with pytest.raises(ValueError, match="exactly one"):
+        embedding(ids, probs=torch.zeros(1, 2, embedding.num_embeddings))
+
+
 def test_zero_self_conditioning_is_identity():
     # The reference weights keep the zero initialisation of sc_lin_a and sc_lin_b.
     model = _reference_model(REFERENCE)
@@ -255,8 +347,8 @@ def test_zero_self_conditioning_is_identity():
 def test_gradients_reach_every_lafa_module():
     model = _reference_model(SELF_COND)
 
-    output = model(**_inputs(SELF_COND), self_condition=True)
-    output.logits.float().square().mean().backward()
+    _, losses = _forward(model, SELF_COND, self_condition=True)
+    losses.total_loss.backward()
 
     modules = {
         "time_embed": model.time_embed,
@@ -309,8 +401,8 @@ def test_meta_built_model_matches_reference_after_loading():
     Checkpointer.initialize_model_weights(model, torch.device("cpu"))
     model.load_state_dict(_state(REFERENCE), strict=True)
 
-    output = model(**_inputs(REFERENCE))
-    _assert_matches(output, REFERENCE)
+    output, losses = _forward(model, REFERENCE)
+    _assert_matches(output, losses, REFERENCE, METADATA["loss_total"])
 
 
 def test_tied_embeddings_are_rejected():

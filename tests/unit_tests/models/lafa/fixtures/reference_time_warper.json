@@ -1,0 +1,210 @@
+{
+  "source": "large-flow-lms src/lafa/time_warping.py TimeWarping",
+  "ref_baseline_commit": "40885e933dd2798e4589e57a8cf1883839c76f0f",
+  "lafa_head_commit": "626df66413376e6eed66715bb2deb16152c7a2c8",
+  "torch_version": "2.10.0",
+  "numpy_version": "2.5.5",
+  "python_version": "3.12.7",
+  "settings": {
+    "num_bins": 200,
+    "bd_size": 4,
+    "t_min": 0.0,
+    "t_max": 1.0,
+    "ema_decay": 0.99,
+    "device": "cpu"
+  },
+  "seeds": {
+    "warp": 46,
+    "sample": 146
+  },
+  "updates": {
+    "steps": 12,
+    "samples_per_call": "torch.randint(0, 65) per position and step",
+    "empty_calls": [
+      {
+        "step": 3,
+        "position": 2
+      },
+      {
+        "step": 7,
+        "position": 0
+      },
+      {
+        "step": 7,
+        "position": 1
+      }
+    ],
+    "edge_times": [
+      0.0,
+      1.0,
+      0.5,
+      0.25,
+      0.995,
+      0.005
+    ],
+    "edge_times_call": "prepended to the call of step 0, position 0",
+    "loss": "4 * (1 - t)**2 + 0.1 * u, u ~ U(0, 1)",
+    "per_position_calls": "update_warping(t, loss, sync_ddp=False, pos=position) for each step, then each position; update_call_sizes[step, position] samples each, taken in order from update_t and update_loss",
+    "shared_calls": "update_warping(t, loss, sync_ddp=False) once per step, on that step's samples of all positions in position order"
+  },
+  "sampling": {
+    "table": "0.05 + 3 * u**3, u ~ U(0, 1), with row 1 bins 50-59 set to 0; loaded through load_state_dict into a per-position warper (sampler) and a shared warper (pooled)",
+    "coupled_times": "sampler.sample_tau_coupled(tau)",
+    "fit_times": "sampler.coupled_fit_times(fit_t, fit_anchor)",
+    "grid_per_position": "sampler.grid_per_position(8)",
+    "grid": "pooled.grid(8), asserted equal to sampler.grid(8)",
+    "samples": "torch.manual_seed(146); pooled.sample(16)"
+  },
+  "edge_cases": {
+    "tie_times": "sampler.sample_tau_coupled(tie_tau); tie_tau is 0, 1, then the original's CDF of row 1 at edges 49-61, flat over the zero bins 50-59",
+    "zero_grid_per_position": "grid_per_position(8) of a per-position warper loaded with zeros",
+    "zero_coupled_times": "sample_tau_coupled(tau) of the same all-zero warper"
+  },
+  "conversions": {
+    "shared_from_per_position": "pooled.loss_ema after loading sampling_table",
+    "per_position_from_shared": "a per-position warper's loss_ema after loading shared_row"
+  },
+  "state_dict_format": {
+    "dist": "ema",
+    "loss_ema": "float32 CPU tensor, [bd_size, num_bins] per position, [num_bins] shared"
+  },
+  "archive_sha256": "8326e480976f1e3a597ad5fca0894e4f66c8b2b0c5cc6a8c3686be465e2eb30a",
+  "arrays": {
+    "update_t": {
+      "shape": [
+        1523
+      ],
+      "dtype": "float32"
+    },
+    "update_loss": {
+      "shape": [
+        1523
+      ],
+      "dtype": "float32"
+    },
+    "update_call_sizes": {
+      "shape": [
+        12,
+        4
+      ],
+      "dtype": "int64"
+    },
+    "per_position_table": {
+      "shape": [
+        4,
+        200
+      ],
+      "dtype": "float32"
+    },
+    "shared_table": {
+      "shape": [
+        200
+      ],
+      "dtype": "float32"
+    },
+    "sampling_table": {
+      "shape": [
+        4,
+        200
+      ],
+      "dtype": "float32"
+    },
+    "tau": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "coupled_times": {
+      "shape": [
+        32,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "fit_t": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "fit_anchor": {
+      "shape": [
+        32
+      ],
+      "dtype": "int64"
+    },
+    "fit_times": {
+      "shape": [
+        32,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "grid_per_position": {
+      "shape": [
+        4,
+        9
+      ],
+      "dtype": "float32"
+    },
+    "grid": {
+      "shape": [
+        9
+      ],
+      "dtype": "float32"
+    },
+    "samples": {
+      "shape": [
+        16
+      ],
+      "dtype": "float32"
+    },
+    "tie_tau": {
+      "shape": [
+        15
+      ],
+      "dtype": "float32"
+    },
+    "tie_times": {
+      "shape": [
+        15,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "zero_grid_per_position": {
+      "shape": [
+        4,
+        9
+      ],
+      "dtype": "float32"
+    },
+    "zero_coupled_times": {
+      "shape": [
+        32,
+        4
+      ],
+      "dtype": "float32"
+    },
+    "shared_from_per_position": {
+      "shape": [
+        200
+      ],
+      "dtype": "float32"
+    },
+    "shared_row": {
+      "shape": [
+        200
+      ],
+      "dtype": "float32"
+    },
+    "per_position_from_shared": {
+      "shape": [
+        4,
+        200
+      ],
+      "dtype": "float32"
+    }
+  }
+}

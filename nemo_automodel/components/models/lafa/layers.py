@@ -69,6 +69,34 @@ def _sinusoidal_embedding(t: torch.Tensor, dim: int, max_period: float = 10000.0
     return embedding
 
 
+class LafaEmbedding(nn.Embedding):
+    """The token embedding table, which its forward can also multiply by token probabilities.
+
+    Lafa reads the table twice: to embed tokens, and to turn predicted token probabilities into an expected embedding.
+    Under FSDP2 the table is sharded and gathered only inside the module's own forward, so the second read goes
+    through :meth:`forward` too. Its gradient is then reduced across ranks as for any other parameter.
+    """
+
+    def forward(self, input: torch.Tensor | None = None, *, probs: torch.Tensor | None = None) -> torch.Tensor:
+        """Embed token ids, or return the expected embedding under token probabilities. Pass exactly one.
+
+        Args:
+            input: Token ids, Long Tensor of shape [batch, sequence].
+            probs: Token probabilities, Tensor of shape [batch, sequence, vocab].
+
+        Returns:
+            Tensor of shape [batch, sequence, hidden].
+
+        Raises:
+            ValueError: If both or neither of ``input`` and ``probs`` are given.
+        """
+        if (input is None) == (probs is None):
+            raise ValueError("LafaEmbedding takes exactly one of input and probs.")
+        if probs is None:
+            return super().forward(input)
+        return probs @ self.weight.to(probs.dtype)
+
+
 class LafaTimestepEmbedder(nn.Module):
     """Embed flow times with sinusoidal features followed by a SiLU MLP.
 
@@ -205,6 +233,16 @@ class LafaAdaLN(nn.Module):
 
 
 def _modulate(normed: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor | None) -> torch.Tensor:
+    """Apply adaLN modulation, ``normed * (1 + scale) + shift``; ``shift`` is optional.
+
+    Args:
+        normed: Normalised states, Tensor of shape [batch, sequence, hidden].
+        scale: Scale, a Tensor broadcastable to ``normed``.
+        shift: Shift, a Tensor broadcastable to ``normed``, or None.
+
+    Returns:
+        Tensor of the shape of ``normed``.
+    """
     modulated = normed * (1 + scale)
     return modulated if shift is None else modulated + shift
 
@@ -229,6 +267,9 @@ def _modulated_layer_forward(
 
     Each branch normalises, applies ``1 + scale`` and the shift, runs attention or the MLP, and adds the result times
     the gate to the residual. ``attention_kwargs`` are the layer's further keyword arguments, passed to attention.
+
+    ``hidden_states`` and the returned Tensor are [batch, sequence, hidden]; each ``modulation`` tensor broadcasts to
+    that shape. The other arguments are as in :meth:`LafaDecoderLayer.forward`.
     """
     residual = hidden_states
     attn_input = _modulate(input_layernorm(hidden_states), modulation.attn_scale, modulation.attn_shift)

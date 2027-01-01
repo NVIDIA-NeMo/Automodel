@@ -43,7 +43,8 @@ from nemo_automodel._transformers.model_init import _init_model, get_hf_config
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.layers import LafaDecoderLayer, LafaQwen3DecoderLayer
-from nemo_automodel.components.models.lafa.model import LafaForCausalLM
+from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossOutput, lafa_flow_mask
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM, LafaOutput
 from nemo_automodel.components.utils.model_utils import init_empty_weights
 
 pytestmark = pytest.mark.cpu_only
@@ -127,6 +128,29 @@ def _batch(vocab_size: int, generator: torch.Generator) -> dict[str, torch.Tenso
     }
 
 
+def _losses(model: LafaForCausalLM, batch: dict[str, torch.Tensor], output: LafaOutput) -> LafaLossOutput:
+    """Return the losses as the original computes them: each divided by the micro-batch's own count.
+
+    ``batch`` and ``output`` hold Tensors of shape [batch, sequence, ...].
+    """
+    flow = model.flow
+    loss = LafaLoss(
+        flow_ce_weight=flow.flow_ce_weight,
+        flow_ce_enable=flow.flow_ce_enable,
+        ar_loss=flow.ar_loss,
+        ar_loss_weight=flow.ar_loss_weight,
+        denoise_mse_weight=flow.denoise_mse_weight,
+    )
+    return loss(
+        output.logits,
+        target_ids=batch["input_ids"],
+        answer_mask=batch["answer_mask"],
+        flow_mask=lafa_flow_mask(batch["answer_mask"], flow.bd_size),
+        clean_embeddings=output.clean_embeddings,
+        expected_embeddings=output.expected_embeddings,
+    )
+
+
 def _perturb(model: LafaForCausalLM, generator: torch.Generator) -> None:
     """Add noise to the zero-initialised adaLN and self-conditioning weights, so they change the output."""
     with torch.no_grad():
@@ -154,14 +178,16 @@ def test_shared_adaln_equals_per_layer_adaln(name):
     shared.adaln_layers[0].register_forward_hook(lambda module, args, output: calls.append(output))
     batch = _batch(TINY_VOCAB, generator)
 
-    shared_output = shared(**batch, self_condition=True)
-    per_layer_output = per_layer(**batch, self_condition=True)
+    shared_output = shared(**batch, self_condition=True, expected_embeddings=True)
+    per_layer_output = per_layer(**batch, self_condition=True, expected_embeddings=True)
 
     assert len(shared.adaln_layers) == 1 and len(per_layer.adaln_layers) == TINY_LAYERS
     # One adaLN call serves every layer of both backbone passes (the self-conditioning pass and the main one).
     assert len(calls) == 1
-    torch.testing.assert_close(shared_output.logits, per_layer_output.logits, atol=0, rtol=0)
-    torch.testing.assert_close(shared_output.clean_embeddings, per_layer_output.clean_embeddings, atol=0, rtol=0)
+    # The losses are functions of these outputs alone, so they agree too.
+    for field in ("logits", "clean_embeddings", "expected_embeddings"):
+        actual, expected = shared_output._asdict()[field], per_layer_output._asdict()[field]
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0, msg=field)
 
 
 @pytest.mark.parametrize("self_condition", [False, True], ids=["plain", "self-conditioned"])
@@ -170,8 +196,9 @@ def test_qwen3_lafa_runs_forward_and_backward(self_condition):
     model = LafaForCausalLM(_tiny_config("lafa-8B", dtype=torch.float32), BACKEND)
     batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
 
-    output = model(**batch, self_condition=self_condition)
-    output.logits.float().square().mean().backward()
+    output = model(**batch, self_condition=self_condition, expected_embeddings=True)
+    losses = _losses(model, batch, output)
+    losses.total_loss.backward()
 
     layers = list(model.backbone.model.layers)
     assert all(isinstance(layer, LafaQwen3DecoderLayer) for layer in layers)
@@ -179,7 +206,8 @@ def test_qwen3_lafa_runs_forward_and_backward(self_condition):
     assert isinstance(first, LafaQwen3DecoderLayer)
     assert first.self_attn.head_dim == TINY_HEAD_DIM and first.self_attn.q_proj.bias is None
     assert output.logits.shape == (2, 32, TINY_VOCAB)
-    assert torch.isfinite(output.logits).all()
+    assert losses.ar_loss is not None
+    assert all(torch.isfinite(loss) for loss in (losses.total_loss, losses.flow_ce_loss, losses.ar_loss))
     reached = ["self_attn.q_norm.weight", "self_attn.k_norm.weight", "adaln_layers.0.adaLN_modulation.1.weight"]
     if self_condition:
         reached += ["sc_lin_a.weight", "sc_lin_b.weight"]
@@ -220,10 +248,20 @@ def test_qwen3_shared_forward_matches_reference(attn):
         "noise": torch.from_numpy(QWEN3_SHARED["noise"]),
     }
 
-    output = model(**batch)
+    output = model(**batch, expected_embeddings=True)
+    losses = _losses(model, batch, output)
 
     assert len(model.adaln_layers) == 1
     torch.testing.assert_close(output.logits, torch.from_numpy(QWEN3_SHARED["logits"]), atol=ATOL, rtol=0.0)
+    torch.testing.assert_close(losses.flow_ce_loss, torch.tensor(QWEN3_SHARED["loss_flow_ce"]), atol=ATOL, rtol=0.0)
+    assert losses.ar_loss is not None and losses.denoise_mse_loss is not None
+    torch.testing.assert_close(losses.ar_loss, torch.tensor(QWEN3_SHARED["loss_ar"]), atol=ATOL, rtol=0.0)
+    torch.testing.assert_close(
+        losses.denoise_mse_loss, torch.tensor(QWEN3_SHARED["loss_denoise_mse"]), atol=ATOL, rtol=0.0
+    )
+    torch.testing.assert_close(
+        losses.total_loss, torch.tensor(metadata["loss_total"], dtype=torch.float32), atol=ATOL, rtol=0.0
+    )
 
 
 @pytest.mark.parametrize("name", RELEASED_NAMES)
@@ -392,8 +430,8 @@ def test_nemo_builds_released_sizes_on_meta(name):
 
 
 @pytest.mark.parametrize("name", RELEASED_NAMES)
-def test_stand_in_loss_reaches_every_lafa_module(name):
-    """A loss on the logits alone sends a non-zero gradient to every module of the Lafa forward."""
+def test_training_loss_reaches_every_lafa_module(name):
+    """Lafa's training loss sends a non-zero gradient to every module of the Lafa forward."""
     torch.manual_seed(0)
     model = LafaForCausalLM(_tiny_config(name, dtype=torch.float32), BACKEND)
     # Move the adaLN weights and sc_lin_b off their (near-)zero start: zero adaLN weights would cut the time embedder
@@ -405,8 +443,9 @@ def test_stand_in_loss_reaches_every_lafa_module(name):
         for weight in [adaln.adaLN_modulation[1].weight for adaln in model.adaln_layers] + [sc_lin_b.weight]:
             weight.add_(0.05 * torch.randn(weight.shape, generator=generator))
 
-    output = model(**_batch(TINY_VOCAB, torch.Generator().manual_seed(1)), self_condition=True)
-    output.logits.float().square().mean().backward()
+    batch = _batch(TINY_VOCAB, torch.Generator().manual_seed(1))
+    output = model(**batch, self_condition=True, expected_embeddings=True)
+    _losses(model, batch, output).total_loss.backward()
 
     modules = {
         "time_embed": model.time_embed,
