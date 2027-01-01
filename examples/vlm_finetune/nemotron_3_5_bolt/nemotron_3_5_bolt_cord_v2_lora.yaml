@@ -27,20 +27,6 @@
 #   CUDA_VISIBLE_DEVICES=0 automodel \
 #     examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_cord_v2_lora.yaml \
 #     --nproc-per-node 1
-#
-# For a trusted local BF16 export with the same key mapping and LoRA targets,
-# set CHECKPOINT to its directory. To reduce activation memory, checkpoint
-# the mixers and pad to the longest sequence in each batch. This also removes
-# the fixed truncation limit, so check the input lengths on other datasets.
-#   CUDA_VISIBLE_DEVICES=0 automodel \
-#     examples/vlm_finetune/nemotron_3_5_bolt/nemotron_3_5_bolt_cord_v2_lora.yaml \
-#     --nproc-per-node 1 \
-#     --model.pretrained_model_name_or_path "$CHECKPOINT" \
-#     --processor.pretrained_model_name_or_path "$CHECKPOINT" \
-#     --distributed.activation_checkpointing true \
-#     --dataloader.collate_fn.max_length None \
-#     --validation_dataloader.collate_fn.max_length None \
-#     --checkpoint.checkpoint_dir vlm_checkpoints/bolt_local
 
 recipe: FinetuneRecipeForVLM
 

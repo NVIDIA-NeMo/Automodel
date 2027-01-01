@@ -641,8 +641,7 @@ def apply_submodule_checkpointing(
             # rather than "self_attn". Without it those layers are never wrapped and
             # long-context training OOMs. A hybrid block has either "self_attn" or
             # "linear_attn" (never both), so first-match wrapping stays unambiguous.
-            # Hybrid blocks may expose only a generic mixer child.
-            ("self_attn", "attention", "attn", "linear_attn", "mixer"),
+            ("self_attn", "attention", "attn", "linear_attn"),
             skip=has_kv_sharing,
             context_fn=context_fn,
         )
