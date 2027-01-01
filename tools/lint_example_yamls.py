@@ -60,6 +60,8 @@ EXCLUDED_RECIPE_FILES = {
     # A plain YAML list of bench_sweep.py dataset entries, not a recipe config
     # (consumed via --datasets-config, launched with python -m ... bench_sweep).
     Path("examples/speculative/bench_sweep/spec_bench_datasets.yaml"),
+    # Flags of examples/dllm_generate/generate.py (`-c <config>`), not a recipe config.
+    Path("examples/dllm_generate/configs/generate_lafa.yaml"),
 }
 
 RECIPE_TARGET_HELP = (

@@ -28,6 +28,7 @@ import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
+from transformers import PreTrainedTokenizerBase
 
 # Automodel utilities — use the installed/editable nemo_automodel package.
 # If running from a standalone checkout, set AUTOMODEL_ROOT to the Automodel repo root.
@@ -35,6 +36,8 @@ _automodel_root = os.environ.get("AUTOMODEL_ROOT", "/opt/Automodel")
 if _automodel_root not in sys.path:
     sys.path.insert(0, _automodel_root)
 from nemo_automodel import NeMoAutoModelForCausalLM, NeMoAutoTokenizer
+from nemo_automodel.components.models.lafa.generate import LAFA_GENERATION_BACKEND
+from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 
 # ---------------------------------------------------------------------------
 # Sampling utilities
@@ -234,6 +237,31 @@ def load_model_and_tokenizer(checkpoint_path: str, sampler_name: str = "llada", 
 
     eos_id = tokenizer.eos_token_id
     return model, tokenizer, mask_id, eos_id
+
+
+def load_lafa_model_and_tokenizer(checkpoint_path: str, dtype: str) -> tuple[LafaForCausalLM, PreTrainedTokenizerBase]:
+    """Load a Lafa model and its tokenizer for generation.
+
+    Lafa has no mask token and ships no code of its own in NeMo, so it does not go through
+    :func:`load_model_and_tokenizer`.
+
+    Args:
+        checkpoint_path: A local directory or Hub repository with a Lafa model.
+        dtype: ``"bfloat16"`` or ``"float32"``.
+
+    Returns:
+        ``(model, tokenizer)``.
+    """
+    tokenizer = NeMoAutoTokenizer.from_pretrained(checkpoint_path)
+    model = NeMoAutoModelForCausalLM.from_pretrained(
+        checkpoint_path,
+        torch_dtype=dtype,
+        backend=LAFA_GENERATION_BACKEND,
+        attn_implementation="sdpa",
+        use_liger_kernel=False,
+        use_sdpa_patching=False,
+    )
+    return model.eval(), tokenizer
 
 
 # Native Automodel DiffusionGemma module paths -> HF DiffusionGemmaForBlockDiffusion

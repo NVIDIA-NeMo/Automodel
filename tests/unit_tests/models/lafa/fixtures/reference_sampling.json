@@ -1,0 +1,190 @@
+{
+  "noise_scale": 0.1,
+  "seed": 42,
+  "num_bins": 200,
+  "cases": {
+    "ar": {
+      "model": "qwen2",
+      "settings": {
+        "mode": "ar",
+        "max_new_tokens": 10
+      },
+      "end_id": null,
+      "tokens": [
+        156,
+        93,
+        240,
+        69,
+        228,
+        169,
+        116,
+        60,
+        142,
+        74
+      ],
+      "original_passes": 10,
+      "forward_passes": 10
+    },
+    "flow_4_steps": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 4
+      },
+      "end_id": null,
+      "tokens": [
+        93,
+        93,
+        93,
+        93,
+        232,
+        232,
+        232,
+        232,
+        166,
+        166,
+        166,
+        228
+      ],
+      "original_passes": 30,
+      "forward_passes": 27
+    },
+    "flow_1_step": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 1
+      },
+      "end_id": null,
+      "tokens": [
+        240,
+        240,
+        240,
+        240,
+        93,
+        93,
+        93,
+        93,
+        2,
+        2,
+        2,
+        242
+      ],
+      "original_passes": 12,
+      "forward_passes": 9
+    },
+    "no_guidance": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 4,
+        "guidance_scale": 1.0
+      },
+      "end_id": null,
+      "tokens": [
+        93,
+        93,
+        93,
+        93,
+        232,
+        232,
+        232,
+        232,
+        166,
+        166,
+        166,
+        166
+      ],
+      "original_passes": 15,
+      "forward_passes": 15
+    },
+    "no_self_cond": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 4,
+        "self_condition": false
+      },
+      "end_id": null,
+      "tokens": [
+        93,
+        93,
+        93,
+        93,
+        232,
+        232,
+        232,
+        232,
+        34,
+        34,
+        34,
+        34
+      ],
+      "original_passes": 24,
+      "forward_passes": 21
+    },
+    "odd_prompt_cut_block": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 10,
+        "num_steps": 3
+      },
+      "end_id": null,
+      "tokens": [
+        240,
+        240,
+        240,
+        240,
+        2,
+        2,
+        2,
+        2,
+        203,
+        203
+      ],
+      "original_passes": 24,
+      "forward_passes": 21
+    },
+    "early_end": {
+      "model": "qwen2",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 4
+      },
+      "end_id": 232,
+      "tokens": [
+        93,
+        93,
+        93,
+        93,
+        232
+      ],
+      "original_passes": 20,
+      "forward_passes": 18
+    },
+    "qwen3_shared": {
+      "model": "qwen3",
+      "settings": {
+        "max_new_tokens": 12,
+        "num_steps": 4
+      },
+      "end_id": null,
+      "tokens": [
+        231,
+        32,
+        32,
+        32,
+        231,
+        109,
+        109,
+        109,
+        234,
+        234,
+        234,
+        234
+      ],
+      "original_passes": 30,
+      "forward_passes": 27
+    }
+  }
+}

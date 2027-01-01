@@ -24,6 +24,9 @@ Provides ``DLLMSampler`` (core logic) with preset subclasses:
 - ``DiffusionGemmaSampler``: built-in HF diffusion-sampler defaults
   (entropy-bounded denoising with adaptive stopping).
 
+The ``lafa`` sampler is not one of these classes: it calls
+:func:`~nemo_automodel.components.models.lafa.generate.generate_lafa`.
+
 Usage
 -----
 LLaDA generation::
@@ -70,6 +73,12 @@ Generate from a LoRA (PEFT) checkpoint — any sampler::
         --prompt "Explain what a neural network is." \
         --sampler llada
 
+Lafa generation, from a YAML whose keys are the names of the flags below (a
+flag on the command line wins)::
+
+    python examples/dllm_generate/generate.py \
+        -c examples/dllm_generate/configs/generate_lafa.yaml
+
 DiffusionGemma generation::
 
     python examples/dllm_generate/generate.py \
@@ -104,13 +113,17 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import torch
+import yaml
 from utils import (
     GEMMA_ADAPTER_KEY_MAP,
     get_num_transfer_tokens,
     get_transfer_index,
+    load_lafa_model_and_tokenizer,
     load_model_and_tokenizer,
     merge_adapter,
     resolve_checkpoint,
@@ -118,6 +131,7 @@ from utils import (
 )
 
 from nemo_automodel.components.loss.dllm_loss import scdd_schedule
+from nemo_automodel.components.models.lafa.generate import LafaGenerationSettings, generate_lafa, load_lafa_warper
 
 # Probability floor for the SCDD reverse posterior: the schedule hits exact
 # zeros at t = 1 (no retained mass) and t = 0 (no absorbed mass), and those
@@ -837,8 +851,130 @@ def encode_generation_prompts(tokenizer, prompts: list[str], raw: bool) -> list[
 
 
 # ---------------------------------------------------------------------------
+# Lafa
+# ---------------------------------------------------------------------------
+
+#: Flags only the ``lafa`` sampler reads.
+_LAFA_FLAGS = ("gen_mode", "guidance_scale", "noise_scale", "self_condition", "dtype")
+
+#: Flags that mean nothing for ``lafa``, which decodes greedily, without masks, and always with a cache.
+_NOT_LAFA_FLAGS = (
+    "block_size",
+    "temperature",
+    "remasking",
+    "threshold",
+    "uniform_ratio",
+    "schedule_shape",
+    "schedule_peak",
+    "mask_id",
+    "adapter",
+    "no_kv_cache",
+    "infill",
+)
+
+
+#: Flags that are switches: on or off, without a value.
+_SWITCHES = ("no_kv_cache", "raw", "infill", "self_condition")
+
+
+def _given(args: argparse.Namespace, names: tuple[str, ...]) -> list[str]:
+    """Return the flags among ``names`` that were set, spelled as flags."""
+    values = vars(args)
+    return [f"--{name}" for name in names if values[name] is not None and values[name] is not False]
+
+
+def run_lafa(args: argparse.Namespace) -> None:
+    """Generate with Lafa, one prompt at a time, and print the continuations."""
+    try:
+        checkpoint_path = resolve_checkpoint(args.checkpoint)
+    except FileNotFoundError:
+        checkpoint_path = args.checkpoint
+    chosen = {
+        "mode": args.gen_mode,
+        "max_new_tokens": args.max_new_tokens,
+        "num_steps": args.steps,
+        "guidance_scale": args.guidance_scale,
+        "noise_scale": args.noise_scale,
+        "self_condition": args.self_condition,
+        "seed": args.seed,
+    }
+    # A setting left out keeps the default of LafaGenerationSettings.
+    settings = LafaGenerationSettings(**{name: value for name, value in chosen.items() if value is not None})
+
+    print(f"Loading: {checkpoint_path} (sampler=lafa)")
+    if Path(checkpoint_path).resolve().parts[-2:] == ("model", "consolidated"):
+        print(
+            "This is a training checkpoint: generating with its trained weights. If the run kept an EMA, export the "
+            "checkpoint to generate with the EMA."
+        )
+    model, tokenizer = load_lafa_model_and_tokenizer(checkpoint_path, args.dtype or "bfloat16")
+    warper = load_lafa_warper(checkpoint_path, model)
+    print(f"Settings: {settings}")
+
+    inputs = encode_generation_prompts(tokenizer, args.prompt, args.raw)
+    title = f"{'RAW' if args.raw else 'CHAT'} GENERATION (lafa, {settings.mode})"
+    print(f"\n{'=' * 80}\n{title:^80}\n{'=' * 80}")
+    for i, (prompt, prompt_ids) in enumerate(zip(args.prompt, inputs)):
+        result = generate_lafa(model, warper, prompt_ids, settings)
+        print(f"\n{'─' * 80}\n[Prompt {i}] {prompt}\n{'─' * 80}")
+        print(tokenizer.decode(result.tokens, skip_special_tokens=True).strip() or "<empty>")
+    print(f"\n{'=' * 80}")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def parse_args_with_config(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """Parse ``argv``, taking the flags it leaves out from the ``-c``/``--config`` YAML, if one is named.
+
+    A YAML key is the name of a flag. ``ci`` is skipped, as it configures the repository's CI. The file's values go
+    through the parser like flags, so types and choices are checked the same way.
+
+    Args:
+        parser: The script's parser.
+        argv: The command line, without the program name.
+
+    Returns:
+        The parsed flags; a flag on the command line wins over the file.
+    """
+    finder = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    finder.add_argument("-c", "--config")
+    path = finder.parse_known_args(argv)[0].config
+    if path is None:
+        return parser.parse_args(argv)
+    with open(path) as handle:
+        config = yaml.safe_load(handle) or {}
+    if not isinstance(config, dict):
+        parser.error(f"{path}: expected a mapping of flag names to values.")
+
+    known = vars(parser.parse_args(["--checkpoint", "", "--prompt", ""]))  # The two flags it requires.
+    from_file: list[str] = []
+    file_prompts = 0
+    for key, value in config.items():
+        if key == "ci" or value is None:
+            continue
+        if key not in known or key == "config":
+            parser.error(f"{path}: unknown key {key!r}; a key is the name of one of this script's flags.")
+        if key in _SWITCHES:
+            if not isinstance(value, bool):
+                parser.error(f"{path}: {key} must be true or false, got {value!r}.")
+            if value:
+                from_file.append(f"--{key}")
+            elif key == "self_condition":  # The one switch whose default is not off.
+                from_file.append("--no-self_condition")
+            continue
+        values = value if key == "prompt" and isinstance(value, list) else [value]
+        if key == "prompt":
+            file_prompts = len(values)
+        from_file.extend(f"--{key}={item}" for item in values)
+
+    args = parser.parse_args(from_file + argv)
+    # --prompt appends, so the command line's prompts came after the file's: keep only the command line's.
+    if file_prompts and len(args.prompt) > file_prompts:
+        args.prompt = args.prompt[file_prompts:]
+    return args
 
 
 def main():
@@ -847,12 +983,15 @@ def main():
         description="Generate text from Automodel dLLM checkpoints",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument(
+        "-c", "--config", help="YAML file whose keys are the names of these flags; a flag on the command line wins"
+    )
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--prompt", action="append", required=True)
     parser.add_argument(
         "--sampler",
         default="llada",
-        choices=list(SAMPLERS.keys()),
+        choices=[*SAMPLERS, "lafa"],
         help="Sampler preset (default: llada)",
     )
     parser.add_argument("--steps", type=int, default=None)
@@ -899,7 +1038,27 @@ def main():
         help="Path to a PEFT (LoRA) adapter checkpoint dir; merged into the base --checkpoint model before generation",
     )
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    lafa = parser.add_argument_group("lafa", "read by --sampler lafa only; --steps is its Euler steps per block")
+    lafa.add_argument("--gen_mode", choices=["ar", "flow"], help="One token or one block at a time (default: flow)")
+    lafa.add_argument("--guidance_scale", type=float, help="Prefix guidance; 1 turns it off (default: 8.0)")
+    lafa.add_argument("--noise_scale", type=float, help="Scale of the starting noise (default: 0.1)")
+    lafa.add_argument(
+        "--self_condition",
+        action=argparse.BooleanOptionalAction,
+        help="Feed predictions back as a hint (default: as the model was trained)",
+    )
+    lafa.add_argument("--dtype", choices=["bfloat16", "float32"], help="Weight dtype (default: bfloat16)")
+    args = parse_args_with_config(parser, sys.argv[1:])
+
+    if args.sampler == "lafa":
+        unused = _given(args, _NOT_LAFA_FLAGS)
+        if unused:
+            parser.error(f"--sampler lafa does not use {', '.join(unused)}.")
+        run_lafa(args)
+        return
+    unused = _given(args, _LAFA_FLAGS)
+    if unused:
+        parser.error(f"{', '.join(unused)} only apply to --sampler lafa.")
 
     if args.infill and args.sampler == "llada2":
         parser.error("--infill is not supported by the LLaDA2 generation path")
