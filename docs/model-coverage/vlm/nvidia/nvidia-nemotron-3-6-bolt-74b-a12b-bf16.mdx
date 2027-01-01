@@ -52,9 +52,10 @@ CUDA_VISIBLE_DEVICES=0 automodel examples/vlm_finetune/nemotron_omni/nemotron_om
   --nproc-per-node 1 --wandb.enable true
 ```
 
-LoRA uses the Hugging Face implementation with eager attention, rank 8 and alpha 32.
-It freezes the vision encoder and projector. Check the recipe's `model.key_mapping` against
-your export. It expects legacy `language_model.backbone.` and `mlp1.` prefixes.
+The native Nemotron Omni V3 model maps the checkpoint's `language_model.backbone.` and
+`mlp1.` prefixes through its state dict adapter. The recipe freezes the vision encoder
+and projector and applies LoRA (rank 8, alpha 32) to the language model, including
+both routed and shared experts.
 The fused Mamba kernel reads the output projection weight directly, so the recipe
 targets the Mamba input projection and leaves its output projection unchanged.
 
@@ -121,6 +122,9 @@ Compare trends within a run because batch sizes and supervised tokens differ.
 
 ### MedPix-VQA
 
+The LoRA curve and reload result below come from an earlier Hugging Face run that
+kept the routed experts frozen. The current native recipe trains their adapters too.
+
 ![MedPix training loss over 100 steps. The ten-step mean fell from 2.0493 to 1.4858 for LoRA and from 1.8075 to 1.3846 for full SFT.](./bolt-3-6-medpix-loss.png)
 
 Both runs evaluated the first 16 validation examples. The recipes default to the full
@@ -134,7 +138,7 @@ The cause of that difference is unresolved.
 
 | Workflow | Steps | First 10 mean loss | Last 10 mean loss |
 | --- | ---: | ---: | ---: |
-| MedPix-VQA LoRA | 100 | 2.0493 | 1.4858 |
+| MedPix-VQA LoRA (earlier Hugging Face run) | 100 | 2.0493 | 1.4858 |
 | MedPix-VQA full SFT | 100 | 1.8075 | 1.3846 |
 | Tulu-3 SFT | 100 | 0.6788 | 0.6351 |
 | Riemann math SFT | 217 | 0.9243 | 0.7475 |

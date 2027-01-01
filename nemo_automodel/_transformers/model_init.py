@@ -1171,16 +1171,6 @@ def _restore_loaded_model_dtype(
         logger.info("Restored checkpoint dtypes for %d tensors from %s", restored_count, pretrained_model_name_or_path)
 
 
-def _use_mapped_class(model_cls: type, architectures: list[str] | None) -> bool:
-    # Remote classes may share a name with a built-in model whose forward
-    # expects different modules and processor inputs. Keep the loaded class.
-    return (
-        bool(architectures)
-        and architectures[0] != "NemotronHForCausalLM"
-        and not model_cls.__module__.startswith("transformers_modules.")
-    )
-
-
 def __init_model(
     cls,
     pretrained_model_name_or_path_or_config,
@@ -1319,7 +1309,7 @@ def __init_model(
         # Get HF model class and wrap with mixin
         hf_model_cls = type(model)
         try:
-            if _use_mapped_class(hf_model_cls, architectures):
+            if len(architectures) > 0 and architectures[0] != "NemotronHForCausalLM":
                 hf_model_cls = cls._model_mapping[type(hf_config)]
         except KeyError:
             pass  # fallback to use the model class from the model object
@@ -1460,7 +1450,7 @@ def __init_model(
     # Get HF model class and wrap with mixin
     hf_model_cls = type(model)
     try:
-        if _use_mapped_class(hf_model_cls, architectures):
+        if len(architectures) > 0 and architectures[0] != "NemotronHForCausalLM":
             hf_model_cls = cls._model_mapping[type(hf_config)]
     except KeyError:
         pass  # fallback to use the model class from the model object

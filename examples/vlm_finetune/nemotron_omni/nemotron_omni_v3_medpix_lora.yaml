@@ -17,9 +17,9 @@
 # MEDPIX_DATASET optionally selects a local copy of mmoukouba/MedPix-VQA.
 # Dynamic padding avoids cutting through expanded image tokens. Check maximum
 # lengths and memory on your export. Enable W&B with --wandb.enable true.
-# Single GPU. Check the legacy state dict prefixes and LoRA target names below.
-# The fused Mamba kernel consumes out_proj.weight directly. Adapt in_proj only
-# for Mamba, and skip the individual routed expert matrices.
+# The native Omni V3 state dict adapter maps the checkpoint prefixes.
+# Target each grouped experts module to adapt its routed experts. For Mamba,
+# adapt only in_proj because the fused kernel reads out_proj.weight directly.
 #   automodel examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml --nproc-per-node 1
 
 recipe: FinetuneRecipeForVLM
@@ -43,18 +43,11 @@ rng:
 model:
   _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
   pretrained_model_name_or_path: ${OMNI_MODEL}
-  force_hf: true
   trust_remote_code: true
   torch_dtype: torch.bfloat16
   attn_implementation: eager
   use_liger_kernel: false
   use_sdpa_patching: false
-
-  key_mapping:
-    '^language_model\.backbone\.': language_model.model.
-    '^mlp1\.0\.': vision_projector.mlp1.norm.
-    '^mlp1\.1\.': vision_projector.mlp1.linear1.
-    '^mlp1\.3\.': vision_projector.mlp1.linear2.
 
 compile:
   enabled: false
@@ -62,6 +55,7 @@ compile:
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
   target_modules:
+    - "*language_model.model.layers.*.mixer.experts"
     - "*language_model.model.layers.*.mixer.in_proj"
     - "*language_model.model.layers.*.mixer.q_proj"
     - "*language_model.model.layers.*.mixer.k_proj"
