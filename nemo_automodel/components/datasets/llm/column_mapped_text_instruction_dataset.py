@@ -362,7 +362,9 @@ class ColumnMappedTextInstructionDataset(Dataset):
         assert len(sample) >= 2, "Expected at least two columns"
 
         eos_token_id = getattr(self.tokenizer, "eos_token_id", 0)
-        pad_token_id = _add_pad_token(self.tokenizer) or eos_token_id
+        pad_token_id = _add_pad_token(self.tokenizer)
+        if pad_token_id is None:
+            pad_token_id = eos_token_id
 
         if self.use_hf_chat_template and _has_chat_template(self.tokenizer):
             formatted_text = instruction_messages(sample)

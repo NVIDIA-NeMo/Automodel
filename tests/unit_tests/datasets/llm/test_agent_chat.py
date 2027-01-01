@@ -1223,3 +1223,46 @@ def test_reasoning_content_helper_treats_empty_as_absent():
     assert agent_chat._reasoning_content({"reasoning_content": ""}) is None
     assert agent_chat._reasoning_content({}) is None
     assert agent_chat._reasoning_content({"reasoning_content": "x"}) == "x"
+
+
+def test_make_agent_chat_dataset_preserves_zero_pad_token_id(monkeypatch):
+    class DummyDataset:
+        def __init__(self, items):
+            self.items = items
+
+        def __getitem__(self, idx):
+            return self.items[idx]
+
+        def __len__(self):
+            return len(self.items)
+
+    monkeypatch.setattr(
+        agent_chat, "load_dataset", lambda *a, **k: DummyDataset([{"id": 0, "messages": [], "tools": []}])
+    )
+    captured = []
+
+    def fake_format_example(example, tokenizer, eos_token_id, pad_token_id, **kwargs):
+        captured.append((eos_token_id, pad_token_id))
+        return {"formatted": example["id"]}
+
+    monkeypatch.setattr(agent_chat, "_format_example", fake_format_example)
+
+    class ZeroPadTok:
+        pad_token = "<pad>"
+        pad_token_id = 0
+        eos_token = "</s>"
+        eos_token_id = 5
+
+    ds_zero = agent_chat.make_agent_chat_dataset(tokenizer=ZeroPadTok(), dataset_name="dummy/agent")
+    _ = ds_zero[0]
+    assert captured[-1] == (5, 0)
+
+    class MissingPadTok:
+        pad_token = None
+        pad_token_id = None
+        eos_token = "</s>"
+        eos_token_id = 5
+
+    ds_none = agent_chat.make_agent_chat_dataset(tokenizer=MissingPadTok(), dataset_name="dummy/agent")
+    _ = ds_none[0]
+    assert captured[-1] == (5, 5)

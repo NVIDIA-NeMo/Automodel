@@ -334,3 +334,29 @@ def test_chat_template_path_handles_unanswerable_example(monkeypatch):
     assert supervised == [tok.eos_token_id]
     # The answerable row in the same dataset is unaffected.
     assert any(label != -100 for label in ds[1]["labels"])
+
+
+def test_make_squad_dataset_preserves_zero_pad_token_id(monkeypatch):
+    captured = []
+
+    def fake_format(example, tokenizer, eos_token_id, pad_token_id, seq_length, padding, truncation):
+        captured.append((eos_token_id, pad_token_id))
+        return {"input_ids": [1], "labels": [1]}
+
+    monkeypatch.setattr(mqd, "_formatting_prompts_func", fake_format)
+
+    tok_zero = DummyTokenizer()
+    tok_zero.pad_token = "<pad>"
+    tok_zero.pad_token_id = 0
+    tok_zero.eos_token_id = 2
+    ds_zero = make_squad_dataset(tok_zero, seq_length=16, padding="max_length")
+    _ = ds_zero[0]
+    assert captured[-1] == (2, 0)
+
+    tok_missing = DummyTokenizer()
+    tok_missing.pad_token = None
+    tok_missing.pad_token_id = None
+    tok_missing.eos_token_id = 2
+    ds_missing = make_squad_dataset(tok_missing, seq_length=16, padding="max_length")
+    _ = ds_missing[0]
+    assert captured[-1] == (2, 2)

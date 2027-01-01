@@ -250,3 +250,36 @@ def test_make_xlam_dataset_respects_limit_and_maps(monkeypatch):
     assert dataset_calls == {"name": "dummy", "split": "train[:2]"}
     assert list(result) == [{"formatted": 0}, {"formatted": 1}]
     assert fmt_calls[0]["pad"] == 13 and fmt_calls[0]["eos"] == tok.eos_token_id
+
+
+def test_make_xlam_dataset_preserves_zero_pad_token_id(monkeypatch):
+    rows = [{"id": 0, "query": "q0", "answers": [], "tools": []}]
+    monkeypatch.setattr(xlam, "load_dataset", lambda name, split: rows)
+
+    captured = []
+
+    def fake_format_example(example, tokenizer, eos_token_id, pad_token_id, seq_length, padding, truncation):
+        captured.append((eos_token_id, pad_token_id))
+        return {"formatted": example["id"]}
+
+    monkeypatch.setattr(xlam, "_format_example", fake_format_example)
+
+    class ZeroPadTok:
+        pad_token = "<pad>"
+        pad_token_id = 0
+        eos_token = "</s>"
+        eos_token_id = 5
+
+    ds_zero = xlam.make_xlam_dataset(tokenizer=ZeroPadTok(), dataset_name="dummy")
+    _ = ds_zero[0]
+    assert captured[-1] == (5, 0)
+
+    class MissingPadTok:
+        pad_token = None
+        pad_token_id = None
+        eos_token = "</s>"
+        eos_token_id = 5
+
+    ds_none = xlam.make_xlam_dataset(tokenizer=MissingPadTok(), dataset_name="dummy")
+    _ = ds_none[0]
+    assert captured[-1] == (5, 5)

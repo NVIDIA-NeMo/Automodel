@@ -145,7 +145,9 @@ def make_squad_dataset(
     eos_token_id = getattr(tokenizer, "eos_token_id", 0)
     # if pad_token_id is not set, use eos_token_id
     # therefore, pad_token can either [PAD] or [EOS]
-    pad_token_id = _add_pad_token(tokenizer) or eos_token_id
+    pad_token_id = _add_pad_token(tokenizer)
+    if pad_token_id is None:
+        pad_token_id = eos_token_id
 
     if chat_template is None:
         fmt_fn = lambda x: _formatting_prompts_func(
