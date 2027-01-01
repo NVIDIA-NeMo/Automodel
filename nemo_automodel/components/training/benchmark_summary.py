@@ -20,8 +20,11 @@ legacy benchmarking recipe averaged its timed iterations: the tokens of those st
 weighted by step time. A step's time is its token count over its tokens per second, two fields of its step line.
 """
 
+import contextlib
 import json
 import logging
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -164,7 +167,13 @@ def format_benchmark_summary(summary: dict[str, Any]) -> str:
 
 
 def write_benchmark_summary(summary: dict[str, Any], path: str | Path) -> Path:
-    """Write a summary as JSON, creating the parent directory.
+    """Write a summary as strict JSON atomically, creating the parent directory.
+
+    Serializes with ``allow_nan=False`` before touching disk, writes UTF-8 LF
+    content to a sibling temporary file in ``path.parent``, flushes and
+    ``fsync``s the file descriptor, and atomically replaces the destination via
+    :func:`os.replace`. Any error unlinks the temporary file so no partial or
+    orphaned artifacts remain.
 
     Args:
         summary: The summary to write.
@@ -172,8 +181,34 @@ def write_benchmark_summary(summary: dict[str, Any], path: str | Path) -> Path:
 
     Returns:
         The path written.
+
+    Raises:
+        ValueError: If ``summary`` contains non-finite floats (``NaN``, ``Infinity``).
+        TypeError: If ``summary`` contains non-JSON-serializable values.
     """
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(summary, indent=2) + "\n")
-    return path
+    target = Path(path)
+    serialized = json.dumps(summary, indent=2, allow_nan=False) + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(serialized)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+        raise
+    return target
