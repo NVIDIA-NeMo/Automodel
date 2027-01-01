@@ -57,11 +57,52 @@ if TYPE_CHECKING:
 # Type aliases for API signatures.
 ActivationCheckpointingMode = Union[bool, Literal["full", "selective", "moe"]]
 ActivationCheckpointingScope = Union[str, Sequence[str]]
+StrategyName = Literal["fsdp2", "megatron_fsdp", "ddp"]
 DistributedStrategyConfig = Union["FSDP2Config", "MegatronFSDPConfig", "DDPConfig"]
 # Backwards-compatible alias for external / type-checking references.
 DistributedConfig = DistributedStrategyConfig
 
 _VALID_ACTIVATION_CHECKPOINTING_SCOPES = {"all", "language", "vision", "audio", "multimodal"}
+_VALID_ZERO_DP_STRATEGIES: frozenset[int] = frozenset({0, 1, 2, 3})
+
+
+def _zero_dp_sharding_flags(zero_dp_strategy: int) -> tuple[bool, bool, bool]:
+    """Return ``(param_dp_sharded, grad_dp_sharded, optim_dp_sharded)`` for MegatronFSDP ZeRO levels."""
+    is_valid_int = isinstance(zero_dp_strategy, int) and not isinstance(zero_dp_strategy, bool)
+    if not is_valid_int or zero_dp_strategy not in _VALID_ZERO_DP_STRATEGIES:
+        raise ValueError(f"zero_dp_strategy must be an integer in {{0, 1, 2, 3}}, got {zero_dp_strategy!r}")
+    return (
+        zero_dp_strategy == 3,
+        zero_dp_strategy >= 2,
+        zero_dp_strategy >= 1,
+    )
+
+
+@dataclass(frozen=True)
+class StrategyShardingSpec:
+    """Immutable sharding and parallelism capability contract for a distributed strategy.
+
+    Attributes:
+        strategy_name: Canonical strategy identifier (``"fsdp2"``, ``"megatron_fsdp"``, or ``"ddp"``).
+        param_dp_sharded: Whether persistent model parameters are sharded across DP/CP ranks.
+        grad_dp_sharded: Whether gradients are sharded across DP/CP ranks.
+        optim_dp_sharded: Whether optimizer states are sharded across DP/CP ranks.
+        supports_dp_replicate: Whether HSDP ``dp_replicate_size > 1`` is supported.
+        supports_tp: Whether tensor parallelism (``tp_size > 1``) is supported.
+        supports_cp: Whether context parallelism (``cp_size > 1``) is supported.
+        supports_pp: Whether pipeline parallelism (``pp_size > 1``) is supported.
+        supports_ep: Whether expert parallelism (``ep_size > 1``) is supported.
+    """
+
+    strategy_name: StrategyName
+    param_dp_sharded: bool
+    grad_dp_sharded: bool
+    optim_dp_sharded: bool
+    supports_dp_replicate: bool
+    supports_tp: bool
+    supports_cp: bool
+    supports_pp: bool
+    supports_ep: bool
 
 
 def normalize_activation_checkpointing_scope(value: str | Sequence[str] | None) -> tuple[str, ...]:
@@ -365,6 +406,20 @@ class FSDP2Config:
         if not isinstance(self.multimodal, MultimodalDistributedConfig):
             raise TypeError("FSDP2Config.multimodal must be a MultimodalDistributedConfig instance.")
 
+    def sharding_spec(self) -> StrategyShardingSpec:
+        """Return the immutable sharding and capability contract for FSDP2."""
+        return StrategyShardingSpec(
+            strategy_name="fsdp2",
+            param_dp_sharded=True,
+            grad_dp_sharded=True,
+            optim_dp_sharded=True,
+            supports_dp_replicate=True,
+            supports_tp=True,
+            supports_cp=True,
+            supports_pp=True,
+            supports_ep=True,
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary (shallow, preserves policy objects)."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -429,6 +484,24 @@ class MegatronFSDPConfig:
     fsdp_double_buffer: bool = False
     activation_checkpointing: bool = False
 
+    def __post_init__(self) -> None:
+        _zero_dp_sharding_flags(self.zero_dp_strategy)
+
+    def sharding_spec(self) -> StrategyShardingSpec:
+        """Return the immutable sharding and capability contract for MegatronFSDP."""
+        param_sharded, grad_sharded, optim_sharded = _zero_dp_sharding_flags(self.zero_dp_strategy)
+        return StrategyShardingSpec(
+            strategy_name="megatron_fsdp",
+            param_dp_sharded=param_sharded,
+            grad_dp_sharded=grad_sharded,
+            optim_dp_sharded=optim_sharded,
+            supports_dp_replicate=False,
+            supports_tp=True,
+            supports_cp=True,
+            supports_pp=False,
+            supports_ep=False,
+        )
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary (shallow, preserves objects)."""
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -475,6 +548,20 @@ class DDPConfig:
     def __post_init__(self) -> None:
         self.activation_checkpointing_scope = normalize_activation_checkpointing_scope(
             self.activation_checkpointing_scope
+        )
+
+    def sharding_spec(self) -> StrategyShardingSpec:
+        """Return the immutable sharding and capability contract for DDP."""
+        return StrategyShardingSpec(
+            strategy_name="ddp",
+            param_dp_sharded=False,
+            grad_dp_sharded=False,
+            optim_dp_sharded=False,
+            supports_dp_replicate=False,
+            supports_tp=False,
+            supports_cp=False,
+            supports_pp=False,
+            supports_ep=False,
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -524,5 +611,7 @@ __all__ = [
     "FSDP2Config",
     "MegatronFSDPConfig",
     "MoEParallelizerConfig",
+    "StrategyName",
+    "StrategyShardingSpec",
     "normalize_activation_checkpointing_scope",
 ]

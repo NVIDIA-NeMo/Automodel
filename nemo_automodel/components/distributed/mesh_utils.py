@@ -16,6 +16,7 @@
 
 import datetime
 import itertools
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -27,10 +28,13 @@ from nemo_automodel.components.distributed.config import (
     DistributedStrategyConfig,
     FSDP2Config,
     MegatronFSDPConfig,
+    StrategyName,
+    StrategyShardingSpec,
 )
 from nemo_automodel.components.distributed.mesh import MeshAxisName, ParallelismSizes
 
 __all__ = [
+    "ResolvedMeshTopology",
     "_create_device_meshes",
     "_create_fsdp2_device_mesh",
     "_create_megatron_fsdp_device_mesh",
@@ -38,16 +42,11 @@ __all__ = [
     "get_flat_mesh",
     "get_submesh",
     "get_fsdp_dp_mesh",
+    "resolve_mesh_topology",
 ]
 
-
-def _degree(value: int | None) -> int:
-    return value if isinstance(value, int) and value > 0 else 1
-
-
-def _require_size_one(strategy_name: str, size: int | None, feature_name: str) -> None:
-    if _degree(size) > 1:
-        raise ValueError(f"{strategy_name} does not support {feature_name}")
+_FSDP2_DEFAULT_SPEC: StrategyShardingSpec = FSDP2Config().sharding_spec()
+_MEGATRON_FSDP_DEFAULT_SPEC: StrategyShardingSpec = MegatronFSDPConfig().sharding_spec()
 
 
 @dataclass(frozen=True)
@@ -59,32 +58,305 @@ class _MeshSpec:
     flattened_axes: dict[MeshAxisName, tuple[MeshAxisName, ...]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ResolvedMeshTopology:
+    """Pure-Python resolved 5D device mesh topology and axis shapes.
+
+    Attributes:
+        strategy_name: Canonical strategy identifier (``"fsdp2"``, ``"megatron_fsdp"``, or ``"ddp"``).
+        world_size: Caller-supplied world size (global world size, or ``len(ranks)`` for
+            separate sub-mesh splits such as knowledge distillation).
+        effective_world_size: Number of ranks participating in this mesh (``len(ranks)`` when
+            ``ranks`` is provided, otherwise ``world_size``).
+        dp_size: Resolved data-parallel degree.
+        dp_replicate_size: Resolved HSDP replication degree (``1`` when unconfigured or unsupported).
+        dp_shard_size: Resolved DP sharding degree (``dp_size // dp_replicate_size`` for FSDP2,
+            ``dp_size`` for MegatronFSDP, ``1`` for DDP).
+        cp_size: Resolved context-parallel degree.
+        tp_size: Resolved tensor-parallel degree.
+        pp_size: Resolved pipeline-parallel degree.
+        ep_size: Resolved expert-parallel degree.
+        ep_shard_size: Resolved expert-parallel sharding degree (``1`` when ``ep_size == 1``).
+        root_mesh_shape: Physical root ``DeviceMesh`` shape, or ``None`` when the strategy creates no root mesh.
+        root_mesh_names: Physical root ``DeviceMesh`` axis names, or ``None`` when no root mesh is created.
+        root_flattened_axes: Derived flattened-axis definitions on the root mesh.
+        moe_mesh_shape: Physical MoE ``DeviceMesh`` shape ``(ep_shard_size, ep_size)`` when ``ep_size > 1``,
+            else ``None``.
+        moe_mesh_names: Physical MoE ``DeviceMesh`` axis names ``(EP_SHARD, EP)`` when ``ep_size > 1``, else ``None``.
+        ranks: Validated ordered rank subset tuple, or ``None`` when spanning the full world.
+    """
+
+    strategy_name: StrategyName
+    world_size: int
+    effective_world_size: int
+    dp_size: int
+    dp_replicate_size: int
+    dp_shard_size: int
+    cp_size: int
+    tp_size: int
+    pp_size: int
+    ep_size: int
+    ep_shard_size: int
+    root_mesh_shape: tuple[int, ...] | None
+    root_mesh_names: tuple[MeshAxisName, ...] | None
+    root_flattened_axes: tuple[tuple[MeshAxisName, tuple[MeshAxisName, ...]], ...]
+    moe_mesh_shape: tuple[int, int] | None
+    moe_mesh_names: tuple[MeshAxisName, MeshAxisName] | None
+    ranks: tuple[int, ...] | None
+
+    def _root_mesh_spec(self) -> _MeshSpec | None:
+        """Build the internal ``_MeshSpec`` used by runtime ``DeviceMesh`` constructors."""
+        if self.root_mesh_shape is None or self.root_mesh_names is None:
+            return None
+        return _MeshSpec(
+            shape=self.root_mesh_shape,
+            axes=self.root_mesh_names,
+            flattened_axes=dict(self.root_flattened_axes),
+        )
+
+
+def _validate_positive_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _resolve_degree(name: str, value: int | None) -> int:
+    return 1 if value is None else _validate_positive_int(name, value)
+
+
+def _validate_ranks(ranks: Sequence[int] | None, *, world_size: int) -> tuple[int, ...] | None:
+    if ranks is None:
+        return None
+    resolved: list[int] = []
+    for rank in ranks:
+        if isinstance(rank, bool) or not isinstance(rank, int):
+            raise ValueError(f"mesh ranks must contain integers, got {rank!r}")
+        if rank < 0:
+            raise ValueError(f"mesh rank {rank} must be non-negative")
+        resolved.append(rank)
+    if not resolved:
+        raise ValueError("mesh ranks must not be empty")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("mesh ranks must be unique")
+    if len(resolved) > world_size:
+        raise ValueError(f"mesh ranks length ({len(resolved)}) cannot exceed world_size ({world_size})")
+    if len(resolved) < world_size:
+        for rank in resolved:
+            if rank >= world_size:
+                raise ValueError(f"mesh rank {rank} out of range [0, {world_size})")
+    return tuple(resolved)
+
+
+def _resolve_dp_size(
+    dp_size: int | None,
+    *,
+    effective_world_size: int,
+    non_dp_size: int,
+    expression: str,
+    factors: tuple[int, ...],
+) -> int:
+    if dp_size is not None:
+        total_mesh_size = dp_size * non_dp_size
+        if total_mesh_size != effective_world_size:
+            raise ValueError(
+                f"dp_size ({dp_size}) * ({expression}) ({non_dp_size}) = {total_mesh_size} "
+                f"must equal effective world_size ({effective_world_size})"
+            )
+        return dp_size
+
+    if effective_world_size % non_dp_size != 0:
+        factors_str = " * ".join(str(factor) for factor in factors)
+        raise ValueError(
+            f"world_size ({effective_world_size}) must be divisible by ({expression}) ({factors_str} = {non_dp_size})"
+        )
+    return effective_world_size // non_dp_size
+
+
+def resolve_mesh_topology(
+    strategy_spec: StrategyShardingSpec,
+    parallelism: ParallelismSizes,
+    *,
+    world_size: int,
+    ranks: Sequence[int] | None = None,
+) -> ResolvedMeshTopology:
+    """Resolve and validate a 5D device mesh topology without initializing ``torch.distributed``.
+
+    Args:
+        strategy_spec: Typed sharding and capability contract returned by a strategy config's
+            ``sharding_spec()`` method.
+        parallelism: Requested parallelism degrees.
+        world_size: Positive integer world size (either the global world size, or ``len(ranks)``
+            for separate sub-mesh splits whose global rank IDs may be ``>= len(ranks)``).
+        ranks: Optional ordered subset of global ranks participating in the mesh.
+
+    Returns:
+        A frozen :class:`ResolvedMeshTopology` containing validated dimensions, root/MoE mesh
+        shapes, flattened axis definitions, and normalized ranks.
+
+    Raises:
+        ValueError: If any degree, rank subset, strategy capability, HSDP constraint, or
+            divisibility invariant is violated.
+    """
+    validated_world_size = _validate_positive_int("world_size", world_size)
+    validated_ranks = _validate_ranks(ranks, world_size=validated_world_size)
+    effective_world_size = len(validated_ranks) if validated_ranks is not None else validated_world_size
+
+    tp_size = _resolve_degree("tp_size", parallelism.tp_size)
+    cp_size = _resolve_degree("cp_size", parallelism.cp_size)
+    pp_size = _resolve_degree("pp_size", parallelism.pp_size)
+    ep_size = _resolve_degree("ep_size", parallelism.ep_size)
+    dp_replicate_size = _resolve_degree("dp_replicate_size", parallelism.dp_replicate_size)
+    dp_size_opt = None if parallelism.dp_size is None else _validate_positive_int("dp_size", parallelism.dp_size)
+
+    if dp_replicate_size > 1 and not strategy_spec.supports_dp_replicate:
+        raise ValueError("dp_replicate_size is only supported with FSDP2Config")
+    if tp_size > 1 and not strategy_spec.supports_tp:
+        raise ValueError(f"{strategy_spec.strategy_name} does not support tensor parallelism")
+    if pp_size > 1 and not strategy_spec.supports_pp:
+        raise ValueError(f"{strategy_spec.strategy_name} does not support pipeline parallelism")
+    if cp_size > 1 and not strategy_spec.supports_cp:
+        raise ValueError(f"{strategy_spec.strategy_name} does not support context parallelism")
+    if ep_size > 1 and not strategy_spec.supports_ep:
+        raise ValueError(f"{strategy_spec.strategy_name} does not support expert parallelism")
+
+    if strategy_spec.strategy_name == "fsdp2":
+        dp_size = _resolve_dp_size(
+            dp_size_opt,
+            effective_world_size=effective_world_size,
+            non_dp_size=tp_size * cp_size * pp_size,
+            expression="tp_size * cp_size * pp_size",
+            factors=(tp_size, cp_size, pp_size),
+        )
+        if dp_size % dp_replicate_size != 0:
+            raise ValueError("dp_size must be a multiple of dp_replicate_size")
+        if dp_replicate_size >= dp_size and dp_replicate_size != 1:
+            raise ValueError(
+                f"dp_replicate_size={dp_replicate_size} must be less than dp_size={dp_size} "
+                "since DDP usecase is not supported by FSDP2"
+            )
+        dp_shard_size = dp_size // dp_replicate_size
+        non_pp_size = dp_size * cp_size * tp_size
+        if non_pp_size % ep_size != 0:
+            raise ValueError(f"{non_pp_size=} must be a multiple of {ep_size=}")
+        if ep_size > 1:
+            ep_shard_size = non_pp_size // ep_size
+            moe_mesh_shape: tuple[int, int] | None = (ep_shard_size, ep_size)
+            moe_mesh_names: tuple[MeshAxisName, MeshAxisName] | None = (MeshAxisName.EP_SHARD, MeshAxisName.EP)
+        else:
+            ep_shard_size = 1
+            moe_mesh_shape = None
+            moe_mesh_names = None
+        return ResolvedMeshTopology(
+            strategy_name="fsdp2",
+            world_size=validated_world_size,
+            effective_world_size=effective_world_size,
+            dp_size=dp_size,
+            dp_replicate_size=dp_replicate_size,
+            dp_shard_size=dp_shard_size,
+            cp_size=cp_size,
+            tp_size=tp_size,
+            pp_size=pp_size,
+            ep_size=ep_size,
+            ep_shard_size=ep_shard_size,
+            root_mesh_shape=(pp_size, dp_replicate_size, dp_shard_size, cp_size, tp_size),
+            root_mesh_names=(
+                MeshAxisName.PP,
+                MeshAxisName.DP_REPLICATE,
+                MeshAxisName.DP_SHARD,
+                MeshAxisName.CP,
+                MeshAxisName.TP,
+            ),
+            root_flattened_axes=(
+                (MeshAxisName.DP, (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD)),
+                (MeshAxisName.DP_SHARD_CP, (MeshAxisName.DP_SHARD, MeshAxisName.CP)),
+                (MeshAxisName.DP_CP, (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD, MeshAxisName.CP)),
+            ),
+            moe_mesh_shape=moe_mesh_shape,
+            moe_mesh_names=moe_mesh_names,
+            ranks=validated_ranks,
+        )
+
+    if strategy_spec.strategy_name == "megatron_fsdp":
+        dp_size = _resolve_dp_size(
+            dp_size_opt,
+            effective_world_size=effective_world_size,
+            non_dp_size=tp_size * cp_size,
+            expression="tp_size * cp_size",
+            factors=(tp_size, cp_size),
+        )
+        return ResolvedMeshTopology(
+            strategy_name="megatron_fsdp",
+            world_size=validated_world_size,
+            effective_world_size=effective_world_size,
+            dp_size=dp_size,
+            dp_replicate_size=1,
+            dp_shard_size=dp_size,
+            cp_size=cp_size,
+            tp_size=tp_size,
+            pp_size=1,
+            ep_size=1,
+            ep_shard_size=1,
+            root_mesh_shape=(dp_size, cp_size, tp_size),
+            root_mesh_names=(MeshAxisName.DP, MeshAxisName.CP, MeshAxisName.TP),
+            root_flattened_axes=((MeshAxisName.DP_CP, (MeshAxisName.DP, MeshAxisName.CP)),) if cp_size > 1 else (),
+            moe_mesh_shape=None,
+            moe_mesh_names=None,
+            ranks=validated_ranks,
+        )
+
+    if strategy_spec.strategy_name == "ddp":
+        dp_size = _resolve_dp_size(
+            dp_size_opt,
+            effective_world_size=effective_world_size,
+            non_dp_size=1,
+            expression="1",
+            factors=(1,),
+        )
+        return ResolvedMeshTopology(
+            strategy_name="ddp",
+            world_size=validated_world_size,
+            effective_world_size=effective_world_size,
+            dp_size=dp_size,
+            dp_replicate_size=1,
+            dp_shard_size=1,
+            cp_size=1,
+            tp_size=1,
+            pp_size=1,
+            ep_size=1,
+            ep_shard_size=1,
+            root_mesh_shape=None,
+            root_mesh_names=None,
+            root_flattened_axes=(),
+            moe_mesh_shape=None,
+            moe_mesh_names=None,
+            ranks=validated_ranks,
+        )
+
+    raise ValueError(f"Unknown distributed strategy name: {strategy_spec.strategy_name!r}")
+
+
 def _create_device_meshes(
     strategy_config: DistributedStrategyConfig,
     parallelism: ParallelismSizes,
     *,
     world_size: int,
     timeout_minutes: int | None = None,
-    ranks: list[int] | tuple[int, ...] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> tuple[DeviceMesh | None, DeviceMesh | None]:
     """Create raw device meshes based on distributed config type."""
-    if (
-        parallelism.dp_replicate_size is not None
-        and parallelism.dp_replicate_size > 1
-        and not isinstance(strategy_config, FSDP2Config)
-    ):
-        raise ValueError("dp_replicate_size is only supported with FSDP2Config")
+    if not isinstance(strategy_config, (FSDP2Config, MegatronFSDPConfig, DDPConfig)):
+        raise ValueError(f"Unknown distributed strategy config type: {type(strategy_config)}")
 
-    if isinstance(strategy_config, FSDP2Config):
+    strategy_spec = strategy_config.sharding_spec()
+    if strategy_spec.strategy_name == "fsdp2":
         return _create_fsdp2_device_mesh(
             parallelism,
             world_size=world_size,
             timeout_minutes=timeout_minutes,
             ranks=ranks,
         )
-    elif isinstance(strategy_config, MegatronFSDPConfig):
-        _require_size_one("megatron_fsdp", parallelism.pp_size, "pipeline parallelism")
-        _require_size_one("megatron_fsdp", parallelism.ep_size, "expert parallelism")
+    if strategy_spec.strategy_name == "megatron_fsdp":
         mesh = _create_megatron_fsdp_device_mesh(
             parallelism,
             world_size=world_size,
@@ -92,33 +364,13 @@ def _create_device_meshes(
             ranks=ranks,
         )
         return mesh, None
-    elif isinstance(strategy_config, DDPConfig):
-        _require_size_one("ddp", parallelism.tp_size, "tensor parallelism")
-        _require_size_one("ddp", parallelism.pp_size, "pipeline parallelism")
-        _require_size_one("ddp", parallelism.cp_size, "context parallelism")
-        _require_size_one("ddp", parallelism.ep_size, "expert parallelism")
-        return None, None
-    else:
-        raise ValueError(f"Unknown distributed strategy config type: {type(strategy_config)}")
-
-
-def _infer_dp_size(
-    dp_size: int | None,
-    *,
-    world_size: int,
-    non_dp_size: int,
-    expression: str,
-    factors: tuple[int, ...],
-) -> int:
-    if dp_size is not None and dp_size > 0:
-        return dp_size
-
-    if world_size % non_dp_size != 0:
-        factors_str = " * ".join(str(factor) for factor in factors)
-        raise ValueError(
-            f"world_size ({world_size}) must be divisible by ({expression}) ({factors_str} = {non_dp_size})"
-        )
-    return world_size // non_dp_size
+    resolve_mesh_topology(
+        strategy_spec,
+        parallelism,
+        world_size=world_size,
+        ranks=ranks,
+    )
+    return None, None
 
 
 def _mesh_device_type() -> str:
@@ -132,7 +384,7 @@ def _init_named_mesh(
     spec: _MeshSpec,
     *,
     timeout_minutes: int | None = None,
-    ranks: list[int] | tuple[int, ...] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> DeviceMesh:
     _validate_mesh_spec(spec)
     device_type = _mesh_device_type()
@@ -153,13 +405,6 @@ def _init_named_mesh(
             backend_override=backend_override,
         )
     else:
-        expected_size = 1
-        for size in spec.shape:
-            expected_size *= size
-        if len(ranks) != expected_size:
-            raise ValueError(f"mesh ranks ({len(ranks)}) must match mesh size ({expected_size})")
-        if len(set(ranks)) != len(ranks):
-            raise ValueError("mesh ranks must be unique")
         device_mesh = DeviceMesh(
             device_type=device_type,
             mesh=torch.tensor(ranks, dtype=torch.int64).reshape(spec.shape),
@@ -211,7 +456,9 @@ def _can_reuse_default_group(group_size: int) -> bool:
 
 def _validate_mesh_spec(spec: _MeshSpec) -> None:
     for shape, axis in zip(spec.shape, spec.axes):
-        assert isinstance(shape, int), f"Expected {axis} to be an int, but got {type(shape)}"
+        assert isinstance(shape, int) and not isinstance(shape, bool), (
+            f"Expected {axis} to be an int, but got {type(shape)}"
+        )
         assert shape > 0, f"Expected {axis} > 0, got {shape}"
 
 
@@ -248,7 +495,7 @@ def _register_flattened_axes_for_rank_subset(
     device_mesh: DeviceMesh,
     spec: _MeshSpec,
     *,
-    ranks: list[int] | tuple[int, ...],
+    ranks: Sequence[int],
     timeout_minutes: int | None,
 ) -> None:
     """Register flattened axes without slicing a mesh on non-member ranks.
@@ -299,65 +546,33 @@ def _create_fsdp2_device_mesh(
     *,
     world_size: int,
     timeout_minutes: int | None = None,
-    ranks: list[int] | tuple[int, ...] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> tuple[DeviceMesh, DeviceMesh | None]:
     """Create the FSDP2 root mesh and optional MoE mesh."""
-    tp_size = _degree(parallelism.tp_size)
-    cp_size = _degree(parallelism.cp_size)
-    pp_size = _degree(parallelism.pp_size)
-    ep_size = _degree(parallelism.ep_size)
-    dp_replicate_size = _degree(parallelism.dp_replicate_size)
-    dp_size = _infer_dp_size(
-        parallelism.dp_size,
+    topology = resolve_mesh_topology(
+        _FSDP2_DEFAULT_SPEC,
+        parallelism,
         world_size=world_size,
-        non_dp_size=tp_size * cp_size * pp_size,
-        expression="tp_size * cp_size * pp_size",
-        factors=(tp_size, cp_size, pp_size),
-    )
-
-    if dp_size % dp_replicate_size != 0:
-        raise ValueError("dp_size must be a multiple of dp_replicate_size")
-    if dp_replicate_size >= dp_size and dp_replicate_size != 1:
-        raise ValueError(
-            f"dp_replicate_size={dp_replicate_size} must be less than dp_size={dp_size} "
-            "since DDP usecase is not supported by FSDP2"
-        )
-
-    non_pp_size = dp_size * cp_size * tp_size
-    if non_pp_size % ep_size != 0:
-        raise ValueError(f"{non_pp_size=} must be a multiple of {ep_size=}")
-    ep_shard_size = non_pp_size // ep_size if ep_size < non_pp_size else 1
-    dp_shard_size = dp_size // dp_replicate_size
-
-    device_mesh = _init_named_mesh(
-        _MeshSpec(
-            shape=(pp_size, dp_replicate_size, dp_shard_size, cp_size, tp_size),
-            axes=(
-                MeshAxisName.PP,
-                MeshAxisName.DP_REPLICATE,
-                MeshAxisName.DP_SHARD,
-                MeshAxisName.CP,
-                MeshAxisName.TP,
-            ),
-            flattened_axes={
-                MeshAxisName.DP: (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD),
-                MeshAxisName.DP_SHARD_CP: (MeshAxisName.DP_SHARD, MeshAxisName.CP),
-                MeshAxisName.DP_CP: (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD, MeshAxisName.CP),
-            },
-        ),
-        timeout_minutes=timeout_minutes,
         ranks=ranks,
+    )
+    root_spec = topology._root_mesh_spec()
+    if root_spec is None:
+        raise RuntimeError("Resolved FSDP2 topology is missing a root mesh spec")
+    device_mesh = _init_named_mesh(
+        root_spec,
+        timeout_minutes=timeout_minutes,
+        ranks=topology.ranks,
     )
 
     moe_mesh = None
-    if ep_size > 1:
+    if topology.moe_mesh_shape is not None:
         moe_mesh = _create_moe_mesh(
             device_mesh,
-            ep_shard_size=ep_shard_size,
-            ep_size=ep_size,
-            pp_size=pp_size,
+            ep_shard_size=topology.ep_shard_size,
+            ep_size=topology.ep_size,
+            pp_size=topology.pp_size,
             timeout_minutes=timeout_minutes,
-            ranks=ranks,
+            ranks=topology.ranks,
         )
 
     return device_mesh, moe_mesh
@@ -368,27 +583,22 @@ def _create_megatron_fsdp_device_mesh(
     *,
     world_size: int,
     timeout_minutes: int | None = None,
-    ranks: list[int] | tuple[int, ...] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> DeviceMesh:
     """Create the Megatron FSDP mesh."""
-    tp_size = _degree(parallelism.tp_size)
-    cp_size = _degree(parallelism.cp_size)
-    dp_size = _infer_dp_size(
-        parallelism.dp_size,
+    topology = resolve_mesh_topology(
+        _MEGATRON_FSDP_DEFAULT_SPEC,
+        parallelism,
         world_size=world_size,
-        non_dp_size=tp_size * cp_size,
-        expression="tp_size * cp_size",
-        factors=(tp_size, cp_size),
-    )
-
-    return _init_named_mesh(
-        _MeshSpec(
-            shape=(dp_size, cp_size, tp_size),
-            axes=(MeshAxisName.DP, MeshAxisName.CP, MeshAxisName.TP),
-            flattened_axes={MeshAxisName.DP_CP: (MeshAxisName.DP, MeshAxisName.CP)} if cp_size > 1 else {},
-        ),
-        timeout_minutes=timeout_minutes,
         ranks=ranks,
+    )
+    root_spec = topology._root_mesh_spec()
+    if root_spec is None:
+        raise RuntimeError("Resolved MegatronFSDP topology is missing a root mesh spec")
+    return _init_named_mesh(
+        root_spec,
+        timeout_minutes=timeout_minutes,
+        ranks=topology.ranks,
     )
 
 
@@ -399,7 +609,7 @@ def _create_moe_mesh(
     ep_size: int,
     pp_size: int = 1,
     timeout_minutes: int | None = None,
-    ranks: list[int] | tuple[int, ...] | None = None,
+    ranks: Sequence[int] | None = None,
 ) -> DeviceMesh:
     non_pp_axes = (MeshAxisName.DP_REPLICATE, MeshAxisName.DP_SHARD, MeshAxisName.CP, MeshAxisName.TP)
     if ranks is not None:
