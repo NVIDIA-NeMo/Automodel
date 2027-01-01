@@ -20,8 +20,8 @@ Review the code before loading it.
 
 | Recipe | GB200 GPUs | Global batch | Learning rate | Schedule |
 | --- | ---: | ---: | ---: | --- |
-| [MedPix-VQA LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml) | 1 | 1 example | 2e-4 | 100 steps |
-| [MedPix-VQA full SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_full.yaml) | 16 | 16 examples | 1e-5 | 100 steps |
+| [MedPix-VQA LoRA](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml) | 1 | 1 pack | 2e-4 | 100 steps |
+| [MedPix-VQA full SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_full.yaml) | 16 | 16 packs | 1e-5 | 100 steps |
 | [Tulu-3 SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_tulu3_packed_256k_cp8_ep8.yaml) | 32 | 8 packs | 1e-5 | 100 steps |
 | [Riemann math SFT](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_riemann_packed_256k_cp8_ep8.yaml) | 32 | 4 packs | 2e-5 peak | 1 epoch |
 
@@ -44,8 +44,13 @@ or omit `--wandb.enable true` to use the recipes' default of local logging.
 ### MedPix-VQA LoRA
 
 Start with [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) on one GPU.
-Set `MEDPIX_DATASET` to use a local copy. Both MedPix recipes dynamically pad each batch
-to preserve expanded image tokens.
+Set `MEDPIX_DATASET` to use a local copy. Both MedPix recipes pack multiple image-question-answer
+pairs into 4,096 positions for training. They use the native Omni V3 model with Transformer
+Engine attention. THD packing passes conversation boundaries to attention and the Mamba
+sequence mixer. Both recipes set `packed_sequence.sequence_alignment` to 128 so each
+conversation begins on a new Mamba scan chunk. Alignment padding is excluded from loss.
+Keep each image and its expanded placeholder tokens together by leaving
+truncation disabled.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 automodel examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_medpix_lora.yaml \
@@ -92,11 +97,14 @@ torchrun --nnodes=8 --nproc-per-node=4 --node-rank="$NODE_RANK" \
 ```
 
 MedPix full SFT trains the vision encoder, projector and language model with FSDP2 and
-expert parallelism (EP) of 4. The two text recipes freeze the media towers and use
-context parallelism (CP) of 8 and EP of 8. They require HybridEP and Transformer Engine
-support for packed THD attention. Each pack has 262,144 positions, or 32,768 per CP rank.
+expert parallelism (EP) of 4. It keeps parameters gathered after the forward pass because
+different ranks can process different numbers of images. This uses additional memory.
 
-- [Tulu-3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) uses a constant learning rate.
+The two text recipes freeze the media towers and use
+context parallelism (CP) of 8 and EP of 8. They require HybridEP and Transformer Engine
+support for packed THD attention. Each text pack has 262,144 positions, or 32,768 per CP rank.
+
+- [Tulu-3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) uses a constant learning rate after warmup.
   The 100-step schedule consumes 800 shuffled packs from a pool of 3,703.
 - [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT) follows the
   [Dory reasoning example](/recipes-e2e-examples/dory2-riemann). The template supervises
@@ -120,10 +128,13 @@ The light line shows each optimizer step and the dark line shows the mean of the
 latest ten steps. Steps start at one and each panel uses its own loss scale.
 Compare trends within a run because batch sizes and supervised tokens differ.
 
-### MedPix-VQA
+### MedPix-VQA (Unpacked Baselines)
 
-The LoRA curve and reload result below come from an earlier Hugging Face run that
-kept the routed experts frozen. The current native recipe trains their adapters too.
+These two 100-step runs used dynamic padding with one example per GPU per microbatch.
+LoRA used the Hugging Face implementation with frozen routed experts. The current native
+recipe also trains adapters on routed experts. Full SFT used native SDPA attention.
+The current recipes use packing, so each step can include more examples and the
+loss curves can differ.
 
 ![MedPix training loss over 100 steps. The ten-step mean fell from 2.0493 to 1.4858 for LoRA and from 1.8075 to 1.3846 for full SFT.](./bolt-3-6-medpix-loss.png)
 
@@ -143,9 +154,9 @@ The cause of that difference is unresolved.
 | Tulu-3 SFT | 100 | 0.6788 | 0.6351 |
 | Riemann math SFT | 217 | 0.9243 | 0.7475 |
 
-The text runs used zero data loader workers. The example YAMLs use four workers.
-To reproduce the runs, set `dataloader.num_workers` to 0 and `dataloader.persistent_workers`
-to `false`. Neither text run included held-out evaluation or a checkpoint reload.
+The text runs set `dataloader.num_workers` to 0 and `dataloader.persistent_workers` to `false`.
+In the current VLM loader, zero selects the worker count automatically. The text recipes
+set four persistent workers explicitly. Neither text run included held-out evaluation or a checkpoint reload.
 The distributed recipes save sharded safetensors under `vlm_checkpoints/` and omit optimizer state.
 
 ## Model Reference

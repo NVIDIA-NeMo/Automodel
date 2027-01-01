@@ -323,6 +323,31 @@ class TestNeatPackDatasetVlm:
         assert packed[0]["seq_lens"] == [3]
         assert packed[0]["seq_lens_padded"] == [8]
 
+    @pytest.mark.parametrize(("cp_size", "multiple"), [(1, 128), (8, 128), (3, 384)])
+    def test_thd_document_alignment(self, cp_size: int, multiple: int) -> None:
+        config = NeatPackConfig(pack_size=768, packing_format="thd", sequence_alignment=128)
+        packed = config.build(
+            dataset=_FakeDataset([_make_vlm_sample(4) for _ in range(3)]),
+            padding_idx=0,
+            ds_raw=[{"_text_tokens": 4, "conversation": []} for _ in range(3)],
+            cp_size=cp_size,
+        )
+        count = min(3, 768 // multiple)
+        assert len(packed) == (3 + count - 1) // count
+        assert packed[0]["seq_lens"] == [3] * count
+        assert packed[0]["seq_lens_padded"] == [multiple] * count
+        assert packed[0]["labels"][3:multiple].eq(-100).all()
+
+    def test_invalid_thd_document_alignment(self) -> None:
+        with pytest.raises(ValueError, match="positive integer"):
+            NeatPackConfig(packing_format="thd", sequence_alignment=0)
+        with pytest.raises(ValueError, match="requires THD"):
+            NeatPackConfig(sequence_alignment=128)
+        with pytest.raises(ValueError, match="pack_size must be divisible"):
+            NeatPackConfig(pack_size=256, packing_format="thd", sequence_alignment=128).build(
+                dataset=_FakeDataset([]), padding_idx=0, cp_size=3
+            )
+
     def test_thd_config_rejects_mrope_cp_and_unaligned_collate_length(self):
         with pytest.raises(NotImplementedError, match="multi-axis mRoPE"):
             NeatPackConfig(pack_size=16, packing_format="thd").build(
@@ -332,7 +357,7 @@ class TestNeatPackDatasetVlm:
                 cp_size=2,
             )
 
-        with pytest.raises(ValueError, match=r"collate_max_length must be divisible by 2 \* cp_size"):
+        with pytest.raises(ValueError, match="collate_max_length must be divisible by the combined sequence alignment"):
             NeatPackConfig(pack_size=10, collate_max_length=10, packing_format="thd").build(
                 dataset=_FakeDataset([]),
                 padding_idx=0,

@@ -15,8 +15,8 @@
 # MedPix-VQA for a trusted local Omni V3 BF16 checkpoint with a hybrid language model.
 # Set OMNI_MODEL to a shared path containing the model, processor and tokenizer.
 # MEDPIX_DATASET optionally selects a local copy of mmoukouba/MedPix-VQA.
-# Dynamic padding avoids cutting through expanded image tokens. Check maximum
-# lengths and memory on your export. Enable W&B with --wandb.enable true.
+# THD packing isolates conversations in attention and Mamba. Requires Transformer Engine.
+# Enable W&B with --wandb.enable true.
 # Full SFT on 16 GPUs with native EP4. Launch on each of four 4-GPU nodes.
 #   torchrun --nnodes=4 --nproc-per-node=4 --node-rank="$NODE_RANK" \
 #     --master-addr="$MASTER_ADDR" --master-port=29500 -m nemo_automodel.cli.app \
@@ -57,7 +57,7 @@ model:
     dispatcher: torch
     dispatcher_share_token_dispatcher: false
     experts: torch_mm
-    attn: sdpa
+    attn: te
     linear: torch
     rms_norm: torch_fp32
     rope_fusion: false
@@ -87,10 +87,10 @@ distributed:
   ep_size: 4
   sequence_parallel: false
   activation_checkpointing: true
-  reshard_after_forward: true
+  reshard_after_forward: false
   defer_fsdp_grad_sync: false
   moe:
-    reshard_after_forward: true
+    reshard_after_forward: false
 
 freeze_config:
   freeze_language_model: false
@@ -104,12 +104,22 @@ dataset:
   _target_: nemo_automodel.components.datasets.vlm.datasets.make_medpix_dataset
   path_or_dataset: ${MEDPIX_DATASET,mmoukouba/MedPix-VQA}
   split: train
+  truncate: false
+  inject_fake_images: false
+
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  # Start each conversation on a new Mamba scan chunk.
+  sequence_alignment: 128
+  pack_size: 4096
+  collate_max_length: 4096
+  packing_ratio: 0.9
+  drop_long_samples: false
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
   num_workers: 0
-  collate_fn:
-    _target_: nemo_automodel.components.datasets.vlm.collate_fns.nemotron_omni_collate_fn
   drop_last: true
 
 validation_dataset:
