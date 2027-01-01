@@ -13,6 +13,9 @@
 # limitations under the License.
 
 
+import json
+from pathlib import Path
+
 import pytest
 
 from nemo_automodel.components.models.river1.config import River1Config
@@ -61,3 +64,42 @@ def varlen_backend(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPat
         monkeypatch.setenv("NVTE_UNFUSED_ATTN", "0")
         monkeypatch.setenv("NVTE_FUSED_ATTN", "1")
     return request.param
+
+
+def _write_engram_asset(path: Path, *, released: bool = False) -> Path:
+    # First head for each n-gram order from the published layer 1 asset.
+    primes = [30555509, 30555649, 30555809] if released else [5, 7, 11]
+    offsets = [0, 244444534, 488890312] if released else [0, 5, 12]
+    path.write_text(
+        json.dumps(
+            {
+                "hash_algorithm": "splitmix64-multiplicative-xor-v1",
+                "heads": 1,
+                "max_ngram": 4,
+                "pad_compressed_id": 79495,
+                "token_map": list(range(12)),
+                "layers": [
+                    {
+                        "layer": 1,
+                        "rows": 733337300 if released else 23,
+                        "multipliers": [12944562661429, 83694578352269, 937845861741, 87943676100345],
+                        "primes": primes,
+                        "offsets": offsets,
+                    }
+                ],
+            }
+        )
+    )
+    return path
+
+
+@pytest.fixture
+def engram_asset(tmp_path: Path) -> Path:
+    """Write the 23-row Engram table metadata used by tiny_config."""
+    return _write_engram_asset(tmp_path / "engram.json")
+
+
+@pytest.fixture
+def released_engram_asset(tmp_path: Path) -> Path:
+    """Keep the published layer 1 hash parameters for the address regression test."""
+    return _write_engram_asset(tmp_path / "engram.json", released=True)
