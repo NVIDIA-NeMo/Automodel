@@ -64,7 +64,7 @@ import torch
 from PIL import Image
 from tqdm import tqdm
 
-from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import MultiTierBucketCalculator
+from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import MultiTierBucketCalculator, resize_to_cover
 from tools.diffusion.data.hf_dataset_export import HFDatasetMediaMapping, materialize_hf_dataset
 from tools.diffusion.processors import (
     BaseModelProcessor,
@@ -178,7 +178,7 @@ def _init_worker(processor_name: str, model_name: str, gpu_id: int, max_pixels: 
 def _load_all_captions(
     image_files: List[Path], caption_field: str = "internvl", verbose: bool = True
 ) -> Dict[str, str]:
-    """Pre-load all captions from JSONL files. Returns filename->caption dict."""
+    """Pre-load all captions from JSONL files. Returns media path->caption dict."""
     from tools.diffusion.processors.caption_loaders import JSONLCaptionLoader
 
     loader = JSONLCaptionLoader(jsonl_suffix="_internvl.json")
@@ -277,7 +277,7 @@ def _process_shard_on_gpu(
     results = []
     for image_path in tqdm(image_files, desc=f"GPU {gpu_id}", position=gpu_id):
         # Get caption from cache (or None if not found)
-        caption = caption_cache.get(image_path.name)
+        caption = caption_cache.get(str(image_path))
         result = _process_image((str(image_path), output_dir, verify, caption))
         if result:
             results.append(result)
@@ -522,11 +522,7 @@ def _extract_evenly_spaced_frames(
 
         # Resize and optionally center crop
         if center_crop:
-            # Calculate scale to cover target area
-            scale = max(target_width / orig_width, target_height / orig_height)
-            new_width = int(orig_width * scale)
-            new_height = int(orig_height * scale)
-
+            new_width, new_height = resize_to_cover(orig_width, orig_height, target_width, target_height)
             frame = cv2.resize(frame, (new_width, new_height), interpolation=interpolation)
 
             # Center crop
@@ -881,7 +877,7 @@ def _process_video_shard_on_gpu(
 
     results = []
     for video_path in tqdm(video_files, desc=f"GPU {gpu_id}", position=gpu_id):
-        caption = caption_cache.get(video_path.name)
+        caption = caption_cache.get(str(video_path))
         # _process_video now always returns List[Dict] for consistent handling
         results.extend(_process_video((str(video_path), output_dir, caption, video_config)))
 

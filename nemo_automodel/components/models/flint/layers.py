@@ -388,13 +388,16 @@ class FlintAttention(nn.Module):
 class FlintDecoderLayer(nn.Module):
     """Pre-norm attention and a dense or shared NeMo MoE, each with a residual."""
 
-    def __init__(self, config: FlintConfig, layer_idx: int, backend: BackendConfig) -> None:
+    def __init__(
+        self, config: FlintConfig, layer_idx: int, backend: BackendConfig, *, enable_routing_replay: bool = False
+    ) -> None:
         """Construct one block using the explicit dense/MoE schedule.
 
         Args:
             config: Typed Flint architecture and CE-only training settings.
             layer_idx: Index into the configured layer schedule.
             backend: Supported eager/torch settings; passed to shared components.
+            enable_routing_replay: Record or replay expert selections on sparse layers.
         """
         super().__init__()
         self.self_attn = FlintAttention(config, layer_idx, backend)
@@ -429,6 +432,7 @@ class FlintDecoderLayer(nn.Module):
                 n_expert_groups=0,
                 n_limited_groups=0,
                 train_gate=True,
+                enable_routing_replay=enable_routing_replay,
                 gate_bias_update_factor=0.0,
                 aux_loss_coeff=0.0,
                 score_func="sigmoid_with_bias",

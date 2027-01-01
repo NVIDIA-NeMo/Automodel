@@ -64,6 +64,8 @@ from __future__ import annotations
 
 import torch
 
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
+
 
 def _block_ids(num_positions: int, block_size: int, device: torch.device) -> torch.Tensor:
     """Response-relative block index for each of ``num_positions`` positions."""
@@ -210,11 +212,4 @@ def build_block_diffusion_training_mask(
     if dtype is None:
         return keep, keep_sliding
 
-    return _to_additive(keep, dtype), _to_additive(keep_sliding, dtype)
-
-
-def _to_additive(keep: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    """Convert a boolean keep-mask to an additive mask (0 / -inf)."""
-    additive = torch.zeros(keep.shape, dtype=dtype, device=keep.device)
-    additive.masked_fill_(~keep, torch.finfo(dtype).min)
-    return additive
+    return convert_bool_4d_mask_to_additive(keep, dtype), convert_bool_4d_mask_to_additive(keep_sliding, dtype)

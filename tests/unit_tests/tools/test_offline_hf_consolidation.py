@@ -18,6 +18,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import torch
+from transformers import AutoConfig, LlamaConfig
 
 
 def test_copy_metadata_files_copies_and_preserves_source(tmp_path):
@@ -42,6 +44,23 @@ def test_copy_metadata_files_copies_and_preserves_source(tmp_path):
     assert (out_dir / "config.json").exists()
     # Mapping file should not be copied into the output directory here
     assert not (out_dir / "fqn_to_file_index_mapping.json").exists()
+
+
+@pytest.mark.parametrize("config_name", ["config.json", "config.v5.json"])
+def test_cast_dtype_is_the_dtype_transformers_reads_from_the_exported_config(tmp_path: Path, config_name: str) -> None:
+    """The checkpointer writes ``dtype``, which Transformers prefers over the older ``torch_dtype`` key."""
+    from tools.offline_hf_consolidation import copy_metadata_files
+
+    meta_dir = tmp_path / ".hf_metadata"
+    out_dir = tmp_path / "out"
+    meta_dir.mkdir()
+    out_dir.mkdir()
+    (meta_dir / config_name).write_text(LlamaConfig(dtype=torch.float32).to_json_string(use_diff=False))
+
+    copy_metadata_files(str(meta_dir), str(out_dir), cast_dtype=torch.bfloat16)
+
+    assert AutoConfig.from_pretrained(out_dir / config_name).dtype == torch.bfloat16
+    assert AutoConfig.from_pretrained(meta_dir / config_name).dtype == torch.float32
 
 
 @pytest.mark.cpu_only

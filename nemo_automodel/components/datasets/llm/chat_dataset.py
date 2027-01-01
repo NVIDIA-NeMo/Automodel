@@ -224,7 +224,8 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     - Keeps tool_calling fields if present (e.g., tool calls in assistant messages, tool role messages).
     - If content is a list of parts, only keep text parts.
-    - Drops null ``tool_calls``: Arrow-backed rows (HF, Parquet) carry the key on every message.
+    - Drops null and empty ``tool_calls``: Arrow-backed rows (HF, Parquet) carry the key on every message, and some
+      inference servers return an empty list on every reply.
     """
 
     def _normalize_content(value: Any) -> str:
@@ -269,7 +270,9 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
             normalized_function = dict(function)
             if not isinstance(function_arguments, str):
-                normalized_function["arguments"] = json.dumps(function_arguments)
+                arguments_json = json.dumps(function_arguments, ensure_ascii=False)
+                # The tokenizer rejects lone surrogates, so keep those as JSON escapes.
+                normalized_function["arguments"] = arguments_json.encode("utf-8", "backslashreplace").decode("utf-8")
 
             normalized_tool_call = dict(tool_call)
             normalized_tool_call["id"] = tool_call_id
@@ -287,7 +290,7 @@ def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             raise ValueError(f"Unsupported role in messages: {role}")
 
         out["content"] = _normalize_content(m.get("content"))
-        if out.get("tool_calls") is None:
+        if out.get("tool_calls") in (None, []):
             # Chat templates may test `'tool_calls' in message`, so remove the key for every role.
             out.pop("tool_calls", None)
 

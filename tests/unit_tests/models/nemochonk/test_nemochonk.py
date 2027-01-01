@@ -148,6 +148,21 @@ def tiny_params() -> NemoChonkParams:
     return params
 
 
+@pytest.mark.cpu_only
+def test_routing_replay_reaches_shortcut_layers(clean_router_replay_registry: None) -> None:
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+
+    config = NemoChonkConfig(**config_dict_from_params(tiny_params()))
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch")
+    model = NemoChonkForCausalLM.from_config(config, backend, moe_overrides={"enable_routing_replay": True})
+    gate = model.model.language_model.layers["2"].moe.gate
+    assert gate.router_replay is not None
+    with torch.no_grad(), RouterReplay.record():
+        gate.weight.zero_()
+        _, ids, _ = gate(torch.ones(3, config.text_config.hidden_size), torch.ones(3, dtype=torch.bool), None)
+    torch.testing.assert_close(gate.router_replay.recorded_indices, ids)
+
+
 def test_released_params_resolve_to_the_nemochonk_classes(tmp_path: Path) -> None:
     from nemo_automodel import NeMoAutoModelForCausalLM
     from nemo_automodel._transformers.model_init import _init_model, get_hf_config

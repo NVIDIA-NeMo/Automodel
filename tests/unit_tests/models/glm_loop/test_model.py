@@ -4,7 +4,7 @@
 """CPU tests for GLM-5.4's physical-layer recurrence and image rotary layout."""
 
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -14,12 +14,15 @@ from nemo_automodel.components.distributed.pipelining.functional import generate
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig, GlmLoopVisionConfig
 from nemo_automodel.components.models.glm_loop.model import GlmLoopForConditionalGeneration
+from nemo_automodel.components.moe.parallelizer import apply_ac
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.fixture
-def model() -> GlmLoopForConditionalGeneration:
+def _make_model(
+    moe_overrides: dict[str, bool | int | float | str] | None = None, *, loop_cycles: int = 2
+) -> GlmLoopForConditionalGeneration:
     torch.manual_seed(182)
     text = GlmLoopTextConfig(
         dtype="float32",
@@ -29,6 +32,7 @@ def model() -> GlmLoopForConditionalGeneration:
         loop_prelude_layers=1,
         loop_layers=2,
         loop_coda_layers=1,
+        loop_cycles=loop_cycles,
         loop_swa_window=2,
         intermediate_size=64,
         num_attention_heads=2,
@@ -71,9 +75,62 @@ def model() -> GlmLoopForConditionalGeneration:
         dispatcher="torch",
         rope_fusion=False,
     )
-    result = GlmLoopForConditionalGeneration(cfg, backend=backend)
+    result = GlmLoopForConditionalGeneration(cfg, backend=backend, moe_overrides=moe_overrides)
     result.model.init_weights(torch.device("cpu"))
     return result
+
+
+@pytest.fixture
+def model() -> GlmLoopForConditionalGeneration:
+    return _make_model()
+
+
+@pytest.mark.parametrize("moe_only", [False, True], ids=["whole", "moe"])
+@pytest.mark.parametrize("cycles", [2, 3])
+def test_loop_blocks_record_one_route_per_cycle(
+    clean_router_replay_registry: None, moe_only: bool, cycles: int
+) -> None:
+    model = _make_model(moe_overrides={"enable_routing_replay": True}, loop_cycles=cycles)
+    loop = model.config.get_text_config().loop_config
+    assert loop == {"core_start": 1, "core_end": 3, "num_passes": cycles}
+    ids = torch.arange(1, 13)[None]
+    with RouterReplay.record():
+        model(ids)
+    routes = RouterReplay.collect()
+    # Each of the two recurrent gates records [cycles, tokens, experts_per_token].
+    assert [route.shape for route in routes] == [(cycles, 12, 2), (cycles, 12, 2)]
+    # Give each visit distinct valid experts even when the tiny model routes identically.
+    for route in routes:
+        for cycle in range(1, cycles):
+            route[cycle] = (route[0] + cycle) % model.config.text_config.n_routed_experts
+
+    used: list[torch.Tensor] = []
+    gates = [layer.mlp.gate for layer in model.model.layers.values() if layer.is_moe]
+    for gate in gates:
+        gate.register_forward_hook(lambda module, args, output: used.append(output[1]))
+    apply_ac(model, ignore_router=True, moe_only=moe_only, activation_checkpointing_scope="language")
+    with RouterReplay.replay(routes):
+        model(ids.flip(1)).logits.sum().backward()
+    expected = [route[cycle] for cycle in range(cycles) for route in routes]
+    for observed, recorded in zip(used, expected + expected[::-1], strict=True):
+        torch.testing.assert_close(observed, recorded)
+    for gate in gates:
+        grad = gate.weight.grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("layer_id", ["0", "2"])
+def test_initialize_weights_keeps_indexer_k_norm_in_fp32(model: GlmLoopForConditionalGeneration, layer_id: str) -> None:
+    indexer = model.model.layers[layer_id].self_attn.indexer
+    assert indexer.wk.weight.dtype == indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+
+    # A final dtype check alone would also pass if initialization cast the norm to BF16 and restored it.
+    with patch.object(indexer.k_norm, "_apply", wraps=indexer.k_norm._apply) as apply_norm:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=torch.bfloat16)
+
+    apply_norm.assert_not_called()
+    assert indexer.k_norm.weight.dtype == indexer.k_norm.bias.dtype == torch.float32
+    assert indexer.wk.weight.dtype == indexer.wq_b.weight.dtype == torch.bfloat16
 
 
 def test_logits_and_gradients_match_explicit_two_pass_equations(model):
@@ -128,18 +185,26 @@ def test_loop_attention_combines_selected_prefix_and_local_window(model):
         torch.testing.assert_close(actual[-1], expected)
 
 
-def test_image_features_reach_the_decoder_and_vision_gradients(model):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_image_features_reach_the_decoder_and_vision_gradients(
+    model: GlmLoopForConditionalGeneration, dtype: torch.dtype
+) -> None:
+    if dtype == torch.bfloat16:
+        model.initialize_weights(buffer_device=torch.device("cpu"), dtype=dtype)
     ids = torch.tensor([[1, 39, 39, 39, 39, 2]])
     grid = torch.tensor([[1, 4, 4]])
     positions = torch.tensor([[[0, 1, 1, 1, 1, 3]], [[0, 1, 1, 2, 2, 3]], [[0, 1, 2, 1, 2, 3]]])
-    pixels = torch.randn(16, 12, requires_grad=True)
+    pixels = torch.randn(16, 12, dtype=dtype, requires_grad=True)
     output = model(ids, pixel_values=pixels, image_grid_thw=grid)
-    with torch.no_grad():
+    # Compare BF16 positions on the same grad-mode-dependent compilation path.
+    with torch.set_grad_enabled(dtype == torch.bfloat16):
         explicit = model(ids, position_ids=positions, pixel_values=pixels, image_grid_thw=grid)
     torch.testing.assert_close(output.logits, explicit.logits)
     output.logits[..., -1, :].square().sum().backward()
     assert pixels.grad.abs().sum() > 0
     assert model.model.visual.patch_embed.proj.weight.grad.abs().sum() > 0
+    attn = model.model.visual.blocks[0].attn
+    assert attn.k_norm.weight.dtype == attn.q_norm.weight.dtype == attn.qkv.weight.dtype == dtype
 
 
 def test_released_mrope_frequencies_and_axes(model):

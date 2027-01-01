@@ -65,6 +65,20 @@ class TestResolveLmdbImage:
         # Only one open call — second access uses cache
         self.fake_lmdb_mod.open.assert_called_once()
 
+    def test_an_existing_file_with_colons_in_its_path_is_not_an_lmdb(self, tmp_path):
+        folder = tmp_path / "Code::Blocks"
+        folder.mkdir()
+        Image.new("RGB", (7, 5)).save(folder / "screen.png")
+
+        def load(path):
+            example = {"conversation": [{"role": "user", "content": [{"type": "image", "image": path}]}]}
+            return vlm_utils._preload_media(example)["conversation"][0]["content"][0]["image"]
+
+        assert load(str(folder / "screen.png")).size == (7, 5)
+        self.fake_lmdb_mod.open.assert_not_called()
+        assert load("/data/db.lmdb::0042").size == (4, 4)
+        self.fake_txn.get.assert_called_once_with(b"0042")
+
 
 # ---------------------------------------------------------------------------
 # _build_video_metadata
