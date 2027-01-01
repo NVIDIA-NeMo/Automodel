@@ -1,0 +1,442 @@
+{
+  "source": "large-flow-lms src/lafa/flow_model.py FlowModelWrapper.forward (training)",
+  "ref_baseline_commit": "40885e933dd2798e4589e57a8cf1883839c76f0f",
+  "lafa_head_commit": "626df66413376e6eed66715bb2deb16152c7a2c8",
+  "transformers_version": "5.3.0",
+  "torch_version": "2.10.0",
+  "numpy_version": "2.5.5",
+  "python_version": "3.12.7",
+  "seeds": {
+    "model": 42,
+    "adaln": 43,
+    "batch": 44,
+    "forward": 142
+  },
+  "adaln_noise_std": 0.05,
+  "global_step": 0,
+  "self_cond": false,
+  "noise_sigma": 0.020001506432890892,
+  "dtype": "float32",
+  "device": "cpu",
+  "attn_implementation": "eager",
+  "conversations": [
+    {
+      "prompt_len": 4,
+      "answer_len": 12
+    },
+    {
+      "prompt_len": 3,
+      "answer_len": 7
+    }
+  ],
+  "pad_token_id": 0,
+  "preset": "config/lafa_0.5b.json",
+  "flow_settings": {
+    "bd_size": 4,
+    "noise_scale_mult": 4.0,
+    "time_warp_num_bins": 200,
+    "time_warp_per_position": true,
+    "time_warp_start_step": 500,
+    "warp_uniform_est": true,
+    "warp_est_every": 100,
+    "warp_est_samples": 4,
+    "adaln_init_scale": 0.0,
+    "adaln_no_shift": true,
+    "adaln_gate_init": 1.0,
+    "enable_self_cond": true,
+    "sc_mode": "residual",
+    "sc_drop_rate": 0.5,
+    "freeze_embed": false,
+    "freeze_lm_head": false,
+    "embed_norm_project": true,
+    "ar_loss": true,
+    "ar_loss_weight": 1.0,
+    "flow_ce_weight": 1.0,
+    "denoise_mse_weight": 1.0,
+    "ema_decay": 0.999,
+    "adaln_share_layers": false
+  },
+  "dropped_preset_keys": [
+    "adaln_lr_mult",
+    "adam_beta1",
+    "adam_beta2",
+    "bf16",
+    "block_size",
+    "dataset_name",
+    "ema_start_step",
+    "gradient_accumulation_steps",
+    "gradient_checkpointing",
+    "learning_rate",
+    "logging_steps",
+    "lr_scheduler_type",
+    "max_grad_norm",
+    "model_name_or_path",
+    "num_train_epochs",
+    "output_dir",
+    "per_device_train_batch_size",
+    "report_to",
+    "run_name",
+    "save_every_epoch",
+    "save_steps",
+    "save_total_limit",
+    "seed",
+    "time_warp_hist_every",
+    "time_warp_plot_every",
+    "untie_lm_head",
+    "warmup_ratio",
+    "weight_decay"
+  ],
+  "backbone_config": {
+    "vocab_size": 256,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "max_position_embeddings": 128,
+    "tie_word_embeddings": false
+  },
+  "loss_total": 11.093913078308105,
+  "archive_sha256": "89ca8e5347ffad9302aa355da6560012d078438abc4308ec11f8f433da5f9173",
+  "arrays": {
+    "input_ids": {
+      "shape": [
+        2,
+        16
+      ],
+      "dtype": "int64"
+    },
+    "labels": {
+      "shape": [
+        2,
+        16
+      ],
+      "dtype": "int64"
+    },
+    "t": {
+      "shape": [
+        8
+      ],
+      "dtype": "float32"
+    },
+    "noise": {
+      "shape": [
+        2,
+        16,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "attention_mask": {
+      "shape": [
+        1,
+        1,
+        32,
+        32
+      ],
+      "dtype": "float32"
+    },
+    "position_ids": {
+      "shape": [
+        2,
+        32
+      ],
+      "dtype": "int64"
+    },
+    "logits": {
+      "shape": [
+        2,
+        32,
+        256
+      ],
+      "dtype": "float32"
+    },
+    "loss_flow_ce": {
+      "shape": [],
+      "dtype": "float32"
+    },
+    "loss_ar": {
+      "shape": [],
+      "dtype": "float32"
+    },
+    "loss_denoise_mse": {
+      "shape": [],
+      "dtype": "float32"
+    },
+    "time_embed_t": {
+      "shape": [
+        2,
+        32
+      ],
+      "dtype": "float32"
+    },
+    "time_embed_out": {
+      "shape": [
+        2,
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "adaln0_out": {
+      "shape": [
+        6,
+        2,
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state._embed_init_norm": {
+      "shape": [
+        256,
+        1
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.embed_tokens.weight": {
+      "shape": [
+        256,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.q_proj.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.q_proj.bias": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.k_proj.weight": {
+      "shape": [
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.k_proj.bias": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.v_proj.weight": {
+      "shape": [
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.v_proj.bias": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.self_attn.o_proj.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.mlp.gate_proj.weight": {
+      "shape": [
+        128,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.mlp.up_proj.weight": {
+      "shape": [
+        128,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.mlp.down_proj.weight": {
+      "shape": [
+        64,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.input_layernorm.weight": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.0.post_attention_layernorm.weight": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.q_proj.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.q_proj.bias": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.k_proj.weight": {
+      "shape": [
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.k_proj.bias": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.v_proj.weight": {
+      "shape": [
+        32,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.v_proj.bias": {
+      "shape": [
+        32
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.self_attn.o_proj.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.mlp.gate_proj.weight": {
+      "shape": [
+        128,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.mlp.up_proj.weight": {
+      "shape": [
+        128,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.mlp.down_proj.weight": {
+      "shape": [
+        64,
+        128
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.input_layernorm.weight": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.layers.1.post_attention_layernorm.weight": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.model.norm.weight": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.backbone.lm_head.weight": {
+      "shape": [
+        256,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.time_embed.mlp.0.weight": {
+      "shape": [
+        64,
+        256
+      ],
+      "dtype": "float32"
+    },
+    "state.time_embed.mlp.0.bias": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.time_embed.mlp.2.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.time_embed.mlp.2.bias": {
+      "shape": [
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.adaln_layers.0.adaLN_modulation.1.weight": {
+      "shape": [
+        256,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.adaln_layers.0.adaLN_modulation.1.bias": {
+      "shape": [
+        256
+      ],
+      "dtype": "float32"
+    },
+    "state.adaln_layers.1.adaLN_modulation.1.weight": {
+      "shape": [
+        256,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.adaln_layers.1.adaLN_modulation.1.bias": {
+      "shape": [
+        256
+      ],
+      "dtype": "float32"
+    },
+    "state.sc_lin_a.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.sc_lin_b.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    }
+  }
+}

@@ -217,6 +217,10 @@ MODEL_ARCH_MAPPING = OrderedDict(
             ("nemo_automodel.components.models.mimo_v25.model", "MiMoV2ForCausalLM"),
         ),
         (
+            "LafaForCausalLM",
+            ("nemo_automodel.components.models.lafa.model", "LafaForCausalLM"),
+        ),
+        (
             "LagunaForCausalLM",
             ("nemo_automodel.components.models.laguna.model", "LagunaForCausalLM"),
         ),
@@ -528,6 +532,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "kimi_linear": ("nemo_automodel.components.models.kimi_k3.config", "KimiK3TextConfig"),
     "kimi_linear_48b_a3b": ("nemo_automodel.components.models.kimi_linear.config", "KimiLinear48BConfig"),
     "kimi_vl": ("nemo_automodel.components.models.kimivl.model", "KimiVLConfig"),
+    "lafa": ("nemo_automodel.components.models.lafa.config", "LafaConfig"),
     "laguna": ("nemo_automodel.components.models.laguna.config", "LagunaConfig"),
     "lfm3": ("nemo_automodel.components.models.lfm3.config", "Lfm3Config"),
     "lfm3_vl": ("nemo_automodel.components.models.lfm3.config", "Lfm3VlConfig"),
