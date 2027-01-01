@@ -140,6 +140,12 @@ def collect_expert_loads(
         Dictionary mapping the Gate's qualified module name to its
         :class:`ExpertLoadRecord`. Gates that have not stored a load since
         tracking was enabled are omitted.
+
+        With ``dp_group=None``, each record's ``expert_load`` is the gate's
+        original local count tensor. With a process group, gates in the same
+        model part with the same device and count dtype receive disjoint
+        ``expert_load`` views into a new buffer. The views are independent of
+        the local counts. Keeping any one view alive retains the entire buffer.
     """
     from nemo_automodel.components.moe.layers import Gate
 
