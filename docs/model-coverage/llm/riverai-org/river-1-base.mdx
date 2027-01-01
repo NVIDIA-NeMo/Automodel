@@ -1,0 +1,57 @@
+---
+title: "River-1-Base"
+description: "Fine-tune River-1-Base on packed Tulu 3 with NeMo AutoModel. Compare parallel layouts and Engram memory for full fine-tuning and LoRA."
+slug: model-coverage/large-language-models/riverai-org/River-1-Base
+---
+
+River-1-Base is a 62-layer language model. Each token uses 16 of 1,536 routed experts per layer, alongside two shared experts. The decoder combines local sliding-window attention with periodic global attention and looks up n-gram embeddings in layers 1 and 30 (counting from zero). [Hugging Face checkpoint](https://huggingface.co/riverai-org/River-1-Base)
+
+## Fine-tuning on packed Tulu 3
+
+The recipe trains with FSDP2 and activation checkpointing. Training disables the checkpoint's FP8 and NVFP4 evaluation quantization. The recipe loads model weights with `torch_dtype=bfloat16` and uses FP32 gradient reduction for FSDP2-managed parameters. Transformer Engine's `FusedAdam` runs in AdamW mode. It maintains FP32 master weights using a 16-bit remainder for each BF16 parameter and keeps both Adam moments in FP32. [Packed Tulu 3 recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/river1/river1_base_tulu3_packed.yaml)
+
+Both River recipes use HybridEP for token dispatch and combination, Transformer Engine for THD attention and TileKernels for residual mixing. Install DeepEP with HybridEP support on every node. See the backend settings below for cuDNN selection and tested package versions.
+
+Full fine-tuning uses 256 GPUs across 64 four-GPU nodes, with eight pipeline stages and 32-way expert parallelism. The two stages that hold the n-gram tables each take six decoder layers to account for the additional memory.
+
+The recipe packs shuffled Tulu 3 conversations into 4,096-token sequences with THD metadata. It uses plain Tulu role headers and computes loss on assistant responses, including EOS. Set the packing cache directory to a location shared by all ranks. Keep `cp_size=4` and `tp_size=1`. Each rank takes a contiguous sequence shard. River gathers keys and values across the context group and computes attention only for local queries.
+
+Short convolutions read preceding activations across shard boundaries within the same document. Engram uses up to three preceding tokens to form its four-token n-grams and resets this history at document boundaries. Within each pipeline stage, ranks in the combined data- and context-parallel group (`DP_CP`) share ownership of the Engram table rows.
+
+For a local checkpoint, point both the model and tokenizer at the same snapshot directory. Include the original `engram.json` next to `config.json`. Its token map, hash parameters, and row counts determine which entries are read from the trained tables.
+
+### LoRA on 16 nodes
+
+The [LoRA recipe](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/river1/river1_base_tulu3_packed_lora.yaml) uses 64 GPUs in one expert-parallel group. Each GPU holds 24 of the 1,536 routed experts per layer and a shard of both frozen Engram tables. All ranks run the 62 layers without pipeline parallelism. Four-way context parallelism overlaps expert parallelism. The 16 data replicas each process one pack at a time and accumulate four microbatches per optimizer step, for a global batch of 64.
+
+The recipe uses rank 8 and alpha 16. It adapts the attention query, key, value and output projections, the global MLA compression projection, both latent projections, and the gate, up and down projections of the shared and routed experts. Keep `use_lora_projections: true` when loading the recipe. This exposes the checkpoint's attention matrices as linear layers for adapter injection. The base weights stay frozen. The two frozen Engram shards together take about 6.83 GiB per GPU. Budget separately for activations and communication buffers.
+
+## Backend settings
+
+HybridEP rounds the weighted expert outputs to BF16 before combining them. In the earlier Tulu 3 runs, the Torch dispatcher summed the weighted outputs in FP32 before rounding. This difference can change training results.
+
+River uses Transformer Engine THD attention with a bottom-right causal mask for each document fragment. Set `NVTE_FLASH_ATTN=0`, `NVTE_FUSED_ATTN=1` and `NVTE_UNFUSED_ATTN=0` to select the cuDNN fused backend. River also supports PyTorch CUDA variable-length attention with `attn: torch`. Both paths use document boundaries and the local query range without building a full attention mask. The recipes select TileKernels residual mixing with `mhc: tile_kernels`. River retains its own softmax read gate, post gate and FP32 projection. The CUDA module checks used PyTorch 2.14, TileKernels 1.0.0, TileLang 0.1.11 and apache-tvm-ffi 0.1.11. TileKernels 1.0.0 imports a module that moved in TileLang 0.1.12.
+
+## Engram memory and validation
+
+The two tables contain 733,337,300 and 733,351,712 rows of 160 values each. Each owner rank keeps a contiguous set of rows and answers lookup requests from its pipeline stage. The last rank can own fewer rows. The full table stays sharded during forward and backward.
+
+Each owner accumulates its table gradients in BF16. The table needs 14 bytes per element for training state. This includes two bytes each for the BF16 parameter, its gradient, and the master-weight remainder, plus four bytes for each Adam moment. With 32 owners this amounts to about 47.8 GiB per owner for one table, before activations, temporary buffers, and allocator overhead.
+
+### Full-model validation on Tulu 3
+
+Full fine-tuning and LoRA each completed 100 optimizer steps on the same 6,400 packs with 15,646,458 supervised tokens. Both runs used eager attention, the Torch dispatcher and PyTorch residual mixing. The recipes now select Transformer Engine attention, HybridEP and TileKernels.
+
+- Full fine-tuning used 256 GB300 GPUs with PP8, EP32 and CP4. The native loader mapped all 2,949 checkpoint keys. On the first step, all 32 shards of each Engram table received nonzero gradients. Sampled master weights changed on every shard.
+- LoRA used 64 GB300 GPUs with EP64 and CP4. On the first step, the LoRA B matrices for the routed gate, up and down projections received nonzero gradients and updates on every expert shard in all 62 layers. The base weights stayed frozen.
+
+[River-1 license](https://huggingface.co/riverai-org/River-1-Base/blob/ddbd2d063c14c2d8f905eba3088f02e3214776cc/LICENSE)
+
+## Model Reference
+
+### Model Architecture
+
+| Property | Value |
+| --- | --- |
+| Task | Causal language modeling |
+| Architecture | `River1ForCausalLM` |

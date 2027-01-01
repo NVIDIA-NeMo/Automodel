@@ -458,6 +458,13 @@ navigation:
             contents:
               - page: "Beam-1.0-501B-A23B"
                 path: ../../model-coverage/llm/reflection/beam-1-0-501b-a23b.mdx
+          - section: "River AI"
+            icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRnABAABXRUJQVlA4TGMBAAAvE8AEADXArW3b1FbAZ/Oe+9n4bduo4R9/bEWM3IFtI/ozM7Iy2w3YBbyDtm3b/H9tLSndHbZt5MiaCri7z/lndy+nOdvTf4Vt2yCl4SUk/k9CpBHVEfEVJHxmRRIlIkFCopFEiBBIYj5anhwdlQ59doPmCXN6m/gkTqH69FIpkyxBfGdVNItR0wXPHb/bfNb5hbqToy400D3SlDnwLzThDYwgFTjeeWk0+bjbhih8XJvdb2m/0/ecwVxAkd4FDZJTLd0K38hcWYDIdt7AVvZfnDVTkly1AOKHtSrEuXYtr+978N5ZzqKkj6IY67rFp2G9uKDhXciTZ8fs+x299yw2SI7e4pcH4eFbO2xvuOVsFBTv1pooSFUNz6+qplccgvAF/oe8d/jgJc8+ikGoIoR3szwWNg2TQtxYPzLdByitlg5yK6V0vVl//4mI6qhKJDKoTIzyQpGESiVf/CXJkR5f/C+JAA=="/></svg>'
+            slug: riverai-org
+            path: ../../model-coverage/llm/riverai-org/index.mdx
+            contents:
+              - page: "River-1-Base"
+                path: ../../model-coverage/llm/riverai-org/river-1-base.mdx
           - section: "Stability AI"
             icon: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><image width="20" height="20" href="data:image/webp;base64,UklGRrwBAABXRUJQVlA4TLABAAAvE8AEEK/CNrJtJQd3iDwkJKIAqqUSmqAOd3m04biRJEXKmmVyYW1Z/3978D4PmKGnGEaSFKUB//zMP4tfF6e2bRvb/uzv+9XVbKP++X+7/0FQ7WQkJScbAQjowAAFgAAEIKC8f0IqUZ8cu4ufByp51cMa/21spwxl26xf0Xt6yx9+QLn53vYxfvmIelus+uGgh7PWtPCMmYKrfHT18jL7+R26jIrp5UHJZIv9SwkYqjaJxBQxXZi/oXcnWUVV1lu0Kx+1BONH9/3xkX3J6ePOGioPJVJ/XEqU7fhZ5HLSoi9nF9nxWlYF1nf7+kU1pKl9KM2pFc4EZ4I9Qzxh3K+3YhBDeUP3e39AdgBzqkNVM3U+dO1h20BBtewiINa2bbrK84tt2y/mtxknq/9eYhQQ0f8J4AauZm5DPGbCCUWSiXhqIQiHTIgEvD7PnENE0kF/OBoLzThwQqZeywEHMTGqzUalkEWU5H0C5Ivlr9JSBGmXQKsNxt3nPRsLuyc89sajYffjAbvZibKlC53+z9/v+2Cq2zQH6hYCT28vr8+A1aVypMiR+v/3twGsFdMBVws="/></svg>'
             slug: stabilityai
