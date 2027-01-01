@@ -152,10 +152,11 @@ def tokenize_dataset_parallel(dataset: "torch.utils.data.Dataset | Iterable[dict
 
 
 def _fill_labels_with_cross_entropy_ignore_idx(labels: list[int], loss_mask: list[int]) -> list[int]:
+    masked_labels = list(labels)
     for i, mask in enumerate(loss_mask):
         if mask == 0:
-            labels[i] = CROSS_ENTROPY_IGNORE_IDX
-    return labels
+            masked_labels[i] = CROSS_ENTROPY_IGNORE_IDX
+    return masked_labels
 
 
 def _pad_pack(
@@ -416,7 +417,7 @@ def pack_dataset(
 
     for sample in dataset:
         input_ids, labels = sample["input_ids"], sample["labels"]
-        if loss_mask := sample.pop("loss_mask", None):
+        if loss_mask := sample.get("loss_mask"):
             labels = _fill_labels_with_cross_entropy_ignore_idx(labels, loss_mask)
         # If the dataset outputs samples that are larger than the specified
         # packed_sequence_size and we're unable to split it, user needs to modify
