@@ -282,6 +282,17 @@ class FSDP2Config:
             See ``docs/guides/mixed-precision-training.md`` for the full set of recommended
             patterns and the bf16-storage trap.
         offload_policy (Optional[CPUOffloadPolicy]): CPUOffloadPolicy for CPU offloading.
+        offload_packed_experts (bool): Apply ``offload_policy`` to the packed MoE experts alone, on one
+            rank. The model is prepared as on one GPU without an offload and stays on the device; each
+            module of packed experts (``peft.expert_weight_format: nvfp4`` or ``mxfp4``) is kept in host
+            memory and brought to the device for its own forward and backward pass. For a checkpoint
+            whose packed experts do not fit one GPU beside the rest of the model. Requires
+            ``offload_policy``. Not implemented for a model that prepares one rank with FSDP units of
+            its own.
+        offload_packed_experts_keep_on_device (int): With ``offload_packed_experts``, the number of expert
+            modules, counted from the first layer, left on the device. They take no part in the
+            offload, so the GPU memory left after the rest of the model can hold the experts of that
+            many layers without the host-to-device copy at every pass.
         autocast_dtype (Optional[torch.dtype]): If set, wraps the forward pass in
             ``torch.autocast(device_type="cuda", dtype=autocast_dtype)``.  Use with
             ``output_dtype=float32`` in mp_policy to keep the residual stream in fp32
@@ -336,6 +347,8 @@ class FSDP2Config:
         )
     )
     offload_policy: CPUOffloadPolicy | None = None
+    offload_packed_experts: bool = False
+    offload_packed_experts_keep_on_device: int = 0
     autocast_dtype: torch.dtype | None = None
     activation_checkpointing: ActivationCheckpointingMode = False
     activation_checkpointing_scope: ActivationCheckpointingScope = "all"
@@ -364,6 +377,17 @@ class FSDP2Config:
         )
         if not isinstance(self.multimodal, MultimodalDistributedConfig):
             raise TypeError("FSDP2Config.multimodal must be a MultimodalDistributedConfig instance.")
+        if self.offload_packed_experts and self.offload_policy is None:
+            raise ValueError(
+                "FSDP2Config.offload_packed_experts applies offload_policy to the experts: set offload_policy."
+            )
+        if self.offload_packed_experts_keep_on_device < 0:
+            raise ValueError(
+                "FSDP2Config.offload_packed_experts_keep_on_device is a number of expert modules, "
+                f"got {self.offload_packed_experts_keep_on_device}."
+            )
+        if self.offload_packed_experts_keep_on_device and not self.offload_packed_experts:
+            raise ValueError("FSDP2Config.offload_packed_experts_keep_on_device needs offload_packed_experts=True.")
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert config to dictionary (shallow, preserves policy objects)."""

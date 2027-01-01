@@ -1245,6 +1245,9 @@ class Checkpointer:
             if candidate_parts is not None:
                 part_loaded_model_state_dict = candidate_state_dict
                 checkpoint_load_parts = candidate_parts
+            # The mapping holds the storage of every parameter. FSDP pins an offloaded parameter by a copy when the load
+            # installs it, and the first copy could not be freed while the mapping lives.
+            del candidate_state_dict
 
         safetensors_requires_full_cpu = (
             is_safetensors
@@ -1595,6 +1598,11 @@ class Checkpointer:
             )
         # Omitted module metadata stays local while strict installation still checks real weights.
         state_dict.update(preserved_extra_state)
+        if is_init_step:
+            # DCP wrote the packed codes of experts kept in host memory through their DTensors; the tensors that
+            # from_hf rebuilds are regular ones, which set_model_state_dict cannot copy into a DTensor.
+            for part in model_state.model:
+                state_dict = _fill_one_rank_units(_one_rank_units_beside_unsharded(part), state_dict)
         model_state.load_state_dict(
             state_dict,
             strict=not (
@@ -1625,7 +1633,10 @@ class Checkpointer:
 
     @staticmethod
     def initialize_model_weights(
-        model: torch.nn.Module, device: torch.device, peft_init_method: str | None = None
+        model: torch.nn.Module,
+        device: torch.device,
+        peft_init_method: str | None = None,
+        host_parameters: set[nn.Parameter] | None = None,
     ) -> None:
         """
         Materialize meta-device parameters and initialize model weights.
@@ -1638,6 +1649,8 @@ class Checkpointer:
             model: Model whose weights should be initialized.
             device: Target device for materialized parameters.
             peft_init_method: Initialization method for PEFT adapters (e.g. "xavier").
+            host_parameters: Parameters materialized in host memory instead of on ``device``: those an
+                FSDP offload unit brings to the device itself, when the rest of the model is not offloaded.
         """
         # Only materialize parameters that are actually on the meta device.
         # When the caller sets is_meta_device=True but the model was already
@@ -1646,7 +1659,7 @@ class Checkpointer:
         # weights with uninitialized CUDA memory.
         has_meta_params = any(p.device.type == "meta" for p in model.parameters())
         if has_meta_params:
-            to_empty_parameters_only(model, device=device)
+            to_empty_parameters_only(model, device=device, host_parameters=host_parameters)
 
         # Buffers (e.g. RoPE inv_freq) may still be on meta device.  Move them
         # to *device* with uninitialized storage so that the subsequent
@@ -2643,7 +2656,12 @@ def _get_hf_safetensors_reference_path(cache_dir: str | Path | None, repo_id: st
 
 
 def to_empty_parameters_only(
-    model: nn.Module, *, device: torch.device, recurse: bool = True, dtype: torch.dtype | None = None
+    model: nn.Module,
+    *,
+    device: torch.device,
+    recurse: bool = True,
+    dtype: torch.dtype | None = None,
+    host_parameters: set[nn.Parameter] | None = None,
 ) -> nn.Module:
     """
     Move parameters to the specified device without copying storage, skipping buffers.
@@ -2654,11 +2672,19 @@ def to_empty_parameters_only(
         model: The module to transform
         device: Target device
         recurse: Whether to recurse into child modules
+        host_parameters: Parameters given storage in host memory instead of on ``device``
 
     Returns:
         The same module instance
     """
-    return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+    if not host_parameters:
+        return _apply(model, lambda t: torch.empty_like(t, device=device, dtype=dtype), recurse=recurse)
+    host = torch.device("cpu")
+    return _apply(
+        model,
+        lambda t: torch.empty_like(t, device=host if t in host_parameters else device, dtype=dtype),
+        recurse=recurse,
+    )
 
 
 def _record_optimizer_omission(weights_path: str) -> None:
@@ -3045,6 +3071,78 @@ def _apply_key_mapping(
     return {_get_key_renaming_mapping(k, key_mapping): v for k, v in state_dict.items()}
 
 
+def _one_rank_units_beside_unsharded(part: nn.Module) -> dict[str, nn.Parameter]:
+    """Return the DTensor parameters of a part whose FSDP units have one rank and stand beside unsharded ones.
+
+    Such a part is an unsharded model with some parameters handed to FSDP units of one rank, as the packed
+    experts kept in host memory are (``FSDP2Config.offload_packed_experts``). Each of these DTensors holds its
+    whole tensor, and it may lie on another device than the rest of the part.
+
+    Args:
+        part: Model part.
+
+    Returns:
+        The DTensor parameters by the name a state dict gives them; empty for a part with no DTensor, with
+        DTensors alone, or with a DTensor on a mesh of several ranks.
+    """
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:  # pragma: no cover - older torch
+        from torch.distributed._tensor import DTensor
+
+    units: dict[str, nn.Parameter] = {}
+    unsharded = False
+    for name, parameter in part.named_parameters():
+        if not isinstance(parameter, DTensor):
+            unsharded = True
+        elif parameter.device_mesh.size() == 1:
+            # A state dict names its tensors without the activation-checkpoint wrappers.
+            units[canonical_parameter_fqn(name)] = parameter
+        else:
+            return {}
+    return units if unsharded else {}
+
+
+def _fill_one_rank_units(
+    units: dict[str, nn.Parameter], state_dict: dict[str, torch.Tensor]
+) -> dict[str, torch.Tensor]:
+    """Copy the checkpoint's regular tensors into DTensors of one rank and return the rest of the state dict.
+
+    A DTensor of one rank holds its whole tensor, so there is nothing to slice: the value is copied into the
+    local tensor on the device where it lies.
+
+    Args:
+        units: DTensor parameters of one rank by name, from ``_one_rank_units_beside_unsharded``.
+        state_dict: Full state dict by the same names. A DTensor in it is a destination that DCP has filled
+            in place and stays in the returned dict.
+
+    Returns:
+        ``state_dict`` without the entries copied.
+
+    Raises:
+        RuntimeError: If a tensor of the state dict has another shape than its parameter.
+    """
+    try:
+        from torch.distributed.tensor import DTensor
+    except ImportError:  # pragma: no cover - older torch
+        from torch.distributed._tensor import DTensor
+
+    rest = dict(state_dict)
+    with torch.no_grad():
+        for name, parameter in units.items():
+            value = rest.get(name)
+            if value is None or isinstance(value, DTensor):
+                continue
+            del rest[name]
+            if value.shape != parameter.shape:
+                raise RuntimeError(
+                    f"Cannot load {name}: the checkpoint tensor has shape {tuple(value.shape)}, "
+                    f"the parameter {tuple(parameter.shape)}."
+                )
+            parameter.to_local().copy_(value)
+    return rest
+
+
 def _load_full_state_dict_into_model(
     model_parts: list[nn.Module],
     state_dict: dict[str, torch.Tensor],
@@ -3097,8 +3195,12 @@ def _load_full_state_dict_into_model(
     # relocates *meta* buffers), which would trip "Multiple devices found".  Normalize any
     # stray real buffer onto the part's single (non-meta) parameter device.  This is a no-op
     # for HF models, which are already device-uniform.
-    for part in model_parts:
-        param_devices = {p.device for p in part.parameters() if p.device.type != "meta"}
+    # FSDP units of one rank beside unsharded parameters may lie on another device (packed experts kept in
+    # host memory); the rest of the part names its device.
+    one_rank_units = [_one_rank_units_beside_unsharded(part) for part in model_parts]
+    for part, units in zip(model_parts, one_rank_units, strict=True):
+        elsewhere = set(units.values())
+        param_devices = {p.device for p in part.parameters() if p.device.type != "meta" and p not in elsewhere}
         if len(param_devices) == 1:
             target_device = next(iter(param_devices))
             for module in part.modules():
@@ -3119,8 +3221,13 @@ def _load_full_state_dict_into_model(
     except ImportError:  # pragma: no cover - older torch
         from torch.distributed._tensor import DTensor
 
-    for part in model_parts:
-        if any(isinstance(p, DTensor) for p in part.parameters()):
+    for part, units in zip(model_parts, one_rank_units, strict=True):
+        if units:
+            # Unsharded model with FSDP units of one rank: set_model_state_dict takes one device for the whole
+            # part, and these units may lie on another. Their tensors are whole, so each is copied where it
+            # lies; the rest is loaded as for an unsharded model.
+            part.load_state_dict(_fill_one_rank_units(units, state_dict), strict=False)
+        elif any(isinstance(p, DTensor) for p in part.parameters()):
             # Sharded model (FSDP/TP): set_model_state_dict slices each rank's local
             # DTensor shard from the full state dict.
             set_model_state_dict(part, model_state_dict=state_dict, options=options)

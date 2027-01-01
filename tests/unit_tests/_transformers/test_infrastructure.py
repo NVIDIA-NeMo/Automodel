@@ -967,8 +967,92 @@ class TestApplyModelInfrastructurePostShardInit:
             )
 
             mock_ckpt.initialize_model_weights.assert_called_once_with(
-                model, torch.device("cpu"), peft_init_method="xavier"
+                model, torch.device("cpu"), peft_init_method="xavier", host_parameters=None
             )
+
+    @pytest.mark.parametrize("experts_only", [False, True])
+    def test_cpu_offload_chooses_where_the_model_is_materialized(self, experts_only: bool) -> None:
+        """A whole-model offload materializes in host memory; an offload of the experts alone on the device."""
+        from torch.distributed.fsdp import CPUOffloadPolicy
+
+        from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+        from nemo_automodel.components.distributed import FSDP2Config, MeshContext
+
+        model = _DummyModel()
+        device = torch.device("meta")  # stands for the device: anything that is not host memory
+        in_host = {model.linear.weight}
+        model.register_buffer("built_in_host", torch.zeros(2))
+        config = FSDP2Config(offload_policy=CPUOffloadPolicy(), offload_packed_experts=experts_only)
+
+        with (
+            patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=1),
+            patch(f"{_INFRA_MODULE}._supports_logits_to_keep", return_value=True),
+            patch(f"{_INFRA_MODULE}.print_trainable_parameters"),
+            patch(f"{_INFRA_MODULE}._should_load_before_shard", return_value=False),
+            patch(f"{_INFRA_MODULE}._shard_ep_fsdp", return_value=model),
+            patch(f"{_INFRA_MODULE}.host_resident_packed_parameters", return_value=in_host) as host_parameters,
+            patch(f"{_INFRA_MODULE}.Checkpointer") as MockCheckpointer,
+        ):
+            mock_ckpt = MockCheckpointer.return_value
+            mock_ckpt.config = MagicMock()
+            mock_ckpt.config.dequantize_base_checkpoint = False
+
+            apply_model_infrastructure(
+                model=model,
+                is_meta_device=True,
+                device=device,
+                load_base_model=False,
+                model_wrapper=MeshContext(strategy_config=config),
+                pretrained_model_name_or_path="",
+            )
+
+        if experts_only:
+            host_parameters.assert_called_once_with(model)
+            mock_ckpt.initialize_model_weights.assert_called_once_with(
+                model, device, peft_init_method=None, host_parameters=in_host
+            )
+            # model.to(device) is not called for the experts in host memory; the buffers reach the device alone.
+            assert model.built_in_host.device == device
+            assert model.linear.weight.device == torch.device("cpu")
+        else:
+            host_parameters.assert_not_called()
+            mock_ckpt.initialize_model_weights.assert_called_once_with(
+                model, torch.device("cpu"), peft_init_method=None, host_parameters=None
+            )
+            assert model.built_in_host.device == torch.device("cpu")
+
+    def test_offload_of_the_experts_alone_is_refused_for_a_model_that_is_not_materialized_here(self) -> None:
+        """The weights are placed when they are materialized, so a model built on a real device is refused."""
+        from torch.distributed.fsdp import CPUOffloadPolicy
+
+        from nemo_automodel._transformers.infrastructure import apply_model_infrastructure
+        from nemo_automodel.components.distributed import FSDP2Config, MeshContext
+
+        model = _DummyModel()
+        config = FSDP2Config(offload_policy=CPUOffloadPolicy(), offload_packed_experts=True)
+
+        with (
+            patch(f"{_INFRA_MODULE}.get_world_size_safe", return_value=1),
+            patch(f"{_INFRA_MODULE}._supports_logits_to_keep", return_value=True),
+            patch(f"{_INFRA_MODULE}.print_trainable_parameters"),
+            patch(f"{_INFRA_MODULE}._should_load_before_shard", return_value=False),
+            patch(f"{_INFRA_MODULE}._shard_ep_fsdp", return_value=model),
+            patch(f"{_INFRA_MODULE}.Checkpointer") as MockCheckpointer,
+        ):
+            mock_ckpt = MockCheckpointer.return_value
+            mock_ckpt.config = MagicMock()
+            mock_ckpt.config.dequantize_base_checkpoint = False
+
+            with pytest.raises(ValueError, match="offload_packed_experts places the weights"):
+                apply_model_infrastructure(
+                    model=model,
+                    is_meta_device=False,
+                    device=torch.device("cpu"),
+                    load_base_model=False,
+                    model_wrapper=MeshContext(strategy_config=config),
+                    pretrained_model_name_or_path="",
+                )
+            mock_ckpt.initialize_model_weights.assert_not_called()
 
     def test_applies_rotary_fix_automatically_when_needed(self):
         """Nemotron Flash rotary workaround should run from shared infrastructure, not the train loop."""

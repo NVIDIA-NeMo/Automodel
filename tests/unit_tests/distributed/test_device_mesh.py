@@ -15,6 +15,7 @@
 """Tests for the high-level mesh context builder."""
 
 import pytest
+from torch.distributed.fsdp import CPUOffloadPolicy
 
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
@@ -142,6 +143,34 @@ def test_activation_checkpointing_scope_normalization(value, expected):
 def test_activation_checkpointing_scope_normalization_rejects_invalid_values(value):
     with pytest.raises(ValueError, match="activation_checkpointing_scope"):
         normalize_activation_checkpointing_scope(value)
+
+
+def test_fsdp2_config_offload_of_the_experts_alone_needs_an_offload_policy():
+    with pytest.raises(ValueError, match="set offload_policy"):
+        FSDP2Config(offload_packed_experts=True)
+
+
+@pytest.mark.parametrize(
+    ("experts_only", "kept", "message"),
+    [
+        (True, -1, "a number of expert modules, got -1"),
+        (False, 2, "needs offload_packed_experts=True"),
+    ],
+)
+def test_fsdp2_config_rejects_expert_modules_kept_on_the_device(experts_only, kept, message):
+    with pytest.raises(ValueError, match=message):
+        FSDP2Config(
+            offload_policy=CPUOffloadPolicy(),
+            offload_packed_experts=experts_only,
+            offload_packed_experts_keep_on_device=kept,
+        )
+
+
+def test_fsdp2_config_offload_of_the_experts_alone_is_off_by_default():
+    config = FSDP2Config(offload_policy=CPUOffloadPolicy())
+
+    assert not config.offload_packed_experts
+    assert config.offload_packed_experts_keep_on_device == 0
 
 
 def test_distributed_setup_config_rejects_unknown_strategy():
