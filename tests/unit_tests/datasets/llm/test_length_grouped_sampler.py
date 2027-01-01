@@ -173,6 +173,39 @@ class TestYieldedTracking:
         assert len(second) == len(sampler)
 
 
+def test_first_sample_does_not_read_the_whole_shard():
+    class CountingIndices(list):
+        reads = 0
+
+        def __getitem__(self, key):
+            result = super().__getitem__(key)
+            self.reads += len(result) if isinstance(key, slice) else 1
+            return result
+
+    sampler = LengthGroupedSampler(_make_dataset([2] * 32), batch_size=4, num_replicas=1, rank=0)
+    indices = CountingIndices(sampler.sorted_indices)
+    sampler.sorted_indices = indices
+    first = next(iter(sampler))
+    assert first in indices
+    assert indices.reads <= sampler.batch_size
+
+
+def test_resume_after_shuffled_short_chunk(monkeypatch):
+    import torch
+
+    # Rank 1 owns five samples. Put the one-sample tail first, then resume
+    # halfway through the following full chunk.
+    sampler = LengthGroupedSampler(
+        _make_dataset(range(1, 12)), batch_size=2, seed=0, num_replicas=2, rank=1, drop_last=False
+    )
+    monkeypatch.setattr(torch, "randperm", lambda n, *, generator: torch.tensor([2, 0, 1]))
+    expected = [1, 9, 7, 5, 3]
+    assert list(sampler) == expected
+    sampler.load_state_dict({"yielded": 2, "epoch": 0})
+    assert list(sampler) == expected[2:]
+    assert sampler.yielded == len(expected)
+
+
 # ---------------------------------------------------------------------------
 # Length computation
 # ---------------------------------------------------------------------------

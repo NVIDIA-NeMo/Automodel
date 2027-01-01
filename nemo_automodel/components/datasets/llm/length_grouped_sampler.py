@@ -200,14 +200,20 @@ class LengthGroupedSampler(Sampler[int]):
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
 
-        # Chunk sorted indices into groups of batch_size, then shuffle chunks
+        # Keep the epoch permutation as a tensor. Convert only a block of
+        # chunk IDs to Python and slice each chunk when it is consumed.
         bs = self.batch_size
-        chunks = [self.sorted_indices[i : i + bs] for i in range(0, len(self.sorted_indices), bs)]
-        chunk_perm = torch.randperm(len(chunks), generator=g)
-        indices = []
-        for ci in chunk_perm:
-            indices.extend(chunks[ci])
+        num_chunks = (len(self.sorted_indices) + bs - 1) // bs
+        chunk_perm = torch.randperm(num_chunks, generator=g)
+        block_size = 4096
+        indices = itertools.chain.from_iterable(
+            self.sorted_indices[ci * bs : (ci + 1) * bs]
+            for start in range(0, num_chunks, block_size)
+            for ci in chunk_perm[start : start + block_size].tolist()
+        )
 
+        # The short final chunk can land anywhere in the shuffled order.
+        # Resume by sample count rather than by counting full chunks.
         for idx in itertools.islice(indices, self.yielded, None):
             self.yielded += 1
             yield idx
