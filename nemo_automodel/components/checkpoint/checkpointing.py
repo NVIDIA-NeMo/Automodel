@@ -2143,6 +2143,7 @@ class Checkpointer:
             ctx = self._model_ctx if is_model else self._optim_ctx
             if ctx.stager is None:
                 ctx.stager = DefaultStager()
+            state_dict = _materialize_offset_dtensors_for_async_save(state_dict)
             ret = dcp.async_save(
                 state_dict,
                 checkpoint_id=path,
@@ -3315,6 +3316,53 @@ def _materialize_to_hf_views_for_save(state_dict: dict[str, torch.Tensor]) -> No
             del value
             if cuda_available:
                 torch.cuda.empty_cache()
+
+
+def _materialize_offset_dtensors_for_async_save(value: Any) -> Any:
+    """Clone ``DTensor`` views with non-zero storage offsets before async DCP staging.
+
+    On PyTorch releases without ``torch._C._has_storage_data`` (PyTorch < 2.15),
+    ``StateDictStager._offload_tensor`` enters the plain-tensor storage-copy path
+    whenever ``x.data_ptr() != 0``. A ``DTensor`` wrapping a local view with
+    ``storage_offset() > 0`` carries that offset on the wrapper, so staging tries
+    to copy the wrapper's empty storage and raises ``RuntimeError``.
+
+    Args:
+        value: State dict or nested container passed to ``dcp.async_save``.
+
+    Returns:
+        State dict with offset ``DTensor`` views cloned to offset-zero storage,
+        or ``value`` unchanged when nothing requires cloning. Caller containers
+        are not mutated.
+    """
+    if hasattr(torch._C, "_has_storage_data"):
+        return value
+    if isinstance(value, DTensor):
+        return value.clone() if value.storage_offset() > 0 else value
+    if isinstance(value, dict):
+        updated: dict[Any, Any] | None = None
+        for k, v in value.items():
+            new_v = _materialize_offset_dtensors_for_async_save(v)
+            if new_v is not v:
+                if updated is None:
+                    updated = dict(value)
+                updated[k] = new_v
+        return value if updated is None else updated
+    if isinstance(value, list):
+        updated_list: list[Any] | None = None
+        for i, v in enumerate(value):
+            new_v = _materialize_offset_dtensors_for_async_save(v)
+            if new_v is not v:
+                if updated_list is None:
+                    updated_list = list(value)
+                updated_list[i] = new_v
+        return value if updated_list is None else updated_list
+    if isinstance(value, tuple):
+        updated_items = [_materialize_offset_dtensors_for_async_save(v) for v in value]
+        if all(new_v is old_v for new_v, old_v in zip(updated_items, value)):
+            return value
+        return tuple(updated_items)
+    return value
 
 
 def _equally_divide_layers(num_shards: int, keys: list[str]) -> dict[str, int]:
