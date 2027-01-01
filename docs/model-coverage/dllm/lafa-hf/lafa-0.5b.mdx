@@ -1,6 +1,6 @@
 ---
 title: "lafa-0.5B"
-description: "Load lafa-0.5B, a block-wise flow-matching language model, with NeMo AutoModel, and convert an autoregressive Qwen checkpoint to Lafa."
+description: "Load, fine-tune, export and generate with lafa-0.5B, a block-wise flow-matching language model, with NeMo AutoModel and YAML recipes."
 slug: model-coverage/dllm/lafa-hf/lafa-0.5B
 ---
 
@@ -16,7 +16,101 @@ from nemo_automodel import NeMoAutoModelForCausalLM
 model = NeMoAutoModelForCausalLM.from_pretrained("lafa-hf/lafa-0.5B")
 ```
 
-`LafaForCausalLM` implements the training forward: it packs the clean sequence with a noised copy of it and returns the logits. The 0.5B checkpoint loads strictly. In float32 its logits match the original implementation's on the unit-test fixtures; in bfloat16 they agree only up to rounding, so expect small differences. The RoPE frequencies follow the checkpoint's `rotary_buffer_dtype` (`"model"`: rounded to the dtype the checkpoint declares, saved as `rotary_rounding_dtype`, whatever dtype the weights are loaded in). Training and sampling are not covered here.
+`LafaForCausalLM` implements the training forward: it packs the clean sequence with a noised copy of it and returns the logits. The 0.5B checkpoint loads strictly. In float32 its logits match the original implementation's on the unit-test fixtures; in bfloat16 they agree only up to rounding, so expect small differences. The RoPE frequencies follow the checkpoint's `rotary_buffer_dtype` (`"model"`: rounded to the dtype the checkpoint declares, saved as `rotary_rounding_dtype`, whatever dtype the weights are loaded in).
+
+## Fine-Tune Lafa
+
+Lafa trains through `LafaSFTRecipe` with `dllm.mode: lafa`, with FSDP2 and without context parallelism. Two example recipes train on [Dolci-Instruct-SFT](https://huggingface.co/datasets/allenai/Dolci-Instruct-SFT):
+
+| Recipe | Starts from |
+|---|---|
+| [`lafa_0.5b_finetune.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/lafa_0.5b_finetune.yaml) | The released `lafa-hf/lafa-0.5B` |
+| [`lafa_0.5b.yaml`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/lafa_0.5b.yaml) | A converted Qwen2.5-0.5B-Instruct, with the settings of the paper's run |
+
+Prepare the data once before training. Some tool results in Dolci have the role `environment`, which the chat dataset refuses, so [`prep_dolci.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/prep_dolci.py) leaves out those conversations, and those with a message that has no content, and writes the rest to `dolci_sft/`, which both recipes read. Neither recipe trains tool calling.
+
+```bash
+uv run python examples/dllm_sft/prep_dolci.py
+uv run torchrun --nproc-per-node=8 \
+    examples/dllm_sft/finetune.py -c examples/dllm_sft/lafa_0.5b_finetune.yaml
+```
+
+### Settings
+
+The `dllm` section holds the training settings: `flow_ce_weight`, `flow_ce_enable`, `ar_loss`, `ar_loss_weight`, `denoise_mse_weight`, `sc_drop_rate`, `time_warp_start_step`, `time_warp_init_path`, `warp_uniform_est`, `warp_est_every`, `warp_est_samples`, `embed_norm_project`, `ema_decay` and `ema_start_step`.
+
+- A training key left out takes the value in the model's `flow_config`. A key that differs from it is used, and setup logs a warning.
+- The EMA is set by the `dllm` section alone. Without `ema_decay` above 0 there is no EMA, whatever the model was trained with. It updates once `ema_start_step` optimizer steps are done, and each checkpoint saves it in `ema/`.
+- With `embed_norm_project: true`, every row of the token embedding is rescaled to its starting norm after each optimizer step.
+- A run that starts from a saved time warper uses it from the first step, unless `time_warp_start_step` says otherwise.
+- A resumed run restores the time warper and the EMA. It raises if the EMA is on and the checkpoint has no `ema/`.
+
+The adaLN, time embedding and self-conditioning layers of the paper's run train at five times the base learning rate:
+
+```yaml
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-4
+  weight_decay: 0.0
+  param_group_overrides:
+    - pattern: '^(adaln_layers|time_embed|sc_lin_a|sc_lin_b)\.'
+      lr_mult: 5.0
+
+lr_scheduler:
+  lr_decay_style: constant
+  lr_warmup_steps: 0
+```
+
+A `dllm` key that Lafa does not read, such as a misspelled one, is refused at setup.
+
+The multiplier is applied by the learning-rate scheduler, so the recipe refuses it without an `lr_scheduler` section. Set `lr_warmup_steps`: left out, the scheduler warms up over 10% of the run.
+
+### Data
+
+Setup refuses data settings that would mistrain Lafa: sequence packing, `dllm.pad_block_size`, `dllm.supervise_padding`, a `ChatDataset` without `mask_generation_prompt: true`, and a `dllm.pad_seq_len_divisible` or `dataset.seq_length` that is not a multiple of the block size.
+
+`model.subfolder` is refused, because the weights would be read from the top folder. To start from a released model's training weights, download the repository and point `model.pretrained_model_name_or_path` at its local `raw` folder.
+
+## Export a Trained Checkpoint
+
+The export writes a checkpoint in the layout of the released models:
+
+```bash
+uv run python -m nemo_automodel.recipes.dllm.export_lafa \
+    --checkpoint <checkpoint_dir> --output <export_dir>
+```
+
+For a run with an EMA, the top folder holds the EMA weights and `raw/` the training weights. A run without one gets its training weights at the top. Weights are bfloat16 unless `--dtype` says otherwise. The export needs `model/consolidated`, so set `checkpoint.save_consolidated: every` to export any checkpoint. It refuses a checkpoint saved before `ema_start_step`, whose `ema/` still holds the starting weights, and an output folder that is not empty.
+
+The authors' modeling files are not copied. NeMo AutoModel loads the folder as it is.
+
+## Generate
+
+```bash
+uv run python examples/dllm_generate/generate.py \
+    -c examples/dllm_generate/configs/generate_lafa.yaml --checkpoint <path>
+```
+
+`<path>` is a Hub repository, an exported folder, or a training checkpoint directory. A training checkpoint gives its training weights, not the EMA; export it to generate with the EMA.
+
+In the YAML, a key is the name of a flag of the script, and a flag on the command line wins. `gen_mode: flow` generates one block at a time, with `steps` Euler steps and prefix guidance `guidance_scale`. `gen_mode: ar` generates one token at a time.
+
+Generation is greedy, takes one prompt at a time, and uses the time warper's grid. It does not port the original's stochastic, confidence-threshold or speculative decoding options.
+
+## Differences From the Original Training Code
+
+- Each loss is divided by the optimizer step's global token count, summed over the micro-batches and data-parallel ranks. The original averages per-micro-batch means. The two agree with one micro-batch per step on one rank.
+- `lafa_0.5b.yaml` warms the learning rate up over about the first 1% of the run, as the paper's hyperparameter table states. The original's code ignores its `warmup_ratio`, because its schedule is `constant`.
+- Without `dllm.ema_decay` there is no EMA. The original takes the value from the checkpoint when it fine-tunes a Lafa model.
+- A resume whose checkpoint has no EMA raises; the original restarts the average from the resumed weights.
+- The fine-tune recipe starts from the released EMA weights; the original's 0.5B fine-tune preset starts from `raw`. To do the same, point `model.pretrained_model_name_or_path` at the downloaded `raw` folder.
+- The fine-tune recipe keeps FP32 master weights; the original trains BF16 weights.
+- `prep_dolci.py` also leaves out conversations with an `environment` message. The original keeps those whose messages all have content.
+- A row whose answer is cut off by truncation is kept and adds no loss; the original drops it.
+- Each sample draws its noise and flow times from its own seed, so the draws do not depend on the number of GPUs. The original draws from each GPU's random state.
+- Not ported: self-speculative and confidence-threshold decoding, distillation, changing the block size of a trained model, and a time warper shared by the block positions.
+- LoRA (`peft:`) is refused. There is no evaluation harness.
+- The export does not include the original model's Python files. Loading an export with `trust_remote_code` needs them added to the folder.
 
 ## Convert an Autoregressive Checkpoint
 

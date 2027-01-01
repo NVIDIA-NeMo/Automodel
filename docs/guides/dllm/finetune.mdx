@@ -52,6 +52,7 @@ The following table lists the supported models, their training modes, loss funct
 | I-DLM | `idlm` | Two block-diffusion cross-entropy terms (`CE_noisy + α·CE_clean`) | Block-by-block diffusion decoding | [qwen3_8b_idlm.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_idlm.yaml) |
 | Uno | `uno` | Total variation between the LoRA-on noisy copy and the frozen LoRA-off clean copy | Training only (the adapter drives Ψ-Spec speculative decoding outside AutoModel) | [qwen3_8b_uno.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/qwen3_8b_uno.yaml) |
 | Uno-Plus | `uno_plus` | Uno total variation with a rectifier on the draft logits, plus a confidence-head loss | Training only (the adapter and heads drive speculative decoding outside AutoModel) | [k2_horizon_0p9b_uno_plus.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml) |
+| Lafa | `lafa` | Flow cross-entropy, AR cross-entropy and denoising MSE | Block-wise flow matching or AR, with a KV cache | [lafa_0.5b_finetune.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_sft/lafa_0.5b_finetune.yaml) |
 
 For a dedicated walkthrough of DiffusionGemma fine-tuning, including full fine-tuning and LoRA with expert parallelism for its 26B-A4B MoE, refer to the [DiffusionGemma Fine-Tuning Guide](/recipes-e2e-examples/diffusiongemma).
 
@@ -93,6 +94,7 @@ The recipe uses a strategy pattern to handle differences between model families.
 | `idlm` | `IDLMStrategy` | I-DLM: converts an AR LM to a diffusion LM using an all-masked `[x_t \| x_0]` block-diffusion forward pass |
 | `uno` | `UnoStrategy` | Uno: trains a token-gated LoRA adapter on a frozen AR LM over the I-DLM `[x_t \| x_0]` forward pass, with uniform noise and a total-variation loss |
 | `uno_plus` | `UnoPlusStrategy` | Uno-Plus: Uno plus a rectifier and a confidence head trained next to the adapter |
+| `lafa` | `LafaStrategy` | Lafa: noised embeddings of each answer block at learned flow times; needs `recipe: LafaSFTRecipe` |
 
 ### Configure LLaDA
 
@@ -216,8 +218,8 @@ The following table describes the key configuration fields for dLLM fine-tuning:
 
 | Field | Description |
 |-------|-------------|
-| `dllm.mode` | Training strategy (`mdlm`, `scdd`, `hybrid`, `block_diffusion`, `dflash`, `idlm`, `uno`, or `uno_plus`). |
-| `dllm.mask_token_id` | Token ID used for masking (`126336` for LLaDA, `156895` for LLaDA2.1, `100` for Nemotron-Labs-Diffusion). Unused by `block_diffusion`, `uno`, and `uno_plus`. |
+| `dllm.mode` | Training strategy (`mdlm`, `scdd`, `hybrid`, `block_diffusion`, `dflash`, `idlm`, `uno`, `uno_plus`, or `lafa`). |
+| `dllm.mask_token_id` | Token ID used for masking (`126336` for LLaDA, `156895` for LLaDA2.1, `100` for Nemotron-Labs-Diffusion). Unused by `block_diffusion`, `lafa`, `uno`, and `uno_plus`. |
 | `dllm.eps` | Minimum corruption ratio to avoid zero-corruption samples. |
 | `dllm.block_size` | Hybrid: when set, use blockwise corruption (otherwise uniform). Block-diffusion: response-block size for one-canvas-per-step selection (default `256`). |
 | `dllm.encoder_loss_weight` | Weight on the co-trained encoder AR loss. Block-diffusion only (default `1.0`). |
@@ -420,6 +422,23 @@ dllm:
 
 Uno-Plus has the same requirements as Uno and follows the reference Uno-Plus trainer where the two differ: the adapter is gated on for the noisy response tokens only; replacement tokens are drawn uniformly from the full vocabulary; the rectifier applies at position `i` only when position `i + 1` is a response token and `i` is not the last position of its block; and each curriculum stage restarts the optimizer state and the learning-rate warmup. The heads are attached to the model as `uno_plus_heads`, so they are saved in the checkpoint's `model/` directory next to the adapter and restored on resume. The logged `draft_acc_k{k}` is the mean `1 - TV/2` at block offset `k - 1`.
 
+### Configure Lafa
+
+[Lafa](https://github.com/lafa-gh/large-flow-lms) is a block-wise flow-matching language model. It needs its own recipe, `recipe: LafaSFTRecipe`, which keeps the time warper, the embedding-norm projection and the weight EMA:
+
+```yaml
+recipe: LafaSFTRecipe
+
+dllm:
+  mode: lafa
+  pad_seq_len_divisible: 4   # the model's block size
+  embed_norm_project: true
+  ema_decay: 0.999           # left out, there is no EMA
+  ema_start_step: 0
+```
+
+The [lafa-0.5B page](/model-coverage/dllm/lafa-hf/lafa-0.5B) lists every setting, the data it refuses, the export to the release layout and the differences from the original.
+
 ## Fine-Tune the Model
 
 Run the following commands to launch fine-tuning for each supported model family.
@@ -484,6 +503,13 @@ uv run torchrun --nnodes=4 --nproc-per-node=8 \
     -c examples/dllm_sft/k2_horizon_0p9b_uno_plus.yaml
 ```
 
+### Fine-Tune Lafa
+
+```bash
+uv run torchrun --nproc-per-node=8 \
+    examples/dllm_sft/finetune.py -c examples/dllm_sft/lafa_0.5b_finetune.yaml
+```
+
 ### Fine-Tune Nemotron-Labs-Diffusion
 
 ```bash
@@ -494,7 +520,7 @@ uv run torchrun --nproc-per-node=8 \
 
 ## Run Inference
 
-The generation script ([`generate.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_generate/generate.py)) supports chat and raw generation. Select the sampler that matches the trained family by using the `--sampler {llada,scdd,llada2,nemotron,gemma,idlm}` argument. Infilling (`--infill`) is available with the `llada` sampler only.
+The generation script ([`generate.py`](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/dllm_generate/generate.py)) supports chat and raw generation. Select the sampler that matches the trained family by using the `--sampler {llada,scdd,llada2,nemotron,gemma,idlm,lafa}` argument. Infilling (`--infill`) is available with the `llada` sampler only.
 
 The `--checkpoint` argument accepts several path types, including a path to a `consolidated/` directory, a step directory such as `.../epoch_0_step_499`, or the top-level checkpoint directory. The script automatically resolves the path to `LATEST/model/consolidated/`. Training with the provided example configs automatically writes this consolidated Hugging Face-format directory at the final checkpoint (`checkpoint.save_consolidated: final`). You can pass the directory printed at the end of training directly to `--checkpoint`.
 
@@ -559,6 +585,15 @@ uv run python examples/dllm_generate/generate.py \
     --prompt "Explain what a neural network is." \
     --sampler gemma
 ```
+
+### Generate with Lafa
+
+```bash
+uv run python examples/dllm_generate/generate.py \
+    -c examples/dllm_generate/configs/generate_lafa.yaml --checkpoint <path>
+```
+
+Lafa reads `--steps` (Euler steps per block, default 4), `--max_new_tokens`, `--seed`, `--gen_mode`, `--guidance_scale`, `--noise_scale`, `--self_condition` and `--dtype`. The other samplers' flags are refused. The [lafa-0.5B page](/model-coverage/dllm/lafa-hf/lafa-0.5B) describes them.
 
 ### Generation Parameters
 
