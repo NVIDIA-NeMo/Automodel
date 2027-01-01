@@ -464,12 +464,13 @@ def main(args):
 
     # Parallel tokenisation workers
     futures: list[concurrent.futures.Future] = []
+    max_futures = args.num_workers * max(1, args.prefetch)
     with concurrent.futures.ProcessPoolExecutor(max_workers=args.num_workers) as executor:
         # Keep looping until dataset stream is exhausted *and* all futures done.
         stream_finished = False
         while not stream_finished or futures:
             # Pull raw samples from the queue to build chunks
-            while not stream_finished or len(futures) < args.num_workers * args.prefetch:
+            while not stream_finished and len(futures) < max_futures:
                 try:
                     chunk = data_queue.get(block=False)
                 except queue.Empty:  # No new sample available right now - proceed to consume futures.

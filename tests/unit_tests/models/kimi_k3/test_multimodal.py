@@ -114,7 +114,7 @@ def test_k3_vlm_forward_expands_image_placeholder():
     with torch.no_grad():
         image_features = model._extract_image_features(pixel_values, grid_thws)
         inputs_embeds = model.get_input_embeddings()(input_ids)
-        merged_embeddings, merged_attention_mask, merged_labels, position_ids = (
+        merged_embeddings, merged_attention_mask, merged_labels, position_ids, _ = (
             model._merge_input_ids_with_image_features(
                 image_features,
                 inputs_embeds,
@@ -255,7 +255,7 @@ def test_compact_ragged_images_keep_text_and_padding_order(left_padding):
     mask = (ids != 0).long()
     embeds = model.get_input_embeddings()(ids)
     features = [torch.full((2, 32), 7.0), torch.full((4, 32), 9.0)]
-    merged, final_mask, labels, positions = model._merge_input_ids_with_image_features(
+    merged, final_mask, labels, positions, _ = model._merge_input_ids_with_image_features(
         features, embeds, ids, mask, ids.masked_fill(mask == 0, -100)
     )
     expected_mask = [[0, 0, 0, 1, 1, 1, 1], [1] * 7] if left_padding else [[1, 1, 1, 1, 0, 0, 0], [1] * 7]
@@ -338,7 +338,7 @@ def test_vlm_cp_keeps_full_image_stream_and_shards_auxiliary_tokens():
     assert layout.padded_seq_len == 16
 
 
-@pytest.mark.parametrize("fault", ["document", "padding", "text_gap", "row"])
+@pytest.mark.parametrize("fault", ["document", "padding", "text_gap", "row", "target_document"])
 def test_image_span_cannot_cross_ownership_boundary(fault):
     model = _tiny_vlm()
     ids = torch.tensor([[1, 63, 63, 2]])
@@ -349,13 +349,15 @@ def test_image_span_cannot_cross_ownership_boundary(fault):
         docs[0, 2] = 0
     elif fault == "text_gap":
         ids = torch.tensor([[1, 63, 2, 63]])
-    else:
+    elif fault == "row":
         ids = torch.tensor([[1, 63], [63, 2]])
         docs = torch.ones_like(ids)
+    extra = {"labels": ids, "cu_seqlens": torch.tensor([0, 2, 4])} if fault == "target_document" else {}
     with pytest.raises(ValueError, match="image token span crosses"):
         model(
             input_ids=ids,
-            attention_mask=docs,
+            attention_mask=None if fault == "target_document" else docs,
+            **extra,
             pixel_values=torch.randn(8, 3, 2, 2),
             grid_thws=torch.tensor([[1, 4, 2]]),
         )
@@ -379,7 +381,7 @@ def test_merge_preserves_document_positions(expanded: bool) -> None:
     image_tokens = [63, 63] if expanded else [63]
     ids = torch.tensor([[1, *image_tokens, 2, 3, 4, 0]])
     mask = torch.tensor([[1] * (len(image_tokens) + 2) + [2, 2, 0]])
-    _, merged_mask, _, positions = model._merge_input_ids_with_image_features(
+    _, merged_mask, _, positions, _ = model._merge_input_ids_with_image_features(
         [torch.randn(2, 32)], model.get_input_embeddings()(ids), ids, mask
     )
     assert merged_mask.tolist() == [[1, 1, 1, 1, 2, 2, 0]]
@@ -411,7 +413,7 @@ def test_masked_fake_image_span_stays_masked_and_skips_positions(expanded: bool)
     mask = torch.tensor([[1, *[0] * len(image_tokens), 1, 1, 0]])
     labels = torch.tensor([[-100, *[-100] * len(image_tokens), 7, 8, -100]])
     features = [torch.randn(2, 32)]
-    embeddings, merged_mask, merged_labels, positions = model._merge_input_ids_with_image_features(
+    embeddings, merged_mask, merged_labels, positions, _ = model._merge_input_ids_with_image_features(
         features, model.get_input_embeddings()(ids), ids, mask, labels
     )
     assert merged_mask.tolist() == [[1, 0, 0, 1, 1, 0]]
@@ -456,3 +458,91 @@ def test_k3_vlm_staged_media_matches_direct_after_text_only_microbatch():
     assert model._vlm_chunk_idx == 2
     torch.testing.assert_close(staged_text.logits, direct_text.logits)
     torch.testing.assert_close(staged_image.logits, direct_image.logits)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "compact",
+        "compact_binary",
+        "binary_lengths",
+        "indexed",
+        "thd",
+        "thd_lengths",
+        "padding",
+        "image",
+        "expanded_padding",
+    ],
+)
+def test_labels_preserve_decoder_and_score_physical_token_pairs(layout: str) -> None:
+    from nemo_automodel.components.datasets.packing import build_packed_sequence_metadata
+
+    torch.manual_seed(0)
+    model = _tiny_vlm()
+    if layout == "compact":
+        ids = torch.tensor([[5, 6, 7, 8]])
+        labels = torch.tensor([[-100, -100, -100, 8]])
+        metadata = build_packed_sequence_metadata(torch.tensor([[1, 0, 1, 1]]))
+        sources, targets = [2], [8]
+    elif layout == "compact_binary":
+        ids = torch.tensor([[5, 6, 7, 8, 9]])
+        labels = ids.clone()
+        docs = torch.tensor([[1, 0, 1, 2, 2]])
+        metadata = build_packed_sequence_metadata(docs)
+        metadata["attention_mask"] = docs > 0
+        sources, targets = [0, 3], [7, 9]
+    elif layout in ("binary_lengths", "indexed"):
+        ids = torch.tensor([[5, 6, 7, 8, 9]])
+        labels = ids.clone()
+        docs = torch.tensor([[2, 2, 2, 1, 1]])
+        if layout == "indexed":
+            metadata = build_packed_sequence_metadata(docs)
+            metadata["attention_mask"] = docs
+        else:
+            metadata = dict(attention_mask=docs > 0, cu_seqlens=torch.tensor([0, 3, 5]))
+        sources, targets = [0, 1, 3], [6, 7, 9]
+    elif layout in ("thd", "thd_lengths"):
+        ids = torch.tensor([[5, 6, 0, 0, 10, 11, 0, 0]])
+        labels = ids.masked_fill(ids == 0, -100)
+        metadata = dict(
+            qkv_format="thd",
+            position_ids=torch.tensor([[0, 1, 0, 0, 0, 1, 0, 0]]),
+            cu_seqlens=torch.tensor([[0, 2, 4]], dtype=torch.int32),
+            cu_seqlens_padded=torch.tensor([[0, 4, 8]], dtype=torch.int32),
+            padding_mask=ids == 0 if layout == "thd" else None,
+            max_seqlen=4,
+        )
+        sources, targets = [0, 4], [6, 11]
+    elif layout == "padding":
+        ids = torch.tensor([[5, 6, 7]])
+        labels = torch.tensor([[-100, 6, 7]])
+        metadata = dict(padding_mask=torch.tensor([[True, False, False]]))
+        sources, targets = [1], [7]
+    elif layout == "image":
+        ids = torch.tensor([[63, 6, 7]])
+        labels = torch.tensor([[-100, 6, 7]])
+        metadata = dict(
+            pixel_values=torch.linspace(-1, 1, 48).view(4, 3, 2, 2),
+            grid_thws=torch.tensor([[1, 2, 2]]),
+            cu_seqlens=torch.tensor([0, 1, 3], dtype=torch.int32),
+        )
+        sources, targets = [1], [7]
+    else:
+        ids = torch.tensor([[5, 63, 7]])
+        labels = torch.tensor([[-100, -100, 7]])
+        metadata = dict(
+            pixel_values=torch.linspace(-1, 1, 96).view(8, 3, 2, 2),
+            grid_thws=torch.tensor([[1, 4, 2]]),
+            padding_mask=ids == 63,
+        )
+        sources, targets = [0], [7]
+
+    with torch.no_grad():
+        reference = model(ids, **metadata)
+    output = model(ids, labels=labels, **metadata)
+    torch.testing.assert_close(output.logits, reference.logits)
+    expected = torch.nn.functional.cross_entropy(output.logits[0, sources], torch.tensor(targets))
+    expected_grad = torch.autograd.grad(expected, output.logits)[0]
+    actual_grad = torch.autograd.grad(output.loss, output.logits)[0]
+    torch.testing.assert_close((output.loss, actual_grad), (expected, expected_grad))

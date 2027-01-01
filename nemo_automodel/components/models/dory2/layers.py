@@ -417,6 +417,26 @@ class Dory2GatedDeltaProduct(nn.Module):
         """
         generation = stream.generation
         if generation is None:
+            if stream.gdp_partitions:
+                sizes = tuple(part.tokens for part in stream.gdp_partitions)
+                virtual_sizes = tuple(size * self.num_householder for size in sizes)
+                parts = zip(
+                    query.split(sizes),
+                    key.split(virtual_sizes),
+                    value.split(virtual_sizes),
+                    log_decay.split(sizes),
+                    beta.split(virtual_sizes),
+                    stream.gdp_partitions,
+                    strict=True,
+                )
+                return torch.cat(
+                    [
+                        gdp.gated_delta_product(
+                            q, k, v, g, b, part.cu_seqlens, kernel=self.kernel, cu_seqlens_cpu=part.cu_seqlens_cpu
+                        )[0]
+                        for q, k, v, g, b, part in parts
+                    ]
+                )
             cp = stream.cp.recurrence if stream.cp is not None else None
             output, _ = gdp.gated_delta_product(
                 query, key, value, log_decay, beta, stream.cu_seqlens, kernel=self.kernel, cp_context=cp
@@ -626,8 +646,8 @@ class Dory2DecoderLayer(nn.Module):
         Args:
             x: Tensor of shape [tokens, hidden].
             stream: Layout of the token stream.
-            cond: Conditioning vector of shape [cond_dim] of the running loop (output block: the output row); None
-                in the input block. The layer's own heads turn it into its modulation, inside this forward, where
+            cond: Conditioning vector [cond_dim], or one row per conditioning group [groups, cond_dim].
+                None in the input block. The layer's own heads turn it into its modulation, inside this forward, where
                 FSDP has gathered them.
             slot: Cache slot; ``layer_idx`` if None.
 
@@ -646,6 +666,18 @@ class Dory2DecoderLayer(nn.Module):
         hidden = self.norm(x)
         gate = None
         if cond is not None and self.loop_conditioning is not None:
+            if cond.ndim == 2:
+                # Every group has its own loop budget, while the mixer still
+                # processes the whole stream with block-diagonal boundaries.
+                sizes = stream.conditioning_group_sizes
+                inputs, gates = zip(
+                    *(
+                        self.loop_conditioning.modulate(part, c)
+                        for part, c in zip(hidden.split(sizes), cond, strict=True)
+                    )
+                )
+                mixed = self.mixer(torch.cat(inputs), stream, slot)
+                return x + torch.cat([part * gate for part, gate in zip(mixed.split(sizes), gates, strict=True)])
             hidden, gate = self.loop_conditioning.modulate(hidden, cond)
         hidden = self.mixer(hidden, stream, slot)
         if gate is not None:

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from datasets import load_dataset
 
-from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_limit
+from nemo_automodel.components.datasets.llm.sample_limit import limit_split, resolve_sample_limit
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -96,11 +96,13 @@ class HellaSwag:
             If limit_dataset_samples is an integer, it limits the dataset size using slicing.
         """
         limit_dataset_samples = resolve_sample_limit(limit_dataset_samples, num_samples_limit)
-        if isinstance(limit_dataset_samples, int):
-            split = f"{split}[:{limit_dataset_samples}]"
+        split = limit_split(split, limit_dataset_samples)
         raw_datasets = load_dataset(path_or_dataset, split=split)
         processor = SFTSingleTurnPreprocessor(tokenizer)
         processor.pad_to_max_length = pad_to_max_length
+        # `datasets.map` keys its cache on the state of this object, not on the code of `get_target`. With the
+        # separator held here, rows that were cached without it are not reused.
+        self._target_separator = "" if processor.joins_with_space() else " "
         self.dataset = processor.process(raw_datasets, self)
 
     def get_context(self, examples):
@@ -117,13 +119,19 @@ class HellaSwag:
     def get_target(self, examples):
         """Extracts the correct ending based on the label.
 
+        The endings have no leading space and the contexts have no trailing one, so each ending gets a
+        space, unless the tokenizer already keeps separately tokenized texts apart.
+
         Args:
             examples (dict): A dictionary with "endings" (list of strings) and "label" (index of correct ending).
 
         Returns:
             list[str]: The gold target strings based on the label index.
         """
-        return [endings[int(lbl)] for endings, lbl in zip(examples["endings"], examples["label"], strict=False)]
+        return [
+            self._target_separator + endings[int(lbl)]
+            for endings, lbl in zip(examples["endings"], examples["label"], strict=False)
+        ]
 
     def __getitem__(self, index):
         """Get a processed example by index.

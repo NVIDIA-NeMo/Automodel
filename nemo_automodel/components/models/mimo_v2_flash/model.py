@@ -35,6 +35,7 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -84,13 +85,6 @@ def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, seq_len, head_dim)
 
 
-def _convert_bool_4d_mask_to_additive(attention_mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    if attention_mask.ndim != 4 or attention_mask.dtype != torch.bool:
-        return attention_mask
-    additive = torch.zeros(attention_mask.shape, dtype=dtype, device=attention_mask.device)
-    return additive.masked_fill(~attention_mask, torch.finfo(dtype).min)
-
-
 def _derive_padding_mask(attention_mask: torch.Tensor) -> torch.Tensor:
     if attention_mask.ndim == 2:
         return attention_mask == 0
@@ -109,9 +103,9 @@ def _intersect_with_sliding_window(
     dtype: torch.dtype,
 ) -> torch.Tensor:
     """Apply causal sliding-window bounds to an existing 4D document mask."""
-    mask = _convert_bool_4d_mask_to_additive(attention_mask, dtype)
+    mask = convert_bool_4d_mask_to_additive(attention_mask, dtype)
     if not mask.dtype.is_floating_point:
-        mask = _convert_bool_4d_mask_to_additive(mask.bool(), dtype)
+        mask = convert_bool_4d_mask_to_additive(mask.bool(), dtype)
     query_len, key_len = mask.shape[-2:]
     query_positions = torch.arange(key_len - query_len, key_len, device=mask.device)
     key_positions = torch.arange(key_len, device=mask.device)
@@ -206,7 +200,7 @@ def _ensure_additive_mask(
 ) -> torch.Tensor:
     if mask is None or not isinstance(mask, torch.Tensor):
         return _fallback_additive_mask(batch_size, seq_len, dtype, device, attention_mask, sliding_window)
-    return _convert_bool_4d_mask_to_additive(mask, dtype)
+    return convert_bool_4d_mask_to_additive(mask, dtype)
 
 
 def _eager_attention_forward(

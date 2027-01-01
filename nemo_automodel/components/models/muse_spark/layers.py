@@ -23,8 +23,8 @@ from nemo_automodel.components.attention.utils import (
 )
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.muse_spark.config import MuseSpark1xOmniConfig
-from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import FakeBalancedGate, Gate, MoE
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
+from nemo_automodel.components.moe.layers import FP32TopKGate, MoE
 
 _NormArgs = ParamSpec("_NormArgs")
 _NormOutput = TypeVar("_NormOutput")
@@ -621,49 +621,26 @@ class MuseSparkAttention(nn.Module):
         return self.o_proj(output.reshape(*hidden_states.shape[:-1], -1))
 
 
-class MuseSparkGate(Gate):
+class MuseSparkGate(FP32TopKGate):
     """FP32 MetaP-scaled sigmoid router with bias used for selection only."""
 
     def __init__(self, config: MoEConfig, router_output_multiplier: float, division_eps: float) -> None:
         super().__init__(config, gate_precision=torch.float32)
         self.router_output_multiplier = router_output_multiplier
-        self.division_eps = division_eps
+        self._normalization_eps = division_eps
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        token_mask: torch.Tensor,
-        cp_mesh: Any = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, None]:
-        """Route local states with FP32 logits and selection arithmetic.
-
-        Args:
-            hidden_states: Tensor of shape [tokens, hidden].
-            token_mask: Boolean tensor of shape [tokens]; unused by this router.
-            cp_mesh: Optional context-parallel mesh; unused by this router.
-
-        Returns:
-            FP32 weights and integer indices of shape [tokens, topk], followed
-            by None for auxiliary loss.
-        """
-        del token_mask, cp_mesh
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            logits = F.linear(hidden_states.float(), self.weight.float(), None)
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply MetaP scaling before sigmoid under the Gate._select_experts contract."""
         scores = torch.sigmoid(logits * self.router_output_multiplier)
-        selection_scores = scores
-        correction_bias = self._local_score_correction_bias()
-        if correction_bias is not None:
-            selection_scores = selection_scores + correction_bias
-        indices = selection_scores.topk(self.topk, dim=-1, sorted=False).indices
-        weights = scores.gather(1, indices)
-        weights = weights / (weights.sum(dim=-1, keepdim=True) + self.division_eps)
-        return weights * self.route_scale, indices, None
+        correction = self._local_score_correction_bias()
+        choice = scores if correction is None else scores + correction
+        return scores, choice.topk(self.topk, dim=-1, sorted=False).indices
 
 
 def build_muse_spark_moe_config(
     config: MuseSpark1xOmniConfig,
     dtype: torch.dtype,
-    overrides: dict[str, Any] | None = None,
+    overrides: MoEOverrides | None = None,
 ) -> MoEConfig:
     """Translate the released Muse router and compressed-expert contract."""
     values: dict[str, Any] = {
@@ -706,19 +683,18 @@ class MuseSparkMoE(MoE):
         moe_config: MoEConfig,
         backend: BackendConfig,
     ) -> None:
-        super().__init__(moe_config, backend)
-        # Expert activation is another pure compiled island. Keep the router,
-        # dispatch/combine, and expert GEMMs under their existing AC policy.
-        if hasattr(self.experts, "expert_activation"):
-            self.experts.expert_activation = _checkpoint_recomputed_math(self.experts.expert_activation)
-        if backend.fake_balanced_gate:
-            self.gate = FakeBalancedGate(moe_config, noise=backend.fake_gate_noise)
-        else:
-            self.gate = MuseSparkGate(
+        gate = None
+        if not backend.fake_balanced_gate:
+            gate = MuseSparkGate(
                 moe_config,
                 config.router_output_multiplier,
                 float(config.moe.get("router_score_division_eps", 1e-15)),
             )
+        super().__init__(moe_config, backend, gate=gate)
+        # Expert activation is another pure compiled island. Keep the router,
+        # dispatch/combine, and expert GEMMs under their existing AC policy.
+        if hasattr(self.experts, "expert_activation"):
+            self.experts.expert_activation = _checkpoint_recomputed_math(self.experts.expert_activation)
         dtype = next_dtype(config)
         self.pre_expert_norm = MuseSparkRMSNorm(
             config.expert_hidden_size,

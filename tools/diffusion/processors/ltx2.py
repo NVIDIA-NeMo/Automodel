@@ -41,6 +41,8 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 import torch
 
+from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import resize_to_cover
+
 from ._ltx2_audio import LTX2MelSpectrogram
 from .base_video import BaseVideoProcessor
 from .registry import ProcessorRegistry
@@ -251,8 +253,7 @@ class LTX2Processor(BaseVideoProcessor):
                     current_idx = int(target_idx)
                     frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                     if center_crop:
-                        scale = max(target_width / orig_width, target_height / orig_height)
-                        new_w, new_h = int(orig_width * scale), int(orig_height * scale)
+                        new_w, new_h = resize_to_cover(orig_width, orig_height, target_width, target_height)
                         frame = cv2.resize(frame, (new_w, new_h), interpolation=interpolation)
                         x0 = (new_w - target_width) // 2
                         y0 = (new_h - target_height) // 2

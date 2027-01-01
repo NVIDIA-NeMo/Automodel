@@ -207,10 +207,10 @@ def initialize_attn_module_and_func(
             if unexpected_call_kwargs:
                 raise TypeError(f"Unsupported SDPA attention kwargs: {sorted(unexpected_call_kwargs)}")
 
-            attn_mask = cast(torch.Tensor | None, call_kwargs.get("attn_mask", default_attn_mask))
+            attn_mask = cast("torch.Tensor | None", call_kwargs.get("attn_mask", default_attn_mask))
             dropout_p = cast(float, call_kwargs.get("dropout_p", default_dropout_p))
             is_causal = cast(bool, call_kwargs.get("is_causal", default_is_causal))
-            scale = cast(float | None, call_kwargs.get("scale", default_scale))
+            scale = cast("float | None", call_kwargs.get("scale", default_scale))
             enable_gqa = cast(bool, call_kwargs.get("enable_gqa", default_enable_gqa))
             if enable_gqa and attn_mask is not None:
                 groups = q.shape[-3] // k.shape[-3]

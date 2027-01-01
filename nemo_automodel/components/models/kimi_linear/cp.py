@@ -46,6 +46,7 @@ import torch.nn.functional as F
 
 from nemo_automodel.components.distributed.context_parallel.sharder import ShardLayout
 from nemo_automodel.components.distributed.cp_vision_frame_shard import all_gather_sequence as all_gather_sequence
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 
 _PAD_DOC_ID = 0
 
@@ -245,8 +246,7 @@ def build_document_causal_mask(
     # softmax stays finite. Its output is discarded by the loss mask.
     is_padding_query = (q_doc_ids <= _PAD_DOC_ID)[:, :, None]
     allowed = torch.where(is_padding_query, kv_positions[None, None, :] == 0, allowed)
-    min_value = torch.finfo(dtype).min
-    return torch.zeros(allowed.shape, dtype=dtype, device=device).masked_fill_(~allowed, min_value).unsqueeze(1)
+    return convert_bool_4d_mask_to_additive(allowed.unsqueeze(1), dtype)
 
 
 _BLOCK_MASK_CACHE: dict[tuple, Any] = {}

@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from nemo_automodel.components.datasets.llm import mock_packed
 from nemo_automodel.components.datasets.llm.megatron.gpt_dataset import GPTDataset
 
 # ------------------------------------------------------------------------
@@ -85,6 +86,27 @@ def test_basic_packing(seed):
         # each block is exactly BLOCK_SIZE long
         assert len(ex["input_ids"]) == BLOCK_SIZE
         _check_block(ex, eos_id)
+
+
+@pytest.mark.parametrize("mean_len", [20, 200])
+def test_blocks_are_filled_when_sentences_do_not_fit(monkeypatch: pytest.MonkeyPatch, mean_len: int) -> None:
+    """Sentences of 21 or 65 tokens never add up to 32, so the last one of each block is cut."""
+    calls = 0
+
+    def limited_gen_sentence_ids(*args: object) -> list[int]:
+        nonlocal calls
+        calls += 1
+        assert calls <= 100, "build_packed_dataset does not finish"
+        return gen_sentence_ids(*args)
+
+    monkeypatch.setattr(mock_packed, "gen_sentence_ids", limited_gen_sentence_ids)
+
+    ds = build_packed_dataset(num_blocks=3, block_size=32, mean_len=mean_len, std_len=0)
+
+    assert len(ds) == 3
+    for ex in ds:
+        assert len(ex["input_ids"]) == 32
+        _check_block(ex, eos_id=1)
 
 
 def test_gaussian_length_distribution():

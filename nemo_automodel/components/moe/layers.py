@@ -36,7 +36,7 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
     MoEAuxLossAutoScaler,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.router_replay import RouterReplay, replay_selection
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 
 
 def sqrt_softplus_stable(scores: torch.Tensor) -> torch.Tensor:
@@ -255,6 +255,24 @@ class FakeBalancedGate(nn.Module):
         self.apply(partial(_init_weights, buffer_device=buffer_device, init_std=init_std))
 
 
+def _mask_unselected_groups(scores_for_choice: torch.Tensor, group_idx: torch.Tensor) -> torch.Tensor:
+    """Mask experts outside the selected routing groups with ``-inf``.
+
+    Args:
+        scores_for_choice: Grouped selection scores of shape ``[tokens, n_groups, experts_per_group]``.
+        group_idx: Integer tensor of shape ``[tokens, topk_groups]`` containing selected group IDs.
+
+    Returns:
+        Flattened selection scores of shape ``[tokens, n_experts]`` with unselected groups set to
+        ``-inf``, without mutating ``scores_for_choice``.
+    """
+    unselected = scores_for_choice.new_ones(
+        scores_for_choice.shape[:2],
+        dtype=torch.bool,
+    ).scatter_(1, group_idx, False)
+    return scores_for_choice.masked_fill(unselected.unsqueeze(-1), float("-inf")).flatten(1)
+
+
 class _GateRoutingCore(nn.Module):
     """Parameterless, fixed-shape portion of a learned MoE router.
 
@@ -311,6 +329,7 @@ class Gate(nn.Module):
         self.bias_update_factor = config.gate_bias_update_factor
         self.aux_loss_coeff = config.aux_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
+        self._normalization_eps: float | None = 1e-20 if self.norm_topk_prob and self.topk > 1 else None
         self.gate_precision = gate_precision
         # Score arithmetic always has a concrete dtype: an explicit
         # gate_precision wins, otherwise fp32 (the shared default of both
@@ -358,9 +377,7 @@ class Gate(nn.Module):
 
         # Rollout Routing Replay (R3): owns a handle only when enabled so the
         # default routing path stays a no-op.
-        self.router_replay: RouterReplay | None = (
-            RouterReplay() if getattr(config, "enable_routing_replay", False) else None
-        )
+        self.router_replay = RouterReplay() if config.enable_routing_replay else None
         self.routing_core = _GateRoutingCore()
         self.use_routing_core = False
 
@@ -448,128 +465,87 @@ class Gate(nn.Module):
             return self.e_score_correction_bias.to_local()
         return self.e_score_correction_bias
 
-    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Apply fixed-shape expert selection and probability math to router logits.
+    def _grouped_topk(self, scores: torch.Tensor, *, sorted: bool, use_max: bool = False) -> torch.Tensor:
+        """Select experts after restricting each token to its highest-scoring groups.
 
         Args:
-            scores: Tensor of shape [tokens, experts] containing local router logits.
+            scores: Selection scores of shape [tokens, experts], including any correction bias.
+            sorted: Whether to sort the selected groups and experts.
+            use_max: Rank groups by their maximum score instead of the sum of their best two.
 
         Returns:
-            Tuple containing routing weights of shape [tokens, activated_experts],
-            expert indices of shape [tokens, activated_experts], and optional
-            original routing scores of shape [tokens, experts].
+            Expert IDs of shape [tokens, topk].
         """
-        num_tokens = scores.size(0)
-        correction_bias = self._local_score_correction_bias()
+        if self.n_groups > 1 and self.topk_groups != self.n_groups:
+            grouped = scores.unflatten(-1, (self.n_groups, -1))
+            group_scores = grouped.amax(dim=-1) if use_max else grouped.topk(2, dim=-1).values.sum(dim=-1)
+            group_idx = group_scores.topk(self.topk_groups, dim=-1, sorted=sorted).indices
+            scores = _mask_unselected_groups(grouped, group_idx)
+        return torch.topk(scores, self.topk, dim=-1, sorted=sorted).indices
 
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute live scores and the native selection, before routing replay.
+
+        Args:
+            logits: Local router logits of shape [tokens, experts].
+
+        Returns:
+            Scores used for weighting of shape [tokens, experts] and native expert
+            IDs of shape [tokens, topk]. Selection-only biases never enter the weights.
+        """
         if self.score_func == "softmax":
-            if self.softmax_before_topk:
-                scores = scores.softmax(dim=-1, dtype=self.score_dtype)
-                original_scores = scores
-                indices = torch.topk(scores, k=self.topk, dim=-1)[1]
-                indices = replay_selection(self.router_replay, indices)
-                weights = scores.gather(1, indices)
-            else:
-                values, indices = torch.topk(scores, k=self.topk, dim=-1)
-                replayed = replay_selection(self.router_replay, indices)
-                if replayed is not indices:
-                    # Replay swapped the selection: re-gather the values for the
-                    # replayed experts. Skipped (zero overhead) on the default path.
-                    values = scores.gather(1, replayed)
-                    indices = replayed
-                weights = values.softmax(dim=1, dtype=self.score_dtype)
-                # Use full softmax for aux_loss so P_i represents proper probabilities.
-                # Raw logits can be negative, causing aux_loss to diverge negative.
-                original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)
-        elif self.score_func == "softmax_with_bias":
-            # softmax first, then add bias for expert selection,
-            # group routing on biased scores, final weights from unbiased softmax scores.
-            scores = scores.softmax(dim=-1, dtype=self.score_dtype)
-            original_scores = scores
+            scores = logits.softmax(dim=-1, dtype=self.score_dtype)
+            return scores, torch.topk(scores, self.topk, dim=-1).indices
 
-            # Add correction bias for expert SELECTION only
-            if correction_bias is not None:
-                scores_for_choice = scores + correction_bias
-            else:
-                scores_for_choice = scores
+        correction = self._local_score_correction_bias()
+        if self.score_func == "sqrtsoftplus":
+            scores = sqrt_softplus_stable(logits)
+            choice = scores if correction is None else scores + correction
+            return scores, torch.topk(choice, self.topk, dim=-1).indices
 
-            if self.n_groups > 1:
-                scores_for_choice = scores_for_choice.view(num_tokens, self.n_groups, -1)
-                group_scores = scores_for_choice.topk(2, dim=-1)[0].sum(dim=-1)
-
-                group_idx = group_scores.topk(self.topk_groups, dim=-1)[1]
-                mask = torch.zeros_like(scores_for_choice[..., 0]).scatter_(1, group_idx, True)
-                scores_for_choice = (scores_for_choice * mask.unsqueeze(-1)).flatten(1)
-
-            indices = torch.topk(scores_for_choice, self.topk, dim=-1)[1]
-            indices = replay_selection(self.router_replay, indices)
-            # Final weights gathered from UNBIASED softmax scores
-            weights = original_scores.gather(1, indices)
-        elif self.score_func == "sqrtsoftplus":
-            # sqrt(softplus(x)) = sqrt(log(1 + exp(x))), used in DeepSeek V4.
-            scores = sqrt_softplus_stable(scores)
-            original_scores = scores
-
-            if correction_bias is not None:
-                scores = scores + correction_bias
-
-            indices = torch.topk(scores, self.topk, dim=-1)[1]
-            indices = replay_selection(self.router_replay, indices)
-            weights = original_scores.gather(1, indices)
-        elif self.score_func == "sigmoid_with_bias":
-            # Score in fp32 like the softmax path: HF sigmoid-router references
-            # compute sigmoid(logits.float()), and bf16 sigmoid quantizes scores
-            # at ~2e-3 — enough to flip knife-edge e_score_correction_bias
-            # selections (AMINT-286).
-            scores = torch.sigmoid(scores.to(dtype=self.score_dtype))
-            original_scores = scores
-            scores_for_choice = scores
-
-            if correction_bias is not None:
-                scores_for_choice = scores_for_choice + correction_bias
-
-            if self.n_groups > 1:
-                scores_for_choice = scores_for_choice.view(num_tokens, self.n_groups, -1)
-                group_scores = scores_for_choice.topk(2, dim=-1)[0].sum(dim=-1)
-                group_idx = torch.topk(group_scores, k=self.topk_groups, dim=-1, sorted=False)[1]
-                group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1)
-                score_mask = group_mask.unsqueeze(-1).expand_as(scores_for_choice).reshape(num_tokens, -1)
-                scores_for_choice = scores_for_choice.reshape(num_tokens, -1).masked_fill(
-                    ~score_mask.bool(), float("-inf")
-                )
-
-            indices = torch.topk(scores_for_choice, k=self.topk, dim=-1, sorted=False)[1]
-            indices = replay_selection(self.router_replay, indices)
-            weights = original_scores.gather(1, indices)
+        if self.score_func == "softmax_with_bias":
+            scores = logits.softmax(dim=-1, dtype=self.score_dtype)
         else:
-            # Score in fp32 like the softmax path (see sigmoid_with_bias above).
-            scores = torch.sigmoid(scores.to(dtype=self.score_dtype))
-            original_scores = scores
+            # Scoring in bf16 can flip near-tied correction-bias selections.
+            scores = torch.sigmoid(logits.to(dtype=self.score_dtype))
+        choice = scores if correction is None else scores + correction
+        if self.score_func in ("sigmoid_with_bias", "softmax_with_bias"):
+            indices = self._grouped_topk(choice, sorted=self.score_func == "softmax_with_bias")
+        else:
+            indices = self._grouped_topk(choice, sorted=True, use_max=correction is None)
+            if self.router_weight_uses_score_correction_bias:
+                scores = choice
+        return scores, indices
 
-            # Add correction bias to balance tokens across gates.
-            if correction_bias is not None:
-                scores = scores + correction_bias
-                if self.router_weight_uses_score_correction_bias:
-                    original_scores = scores
+    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Replay the selection before computing weights from live scores.
 
-            if self.n_groups > 1:
-                scores = scores.view(num_tokens, self.n_groups, -1)
-                if correction_bias is None:
-                    group_scores = scores.amax(dim=-1)
-                else:
-                    group_scores = scores.topk(2, dim=-1)[0].sum(dim=-1)
+        Args:
+            scores: Local router logits of shape [tokens, experts].
 
-                indices = group_scores.topk(self.topk_groups, dim=-1)[1]
-                mask = torch.zeros_like(scores[..., 0]).scatter_(1, indices, True)
-                scores = (scores * mask.unsqueeze(-1)).flatten(1)
+        Returns:
+            Routing weights and expert IDs of shape [tokens, topk], and scores
+            for the auxiliary loss of shape [tokens, experts].
+        """
+        if self.score_func == "softmax" and not self.softmax_before_topk:
+            # Reuse topk's values on the default path. The auxiliary loss still
+            # needs probabilities over all experts, not the raw logits.
+            values, indices = torch.topk(scores, k=self.topk, dim=-1)
+            values, indices = replay_and_gather(self.router_replay, scores, indices, topk_values=values)
+            original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)
+            # A normalized top-1 gate (Beam) needs the selected full probability
+            # for the epsilon term, even when selection is based on raw logits.
+            if self.topk == 1 and self._normalization_eps is not None:
+                weights = original_scores.gather(1, indices)
+            else:
+                weights = values.softmax(dim=1, dtype=self.score_dtype)
+        else:
+            original_scores, indices = self._select_experts(scores)
+            weights, indices = replay_and_gather(self.router_replay, original_scores, indices)
 
-            indices = torch.topk(scores, self.topk, dim=-1)[1]
-            indices = replay_selection(self.router_replay, indices)
-            weights = original_scores.gather(1, indices)
-
-        if self.norm_topk_prob and self.topk > 1:
-            denom_w = weights.sum(dim=-1, keepdim=True) + 1e-20
-            denom_s = original_scores.sum(dim=-1, keepdim=True) + 1e-20
+        if self._normalization_eps is not None:
+            denom_w = weights.sum(dim=-1, keepdim=True) + self._normalization_eps
+            denom_s = original_scores.sum(dim=-1, keepdim=True) + self._normalization_eps
             weights = weights / denom_w
             original_scores = original_scores / denom_s
 
@@ -797,6 +773,31 @@ class Gate(nn.Module):
         self.apply(partial(_init_weights, buffer_device=buffer_device, init_std=init_std))
 
 
+class FP32TopKGate(Gate):
+    """Bias-free FP32 projection and selected weights, without auxiliary loss or load updates."""
+
+    def forward(
+        self, hidden_states: torch.Tensor, token_mask: torch.Tensor, cp_mesh: DeviceMesh | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, None]:
+        """Route every local token, including masked rows.
+
+        Args:
+            hidden_states: Tensor of shape [tokens, hidden].
+            token_mask: Unused boolean tensor of shape [tokens].
+            cp_mesh: Unused context-parallel mesh.
+
+        Returns:
+            FP32 weights and integer IDs of shape [tokens, topk], followed by None.
+        """
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            logits = F.linear(hidden_states.float(), self.weight.float())
+        scores, indices = self._select_experts(logits)
+        weights, indices = replay_and_gather(self.router_replay, scores, indices)
+        if self._normalization_eps is not None:
+            weights = weights / (weights.sum(dim=-1, keepdim=True) + self._normalization_eps)
+        return weights * self.route_scale, indices, None
+
+
 _SHARED_EXPERT_STREAMS: dict[int, torch.cuda.Stream] = {}
 
 
@@ -871,12 +872,14 @@ class MoE(nn.Module):
         shared_experts (nn.Module): Shared experts applied to all inputs.
     """
 
-    def __init__(self, config: MoEConfig, backend: BackendConfig):
-        """
-        Initializes the MoE module.
+    def __init__(self, config: MoEConfig, backend: BackendConfig, *, gate: nn.Module | None = None) -> None:
+        """Construct the experts and install a single router.
 
         Args:
-            args (MoEArgs): Model arguments containing MoE parameters.
+            config: Routing and expert settings.
+            backend: Kernel and dispatch settings.
+            gate: Model-owned router. Pass it here so only the active gate registers
+                for routing replay. If omitted, use the backend's default or fake gate.
         """
         super().__init__()
         self.backend = backend
@@ -891,7 +894,9 @@ class MoE(nn.Module):
 
             te_experts_cls = GroupedExpertsTENVFP4
 
-        if backend.fake_balanced_gate:
+        if gate is not None:
+            self.gate = gate
+        elif backend.fake_balanced_gate:
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
             self.gate = Gate(config, gate_precision=backend.gate_precision)
@@ -980,6 +985,8 @@ class MoE(nn.Module):
         x: torch.Tensor,
         padding_mask: torch.Tensor | None = None,
         cp_mesh: DeviceMesh | None = None,
+        *,
+        visit: int | None = None,
     ) -> torch.Tensor:
         """Route tokens through shared and routed experts.
 
@@ -988,10 +995,16 @@ class MoE(nn.Module):
             padding_mask: Boolean tensor matching ``x.shape[:-1]`` where true
                 entries are padding.
             cp_mesh: Optional context-parallel mesh used by the router.
+            visit: Zero-based pass of this layer in a looped model.
 
         Returns:
             Tensor with the same shape and dtype as ``x``.
         """
+        # Set the visit inside the checkpointed call so backward recomputation
+        # replays this pass, even when only the MoE submodule is checkpointed.
+        if visit is not None and isinstance(self.gate, Gate) and self.gate.router_replay is not None:
+            self.gate.router_replay.visit = visit
+
         if cp_mesh is None:
             cp_mesh = self.cp_mesh
 

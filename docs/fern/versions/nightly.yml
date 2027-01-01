@@ -543,6 +543,8 @@ navigation:
                 path: ../../model-coverage/llm/thudm/glm-5-2.mdx
               - page: "GLM-5.3"
                 path: ../../model-coverage/llm/thudm/glm-5-3.mdx
+              - page: "GLM-5.4-BF16"
+                path: ../../model-coverage/llm/thudm/glm-5-4.mdx
       - section: "Vision Language Models"
         slug: vision-language-models
         contents:
@@ -1057,6 +1059,9 @@ navigation:
           - page: "DeepSeek-V4 Flash"
             path: ../../guides/llm/dsv4-flash.mdx
             slug: recipes-e2e-examples/deepseek-v4-flash
+          - page: "Fine-Tune Dory 2.0 on Riemann-8K"
+            path: ../../guides/llm/dory2-riemann.mdx
+            slug: recipes-e2e-examples/dory2-riemann
           - page: "Hy3-preview"
             path: ../../guides/llm/hy3.mdx
             slug: recipes-e2e-examples/hy3-preview
