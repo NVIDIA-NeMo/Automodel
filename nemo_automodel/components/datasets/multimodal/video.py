@@ -62,7 +62,7 @@ def get_frame_indices(num_frames, vlen, sample="rand", fix_start=None, input_fps
         else:
             raise NotImplementedError
 
-        if len(frame_indices) < num_frames:  # padded with last frame
+        if 0 < len(frame_indices) < num_frames:  # padded with last frame
             padded_frame_indices = [frame_indices[-1]] * num_frames
             padded_frame_indices[: len(frame_indices)] = frame_indices
             frame_indices = padded_frame_indices
@@ -80,6 +80,19 @@ def get_frame_indices(num_frames, vlen, sample="rand", fix_start=None, input_fps
     return frame_indices
 
 
+def _resolve_num_frames(num_frames: int, min_num_frames: int, vlen: int) -> int:
+    """Resolve the target frame count for uniform (``rand``/``middle``) sampling.
+
+    A non-positive ``num_frames`` (e.g. ``-1``) means no upper limit, so all
+    ``vlen`` frames are eligible. When ``num_frames`` is positive but smaller
+    than ``min_num_frames``, clamp the lower bound to ``num_frames``.
+    """
+    if num_frames <= 0:
+        return vlen
+    low = min(min_num_frames, num_frames)
+    return int(np.random.randint(low, num_frames + 1))
+
+
 def read_frames_decord(video_path, num_frames, sample="rand", fix_start=None, clip=None, min_num_frames=4):
     """Read sampled frames from a video file with decord."""
     if decord is None:
@@ -95,11 +108,22 @@ def read_frames_decord(video_path, num_frames, sample="rand", fix_start=None, cl
         vlen = int(duration * fps)
         start_index = int(start * fps)
 
-    t_num_frames = np.random.randint(min_num_frames, num_frames + 1)
+    if vlen <= 0:
+        return []
 
-    frame_indices = get_frame_indices(t_num_frames, vlen, sample=sample, fix_start=fix_start, input_fps=fps)
+    if "fps" in sample:
+        frame_indices = get_frame_indices(
+            vlen, vlen, sample=sample, fix_start=fix_start, input_fps=fps, max_num_frames=num_frames
+        )
+    else:
+        t_num_frames = _resolve_num_frames(num_frames, min_num_frames, vlen)
+        frame_indices = get_frame_indices(
+            t_num_frames, vlen, sample=sample, fix_start=fix_start, input_fps=fps, max_num_frames=num_frames
+        )
     if clip:
         frame_indices = [f + start_index for f in frame_indices]
+    if not frame_indices:
+        return []
     frames = video_reader.get_batch(frame_indices).asnumpy()
     frames = [Image.fromarray(frames[i]) for i in range(frames.shape[0])]
     return frames
@@ -126,7 +150,14 @@ def read_frames_folder(video_path, num_frames, sample="rand", fix_start=None, mi
         frames.append(frame)
     vlen = len(frames)
 
-    t_num_frames = np.random.randint(min_num_frames, num_frames + 1)
+    if vlen == 0:
+        return []
+
+    if "fps" in sample:
+        frame_indices = get_frame_indices(vlen, vlen, sample=sample, fix_start=fix_start, max_num_frames=num_frames)
+        return [frames[i] for i in frame_indices]
+
+    t_num_frames = _resolve_num_frames(num_frames, min_num_frames, vlen)
 
     if vlen > t_num_frames:
         frame_indices = get_frame_indices(t_num_frames, vlen, sample=sample, fix_start=fix_start)
