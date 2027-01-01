@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import types
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -90,3 +90,77 @@ def test_log_val_metrics_calls_mlflow(monkeypatch, recipe):
     log_metrics_mock.assert_called_once()
     args, kwargs = log_metrics_mock.call_args
     assert isinstance(args[0], dict) and kwargs.get("step") == log_data.step
+
+
+def _kd_recipe(modality):
+    if modality == "llm":
+        from nemo_automodel.recipes.llm.kd import KnowledgeDistillationRecipeForNextTokenPrediction as recipe_cls
+    else:
+        from nemo_automodel.recipes.vlm.kd import KnowledgeDistillationRecipeForVLM as recipe_cls
+
+    recipe = recipe_cls(cfg=ConfigNode({}))
+    recipe.dist_env = types.SimpleNamespace(is_main=True)
+    recipe.step_scheduler = types.SimpleNamespace(step=7, is_remote_logging_step=True)
+    recipe.metric_logger_train = Mock()
+    recipe.metric_logger_valid = Mock()
+    recipe.wandb_run = None
+    recipe.comet_logger = Mock()
+    recipe.kd_ratio = 0.5
+    return recipe
+
+
+@pytest.fixture
+def mlflow_log_metrics(monkeypatch):
+    import mlflow
+    import torch
+
+    log_metrics_mock = Mock()
+    monkeypatch.setattr(mlflow, "active_run", lambda: object())
+    monkeypatch.setattr(mlflow, "log_metrics", log_metrics_mock)
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None, raising=False)
+    return log_metrics_mock
+
+
+@pytest.mark.parametrize("modality", ["llm", "vlm"])
+def test_kd_log_train_metrics_calls_mlflow(mlflow_log_metrics, modality):
+    recipe = _kd_recipe(modality)
+    metrics = {"loss": 1.5, "ce_loss": 2.0, "kd_loss": 1.0, "lr": 1e-3, "mem": 0.1, "tps": 10.0}
+    log_data = MetricsSample(step=7, epoch=1, metrics=metrics | {"kd_ratio": 0.5, "temperature": 2.0})
+
+    recipe.log_train_metrics(log_data)
+
+    mlflow_log_metrics.assert_called_once()
+    (logged,), kwargs = mlflow_log_metrics.call_args
+    assert kwargs == {"step": 7}
+    assert logged.items() >= metrics.items()
+    if modality == "llm":
+        recipe.comet_logger.log_metrics.assert_called_once()
+
+    recipe.step_scheduler.is_remote_logging_step = False
+    recipe.log_train_metrics(log_data)
+    mlflow_log_metrics.assert_called_once()
+
+
+def test_kd_log_val_metrics_names_each_validation_set(mlflow_log_metrics):
+    recipe = _kd_recipe("llm")
+    metrics = {"val_loss": 1.5, "ce_loss": 2.0, "kd_loss": 1.0, "lr": 1e-3, "num_label_tokens": 3}
+    log_data = MetricsSample(step=3, epoch=0, metrics=metrics)
+
+    recipe.log_val_metrics("default", log_data)
+    recipe.log_val_metrics("squad", log_data)
+
+    expected = [call(metrics, step=3), call({f"val_squad/{k}": v for k, v in metrics.items()}, step=3)]
+    assert mlflow_log_metrics.call_args_list == expected
+    assert recipe.comet_logger.log_metrics.call_args_list == expected
+
+
+def test_vlm_kd_log_val_metrics_calls_mlflow(mlflow_log_metrics):
+    recipe = _kd_recipe("vlm")
+    metrics = {"val_loss": 1.5, "ce_loss": 2.0, "kd_loss": 1.0, "lr": 1e-3, "num_label_tokens": 3}
+
+    recipe.log_val_metrics(MetricsSample(step=3, epoch=0, metrics=metrics))
+
+    mlflow_log_metrics.assert_called_once()
+    (logged,), kwargs = mlflow_log_metrics.call_args
+    assert kwargs == {"step": 3}
+    assert logged.items() >= metrics.items()

@@ -57,6 +57,7 @@ from nemo_automodel.components.distributed.context_parallel import ContextParall
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import get_sync_ctx
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
+from nemo_automodel.components.loggers.mlflow_utils import to_float_metrics
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.utils import _count_label_tokens, _get_loss_ignore_index, _normalize_kd_labels
 from nemo_automodel.components.models.common.packing import PackingCapabilities
@@ -81,7 +82,13 @@ from nemo_automodel.recipes.kd_utils import (
     create_kd_distributed_setups,
     materialize_teacher_logits,
 )
-from nemo_automodel.recipes.vlm.finetune import FinetuneRecipeForVLM, build_model, calculate_loss
+from nemo_automodel.recipes.vlm.finetune import (
+    _HAS_MLFLOW,
+    FinetuneRecipeForVLM,
+    build_model,
+    calculate_loss,
+    mlflow,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -621,6 +628,8 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+        if _HAS_MLFLOW and mlflow.active_run() is not None:
+            mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
 
         self.metric_logger_valid.log(log_data)
 
@@ -658,6 +667,8 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+            if _HAS_MLFLOW and mlflow.active_run() is not None:
+                mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
 
         self.metric_logger_train.log(log_data)
 
