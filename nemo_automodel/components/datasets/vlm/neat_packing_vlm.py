@@ -778,18 +778,18 @@ class NeatPackConfig:
     raw_image_token_budget: int | None = None
     """Optional fixed planning cost for a raw image without precomputed media metadata."""
 
-    sequence_alignment: int = 1
+    pad_to_multiple_of: int = 1
     """Pad each THD document to this multiple, combined with context-parallel alignment."""
 
     def __post_init__(self) -> None:
         if (
-            isinstance(self.sequence_alignment, bool)
-            or not isinstance(self.sequence_alignment, int)
-            or self.sequence_alignment < 1
+            isinstance(self.pad_to_multiple_of, bool)
+            or not isinstance(self.pad_to_multiple_of, int)
+            or self.pad_to_multiple_of < 1
         ):
-            raise ValueError("sequence_alignment must be a positive integer")
-        if self.sequence_alignment > 1 and self.packing_format != "thd":
-            raise ValueError("sequence_alignment requires THD packing")
+            raise ValueError("pad_to_multiple_of must be a positive integer")
+        if self.pad_to_multiple_of > 1 and self.packing_format != "thd":
+            raise ValueError("pad_to_multiple_of requires THD packing")
         if self.packing_format not in ("neat", "thd"):
             raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
 
@@ -818,8 +818,8 @@ class NeatPackConfig:
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
         sequence_alignment = 2 * cp_size if self.packing_format == "thd" and cp_size > 1 else 1
-        sequence_alignment = math.lcm(sequence_alignment, self.sequence_alignment)
-        if self.sequence_alignment > 1 and self.pack_size % sequence_alignment:
+        sequence_alignment = math.lcm(sequence_alignment, self.pad_to_multiple_of)
+        if self.pad_to_multiple_of > 1 and self.pack_size % sequence_alignment:
             raise ValueError(f"pack_size must be divisible by the combined sequence alignment of {sequence_alignment}")
         if sequence_alignment > 1:
             if get_rope_index is not None:

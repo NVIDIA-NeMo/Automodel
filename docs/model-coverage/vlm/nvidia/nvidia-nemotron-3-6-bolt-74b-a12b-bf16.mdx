@@ -47,7 +47,7 @@ Start with [MedPix-VQA](https://huggingface.co/datasets/mmoukouba/MedPix-VQA) on
 Set `MEDPIX_DATASET` to use a local copy. Both MedPix recipes pack multiple image-question-answer
 pairs into 4,096 positions for training. They use the native Omni V3 model with Transformer
 Engine attention. THD packing passes conversation boundaries to attention and the Mamba
-sequence mixer. Both recipes set `packed_sequence.sequence_alignment` to 128 so each
+sequence mixer. Both recipes set `packed_sequence.pad_to_multiple_of` to 128 so each
 conversation begins on a new Mamba scan chunk. Alignment padding is excluded from loss.
 Keep each image and its expanded placeholder tokens together by leaving
 truncation disabled.

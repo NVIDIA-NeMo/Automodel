@@ -691,7 +691,7 @@ class RecipeConfig:
                 "packing_ratio",
                 "balance_media_tokens",
                 "raw_image_token_budget",
-                "sequence_alignment",
+                "pad_to_multiple_of",
                 "collate_max_length",
                 "attn_implementation",
                 "packing_format",
@@ -717,7 +717,7 @@ class RecipeConfig:
                 packing_ratio=packing_node.get("packing_ratio", 1.0),
                 balance_media_tokens=packing_node.get("balance_media_tokens", True),
                 raw_image_token_budget=packing_node.get("raw_image_token_budget"),
-                sequence_alignment=packing_node.get("sequence_alignment", 1),
+                pad_to_multiple_of=packing_node.get("pad_to_multiple_of", 1),
                 collate_max_length=packing_node.get("collate_max_length", None),
                 packing_format=packing_node.get("packing_format", "neat"),
             )

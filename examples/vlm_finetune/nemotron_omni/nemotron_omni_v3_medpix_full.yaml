@@ -111,7 +111,7 @@ packed_sequence:
   pretokenize: true
   packing_format: thd
   # Start each conversation on a new Mamba scan chunk.
-  sequence_alignment: 128
+  pad_to_multiple_of: 128
   pack_size: 4096
   collate_max_length: 4096
   packing_ratio: 0.9

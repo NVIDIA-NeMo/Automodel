@@ -325,7 +325,7 @@ class TestNeatPackDatasetVlm:
 
     @pytest.mark.parametrize(("cp_size", "multiple"), [(1, 128), (8, 128), (3, 384)])
     def test_thd_document_alignment(self, cp_size: int, multiple: int) -> None:
-        config = NeatPackConfig(pack_size=768, packing_format="thd", sequence_alignment=128)
+        config = NeatPackConfig(pack_size=768, packing_format="thd", pad_to_multiple_of=128)
         packed = config.build(
             dataset=_FakeDataset([_make_vlm_sample(4) for _ in range(3)]),
             padding_idx=0,
@@ -340,11 +340,11 @@ class TestNeatPackDatasetVlm:
 
     def test_invalid_thd_document_alignment(self) -> None:
         with pytest.raises(ValueError, match="positive integer"):
-            NeatPackConfig(packing_format="thd", sequence_alignment=0)
+            NeatPackConfig(packing_format="thd", pad_to_multiple_of=0)
         with pytest.raises(ValueError, match="requires THD"):
-            NeatPackConfig(sequence_alignment=128)
+            NeatPackConfig(pad_to_multiple_of=128)
         with pytest.raises(ValueError, match="pack_size must be divisible"):
-            NeatPackConfig(pack_size=256, packing_format="thd", sequence_alignment=128).build(
+            NeatPackConfig(pack_size=256, packing_format="thd", pad_to_multiple_of=128).build(
                 dataset=_FakeDataset([]), padding_idx=0, cp_size=3
             )
 
