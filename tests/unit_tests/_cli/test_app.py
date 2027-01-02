@@ -382,3 +382,96 @@ def test_repo_structure():
     assert (repo_root / "nemo_automodel" / "shared").exists()
     assert (repo_root / "docs").exists()
     assert (repo_root / "examples").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "missing", "expected", "messages"),
+    [
+        ([], False, 0, ["global_batch_size: 64; local_batch_size: 8", "gradient accumulation steps: 8"]),
+        (["--step_scheduler.val_check_interval=23"], False, 1, ["step_scheduler", "val_check_interval"]),
+        (
+            ["--skypilot.num_nodes", "2", "--optimizer.lr", "0.00017"],
+            False,
+            0,
+            [
+                "Launcher num_nodes: 1",
+                "Training override skypilot.num_nodes = 2",
+                "forwarded to training",
+                "Training override optimizer.lr = 0.00017",
+            ],
+        ),
+        (
+            [
+                "--distributed.dp_size=${DP_SIZE}",
+                "--benchmark=${RUN_BENCHMARK,false}",
+                "--wandb.api_key=test-preview-secret",
+            ],
+            False,
+            0,
+            [
+                "${DP_SIZE}",
+                "DP size or batch size unknown",
+                "benchmark settings require runtime resolution",
+                "Training override wandb.api_key = ******",
+            ],
+        ),
+        ([], True, 1, ["missing.yaml"]),
+    ],
+)
+def test_recipe_preview(monkeypatch, tmp_path, caplog, extra, missing, expected, messages):
+    from nemo_automodel.components.config import loader
+    from nemo_automodel.components.launcher.interactive import InteractiveLauncher
+    from nemo_automodel.components.launcher.nemo_run.launcher import NemoRunLauncher
+    from nemo_automodel.components.launcher.skypilot.launcher import SkyPilotLauncher
+
+    example = Path(__file__).resolve().parents[3] / (
+        "examples/llm_finetune/llama3_2/llama3_2_1b_squad_skypilot.yaml"
+    )
+    path = tmp_path / "missing.yaml" if missing else example
+    launch = mock.Mock(return_value=0)
+    download = mock.Mock(side_effect=AssertionError("Unexpected download"))
+    resolve = mock.Mock(side_effect=AssertionError("Unexpected target resolution"))
+    for cls in (InteractiveLauncher, NemoRunLauncher, SkyPilotLauncher):
+        monkeypatch.setattr(cls, "launch", launch)
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    monkeypatch.setattr("huggingface_hub.snapshot_download", download)
+    monkeypatch.setattr(loader, "_resolve_target", resolve)
+    monkeypatch.setenv("HF_TOKEN", "test-preview-secret")
+    monkeypatch.setattr(sys, "argv", ["automodel", str(path), "--preview", *extra])
+    with caplog.at_level("INFO"):
+        assert module.main() == expected
+    launch.assert_not_called()
+    download.assert_not_called()
+    resolve.assert_not_called()
+    assert "test-preview-secret" not in caplog.text
+    for message in messages:
+        assert message in caplog.text
+    if not missing:
+        assert "Launcher: skypilot" in caplog.text
+        assert "TrainFinetuneRecipeForNextTokenPrediction" in caplog.text
+        assert "${HF_TOKEN}" in caplog.text
+    if "--skypilot.num_nodes" in extra:
+        # Compare the preview with the existing real CLI routing.
+        forwarded_extra = [*extra, "--prev", "3"]
+        monkeypatch.setattr(sys, "argv", ["automodel", str(path), *forwarded_extra])
+        assert module.main() == 0
+        config, _, _, launcher_config, forwarded = launch.call_args.args
+        assert launcher_config["num_nodes"] == 1
+        assert "skypilot" not in config
+        assert forwarded == forwarded_extra
+
+
+def test_preview_nemo_run_null_executor(monkeypatch, nemo_run_yaml, caplog):
+    config = yaml.safe_load(nemo_run_yaml.read_text())
+    config["nemo_run"]["executor"] = None
+    nemo_run_yaml.write_text(yaml.safe_dump(config))
+    launch = mock.Mock()
+    monkeypatch.setattr("nemo_automodel.components.launcher.nemo_run.launcher.NemoRunLauncher.launch", launch)
+    monkeypatch.setattr(sys, "argv", ["automodel", str(nemo_run_yaml), "--preview"])
+
+    with caplog.at_level("INFO"):
+        assert module.main() == 0
+
+    launch.assert_not_called()
+    assert "Launcher executor: local (resources require runtime)" in caplog.text
+    assert "DP size or batch size unknown" in caplog.text

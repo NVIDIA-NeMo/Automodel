@@ -451,7 +451,7 @@ class ConfigNode:
             The wrapped value.
         """
         if isinstance(v, dict):
-            return ConfigNode(v)
+            return type(self)(v)
         elif isinstance(v, list):
             return [self._wrap("", i) for i in v]
         elif k.endswith("_fn"):
@@ -848,7 +848,7 @@ class ConfigNode:
                 node = node[self._list_index(node, p, dotted_key)]
             else:
                 if p not in node.__dict__ or not isinstance(node.__dict__[p], (ConfigNode, list)):
-                    node.__dict__[p] = ConfigNode({})
+                    node.__dict__[p] = type(owner)({})
                 node = node.__dict__[p]
             if isinstance(node, ConfigNode):
                 owner = node
