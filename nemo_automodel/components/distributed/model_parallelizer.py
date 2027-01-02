@@ -224,16 +224,7 @@ def _parallelize_ddp(model: nn.Module, mesh_context: MeshContext) -> nn.Module:
 def _parallelize_megatron_fsdp(model: nn.Module, mesh_context: MeshContext) -> nn.Module:
     from nemo_automodel.components.distributed.megatron_fsdp import parallelize_megatron_fsdp
 
-    config = mesh_context.strategy_config
-    assert isinstance(config, MegatronFSDPConfig)
-    if mesh_context.device_mesh is None:
-        raise ValueError("Megatron-FSDP parallelization requires mesh_context.device_mesh.")
-    return parallelize_megatron_fsdp(
-        model,
-        config,
-        mesh_context.device_mesh,
-        reapply_trainability=mesh_context.reapply_trainability,
-    )[0]
+    return parallelize_megatron_fsdp(model, mesh_context)[0]
 
 
 def compile_parallelized_model(model: nn.Module, mesh_context: MeshContext) -> None:

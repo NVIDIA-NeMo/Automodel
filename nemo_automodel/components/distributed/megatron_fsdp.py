@@ -23,6 +23,7 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.distributed.config import MegatronFSDPConfig
+from nemo_automodel.components.distributed.mesh import MeshAxisName, MeshContext
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
 from nemo_automodel.components.distributed.parallelizer import (
     _get_parallel_plan,
@@ -45,26 +46,56 @@ except (ImportError, FileNotFoundError, OSError):
     HAS_MEGATRON_FSDP = False
 
 
-def parallelize_megatron_fsdp(
+def _prepare_single_rank_model(
     model: nn.Module,
     config: MegatronFSDPConfig,
-    device_mesh: DeviceMesh,
+    reapply_trainability: Callable[[nn.Module], None] | None,
+) -> nn.Module:
+    """Prepare the model without sharding or inspecting mesh axes."""
+    logger.info("World size is 1, skipping parallelization.")
+    model = model.to("cuda").to(torch.bfloat16)
+    if config.activation_checkpointing:
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        else:
+            logger.error("Model does not support gradient checkpointing. Skipping.")
+    if reapply_trainability is not None:
+        reapply_trainability(model)
+    return model
+
+
+def parallelize_megatron_fsdp(
+    model: nn.Module,
+    mesh_context: MeshContext,
     *,
     optimizer: torch.optim.Optimizer | None = None,
-    reapply_trainability: Callable[[nn.Module], None] | None = None,
 ) -> tuple[nn.Module, torch.optim.Optimizer | None]:
-    """Apply Megatron-FSDP and tensor parallelism from a typed config."""
+    """Apply Megatron-FSDP and tensor parallelism from a ``MeshContext``.
+
+    Args:
+        model: The model to be parallelized.
+        mesh_context: Runtime topology and distributed strategy context. Must
+            carry a :class:`MegatronFSDPConfig` and a non-``None`` ``device_mesh``.
+        optimizer: Optional optimizer to shard together with the model.
+
+    Returns:
+        A ``(model, optimizer)`` tuple after parallelization.
+
+    Raises:
+        TypeError: If ``mesh_context.strategy_config`` is not a
+            :class:`MegatronFSDPConfig`.
+        ValueError: If ``mesh_context.device_mesh`` is ``None``.
+    """
+    config = mesh_context.strategy_config
+    if not isinstance(config, MegatronFSDPConfig):
+        raise TypeError(f"Megatron-FSDP parallelization requires MegatronFSDPConfig, got {type(config).__name__}.")
+    device_mesh = mesh_context.device_mesh
+    if device_mesh is None:
+        raise ValueError("Megatron-FSDP parallelization requires mesh_context.device_mesh.")
+    reapply_trainability = mesh_context.reapply_trainability
+
     if dist.get_world_size() == 1:
-        logger.info("World size is 1, skipping parallelization.")
-        model = model.to("cuda").to(torch.bfloat16)
-        if config.activation_checkpointing:
-            if hasattr(model, "gradient_checkpointing_enable"):
-                model.gradient_checkpointing_enable()
-            else:
-                logger.error("Model does not support gradient checkpointing. Skipping.")
-        if reapply_trainability is not None:
-            reapply_trainability(model)
-        return model, optimizer
+        return _prepare_single_rank_model(model, config, reapply_trainability), optimizer
 
     if config.activation_checkpointing:
         logger.error("Activation checkpointing is not yet supported with MegatronFSDP. Skipping.")
@@ -72,13 +103,14 @@ def parallelize_megatron_fsdp(
     if config.zero_dp_strategy != 3 and device_mesh.get_rank() == 0:
         logger.warning("MegatronFSDP zero_dp_strategy is not 3. Parameters will not be sharded.")
 
-    if device_mesh["tp"].size() > 1:
+    tp_size = mesh_context.tp_size
+    if tp_size > 1:
         # Delegate plan selection to central helper. MegatronFSDP currently does not support SP.
         tp_shard_plan = _get_parallel_plan(
             model,
             sequence_parallel=False,
             tp_shard_plan=None,
-            tp_size=device_mesh["tp"].size(),
+            tp_size=tp_size,
         )
     else:
         tp_shard_plan = None
@@ -86,11 +118,11 @@ def parallelize_megatron_fsdp(
     # ``dp_cp`` is normally produced by DeviceMesh._flatten(), so it lives in
     # the root mesh's private flatten mapping rather than in ``mesh_dim_names``.
     try:
-        get_flat_mesh(device_mesh, "dp_cp")
+        get_flat_mesh(device_mesh, MeshAxisName.DP_CP)
     except KeyError:
-        dp_shard_dim = "dp"
+        dp_shard_dim = MeshAxisName.DP
     else:
-        dp_shard_dim = "dp_cp"
+        dp_shard_dim = MeshAxisName.DP_CP
 
     return megatron_fsdp_strategy_parallelize(
         model,
@@ -113,7 +145,7 @@ def parallelize_megatron_fsdp(
         nccl_ub=config.nccl_ub,
         fsdp_double_buffer=config.fsdp_double_buffer,
         dp_shard_dim=dp_shard_dim,
-        tp_dim="tp",
+        tp_dim=MeshAxisName.TP,
         reapply_trainability=reapply_trainability,
     )
 
@@ -175,12 +207,19 @@ class MegatronFSDPManager:
         Returns:
             tuple: (parallelized_model, optimizer)
         """
+        # Legacy single-rank callers can supply an unnamed mesh, which MeshContext cannot validate.
+        if dist.get_world_size() == 1:
+            return _prepare_single_rank_model(model, self.config, reapply_trainability), optimizer
+
+        mesh_context = MeshContext.from_meshes(
+            self.device_mesh,
+            strategy_config=self.config,
+            reapply_trainability=reapply_trainability,
+        )
         return parallelize_megatron_fsdp(
             model,
-            self.config,
-            self.device_mesh,
+            mesh_context,
             optimizer=optimizer,
-            reapply_trainability=reapply_trainability,
         )
 
 
