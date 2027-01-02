@@ -249,6 +249,8 @@ class TestResolveMeshTopology:
             ((), "must not be empty"),
             ([], "must not be empty"),
             ([0, 1, 1, 2], "must be unique"),
+            ((3, 1), "strictly ascending"),
+            ([2, 0, 1, 3], "strictly ascending"),
             ([-1, 0], "must be non-negative"),
             ([0, 8], "out of range"),
             ([False, True], "must contain integers"),
@@ -385,6 +387,38 @@ def _gloo_parity_worker(rank: int, world_size: int, init_file: str) -> None:
         ]
         for strategy, sizes, case_world_size, ranks in cases:
             _assert_mesh_parity(strategy, sizes, world_size=case_world_size, ranks=ranks)
+
+        # Unsorted rank subsets must be rejected before creating any process groups.
+        with pytest.raises(ValueError, match="strictly ascending"):
+            _create_device_meshes(
+                FSDP2Config(),
+                ParallelismSizes(cp_size=2, ep_size=2),
+                world_size=world_size,
+                ranks=(3, 1),
+            )
+
+        # Non-contiguous strictly ascending subset (1, 3) with inferred DP=1 must keep
+        # DeviceMesh coordinates and torch.distributed process-group local ranks aligned.
+        sub_mesh, sub_moe = _create_device_meshes(
+            FSDP2Config(),
+            ParallelismSizes(cp_size=2, ep_size=2),
+            world_size=world_size,
+            ranks=(1, 3),
+        )
+        assert sub_mesh is not None
+        assert sub_moe is not None
+        if rank in (1, 3):
+            expected_local = 0 if rank == 1 else 1
+            for group in (
+                sub_mesh[MeshAxisName.CP].get_group(),
+                sub_moe[MeshAxisName.EP].get_group(),
+                get_flat_mesh(sub_mesh, MeshAxisName.DP_CP).get_group(),
+                get_flat_mesh(sub_mesh, MeshAxisName.DP_SHARD_CP).get_group(),
+            ):
+                assert dist.get_process_group_ranks(group) == [1, 3]
+                assert dist.get_group_rank(group, rank) == expected_local
+            assert sub_mesh[MeshAxisName.CP].get_local_rank() == expected_local
+            assert sub_moe[MeshAxisName.EP].get_local_rank() == expected_local
         dist.barrier()
     finally:
         dist.destroy_process_group()

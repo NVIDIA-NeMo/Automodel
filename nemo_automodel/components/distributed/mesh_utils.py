@@ -139,6 +139,11 @@ def _validate_ranks(ranks: Sequence[int] | None, *, world_size: int) -> tuple[in
         raise ValueError("mesh ranks must not be empty")
     if len(set(resolved)) != len(resolved):
         raise ValueError("mesh ranks must be unique")
+    if resolved != sorted(resolved):
+        raise ValueError(
+            "mesh ranks must be in strictly ascending order so DeviceMesh coordinates match "
+            f"torch.distributed process-group local ranks, got {tuple(resolved)}"
+        )
     if len(resolved) > world_size:
         raise ValueError(f"mesh ranks length ({len(resolved)}) cannot exceed world_size ({world_size})")
     if len(resolved) < world_size:
@@ -188,7 +193,7 @@ def resolve_mesh_topology(
         parallelism: Requested parallelism degrees.
         world_size: Positive integer world size (either the global world size, or ``len(ranks)``
             for separate sub-mesh splits whose global rank IDs may be ``>= len(ranks)``).
-        ranks: Optional ordered subset of global ranks participating in the mesh.
+        ranks: Optional strictly ascending subset of global ranks participating in the mesh.
 
     Returns:
         A frozen :class:`ResolvedMeshTopology` containing validated dimensions, root/MoE mesh
