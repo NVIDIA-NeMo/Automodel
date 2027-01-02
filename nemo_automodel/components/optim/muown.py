@@ -361,6 +361,18 @@ class Muown(_MuonBase):
                             muown_step=0,
                         )
 
+    @torch.no_grad()
+    def reset_master_weights(self) -> None:
+        """Rebase learned magnitudes after loading model weights without optimizer state."""
+        for group in self.param_groups:
+            if group["algorithm"] != "muon":
+                continue
+            axis = -2 if group["matrix_transposed"] else -1
+            for param in group["params"]:
+                magnitude = _row_norm(param, axis, group["epsilon"])
+                self.state[param]["g"].copy_(magnitude)
+                self.state[param]["v_norm"].copy_(magnitude)
+
     def _create_adamw_tasks(
         self, param_groups: list[dict[str, Any]], algo_name: str = "adamw"
     ) -> Generator[AsyncTask, None, None]:

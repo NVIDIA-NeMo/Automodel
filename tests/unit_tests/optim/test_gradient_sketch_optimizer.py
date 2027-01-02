@@ -308,6 +308,65 @@ def test_optimizer_state_wrapper_round_trip(rule, dtype, gloo_group):
         torch.testing.assert_close(p, q)
 
 
+@pytest.mark.parametrize("as_list", [True, False])
+def test_weights_only_resume_steps_from_loaded_weights(tmp_path, as_list):
+    from nemo_automodel.components.checkpoint.checkpointing import CheckpointingConfig
+    from nemo_automodel.components.optim.optimizer import AdamWConfig, GradientSketchConfig
+
+    config = GradientSketchConfig(native=AdamWConfig(lr=0.01, weight_decay=0.1), rank=3, target_modules=["0", "2"])
+
+    def checkpointer(save_optimizer):
+        return CheckpointingConfig(
+            checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=save_optimizer
+        ).build(0, 0, 0)
+
+    trained = _mlp(torch.bfloat16)
+    trained_opt = config.build(trained)
+    with torch.no_grad():
+        for param in trained.parameters():
+            param.add_(1.0)
+    checkpointer(save_optimizer=False).save_optimizer(trained_opt, trained, str(tmp_path))
+    # Recipes build the optimizer first and load the checkpoint weights into the same parameters afterwards.
+    resumed = _mlp(torch.bfloat16)
+    resumed_opts = config.build(resumed)
+    (resumed_opt,) = resumed_opts
+    resumed.load_state_dict(trained.state_dict())
+    checkpointer(save_optimizer=True).load_optimizer(resumed_opts if as_list else resumed_opt, resumed, str(tmp_path))
+
+    expected = _mlp(torch.bfloat16)
+    expected.load_state_dict(trained.state_dict())
+    (expected_opt,) = config.build(expected)
+    for net, opt in ((resumed, resumed_opt), (expected, expected_opt)):
+        torch.manual_seed(11)
+        _backward(net, torch.bfloat16)
+        opt.synchronize_and_clip(None, 1.0)
+        opt.step()
+    for actual, reference in zip(resumed.parameters(), expected.parameters(), strict=True):
+        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+def test_weights_only_resume_leaves_sgd_unchanged(tmp_path, as_list):
+    from nemo_automodel.components.checkpoint.checkpointing import CheckpointingConfig
+
+    def checkpointer(save_optimizer):
+        return CheckpointingConfig(
+            checkpoint_dir=tmp_path, save_consolidated=False, save_optimizer=save_optimizer
+        ).build(0, 0, 0)
+
+    net = _mlp()
+    opt = torch.optim.SGD(net.parameters(), lr=0.1, momentum=0.9)
+    _backward(net)
+    opt.step()
+    before = copy.deepcopy(opt.state_dict())
+    weights = copy.deepcopy(net.state_dict())
+    checkpointer(save_optimizer=False).save_optimizer(opt, net, str(tmp_path))
+    checkpointer(save_optimizer=True).load_optimizer([opt] if as_list else opt, net, str(tmp_path))
+    torch.testing.assert_close(opt.state_dict()["state"], before["state"], rtol=0, atol=0)
+    assert opt.state_dict()["param_groups"] == before["param_groups"]
+    torch.testing.assert_close(dict(net.state_dict()), dict(weights), rtol=0, atol=0)
+
+
 def test_load_sketch_state_dict_rejects_missing_and_mismatched():
     net, opt = _build(torch.bfloat16)
     saved = copy.deepcopy(opt.sketch_state_dict())

@@ -57,6 +57,7 @@ from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
+from nemo_automodel.shared.optimizer_refresh import register_weight_refresh
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from nemo_automodel.shared.te_patches import apply_fused_adam_empty_shard_patch
 from nemo_automodel.shared.utils import dtype_from_str
@@ -516,7 +517,8 @@ class GradientSketchConfig(OptimizerConfig):
             if "tp" in mesh_names and device_mesh["tp"].size() > 1:
                 raise ValueError("gradient sketch does not support tensor parallelism")
         (native,) = cast(OptimizerConfig, self.native).build(model, device_mesh=device_mesh, is_peft=False)
-        return [GradientSketchOptimizer(model, native, self.settings())]
+        optimizer = GradientSketchOptimizer(model, native, self.settings())
+        return [register_weight_refresh(optimizer, GradientSketchOptimizer.reset_master_weights)]
 
     def _build_optimizer(
         self, params: list[torch.Tensor] | list[dict[str, Any]], *, foreach: bool | None = None
@@ -867,7 +869,7 @@ class MuownConfig(_DionConfigBase):
         """Construct Muown using the tensor-layout contract documented on Muown."""
         from nemo_automodel.components.optim.muown import Muown
 
-        return Muown(
+        optimizer = Muown(
             param_groups,
             distributed_mesh=mesh,
             lr=self.lr,
@@ -881,6 +883,7 @@ class MuownConfig(_DionConfigBase):
             muon_update_scale=self.muon_update_scale,
             use_triton=self.use_triton,
         )
+        return register_weight_refresh(optimizer, Muown.reset_master_weights)
 
 
 @dataclass
