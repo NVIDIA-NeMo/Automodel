@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -19,7 +21,7 @@ def distill_loss_pair(
     t_q: torch.Tensor,
     s_d_proj: torch.Tensor,
     t_d: torch.Tensor,
-    reduction: str = "mean",
+    reduction: Literal["mean", "sum"] = "mean",
 ) -> torch.Tensor:
     """Embedding-alignment cosine loss over query and doc sides."""
     per_sample = cosine_distance(s_q_proj, t_q) + cosine_distance(s_d_proj, t_d)
@@ -36,7 +38,7 @@ def mse_loss_pair(
     s_d_proj: torch.Tensor,
     t_d: torch.Tensor,
     normalize: bool = False,
-    reduction: str = "mean",
+    reduction: Literal["mean", "sum", "batchmean"] = "mean",
 ) -> torch.Tensor:
     """Per-element MSE alignment between projected student and teacher."""
     if normalize:
@@ -81,11 +83,11 @@ def score_distill_loss(
 class EmbeddingDistillLoss(nn.Module):
     """Cosine embedding-distillation loss module."""
 
-    def __init__(self, reduction: str = "mean") -> None:
+    def __init__(self, reduction: Literal["mean", "sum"] = "mean") -> None:
         super().__init__()
         self.reduction = reduction
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         s_q_proj: torch.Tensor,
         t_q: torch.Tensor,
@@ -98,12 +100,12 @@ class EmbeddingDistillLoss(nn.Module):
 class EmbeddingMSELoss(nn.Module):
     """MSE embedding-distillation loss module."""
 
-    def __init__(self, normalize: bool = False, reduction: str = "mean") -> None:
+    def __init__(self, normalize: bool = False, reduction: Literal["mean", "sum", "batchmean"] = "mean") -> None:
         super().__init__()
         self.normalize = normalize
         self.reduction = reduction
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         s_q_proj: torch.Tensor,
         t_q: torch.Tensor,
@@ -127,7 +129,7 @@ class ScoreDistillLoss(nn.Module):
         super().__init__()
         self.temperature = temperature
 
-    def forward(
+    def forward(  # ty: ignore[invalid-mutable-override]
         self,
         s_q: torch.Tensor,
         t_q: torch.Tensor,
