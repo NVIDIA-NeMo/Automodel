@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable, Sized
+from collections.abc import Callable, Iterator, Sized
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -26,7 +26,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import torch
-from torch.utils.data import DataLoader
+import torch.distributed as dist
+from torch.utils.data import DataLoader, Sampler
 from torch.utils.data.distributed import DistributedSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from torchdata.stateful_dataloader.stateful import Stateful
@@ -173,8 +174,125 @@ class RankedVlmDatasetConfig(Protocol):
 
     builds_with_data_parallel_rank: bool
 
+    @property
+    def partitions_by_rank(self) -> bool:
+        """Whether each rank's built dataset holds only its own share of the samples."""
+        ...
+
     def build(self, *, rank: int, world_size: int) -> object:
         """Build the per-rank dataset shard."""
+
+
+class RankLocalSampler(Sampler[int]):
+    """Sample a rank's own dataset, the same number of samples on every rank.
+
+    For a dataset that already holds only this rank's share of the samples (a
+    partitioned meta dataset), splitting it again across ranks, as
+    ``DistributedSampler`` does, would drop all but ``1/world_size`` of the share.
+    This sampler yields ``num_samples`` of the local indices instead, reshuffled each
+    epoch when ``shuffle`` is set; ``num_samples`` is the fewest any rank holds, so
+    every rank takes the same number of steps.
+    """
+
+    def __init__(self, dataset_len: int, num_samples: int, *, shuffle: bool = True, seed: int = 0) -> None:
+        """Sample ``num_samples`` of ``range(dataset_len)`` per epoch.
+
+        Args:
+            dataset_len: Number of samples this rank holds.
+            num_samples: Samples to yield per epoch, at most ``dataset_len``.
+            shuffle: Draw a fresh random order each epoch; otherwise keep index order.
+            seed: Base seed for the order, combined with the epoch.
+        """
+        if not 0 <= num_samples <= dataset_len:
+            raise ValueError(f"num_samples must be in [0, {dataset_len}], got {num_samples}")
+        self.dataset_len = dataset_len
+        self.num_samples = num_samples
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def __iter__(self) -> Iterator[int]:
+        """Yield this epoch's sample indices."""
+        if self.shuffle:
+            generator = torch.Generator()
+            generator.manual_seed(self.seed + self.epoch)
+            order = torch.randperm(self.dataset_len, generator=generator)[: self.num_samples].tolist()
+        else:
+            order = list(range(self.num_samples))
+        return iter(order)
+
+    def __len__(self) -> int:
+        """Return the number of samples per epoch."""
+        return self.num_samples
+
+    def set_epoch(self, epoch: int) -> None:
+        """Select the epoch whose order ``__iter__`` yields."""
+        self.epoch = epoch
+
+
+def _fewest_across_ranks(count: int, process_group: dist.ProcessGroup | None) -> int:
+    """Return the smallest ``count`` among the ranks of ``process_group``, or ``count`` alone.
+
+    The group's first rank logs how many samples per epoch trimming every rank to that
+    count drops, across all ranks.
+    """
+    if not (dist.is_available() and dist.is_initialized()):
+        return count
+    device = (
+        torch.device("cuda", torch.cuda.current_device())
+        if dist.get_backend(process_group) == "nccl"
+        else torch.device("cpu")
+    )
+    fewest = torch.tensor(count, dtype=torch.int64, device=device)
+    total = torch.tensor(count, dtype=torch.int64, device=device)
+    dist.all_reduce(fewest, op=dist.ReduceOp.MIN, group=process_group)
+    dist.all_reduce(total, op=dist.ReduceOp.SUM, group=process_group)
+    fewest_count, total_count = int(fewest.item()), int(total.item())
+    if dist.get_rank(process_group) == 0:
+        ranks = dist.get_world_size(process_group)
+        dropped = total_count - fewest_count * ranks
+        logger.info(
+            "Rank-partitioned VLM data: each of %d ranks takes %d samples per epoch, the fewest any rank holds; "
+            "trimming drops %d of their %d samples (%.2f%%)",
+            ranks,
+            fewest_count,
+            dropped,
+            total_count,
+            100 * dropped / max(total_count, 1),
+        )
+    return fewest_count
+
+
+def _data_parallel_sampler(
+    dataset: Sized,
+    dataset_config: DatasetConfig | RankedVlmDatasetConfig,
+    *,
+    dp_rank: int,
+    dp_world_size: int,
+    shuffle: bool,
+    process_group: dist.ProcessGroup | None,
+) -> Sampler[int]:
+    """Return the sampler that gives each data-parallel rank its share of ``dataset`` once.
+
+    A dataset every rank builds in full is split across ranks by ``DistributedSampler``.
+    A dataset that already holds only this rank's share (``partitions_by_rank``) is
+    sampled locally instead, every rank taking the fewest samples any rank holds so
+    their steps line up.
+
+    Args:
+        dataset: This rank's dataset, after any tokenizing and packing wrappers.
+        dataset_config: The config that built the source dataset.
+        dp_rank: Rank within the data-parallel group.
+        dp_world_size: Size of the data-parallel group.
+        shuffle: Reshuffle the samples each epoch.
+        process_group: Ranks that build this loader; None means the default group.
+
+    Returns:
+        The training sampler for ``dataset``.
+    """
+    if dp_world_size > 1 and isinstance(dataset_config, RankedVlmDatasetConfig) and dataset_config.partitions_by_rank:
+        return RankLocalSampler(len(dataset), _fewest_across_ranks(len(dataset), process_group), shuffle=shuffle)
+    return DistributedSampler(dataset, num_replicas=dp_world_size, rank=dp_rank, shuffle=shuffle)
 
 
 @dataclass(frozen=True)
@@ -362,6 +480,7 @@ class VlmDataloaderConfig:
         pp_n_microbatches: int | None = None,
         cp_size: int = 1,
         ignore_index: int = -100,
+        process_group: dist.ProcessGroup | None = None,
     ) -> VlmDataloaderBuild:
         """Build the processor, dataset wrappers, sampler, collator, and dataloader.
 
@@ -384,6 +503,9 @@ class VlmDataloaderConfig:
                 THD packing also accounts for per-document CP alignment.
             ignore_index: Stream-backend label exclusion value. Native collators retain
                 their existing configured supervision policy.
+            process_group: Ranks that build this loader. When each rank's dataset holds
+                only its own share of the samples, they agree on a common number of
+                samples per epoch; None means the default group.
 
         Returns:
             Named result containing the stateful dataloader and runtime processor.
@@ -461,11 +583,13 @@ class VlmDataloaderConfig:
 
         if not isinstance(dataset, Sized):
             raise TypeError(f"VLM dataloaders require a sized dataset, got {type(dataset).__name__}")
-        sampler = DistributedSampler(
+        sampler = _data_parallel_sampler(
             dataset,
-            num_replicas=dp_world_size,
-            rank=dp_rank,
+            self.dataset_config,
+            dp_rank=dp_rank,
+            dp_world_size=dp_world_size,
             shuffle=self.shuffle,
+            process_group=process_group,
         )
         num_workers = self.num_workers
         if num_workers == 0:
