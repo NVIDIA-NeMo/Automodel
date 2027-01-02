@@ -40,7 +40,7 @@ from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig, LafaFlowSettings
 from nemo_automodel.components.models.lafa.loss import LafaLoss, LafaLossSums, lafa_flow_mask
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
-from nemo_automodel.components.models.lafa.sampling import LafaFlowDraw
+from nemo_automodel.components.models.lafa.sampling import LafaFlowDraw, draw_flow_inputs
 from nemo_automodel.components.models.lafa.settings import LafaTrainingSettings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.recipes.base_recipe import BaseRecipe
@@ -874,6 +874,33 @@ def test_validation_leaves_no_losses_for_the_next_training_step(monkeypatch):
     assert recipe._dllm_loss_buffer == []
     with pytest.raises(RuntimeError, match="No Lafa micro-batch"):
         recipe.dllm_strategy.take_loss_sums()
+
+
+@pytest.mark.parametrize("step", [0, 500])
+def test_the_flow_draws_are_those_of_one_row_at_a_time_and_sample_the_warper_once(step):
+    recipe = _recipe(_model(REFERENCE), step=step)
+    settings = recipe.dllm_strategy._settings()
+    settings.time_warper.loss_ema.uniform_(0.1, 2.0)
+    input_ids = torch.zeros(5, 16, dtype=torch.long)
+
+    def generators() -> list[torch.Generator]:
+        return [torch.Generator().manual_seed(row) for row in range(5)]
+
+    together, apart = generators(), generators()
+    calls = []
+    sample_coupled = settings.time_warper.sample_coupled
+    settings.time_warper.sample_coupled = lambda quantile: calls.append(quantile.shape) or sample_coupled(quantile)
+
+    draw = draw_flow_inputs(input_ids, together, step=step, settings=settings, time_warp_start_step=500)
+
+    assert calls == ([] if step < 500 else [(5 * 16 // BLOCK,)])
+    rows = [
+        draw_flow_inputs(input_ids[:1], [generator], step=step, settings=settings, time_warp_start_step=500)
+        for generator in apart
+    ]
+    assert torch.equal(draw.t, torch.cat([row.t for row in rows]))
+    assert torch.equal(draw.noise, torch.cat([row.noise for row in rows]))
+    assert all(torch.equal(a.get_state(), b.get_state()) for a, b in zip(together, apart, strict=True))
 
 
 def _spy_on_warper_updates(recipe: SimpleNamespace) -> list[tuple[int, int]]:

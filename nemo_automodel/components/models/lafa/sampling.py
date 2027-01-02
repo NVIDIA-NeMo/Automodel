@@ -91,19 +91,20 @@ def draw_flow_inputs(
     if len(generators) != batch_size:
         raise ValueError(f"Expected one generator per row ({batch_size}), got {len(generators)}.")
     warp_active = step >= time_warp_start_step
-    noises, times = [], []
+    quantiles, noises = [], []
     for generator in generators:
-        quantile = torch.rand(length // settings.block_size, generator=generator, device=input_ids.device)
-        if warp_active:
-            t = settings.time_warper.sample_coupled(quantile).to(input_ids.device)  # [blocks, block_size]
-        else:
-            t = quantile.unsqueeze(-1).expand(-1, settings.block_size)
-        times.append(t.reshape(1, length))
+        quantiles.append(torch.rand(length // settings.block_size, generator=generator, device=input_ids.device))
         noises.append(
             torch.randn(1, length, settings.hidden_size, generator=generator, device=input_ids.device)
             * settings.noise_std
         )
-    return LafaFlowDraw(noise=torch.cat(noises), t=torch.cat(times))
+    quantile = torch.cat(quantiles)  # [batch * blocks]
+    # The warper is sampled once for all rows: each call builds its histograms anew.
+    if warp_active:
+        t = settings.time_warper.sample_coupled(quantile).to(input_ids.device)  # [batch * blocks, block_size]
+    else:
+        t = quantile.unsqueeze(-1).expand(-1, settings.block_size)
+    return LafaFlowDraw(noise=torch.cat(noises), t=t.reshape(batch_size, length))
 
 
 def draw_fit_inputs(
