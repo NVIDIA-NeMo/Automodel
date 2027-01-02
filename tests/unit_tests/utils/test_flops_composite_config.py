@@ -146,7 +146,6 @@ def test_gated_dense_configs_count_three_mlp_gemms(make_config) -> None:
     small = make_config(intermediate_size=ffn)
     large = make_config(intermediate_size=2 * ffn)
     formula = get_flops_formula_for_hf_config(small)
-    assert formula is qwen3_flops
     # gate, up and down projections: three hidden x ffn GEMMs, 2 FLOPs per MAC, forward + 2x backward.
     per_ffn_unit = 3 * 2 * 3 * gbs * seq_len * small.num_hidden_layers * small.hidden_size
     delta = formula(large, gbs=gbs, seq_len=seq_len) - formula(small, gbs=gbs, seq_len=seq_len)
@@ -160,3 +159,34 @@ def test_gemma_configs_count_query_width_from_head_dim(config_cls) -> None:
     narrow = config_cls(**_GATED_DENSE, intermediate_size=8192, head_dim=128)
     formula = get_flops_formula_for_hf_config(wide)
     assert formula(wide, gbs=1, seq_len=4096) > formula(narrow, gbs=1, seq_len=4096)
+
+
+@pytest.mark.parametrize(
+    ("config_cls", "sliding_layers"),
+    [
+        pytest.param(Gemma2Config, 6, id="gemma2"),
+        pytest.param(Gemma3TextConfig, 10, id="gemma3_text"),
+        pytest.param(Cohere2Config, 9, id="cohere2"),
+        pytest.param(Phi3Config, 12, id="phi3"),
+    ],
+)
+def test_sliding_window_layers_count_only_keys_inside_the_window(config_cls, sliding_layers) -> None:
+    gbs, seq_len, window = 2, 1024, 256
+    shape = _GATED_DENSE | {"num_hidden_layers": 12, "intermediate_size": 4096}
+    config = config_cls(**shape, sliding_window=window)
+    formula = get_flops_formula_for_hf_config(config)
+    masked_keys = sum(max(0, query + 1 - window) for query in range(seq_len))
+    head_dim = getattr(config, "head_dim", None) or shape["hidden_size"] // shape["num_attention_heads"]
+    # QK^T and attention x V, 2 FLOPs per MAC, forward + 2x backward.
+    masked_flops = 2 * 2 * 3 * gbs * sliding_layers * shape["num_attention_heads"] * head_dim * masked_keys
+
+    full = qwen3_flops(config, gbs=gbs, seq_len=seq_len)
+    # The formulas take seq_len**2 / 2 for a causal triangle, without its half diagonal.
+    assert full - formula(config, gbs=gbs, seq_len=seq_len) == pytest.approx(masked_flops, rel=2e-3)
+    assert formula(config, gbs=gbs, seq_len=window) == qwen3_flops(config, gbs=gbs, seq_len=window)
+
+
+def test_phi3_without_sliding_window_counts_full_attention() -> None:
+    config = Phi3Config(**_GATED_DENSE, intermediate_size=4096, sliding_window=None)
+    formula = get_flops_formula_for_hf_config(config)
+    assert formula(config, gbs=1, seq_len=4096) == qwen3_flops(config, gbs=1, seq_len=4096)

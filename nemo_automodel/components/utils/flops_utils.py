@@ -497,6 +497,36 @@ def qwen3_flops(
     return attention_flops + mlp_flops + vocab_flops
 
 
+def sliding_window_dense_flops(config: _DenseConfig, gbs: int = 1, seq_len: int | None = None) -> float:
+    """``qwen3_flops`` for dense decoders with causal sliding-window attention (Gemma 2/3, Command R7B, Phi-3).
+
+    ``layer_types`` names the windowed layers. Without it (Phi-3) ``sliding_window`` applies to every layer.
+
+    Args:
+        config: Hugging Face text config.
+        gbs: Number of sequences per step.
+        seq_len: Tokens per sequence; defaults to ``config.max_position_embeddings``.
+
+    Returns:
+        Model FLOPs for one training step of ``gbs`` sequences of ``seq_len`` tokens.
+    """
+    if seq_len is None:
+        seq_len = _int_attr(config, "max_position_embeddings", 2048)
+    flops = qwen3_flops(config, gbs=gbs, seq_len=seq_len)
+    window = _optional_int_attr(config, "sliding_window")
+    if window is None or seq_len <= window:
+        return flops
+
+    layer_types = _optional_str_list_attr(config, "layer_types")
+    layers = config.num_hidden_layers if layer_types is None else layer_types.count("sliding_attention")
+    heads = config.num_attention_heads
+    head_dim = _int_attr(config, "head_dim", config.hidden_size // heads)
+    # qwen3_flops counts seq_len**2 / 2 query-key pairs per layer; the window masks out (seq_len - window)**2 / 2.
+    masked_pairs = (seq_len - window) ** 2 / 2
+    # QK^T and attention x V: 2 GEMMs, 2 FLOPs per MAC, forward + 2x backward.
+    return flops - 3 * 2 * 2 * gbs * layers * heads * head_dim * masked_pairs
+
+
 def bert_flops(config: _TransformerConfig, gbs: int = 1, seq_len: int | None = None) -> float:
     """Model FLOPs for BERT family - accepts either AutoConfig or normalized config"""
 
@@ -2444,13 +2474,13 @@ def get_flops_formula_for_hf_config(config: Any) -> Callable | None:
         "Ministral3Config": qwen3_flops,
         # Dense GQA + gated MLP (SwiGLU / GeGLU); Gemma's head_dim * heads != hidden_size
         "GemmaConfig": qwen3_flops,
-        "Gemma2Config": qwen3_flops,
-        "Gemma3TextConfig": qwen3_flops,
-        "Phi3Config": qwen3_flops,
+        "Gemma2Config": sliding_window_dense_flops,
+        "Gemma3TextConfig": sliding_window_dense_flops,
+        "Phi3Config": sliding_window_dense_flops,
         "Olmo2Config": qwen3_flops,
         "GraniteConfig": qwen3_flops,
         "CohereConfig": qwen3_flops,
-        "Cohere2Config": qwen3_flops,
+        "Cohere2Config": sliding_window_dense_flops,
         "SeedOssConfig": qwen3_flops,
         # Mixtral (MoE)
         "MixtralConfig": mixtral_flops,
