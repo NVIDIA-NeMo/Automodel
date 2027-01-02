@@ -94,14 +94,22 @@ def test_resume_missing_grad_and_zero_rows():
         assert torch.isfinite(original).all()
 
 
+@pytest.mark.parametrize("as_list", [True, False])
 @pytest.mark.parametrize("transposed", [False, True])
-def test_weights_only_resume_steps_from_loaded_weights(tmp_path, transposed):
+def test_weights_only_resume_steps_from_loaded_weights(tmp_path, transposed, as_list):
     from nemo_automodel.components.checkpoint.checkpointing import CheckpointingConfig
 
+    class Matrix(nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.weight = nn.Parameter(value.clone())
+
+    class TransposedMatrix(TransposedMatrixModule, Matrix):
+        pass
+
     def build(value):
-        param = nn.Parameter(value.clone())
-        groups = [{"params": [param], "algorithm": "muon", "matrix_transposed": transposed}]
-        return param, Muown(groups, weight_decay=0.1)
+        model = TransposedMatrix(value) if transposed else Matrix(value)
+        return model, MuownConfig(weight_decay=0.1).build(model)
 
     def checkpointer(save_optimizer):
         return CheckpointingConfig(
@@ -111,20 +119,21 @@ def test_weights_only_resume_steps_from_loaded_weights(tmp_path, transposed):
     torch.manual_seed(9)
     base = torch.randn(8, 12)
     trained = 3 * torch.randn(8, 12)
-    model = nn.Module()
     # Recipes build the optimizer first and load the checkpoint weights into the same parameters afterwards.
-    model.weight, resumed_opt = build(base)
+    model, resumed_opts = build(base)
+    (resumed_opt,) = resumed_opts
+    assert [bool(g.get("matrix_transposed")) for g in resumed_opt.param_groups if g["params"]] == [transposed]
     checkpointer(save_optimizer=False).save_optimizer(resumed_opt, model, str(tmp_path))
     with torch.no_grad():
         model.weight.copy_(trained)
-    checkpointer(save_optimizer=True).load_optimizer(resumed_opt, model, str(tmp_path))
+    checkpointer(save_optimizer=True).load_optimizer(resumed_opts if as_list else resumed_opt, model, str(tmp_path))
 
-    expected, expected_opt = build(trained)
+    expected, (expected_opt,) = build(trained)
     model.weight.grad = torch.randn_like(trained)
-    expected.grad = model.weight.grad.clone()
+    expected.weight.grad = model.weight.grad.clone()
     resumed_opt.step()
     expected_opt.step()
-    torch.testing.assert_close(model.weight, expected, rtol=0, atol=0)
+    torch.testing.assert_close(model.weight, expected.weight, rtol=0, atol=0)
 
 
 def test_negative_magnitude_is_not_clamped_positive():

@@ -196,6 +196,9 @@ def recorded_optimizer_calls(monkeypatch):
             calls.append((params, kwargs))
             self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
 
+        def reset_master_weights(self):  # MuownConfig registers this operation
+            raise NotImplementedError
+
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
     monkeypatch.setattr(muown, "Muown", Recorder)

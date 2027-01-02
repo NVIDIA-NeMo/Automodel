@@ -79,11 +79,7 @@ from nemo_automodel.components.checkpoint.conversion_mapping import (
 )
 from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
 from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart, StateDictAdapter
-from nemo_automodel.components.checkpoint.stateful_wrappers import (
-    ModelState,
-    OptimizerState,
-    WeightDerivedStateOptimizer,
-)
+from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState, OptimizerState
 from nemo_automodel.components.checkpoint.utils import (
     ensure_tied_lm_head,
     estimate_state_dict_bytes,
@@ -100,6 +96,7 @@ from nemo_automodel.components.checkpoint.utils import (
 )
 from nemo_automodel.shared.embedding_padding import zero_embedding_row_
 from nemo_automodel.shared.import_utils import get_torch_version
+from nemo_automodel.shared.optimizer_refresh import refresh_from_weights
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
 if TYPE_CHECKING:
@@ -981,9 +978,7 @@ class Checkpointer:
             )
             # The optimizer was built before the checkpoint weights were loaded. Without this, its first step
             # writes the pre-load values back into the model.
-            for part in [optimizer] if isinstance(optimizer, torch.optim.Optimizer) else optimizer:
-                if isinstance(part, WeightDerivedStateOptimizer):
-                    part.reset_master_weights()
+            refresh_from_weights([optimizer] if isinstance(optimizer, torch.optim.Optimizer) else optimizer)
             return
 
         optimizer_state = OptimizerState(
