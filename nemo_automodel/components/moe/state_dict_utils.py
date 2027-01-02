@@ -227,7 +227,8 @@ def validate_dtensor_expert_sharding(tensor: torch.Tensor, expected_experts: int
     if dtensor.shape[0] != expected_experts:
         raise ValueError(f"{tensor_name} global shape has {dtensor.shape[0]} experts, expected {expected_experts}")
 
-    placement = dtensor.placements[-1] if dtensor.placements else None
+    idx = _get_expert_mesh_dim_index(dtensor)
+    placement = dtensor.placements[idx if idx is not None else -1] if dtensor.placements else None
 
     if isinstance(placement, Shard) and placement.dim == 0:
         return True
@@ -241,7 +242,7 @@ def validate_dtensor_expert_sharding(tensor: torch.Tensor, expected_experts: int
 
 
 def create_dtensor_from_local(
-    local_tensor: torch.Tensor, device_mesh: Optional["DeviceMesh"], rank: int | None = None
+    local_tensor: torch.Tensor, device_mesh: Optional["DeviceMesh"], rank: int | None = None, etp_dim: int | None = None
 ) -> torch.Tensor:
     """
     Create a DTensor from a local tensor for expert parallelism.
@@ -250,6 +251,7 @@ def create_dtensor_from_local(
         local_tensor: Local portion of the tensor on this rank
         device_mesh: Device mesh for DTensor creation
         rank: Current rank (for device placement)
+        etp_dim: Intermediate dimension of a grouped projection when using ETP.
 
     Returns:
         DTensor if device_mesh is provided and DTensor is available, otherwise local_tensor
@@ -270,17 +272,22 @@ def create_dtensor_from_local(
     )
     dim_names_for_placements = []
     mesh_dim_names = device_mesh.mesh_dim_names
-    assert all(map(lambda x: x in ["ep", "ep_shard", "ep_replicate"], mesh_dim_names)), (
-        f"Expected mesh dimension names to contain only 'ep', 'ep_shard', 'ep_replicate', got {mesh_dim_names}"
+    assert all(map(lambda x: x in ["ep", "ep_shard", "ep_replicate", "etp"], mesh_dim_names)), (
+        f"Expected mesh dimension names to contain only 'ep', 'ep_shard', 'ep_replicate', 'etp', got {mesh_dim_names}"
     )
     for _, dim_name in enumerate(mesh_dim_names):
         if dim_name == "ep":
             # Expert parallelism: shard across experts (dim 0)
             placements.append(Shard(0))
             dim_names_for_placements.append(dim_name)
+        elif dim_name == "etp":
+            if etp_dim is None:
+                raise ValueError("ETP requires an intermediate projection dimension")
+            placements.append(Shard(etp_dim))
+            dim_names_for_placements.append(dim_name)
         elif dim_name == "ep_shard":
             if ep_sharded:
-                placements.append(Shard(1))
+                placements.append(Shard(2 if "etp" in mesh_dim_names and etp_dim == 1 else 1))
                 dim_names_for_placements.append(dim_name)
         elif dim_name == "ep_replicate":
             if ep_sharded:

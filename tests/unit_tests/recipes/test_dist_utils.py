@@ -77,6 +77,7 @@ class TestParsing:
         assert result["pp_size"] == 1
         assert result["cp_size"] == 1
         assert result["ep_size"] == 1
+        assert result["etp_size"] == 1
         assert result["dp_size"] is None
         assert result["dp_replicate_size"] is None
         assert result["pp_enabled"] is False
@@ -162,6 +163,7 @@ class TestParsing:
             "pp_size": 2,
             "cp_size": 2,
             "ep_size": 2,
+            "etp_size": 4,
             "dp_replicate_size": 2,
             "pipeline": {},  # pp_size>1 requires a pipeline block (empty = defaults)
         }
@@ -171,6 +173,7 @@ class TestParsing:
         assert result["pp_size"] == 2
         assert result["cp_size"] == 2
         assert result["ep_size"] == 2
+        assert result["etp_size"] == result["parallelism_sizes"].etp_size == 4
         assert result["dp_replicate_size"] == 2
 
     def test_dp_size_defaults_to_none(self):

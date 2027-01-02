@@ -946,7 +946,9 @@ class MoESplitExpertsStateDictMixin:
                                 expert_parts.append((up_weight.transpose(0, 1),))
 
                         merged = self._direct_fill_grouped_expert_tensor(expert_parts)
-                        state_dict[native_key] = create_dtensor_from_local(merged, device_mesh, rank)
+                        if is_gated and device_mesh is not None and "etp" in device_mesh.mesh_dim_names:
+                            merged = merged.unflatten(-1, (2, -1))
+                        state_dict[native_key] = create_dtensor_from_local(merged, device_mesh, rank, merged.ndim - 1)
                         merged_on_cuda = merged.is_cuda
 
                         # Release the per-expert sources before processing the next projection or layer so they
@@ -978,7 +980,7 @@ class MoESplitExpertsStateDictMixin:
                             expert_parts.append((down_t,))
 
                         merged = self._direct_fill_grouped_expert_tensor(expert_parts)
-                        state_dict[native_key] = create_dtensor_from_local(merged, device_mesh, rank)
+                        state_dict[native_key] = create_dtensor_from_local(merged, device_mesh, rank, 1)
                         merged_on_cuda = merged.is_cuda
 
                         # See gate/up branch above for the cleanup rationale.
@@ -1162,15 +1164,12 @@ class MoESplitExpertsStateDictMixin:
             for i, w in enumerate(splits):
                 expert_id = self._last_expert_ids[i]
                 if self._is_gated_moe:
-                    # Gated: split into gate_proj and up_proj
-                    if inplace_ok:
-                        w_gate = w[:, :inter_dim].transpose(0, 1)
-                        w_up = w[:, inter_dim:].transpose(0, 1)
-                    else:
-                        w_gate_view = w[:, :inter_dim].transpose(0, 1)
-                        w_up_view = w[:, inter_dim:].transpose(0, 1)
-                        w_gate = checkpoint_load_destination(w_gate_view, w)
-                        w_up = checkpoint_load_destination(w_up_view, w)
+                    # ETP keeps gate/up on a separate, unsharded axis.
+                    gate, up = w.unbind(1) if w.ndim == 3 else (w[:, :inter_dim], w[:, inter_dim:])
+                    w_gate, w_up = gate.transpose(0, 1), up.transpose(0, 1)
+                    if not inplace_ok:
+                        w_gate = checkpoint_load_destination(w_gate, w)
+                        w_up = checkpoint_load_destination(w_up, w)
                     result.append((f"{prefix}layers.{layer_num}.{expert_segment}.{expert_id}.gate_proj.weight", w_gate))
                     result.append((f"{prefix}layers.{layer_num}.{expert_segment}.{expert_id}.up_proj.weight", w_up))
                 else:

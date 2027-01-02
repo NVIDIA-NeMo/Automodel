@@ -217,6 +217,7 @@ def _install_torch_and_layers_stubs(monkeypatch):
     tensor_stub.distribute_module = distribute_module
     tensor_stub.distribute_tensor = distribute_tensor
     tensor_stub.Replicate = Replicate
+    tensor_stub.DTensor = type("DTensor", (), {})
     tensor_stub.Shard = Shard
 
     # tensor.parallel
@@ -358,6 +359,7 @@ def _install_torch_and_layers_stubs(monkeypatch):
     class GroupedExpertsTE:
         pass
 
+    experts_stub.GroupedExperts = type("GroupedExperts", (), {})
     experts_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
     experts_stub.GroupedExpertsTE = GroupedExpertsTE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.experts", experts_stub)
@@ -821,7 +823,7 @@ def test_apply_ep_excludes_te_owned_experts_from_tp_replica_sync(monkeypatch):
     block = DummyBlock(mlp=moe)
     model = DummyModel([block])
     ep_mesh = type("Mesh", (), {"size": lambda self: 2})()
-    moe_mesh = object()
+    moe_mesh = types.SimpleNamespace(mesh_dim_names=("ep_shard", "ep"))
 
     monkeypatch.setattr(P, "GroupedExpertsTE", DummyGroupedExpertsTE)
     exclude_mock = MagicMock()

@@ -369,6 +369,7 @@ def test_hybridep_padding_preserves_routing_and_gradients(
     indices = torch.tensor([[0, 3]]).expand(num_tokens, 2)
     probs = torch.full((num_tokens, 2), 0.5, requires_grad=True)
     dispatcher = object.__new__(MoEFlexTokenDispatcher)
+    dispatcher.tp_size = 1
     dispatcher._comm_manager = hybrid_ep_manager
     dispatcher.config = SimpleNamespace(moe_hybridep_compact_routing=compact)
     dispatcher.hybridep_metadata_processor = _HybridEPMetadataProcessor(
@@ -427,6 +428,7 @@ def test_hybridep_preprocess_records_cuda_graph_sample(hybrid_ep_manager, monkey
     )
     processor = _HybridEPMetadataProcessor(num_experts=8, permute_fusion=True, compact_routing=compact)
     dispatcher = object.__new__(MoEFlexTokenDispatcher)
+    dispatcher.tp_size = 1
     dispatcher._comm_manager = hybrid_ep_manager
     dispatcher.config = SimpleNamespace(moe_hybridep_compact_routing=compact)
     dispatcher.hybridep_metadata_processor = processor
@@ -689,8 +691,96 @@ class TestIndicesToMultihot:
         assert kwargs["num_blocks_permute"] == 112
         assert kwargs["num_blocks_unpermute"] == 111
 
+    @pytest.mark.parametrize("compact", [False, True])
+    @pytest.mark.parametrize("etp", [2, 4])
+    def test_etp_preserves_local_expert_ids_and_sums_probability_gradients(self, monkeypatch, compact, etp):
+        monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+        group = Mock()
+        group.size.return_value = 2 * etp
+        config = TokenDispatcherConfig(
+            moe_flex_dispatcher_backend="hybridep",
+            moe_share_token_dispatcher=False,
+            moe_permute_fusion=True,
+            moe_hybridep_compact_routing=compact,
+            num_moe_experts=4,
+            moe_router_topk=2,
+        )
+        dispatcher = MoEFlexTokenDispatcher(2, [0, 1], config, group, etp_size=etp)
+        probs = torch.tensor([[0.6, 0.4], [0.0, 1.0], [0.1, 0.9], [0.375, 0.125]], requires_grad=True)
+        ids = torch.tensor([[0, 3], [0, -1], [-1, -1], [3, 3]], dtype=torch.int32)
+
+        def check_saved(tensor: torch.Tensor) -> torch.Tensor:
+            # Backward state must scale with selected slots, even when the dispatch map is dense.
+            assert tensor.numel() <= ids.numel() * etp
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(check_saved, lambda tensor: tensor):
+            _, dense = dispatcher.dispatch_preprocess2(torch.randn(4, 4), 4, probs, ids)
+
+        # Each EP rank owns two experts, repeated in adjacent ETP ranks.
+        left = torch.arange(0, 2 * etp, 2)
+        right = left + 2 * etp + 1
+        expected = torch.zeros(4, 4 * etp)
+        expected[0, left] = 0.6
+        expected[0, right] = 0.4
+        expected[3, right] = 0.5
+        torch.testing.assert_close(dense, expected)
+        manager = dispatcher._comm_manager
+        if compact:
+            slots = torch.full((4, 2 * etp), -1, dtype=ids.dtype)
+            slots[0] = torch.cat((left, right))
+            slots[1, :etp] = left
+            slots[3, :etp] = right
+            torch.testing.assert_close(manager.token_indices, slots)
+        else:
+            routing_map = expected.bool()
+            routing_map[1, left] = True
+            torch.testing.assert_close(manager.routing_map, routing_map)
+        dense.backward(torch.arange(1, 4 * etp + 1, dtype=dense.dtype).expand_as(dense))
+        grad_left = (left + 1).sum()
+        grad_right = (right + 1).sum()
+        expected_grad = torch.tensor([[grad_left, grad_right], [grad_left, 0], [0, 0], [grad_right, grad_right]])
+        torch.testing.assert_close(probs.grad, expected_grad.float())
+
+    @pytest.mark.parametrize("compact", [False, True])
+    def test_etp_widens_narrow_ids_before_shard_arithmetic(self, monkeypatch, compact):
+        monkeypatch.setattr("nemo_automodel.components.moe.megatron.token_dispatcher.hybrid_ep_dispatch", Mock())
+        group = Mock()
+        group.size.return_value = 16
+        config = TokenDispatcherConfig(
+            moe_flex_dispatcher_backend="hybridep",
+            moe_share_token_dispatcher=False,
+            moe_hybridep_compact_routing=compact,
+            num_moe_experts=896,
+            moe_router_topk=16,
+        )
+        dispatcher = MoEFlexTokenDispatcher(224, list(range(224)), config, group, etp_size=4)
+        ids = torch.full((1, 16), -1, dtype=torch.int8)
+        ids[0, :3] = torch.tensor([7, 7, 0])
+        probs = torch.zeros(1, 16)
+        probs[0, :2] = torch.tensor([0.75, 0.25])
+        probs.requires_grad_()
+        _, dense = dispatcher.dispatch_preprocess2(torch.zeros(1, 4), 1, probs, ids)
+        shards = torch.tensor([7, 231, 455, 679])
+        zero_weight_shards = shards - 7
+        expected = torch.zeros_like(dense)
+        expected[0, shards] = 1
+        torch.testing.assert_close(dense, expected)
+        if compact:
+            wire = torch.full((1, 64), -1)
+            wire[0, :4] = shards
+            wire[0, 8:12] = zero_weight_shards
+            torch.testing.assert_close(dispatcher._comm_manager.token_indices, wire)
+        else:
+            route = expected.bool()
+            route[0, zero_weight_shards] = True
+            torch.testing.assert_close(dispatcher._comm_manager.routing_map, route)
+        dense.sum().backward()
+        torch.testing.assert_close(probs.grad, (ids >= 0).float() * 4)
+
     def test_dispatch_preprocess_retains_compact_indices(self, hybrid_ep_manager):
         dispatcher = object.__new__(MoEFlexTokenDispatcher)
+        dispatcher.tp_size = 1
         dispatcher._comm_manager = hybrid_ep_manager
         dispatcher.config = SimpleNamespace(moe_hybridep_compact_routing=True)
         dispatcher.hybridep_metadata_processor = _HybridEPMetadataProcessor(
@@ -709,6 +799,7 @@ class TestIndicesToMultihot:
 
     def test_dispatch_preprocess_uses_dense_routing_by_default(self, hybrid_ep_manager):
         dispatcher = object.__new__(MoEFlexTokenDispatcher)
+        dispatcher.tp_size = 1
         dispatcher._comm_manager = hybrid_ep_manager
         dispatcher.config = SimpleNamespace(moe_hybridep_compact_routing=False)
         dispatcher.hybridep_metadata_processor = _HybridEPMetadataProcessor(num_experts=8, permute_fusion=False)
