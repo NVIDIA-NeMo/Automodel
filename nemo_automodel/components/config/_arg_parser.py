@@ -167,6 +167,7 @@ def _resolve_benchmark_switch(cfg: ConfigNode) -> bool:
 _PERF_BACKEND_KEYS = (
     "fake_balanced_gate",
     "fake_gate_noise",
+    "fake_gate_pattern",
     "benchmark_static_routing",
     "dispatcher_equal_token_counts",
 )
@@ -195,6 +196,8 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     for key in ("fake_balanced_gate", "benchmark_static_routing", "dispatcher_equal_token_counts", "validation"):
         if key in perf and not isinstance(perf.get(key), bool):
             raise ValueError(f"ci.perf_testing.{key} must be a boolean")
+    if perf.get("fake_gate_pattern", "sequential") not in ("sequential", "shuffled"):
+        raise ValueError("ci.perf_testing.fake_gate_pattern must be 'sequential' or 'shuffled'")
     # bool is a subclass of int, so it is rejected explicitly in both numeric checks.
     noise = perf.get("fake_gate_noise", 0.0)
     if isinstance(noise, bool) or not isinstance(noise, (int, float)) or not 0.0 <= noise <= 1.0:
@@ -206,7 +209,7 @@ def _apply_benchmark_overrides(cfg: ConfigNode, *, explicit_keys: set[str]) -> N
     if "json_output_path" in perf and (not isinstance(json_output_path, str) or not json_output_path):
         raise ValueError(f"ci.perf_testing.json_output_path must be a file path, got {json_output_path!r}")
 
-    defaults: dict[str, bool | int | float | None] = {
+    defaults: dict[str, bool | int | float | str | None] = {
         "checkpoint.enabled": False,
         "step_scheduler.max_steps": 50,
         "step_scheduler.num_epochs": None,

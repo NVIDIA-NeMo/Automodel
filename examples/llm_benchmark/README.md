@@ -4,7 +4,7 @@ The standalone synthetic recipes are retained while they migrate to the
 [`ci.perf_testing` system in PR #4637](https://github.com/NVIDIA-NeMo/Automodel/pull/4637).
 Make runtime tuning changes in the canonical training recipe. Performance settings
 allow scheduling, walltime, a `warmup_steps` measurement window, the balanced-gate
-settings `fake_balanced_gate`, `fake_gate_noise` and `benchmark_static_routing`,
+settings `fake_balanced_gate`, `fake_gate_pattern`, `fake_gate_noise` and `benchmark_static_routing`,
 HybridEP's `dispatcher_equal_token_counts`, and `validation`; they do not permit
 another copy of the model, data, batches, parallelism or optimizer.
 Balanced-gate results must be labeled: they remove routing imbalance and are not
@@ -18,7 +18,7 @@ automodel examples/llm_pretrain/qwen/qwen3_moe_30b_te_deepep.yaml \
 ```
 
 The flag (or the `benchmark: true` switch described below) applies
-`ci.perf_testing.fake_balanced_gate`, `fake_gate_noise`,
+`ci.perf_testing.fake_balanced_gate`, `fake_gate_pattern`, `fake_gate_noise`,
 `benchmark_static_routing` and `dispatcher_equal_token_counts` when specified,
 disables checkpoint saving, mocks the data (below), and defaults to 50 steps with no
 epoch limit. Validation is
@@ -31,6 +31,20 @@ Explicit CLI settings take precedence; for example, add
 `--step_scheduler.max_steps 100` for a longer run. Model, dataset, batch,
 parallelism and optimizer settings continue to come from the canonical YAML.
 The `schedule` and `time` metadata do not submit or resize a local job.
+
+To vary communication while keeping expert loads balanced, add
+`--ci.perf_testing.fake_balanced_gate true --ci.perf_testing.fake_gate_pattern shuffled`
+to a benchmark with zero gate noise. The default `sequential` pattern assigns
+consecutive experts. With 128 experts, top-8 routing and EP16, each GPU owns
+eight consecutive experts, so all eight choices for a token land on one GPU.
+The destination repeats every 16 tokens. A dispatcher reading every 160th token
+therefore sees a single destination on that channel.
+
+The `shuffled` pattern permutes expert IDs in blocks. Each token can reach
+several GPUs, and each sender still assigns every expert equally often over
+a full block before padding is masked. The pattern repeats across steps and
+activation recomputation. Record the pattern with the throughput because
+the two settings can send different amounts of data across the network.
 
 The same flag works with external `torchrun`, including Slurm jobs, and with every
 recipe entry point that loads its config from the command line:

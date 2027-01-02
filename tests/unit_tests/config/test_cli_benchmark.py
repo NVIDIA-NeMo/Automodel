@@ -120,6 +120,17 @@ def test_benchmark_metadata_controls_equal_token_counts(canonical_yaml: Path, eq
     assert normal.model.backend.dispatcher_equal_token_counts is (not equal_counts)
 
 
+def test_benchmark_fake_gate_pattern(canonical_yaml: Path) -> None:
+    data = yaml.safe_load(canonical_yaml.read_text())
+    data["ci"]["perf_testing"].update(fake_balanced_gate=True, fake_gate_pattern="shuffled")
+    canonical_yaml.write_text(yaml.safe_dump(data))
+    cfg = parse_args_and_load_config(str(canonical_yaml), argv=["--benchmark"])
+    assert cfg.model.backend.fake_gate_pattern == "shuffled"
+    assert "fake_gate_pattern" not in parse_args_and_load_config(str(canonical_yaml), argv=[]).model.backend
+    args = ["--benchmark", "--model.backend.fake_gate_pattern", "sequential"]
+    assert parse_args_and_load_config(str(canonical_yaml), argv=args).model.backend.fake_gate_pattern == "sequential"
+
+
 @pytest.mark.parametrize("noise", [0, 0.3, 1.0])
 def test_benchmark_metadata_controls_fake_gate_noise(canonical_yaml: Path, noise: float) -> None:
     """The balanced gate's noise reaches the backend only through the benchmark flag."""
@@ -279,6 +290,7 @@ def test_normal_launch_retains_training_settings(canonical_yaml: Path) -> None:
         ({"benchmark_static_routing": 1}, "benchmark_static_routing must be a boolean"),
         ({"dispatcher_equal_token_counts": "yes"}, "dispatcher_equal_token_counts must be a boolean"),
         ({"dispatcher_equal_token_counts": None}, "dispatcher_equal_token_counts must be a boolean"),
+        ({"fake_gate_pattern": "random"}, "fake_gate_pattern must be"),
         ({"fake_gate_noise": 1.5}, "fake_gate_noise must be a number from 0 to 1"),
         ({"fake_gate_noise": -0.1}, "fake_gate_noise must be a number from 0 to 1"),
         ({"fake_gate_noise": True}, "fake_gate_noise must be a number from 0 to 1"),

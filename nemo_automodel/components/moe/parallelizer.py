@@ -55,6 +55,7 @@ from nemo_automodel.components.distributed.multimodal_fsdp import (
 from nemo_automodel.components.distributed.pipelining.hf_utils import get_text_module
 from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.layers import (
+    FakeBalancedGate,
     Gate,
     MoE,
 )
@@ -426,6 +427,7 @@ def apply_ep_to_moe(
     ep_mesh: DeviceMesh,
     moe_mesh: DeviceMesh | None = None,
     max_num_local_experts: int | None = None,
+    tp_mesh: DeviceMesh | None = None,
 ) -> None:
     """Make one MoE layer expert parallel over ``ep_mesh``.
 
@@ -439,7 +441,18 @@ def apply_ep_to_moe(
         moe_mesh: The full MoE mesh the dispatcher of TE grouped experts may need.
         max_num_local_experts: Largest per-rank expert count over the MoE layers of this process, from
             :func:`max_local_experts_per_rank`; ``None`` sizes the dispatcher for this layer alone.
+        tp_mesh: Tensor-parallel peers that route the same tokens.
     """
+    # Some EP-only wrappers expose shardable experts without a router.
+    gate = getattr(moe_module, "gate", None)
+    if isinstance(gate, FakeBalancedGate) and gate.pattern == "shuffled":
+        # TP replicas can own different EP shards but must route identical tokens identically.
+        gate.routing_seed = (
+            torch.distributed.get_global_rank(tp_mesh.get_group(), 0)
+            if tp_mesh is not None
+            else ep_mesh.get_local_rank()
+        )
+
     # GroupedExpertsTEGroupedLinear uses TE's GroupedLinear which creates
     # local experts directly. It doesn't support DTensor wrapping, so we
     # skip distribute_module entirely and just initialize token dispatcher.
@@ -461,7 +474,9 @@ def apply_ep_to_moe(
         )
 
 
-def apply_ep(model: nn.Module, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None):
+def apply_ep(
+    model: nn.Module, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None = None, tp_mesh: DeviceMesh | None = None
+) -> None:
     """Applies EP to MoE module."""
     assert ep_mesh.size() > 1
 
@@ -475,7 +490,9 @@ def apply_ep(model: nn.Module, ep_mesh: DeviceMesh, moe_mesh: DeviceMesh | None 
     moe_modules = [m for block in _iter_moe_blocks(model, _model) if (m := _get_moe_module(block)) is not None]
     max_num_local_experts = max_local_experts_per_rank(moe_modules, ep_mesh.size())
     for moe_module in moe_modules:
-        apply_ep_to_moe(moe_module, ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts)
+        apply_ep_to_moe(
+            moe_module, ep_mesh, moe_mesh=moe_mesh, max_num_local_experts=max_num_local_experts, tp_mesh=tp_mesh
+        )
 
 
 # Alias of the shared tower taxonomy. Previously a private copy that had drifted
@@ -1494,7 +1511,7 @@ def parallelize_model(
                 f"n_routed_experts {n_routed_experts} must be divisible by expert_parallel_degree {moe_mesh[ep_axis_name].size()}"
             )
 
-        apply_ep(model, moe_mesh[ep_axis_name], moe_mesh=moe_mesh)
+        apply_ep(model, moe_mesh[ep_axis_name], moe_mesh=moe_mesh, tp_mesh=tp_mesh if tp_enabled else None)
 
     if activation_checkpointing:
         apply_ac(

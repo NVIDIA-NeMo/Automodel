@@ -303,6 +303,12 @@ def test_linter_requires_perf_testing_schedule():
         ("    warmup_steps: 2.5\n", "`warmup_steps` must be an integer from 0 to 49"),
         ("    warmup_steps: true\n", "`warmup_steps` must be an integer from 0 to 49"),
         ("    warmup_steps: '10'\n", "`warmup_steps` must be an integer from 0 to 49"),
+        ("    fake_gate_pattern: random\n", "`fake_gate_pattern` must be"),
+        ("    fake_gate_pattern: shuffled\n", "`fake_gate_pattern` requires `fake_balanced_gate: true`"),
+        (
+            "    fake_balanced_gate: true\n    fake_gate_pattern: shuffled\n    fake_gate_noise: 0.3\n",
+            "requires `fake_gate_noise: 0`",
+        ),
         ("    fake_gate_noise: 1.5\n", "`fake_gate_noise` must be a number from 0 to 1"),
         ("    fake_gate_noise: -0.1\n", "`fake_gate_noise` must be a number from 0 to 1"),
         ("    fake_gate_noise: true\n", "`fake_gate_noise` must be a number from 0 to 1"),
@@ -319,6 +325,11 @@ def test_linter_rejects_invalid_perf_testing(block: str, expected: str):
 
     assert len(errors) == 1
     assert expected in errors[0].message
+
+
+def test_linter_accepts_fake_gate_patterns():
+    assert _perf_errors("    fake_balanced_gate: false\n    fake_gate_pattern: sequential\n") == []
+    assert _perf_errors("    fake_balanced_gate: true\n    fake_gate_pattern: shuffled\n") == []
 
 
 def test_linter_accepts_static_routing_with_the_balanced_gate():

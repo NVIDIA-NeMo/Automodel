@@ -349,6 +349,7 @@ def _install_torch_and_layers_stubs(monkeypatch):
 
     layers_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
     layers_stub.Gate = Gate
+    layers_stub.FakeBalancedGate = type("FakeBalancedGate", (), {})
     layers_stub.MoE = MoE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.layers", layers_stub)
 
@@ -730,6 +731,34 @@ def test_max_local_experts_per_rank_counts_te_experts_and_skips_experts_without_
 
     assert P.max_local_experts_per_rank(layers, ep_size=8) == 12
     assert P.max_local_experts_per_rank([DummyMoE()], ep_size=8) == 0
+
+
+def test_apply_ep_seeds_fake_gate_from_ep_mesh(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "parallelize_module", MagicMock())
+    moe = DummyMoE()
+    moe.gate = P.FakeBalancedGate()
+    moe.gate.pattern = "shuffled"
+    P.apply_ep_to_moe(moe, types.SimpleNamespace(get_local_rank=lambda: 3))
+    assert moe.gate.routing_seed == 3
+
+
+def test_shuffled_gate_shares_seed_with_tp_peers_in_ep_mesh(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    monkeypatch.setattr(P, "MoE", DummyMoE)
+    monkeypatch.setattr(P, "parallelize_module", MagicMock())
+    dist = types.SimpleNamespace(get_global_rank=lambda group, rank: group[rank])
+    monkeypatch.setattr(P.torch, "distributed", dist, raising=False)
+    seeds = []
+    for rank in range(8):
+        moe = DummyMoE()
+        moe.gate = P.FakeBalancedGate()
+        moe.gate.pattern = "shuffled"
+        ep_mesh = types.SimpleNamespace(get_local_rank=MagicMock(return_value=rank), size=lambda: 8)
+        tp_mesh = types.SimpleNamespace(get_group=MagicMock(return_value=[rank % 4, rank % 4 + 4]))
+        P.apply_ep(DummyModel([DummyBlock(mlp=moe)]), ep_mesh, tp_mesh=tp_mesh)
+        seeds.append(moe.gate.routing_seed)
+    assert seeds == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
 def test_apply_ep_accepts_a_moe_layer_that_only_has_shardable_experts(monkeypatch):

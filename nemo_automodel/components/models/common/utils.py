@@ -771,6 +771,9 @@ class BackendConfig:
             and "experts" explicitly instead.
         fake_balanced_gate: If True, replace the learned Gate with FakeBalancedGate
             that assigns tokens to experts without learned routing weights.
+        fake_gate_pattern: Benchmark routing order. "sequential" cycles over expert IDs.
+            "shuffled" uses deterministic permutations per EP rank to distribute a
+            token's routes across GPUs while keeping the pre-mask expert counts balanced.
         fake_gate_noise: Noise level [0, 1] for FakeBalancedGate. When > 0, uses
             biased topk selection seeded from the input content so routing varies
             dynamically across training steps (like real Gate) while remaining
@@ -879,6 +882,7 @@ class BackendConfig:
     dispatcher_hybridep_max_tokens_per_rank: int | None = None
     enable_deepep: bool | None = None  # Removed: ignored with a warning; set dispatcher/experts explicitly
     fake_balanced_gate: bool = False
+    fake_gate_pattern: Literal["sequential", "shuffled"] = "sequential"
     # Approximate max/mean load ratios (64 experts, top-8, 4096 tokens):
     # 0.0→1.00x, 0.1→~1.2x, 0.3→~1.6x, 0.5→~2.0x, 1.0→~2.8x.
     fake_gate_noise: float = 0.0
@@ -929,6 +933,10 @@ class BackendConfig:
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
 
     def __post_init__(self) -> None:
+        if self.fake_gate_pattern not in ("sequential", "shuffled"):
+            raise ValueError("fake_gate_pattern must be 'sequential' or 'shuffled'")
+        if self.fake_gate_pattern == "shuffled" and (not self.fake_balanced_gate or self.fake_gate_noise != 0):
+            raise ValueError("fake_gate_pattern='shuffled' requires fake_balanced_gate=True and fake_gate_noise=0")
         # benchmark_static_routing caches routing metadata across microbatches, which is
         # only sound when routing is constant by construction (forced balance, no noise).
         if self.benchmark_static_routing and not (self.fake_balanced_gate and self.fake_gate_noise == 0.0):
