@@ -207,7 +207,12 @@ def test_grouped_batches_and_resume_across_refills() -> None:
         batches = BatchSampler(sampler, bs, drop_last=False)
         assert list(batches) == [expected[i : i + bs] for i in range(0, n, bs)]
         for offset in (4096, 4097, 4105, n - 1, n):
-            sampler.load_state_dict({"epoch": 4, "yielded": offset})
+            iterator = iter(sampler)
+            for _ in range(offset):
+                next(iterator)
+            state = sampler.state_dict()
+            assert state == {"epoch": 4, "yielded": offset}
+            sampler.load_state_dict(state)
             assert list(sampler) == expected[offset:]
             assert sampler.state_dict() == {"epoch": 4, "yielded": n}
 

@@ -190,6 +190,16 @@ class LengthGroupedSampler(Sampler[int]):
         """Set the epoch for deterministic per-epoch shuffling."""
         self.epoch = epoch
 
+    @property
+    def yielded(self) -> int:
+        """Checkpoint the exact cursor even in the middle of a gathered block."""
+        return self._block_end - len(self._pending)
+
+    @yielded.setter
+    def yielded(self, value: int) -> None:
+        self._block_end = value
+        self._pending: list[int] = []
+
     def state_dict(self) -> Dict[str, Any]:
         return {"yielded": self.yielded, "epoch": self.epoch}
 
@@ -226,7 +236,7 @@ class LengthGroupedSampler(Sampler[int]):
             if i == 1:
                 # The partial chunk separates the two runs of full chunks.
                 for idx in self._sorted_indices[full * bs + skip :].tolist():
-                    self.yielded += 1
+                    self._block_end += 1
                     yield idx
                 skip = max(0, skip - tail)
 
@@ -241,9 +251,13 @@ class LengthGroupedSampler(Sampler[int]):
             while start < len(run):
                 end = start + (1 if self.yielded < first_batch_end else block)
                 indices = torch.index_select(chunks, 0, run[start:end]).flatten()
-                for idx in indices[offset:].tolist():
-                    self.yielded += 1
-                    yield idx
+                # Pop in sample order without updating a Python counter for each ID.
+                pending = indices[offset:].tolist()
+                pending.reverse()
+                self._pending = pending
+                self._block_end += len(pending)
+                while pending:
+                    yield pending.pop()
                 start = end
                 offset = 0
 
