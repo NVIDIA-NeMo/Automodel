@@ -251,19 +251,31 @@ def _needed_kv_a2a_plan(plan: dict, rank: int, world: int, local_len: int, dev):
     from the replicated plan, so every rank agrees.
 
     Args:
-        plan: Replicated plan from :func:`_compute_blockdiag_kv_plan`.
+        plan: Replicated step plan from :func:`_compute_blockdiag_kv_plan`.
+            Populated in place with a step-scoped ``"_a2a_plan_cache"`` mapping
+            keyed by ``(rank, world, local_len, device, s_first, real_end)``.
         rank: This rank's index within the CP group.
         world: CP world size.
         local_len: Per-rank local sequence length ``L``.
         dev: Device for the produced ``send_index`` tensor.
 
     Returns:
-        ``(in_splits, out_splits, send_index)``: per-destination send counts,
-        per-source receive counts, and the 1D int64 local token indices (with
-        duplication) to gather into the send buffer.
+        ``(in_splits, out_splits, send_index)``: fresh per-destination send
+        counts and per-source receive counts lists on every call (safe for
+        callers to mutate), plus a shared read-only 1D int64 ``send_index``
+        tensor of local token indices (with per-destination duplication)
+        reused across cache hits and through backward.
     """
+    dev = torch.device(dev)
     s_first = plan["s_first"]
     real_end = plan["real_end"]
+    cache_key = (rank, world, local_len, dev, tuple(s_first), tuple(real_end))
+    cache = plan.setdefault("_a2a_plan_cache", {})
+    cached = cache.get(cache_key)
+    if cached is not None:
+        in_splits, out_splits, send_index = cached
+        return list(in_splits), list(out_splits), send_index
+
     base = rank * local_len
     in_splits, out_splits = [], []
     send_idx = []
@@ -279,6 +291,7 @@ def _needed_kv_a2a_plan(plan: dict, rank: int, world: int, local_len: int, dev):
         hi = min((s + 1) * local_len, real_end[rank])
         out_splits.append(max(0, hi - lo))
     send_index = torch.cat(send_idx) if send_idx else torch.empty(0, dtype=torch.long, device=dev)
+    cache[cache_key] = (list(in_splits), list(out_splits), send_index)
     return in_splits, out_splits, send_index
 
 
