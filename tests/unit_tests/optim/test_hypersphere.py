@@ -15,16 +15,24 @@
 """Unit-hypersphere weights: the projection every optimizer step ends with, and how optimizers get it."""
 
 import copy
+import datetime
+import os
+import sys
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch import nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from nemo_automodel.components.optim.hypersphere import (
     UnitHypersphereWeights,
     _combine_bf16_remainder,
     _split_into_bf16_remainder,
+    normalize_hypersphere_weight_,
     normalize_hypersphere_weights,
     register_hypersphere_projection,
 )
@@ -200,3 +208,59 @@ def test_normalization_of_fp32_parameters_ignores_te_unused_master_copy():
     normalize_hypersphere_weights([("w", p, 1)], opt)
     expected = updated / (updated.square().sum(dim=1, keepdim=True).sqrt() + 1e-6)
     torch.testing.assert_close(p.detach(), expected, atol=1e-6, rtol=1e-6)
+
+
+def _dtensor_negative_axis_worker(rank: int, world_size: int, init_file: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        torch.manual_seed(0)
+        full = torch.randn(6, 8)
+        expected_rows = full / (full.square().sum(dim=1, keepdim=True).sqrt() + 1e-6)
+        expected_cols = full / (full.square().sum(dim=0, keepdim=True).sqrt() + 1e-6)
+
+        if world_size == 2:
+            mesh = init_device_mesh("cpu", (2,), mesh_dim_names=("dp",))
+
+            # Shard(1) normalized along negative axis=-1 must all-reduce across dp.
+            row_sharded = distribute_tensor(full.clone(), mesh, [Shard(1)])
+            normalize_hypersphere_weight_(row_sharded, axis=-1)
+            torch.testing.assert_close(row_sharded.full_tensor(), expected_rows, atol=1e-5, rtol=1e-5)
+
+            # Shard(0) normalized along negative axis=-2 must all-reduce across dp.
+            col_sharded = nn.Parameter(distribute_tensor(full.clone(), mesh, [Shard(0)]))
+            normalize_hypersphere_weights([("w", col_sharded, -2)])
+            assert isinstance(col_sharded, DTensor)
+            torch.testing.assert_close(col_sharded.full_tensor(), expected_cols, atol=1e-5, rtol=1e-5)
+        else:
+            mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
+
+            # 2D FSDP2 (Shard(0)) x TP (Shard(1)): axis=-1 reduces across tp only; axis=-2 across dp only.
+            sharded_2d = distribute_tensor(full.clone(), mesh, [Shard(0), Shard(1)])
+            normalize_hypersphere_weight_(sharded_2d, axis=-1)
+            torch.testing.assert_close(sharded_2d.full_tensor(), expected_rows, atol=1e-5, rtol=1e-5)
+
+            sharded_2d = distribute_tensor(full.clone(), mesh, [Shard(0), Shard(1)])
+            normalize_hypersphere_weight_(sharded_2d, axis=-2)
+            torch.testing.assert_close(sharded_2d.full_tensor(), expected_cols, atol=1e-5, rtol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dtensor_negative_axis_normalizes_globally(tmp_path, monkeypatch):
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    init_file = str(tmp_path / "dist_init")
+    mp.spawn(_dtensor_negative_axis_worker, args=(2, init_file), nprocs=2, join=True)
+
+
+def test_dtensor_2d_mesh_negative_axis_normalizes_globally(tmp_path, monkeypatch):
+    if "GLOO_SOCKET_IFNAME" not in os.environ:
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "lo0" if sys.platform == "darwin" else "lo")
+    init_file = str(tmp_path / "dist_init_2d")
+    mp.spawn(_dtensor_negative_axis_worker, args=(4, init_file), nprocs=4, join=True)

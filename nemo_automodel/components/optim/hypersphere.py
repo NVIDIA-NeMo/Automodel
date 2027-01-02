@@ -186,10 +186,12 @@ def _reduction_groups(param: torch.Tensor, axis: int) -> list[dist.ProcessGroup]
     """
     if not isinstance(param, DTensor):
         return []
+    ndim = param.ndim
+    norm_axis = axis % ndim
     return [
         param.device_mesh.get_group(mesh_dim)
         for mesh_dim, placement in enumerate(param.placements)
-        if isinstance(placement, (Shard, _StridedShard)) and placement.dim == axis
+        if isinstance(placement, (Shard, _StridedShard)) and placement.dim % ndim == norm_axis
     ]
 
 
