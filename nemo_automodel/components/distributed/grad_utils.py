@@ -40,21 +40,34 @@ def clip_grad_by_total_norm_(
         total_norm (float): The pre-computed total norm of the gradients to use for scaling.
         dtype (torch.dtype, optional): Data type to cast gradients for scaling. Defaults to torch.float32.
     """
+    clip_coeff = max_grad_norm / (total_norm + 1.0e-6)
+    if clip_coeff >= 1.0:
+        return
+
     params: Iterable[torch.Tensor | DTensor]
     if isinstance(parameters, (torch.Tensor, DTensor)):
         params = [parameters]
     else:
         params = parameters
 
-    # Grads.
-    grads = [to_local_if_dtensor(p.grad.detach()).to(dtype) for p in params if p.grad is not None]
+    # Scale local gradient tensors in place so non-fp32 gradients (e.g., bf16/fp16)
+    # are actually clipped rather than scaling a discarded temporary copy.
+    grads_by_device: dict[torch.device, list[torch.Tensor]] = {}
+    for p in params:
+        if p.grad is None:
+            continue
+        grad = to_local_if_dtensor(p.grad.detach())
+        grads_by_device.setdefault(grad.device, []).append(grad)
 
-    # Scale.
-    clip_coeff = max_grad_norm / (total_norm + 1.0e-6)
-
-    if clip_coeff < 1.0:
-        for g in grads:
-            g.mul_(clip_coeff)
+    for grads in grads_by_device.values():
+        if len(grads) == 1:
+            grads[0].mul_(clip_coeff)
+        else:
+            try:
+                torch._foreach_mul_(grads, clip_coeff)
+            except RuntimeError:
+                for g in grads:
+                    g.mul_(clip_coeff)
 
 
 def get_grad_norm(
@@ -76,7 +89,7 @@ def get_grad_norm(
         tp_group (torch.distributed.ProcessGroup): Process group for tensor parallel communication.
         norm_type (int | float): Type of the used p-norm. Can be ``'inf'`` for
             infinity norm.
-        dtype (torch.dtype, optional): Data type for gradient conversion. Defaults to torch.float32.
+        dtype (torch.dtype, optional): Accumulation dtype for norm reductions. Defaults to torch.float32.
 
     Returns:
         float: Total norm of the gradients (viewed as a single vector)
@@ -87,34 +100,44 @@ def get_grad_norm(
     else:
         params = parameters
 
-    # Grads.
-    grads_for_norm = [to_local_if_dtensor(p.grad.detach()).to(dtype) for p in params if p.grad is not None]
-
-    # Norm parameters.
-    norm_type = float(norm_type)
-    total_norm: float = 0.0
-
-    # Calculate norm.
-    if norm_type == torch.inf:
-        total_norm = max(grad.abs().max().item() for grad in grads_for_norm)
-        total_norm_cuda = torch.tensor([float(total_norm)], dtype=torch.float, device="cuda")
-        # Take max across all data-parallel GPUs if using FSDP and then all model-parallel GPUs.
-        torch.distributed.all_reduce(total_norm_cuda, op=torch.distributed.ReduceOp.MAX, group=dp_cp_group)
-
-        torch.distributed.all_reduce(total_norm_cuda, op=torch.distributed.ReduceOp.MAX, group=tp_group)
-        total_norm = total_norm_cuda[0].item()
-
+    # Collect local gradient shards directly without materializing full-model fp32 copies.
+    local_grads = [to_local_if_dtensor(p.grad.detach()) for p in params if p.grad is not None]
+    if local_grads:
+        device = local_grads[0].device
     else:
-        total_norm_accum = torch.zeros(1, dtype=torch.float32)
-        for grad in grads_for_norm:
-            grad_norm = torch.norm(grad, norm_type)
-            total_norm_accum += grad_norm**norm_type
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-        total_norm_cuda = total_norm_accum.cuda()
-        # Sum across all data-parallel GPUs if using FSDP and then all model-parallel GPUs.
-        torch.distributed.all_reduce(total_norm_cuda, op=torch.distributed.ReduceOp.SUM, group=dp_cp_group)
+    norm_type = float(norm_type)
+    if not local_grads:
+        total_norm_tensor = torch.zeros(1, dtype=dtype, device=device)
+    elif norm_type == torch.inf:
+        maxes = [g.abs().amax().to(dtype=dtype) for g in local_grads if g.numel() > 0]
+        total_norm_tensor = (
+            torch.stack(maxes).amax().unsqueeze(0) if maxes else torch.zeros(1, dtype=dtype, device=device)
+        )
+    elif norm_type == 2.0:
+        grads_by_device: dict[torch.device, list[torch.Tensor]] = {}
+        for g in local_grads:
+            grads_by_device.setdefault(g.device, []).append(g)
+        per_grad_norms: list[torch.Tensor] = []
+        for dev_grads in grads_by_device.values():
+            try:
+                per_grad_norms.extend(torch._foreach_norm(dev_grads, 2.0, dtype=dtype))
+            except RuntimeError:
+                per_grad_norms.extend(torch.linalg.vector_norm(g, 2.0, dtype=dtype) for g in dev_grads)
+        total_norm_tensor = torch.stack(per_grad_norms).square().sum().unsqueeze(0)
+    else:
+        if norm_type == 1.0:
+            per_grad_terms = [torch.linalg.vector_norm(g, 1.0, dtype=dtype) for g in local_grads]
+        else:
+            per_grad_terms = [torch.linalg.vector_norm(g, norm_type, dtype=dtype).pow(norm_type) for g in local_grads]
+        total_norm_tensor = torch.stack(per_grad_terms).sum().unsqueeze(0)
 
-        torch.distributed.all_reduce(total_norm_cuda, op=torch.distributed.ReduceOp.SUM, group=tp_group)
-        total_norm = float(total_norm_cuda.item() ** (1.0 / norm_type))
+    # Reduce across all data-parallel/CP ranks and then all tensor-parallel ranks.
+    reduce_op = torch.distributed.ReduceOp.MAX if norm_type == torch.inf else torch.distributed.ReduceOp.SUM
+    torch.distributed.all_reduce(total_norm_tensor, op=reduce_op, group=dp_cp_group)
+    torch.distributed.all_reduce(total_norm_tensor, op=reduce_op, group=tp_group)
 
-    return total_norm
+    if norm_type == torch.inf:
+        return float(total_norm_tensor.item())
+    return float(total_norm_tensor.item() ** (1.0 / norm_type))
