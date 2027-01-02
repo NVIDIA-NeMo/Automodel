@@ -43,6 +43,8 @@ def _create_gloo_group() -> dist.ProcessGroup | None:
 
     try:
         gloo_group = dist.new_group(backend="gloo")
+        if gloo_group == dist.GroupMember.NON_GROUP_MEMBER:
+            return None
         logger.debug("Created Gloo group for barrier operations")
         return gloo_group
     except Exception as e:

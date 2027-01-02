@@ -816,9 +816,7 @@ def split_model_into_stages(
         #     PP-aware forward lives in ``patch_hf_model_for_pp``.
         #   - Custom-impl path that handles PP itself (Qwen3-VL-MoE, KimiVL,
         #     Kimi-K2.5-VL, Qwen3.5-MoE): the model class declares
-        #     ``_pp_keep_self_forward = True`` so its own ``forward`` (which
-        #     pulls per-microbatch pixel_values from ``_vlm_pixel_values_chunks``)
-        #     stays intact.
+        #     ``_pp_keep_self_forward = True`` so its own media-aware ``forward`` stays intact.
         if not model_keeps_self_forward(stage_model):
             patch_hf_model_for_pp(
                 stage_model, patch_inner_model=patch_inner_model, patch_causal_lm_model=patch_causal_lm_model

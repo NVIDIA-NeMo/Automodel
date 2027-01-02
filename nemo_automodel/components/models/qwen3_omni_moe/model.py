@@ -59,7 +59,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, normalize_image_grid_thw
 from nemo_automodel.components.models.qwen3_moe.model import Block
 from nemo_automodel.components.models.qwen3_omni_moe.state_dict_adapter import Qwen3OmniMoeStateDictAdapter
 from nemo_automodel.components.moe.config import MoEConfig
@@ -607,47 +607,15 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
             if output_hidden_states is not None
             else getattr(self.config, "output_hidden_states", False)
         )
+        if image_grid_thw is None:
+            image_grid_thw = attn_kwargs.pop("image_grid_hws", None)
+        image_grid_thw = normalize_image_grid_thw(image_grid_thw)
+
         if "qkv_format" in attn_kwargs and attn_kwargs["qkv_format"] == "thd":
             input_ids, position_ids, padding_mask, attn_kwargs = squeeze_input_for_thd(
                 input_ids, position_ids, padding_mask, attn_kwargs
             )
             attention_mask = None
-
-        chunk_idx = getattr(self, "_vlm_chunk_idx", 0)
-        consumed_vlm_chunk = False
-
-        if pixel_values is None:
-            image_chunks = getattr(self, "_vlm_pixel_values_chunks", None)
-            if image_chunks is not None and chunk_idx < len(image_chunks):
-                image_chunk = image_chunks[chunk_idx]
-                if image_chunk.numel() > 0:
-                    pixel_values = image_chunk
-                    image_grid_chunks = getattr(self, "_vlm_image_grid_hws_chunks", None)
-                    if image_grid_chunks is not None and chunk_idx < len(image_grid_chunks):
-                        image_grid = image_grid_chunks[chunk_idx]
-                        if image_grid is not None and image_grid.numel() > 0:
-                            if image_grid.shape[-1] == 2:
-                                ones = torch.ones(
-                                    image_grid.shape[0], 1, dtype=image_grid.dtype, device=image_grid.device
-                                )
-                                image_grid_thw = torch.cat([ones, image_grid], dim=-1)
-                            else:
-                                image_grid_thw = image_grid
-                consumed_vlm_chunk = True
-
-        if pixel_values_videos is None:
-            video_chunks = getattr(self, "_vlm_pixel_values_videos_chunks", None)
-            if video_chunks is not None and chunk_idx < len(video_chunks):
-                video_chunk = video_chunks[chunk_idx]
-                if video_chunk.numel() > 0:
-                    pixel_values_videos = video_chunk
-                    video_grid_chunks = getattr(self, "_vlm_video_grid_thw_chunks", None)
-                    if video_grid_chunks is not None and chunk_idx < len(video_grid_chunks):
-                        video_grid_thw = video_grid_chunks[chunk_idx]
-                consumed_vlm_chunk = True
-
-        if consumed_vlm_chunk:
-            self._vlm_chunk_idx = chunk_idx + 1
 
         # 1. Get input embeddings
         if inputs_embeds is None:

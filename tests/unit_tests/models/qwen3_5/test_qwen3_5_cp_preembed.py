@@ -275,7 +275,7 @@ class TestPackedCPAttentionDispatch:
             self._attention("te")._dispatch_attention(*self._qkv())
 
 
-class TestPopStagedVlmMedia:
+class TestResolveMediaInputs:
     def test_prepared_host_token_presence_matches_media_routing(self):
         model = _build_model(image_token_id=99, video_token_id=98, vision_start_token_id=97)
         input_ids = torch.tensor([[10, 99, 12]])
@@ -287,8 +287,8 @@ class TestPopStagedVlmMedia:
         )
         kwargs = {"pixel_values": image, "image_grid_thw": grid, **host_metadata}
 
-        actual = model._pop_staged_vlm_media(input_ids, kwargs)
-        expected = model._pop_staged_vlm_media(input_ids, {"pixel_values": image, "image_grid_thw": grid})
+        actual = model._resolve_media_inputs(input_ids, kwargs)
+        expected = model._resolve_media_inputs(input_ids, {"pixel_values": image, "image_grid_thw": grid})
 
         assert host_metadata["_vlm_token_presence"] == (True, False, False)
         assert host_metadata["_host_image_grid_thw"].tensor is grid
@@ -304,7 +304,7 @@ class TestPopStagedVlmMedia:
             "image_grid_thw": torch.tensor([[1, 4, 4]]),
         }
 
-        pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw = model._pop_staged_vlm_media(
+        pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw = model._resolve_media_inputs(
             torch.tensor([[10, 11, 12]]),
             kwargs,
         )
@@ -323,7 +323,7 @@ class TestPopStagedVlmMedia:
             "image_grid_thw": image_grid_in,
         }
 
-        pixel_values, _, image_grid_thw, _ = model._pop_staged_vlm_media(
+        pixel_values, _, image_grid_thw, _ = model._resolve_media_inputs(
             torch.tensor([[10, 99, 12]]),
             kwargs,
         )

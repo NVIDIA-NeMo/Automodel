@@ -22,6 +22,11 @@ import torch
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    prepare_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
+)
 from nemo_automodel.components.models.mistral_large4.model import MistralLarge4ForCausalLM
 from nemo_automodel.components.models.mistral_large4.multimodal import MistralLarge4ForConditionalGeneration
 from nemo_automodel.components.models.mistral_large4.vision import MistralLarge4VisionConfig
@@ -264,20 +269,31 @@ def test_generated_stage_modules_keep_rotary_everywhere_and_vision_once():
         assert name in result[0] and name not in result[1]
 
 
-def test_media_cursor_consumes_text_only_and_image_microbatches():
+@pytest.mark.cpu_only
+def test_pipeline_images_without_image_sizes() -> None:
+    """Equal-sized images need only pixel_values on the first stage."""
+    model = make_pipeline_model(multimodal=True)
+    parts = partition_model(model, (0, 2, 4))
+    ids = torch.tensor([[1, 10, 10, 13, 2], [3, 10, 10, 13, 4]])
+    pixels = torch.linspace(-1, 1, 2 * 3 * 4 * 8).reshape(2, 3, 4, 8)
+    batch = prepare_vlm_media_for_pp({"pixel_values": pixels}, batch_size=2, n_microbatches=2)
+    rows = vlm_microbatch_kwargs(batch[VLM_PP_MEDIA_KEY])
+
+    for tokens, image, row in zip(ids.split(1), pixels.split(1), rows, strict=True):
+        expected = model(tokens, pixel_values=image).logits
+        actual = run_partition(parts, tokens, **row)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_pipeline_forwards_text_and_image_microbatches():
     model = make_pipeline_model(multimodal=True)
     first, last = partition_model(model, (0, 2, 4))
     image_ids, images = image_batch()
     text_ids = torch.tensor([[1, 2, 3, 4]])
-    first._vlm_pixel_values_chunks = [[], images]
-    first._vlm_chunk_idx = 0
-    for ids, pixels in ((text_ids, []), (image_ids, images)):
+    for ids, pixels in ((text_ids, []), (text_ids, []), (image_ids, images)):
         expected = model(ids, pixel_values=pixels).logits
-        actual = last(*first(ids))
+        actual = last(*first(ids, pixel_values=pixels))
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    assert first._vlm_chunk_idx == 2
-    with pytest.raises(ValueError, match="cursor exceeds"):
-        first(text_ids)
 
 
 @pytest.mark.parametrize("cuts", [(0, 36, 72), (0, 18, 36, 54, 72)])

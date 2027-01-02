@@ -21,6 +21,7 @@ import pytest
 import torch
 from PIL import Image
 
+from nemo_automodel.components.datasets.vlm.pp_media import vlm_microbatch_kwargs
 from nemo_automodel.components.distributed.activation_checkpointing import apply_submodule_checkpointing
 from nemo_automodel.components.distributed.parallelizer import get_model_layer_groups
 from nemo_automodel.components.models.common import BackendConfig
@@ -659,7 +660,7 @@ def test_parallelizer_discovers_language_and_vision_blocks():
 
 
 @pytest.mark.parametrize("image_microbatches", [(True,), (False, True, False, True)])
-def test_causal_lm_consumes_staged_pp_media_chunk(image_microbatches: tuple[bool, ...]) -> None:
+def test_causal_lm_consumes_pp_media_by_microbatch_id(image_microbatches: tuple[bool, ...]) -> None:
     config = _vision_config(
         hidden_size=64,
         moe_intermediate_size=32,
@@ -719,19 +720,19 @@ def test_causal_lm_consumes_staged_pp_media_chunk(image_microbatches: tuple[bool
             )
         ]
 
-    model._vlm_pixel_values_chunks = pixel_chunks
-    model._vlm_image_grid_hws_chunks = grid_chunks
-    model._vlm_chunk_idx = 0
+    chunks = vlm_microbatch_kwargs({"pixel_values": pixel_chunks, "image_grid_hws": grid_chunks})
+    assert chunks is not None
 
     with torch.inference_mode():
-        for chunk_idx, (ids, token_types, expected_logits) in enumerate(zip(input_chunks, type_chunks, expected)):
+        for chunk_idx in [0, *range(len(expected))]:
+            ids, token_types, expected_logits = input_chunks[chunk_idx], type_chunks[chunk_idx], expected[chunk_idx]
             output = model(
                 ids,
                 attention_mask=torch.ones_like(ids),
                 vision_token_types=token_types,
+                **chunks[chunk_idx],
             )
             torch.testing.assert_close(output.logits, expected_logits, rtol=0, atol=0)
-            assert model._vlm_chunk_idx == chunk_idx + 1
 
 
 def test_vision_blocks_expose_fp32_norm_islands_to_dsv4_fsdp():

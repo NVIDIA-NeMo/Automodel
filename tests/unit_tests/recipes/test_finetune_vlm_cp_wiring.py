@@ -295,7 +295,6 @@ def test_forward_backward_step_pp_cp_first_stage_sunk_keeps_input_ids_full(
         return nullcontext, cp_batch
 
     monkeypatch.setattr(vlm_finetune.ContextParallelSharder, "shard", _shard)
-    monkeypatch.setattr(vlm_finetune, "stage_vlm_media_for_pp", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(FinetuneRecipeForVLM, "_maybe_set_pp_first_stage_embed_input_meta", lambda self, mi: None)
 
     loss_buffer = []
@@ -315,7 +314,8 @@ def test_forward_backward_step_pp_cp_first_stage_sunk_keeps_input_ids_full(
     assert tuple(seen_cp_batch["input_ids"].shape) == (2, 6)
     assert "inputs_embeds" not in seen_cp_batch
     assert seq_lens == [6]
-    assert [set(call.keys()) for call in recipe.pp.step_batches] == [{"pixel_values"}]
+    assert [set(call.keys()) for call in recipe.pp.step_batches] == [{"pixel_values", "microbatch_kwargs"}]
+    assert recipe.pp.step_batches[0]["microbatch_kwargs"] is None
     assert len(schedule.calls) == 1
     assert tuple(schedule.calls[0]["model_input"].shape) == (2, 6)
     assert torch.equal(schedule.calls[0]["target"], labels)
@@ -383,7 +383,6 @@ def _run_nonfirst_stage_fbstep(monkeypatch, model, *, pp_microbatch_size):
         return nullcontext, cp_batch
 
     monkeypatch.setattr(vlm_finetune.ContextParallelSharder, "shard", _shard)
-    monkeypatch.setattr(vlm_finetune, "stage_vlm_media_for_pp", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(FinetuneRecipeForVLM, "_maybe_set_pp_first_stage_embed_input_meta", lambda self, mi: None)
 
     FinetuneRecipeForVLM._forward_backward_step(
@@ -414,7 +413,7 @@ def test_forward_backward_step_pp_cp_sunk_model_nonfirst_stage_invokes_hook_keep
     assert tuple(seen_cp_batch["input_ids"].shape) == (2, 6)
     # All pp ranks feed the FULL seq_len to update_seq_len.
     assert seq_lens == [6]
-    assert step_batches == [{}]
+    assert step_batches == [{"microbatch_kwargs": None}]
     assert schedule_calls[0]["model_input"] is None
 
 

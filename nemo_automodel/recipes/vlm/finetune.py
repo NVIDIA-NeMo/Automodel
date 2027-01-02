@@ -59,7 +59,7 @@ from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
     PPMediaChunks,
     pp_vision_slot_counts,
-    stage_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
 )
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MegatronFSDPConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
@@ -1149,8 +1149,10 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 self.pp.update_seq_len(model_input.shape[1])
                 self._maybe_set_pp_first_stage_embed_input_meta(model_input)
 
-                with stage_vlm_media_for_pp(self.pp, self.model_parts, batch):
-                    self.pp.step(model_input, target=targets, losses=losses, **batch)
+                media = batch.pop(VLM_PP_MEDIA_KEY, {})
+                self.pp.step(
+                    model_input, target=targets, losses=losses, microbatch_kwargs=vlm_microbatch_kwargs(media), **batch
+                )
 
             if self.pp.info.has_last_stage:
                 local_loss = torch.sum(torch.stack(losses))

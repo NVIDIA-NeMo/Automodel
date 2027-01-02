@@ -1177,18 +1177,7 @@ class TestPatchHfModelForPpMistral3:
 
 
 class TestPipelineForwardMistral3Vlm:
-    """`create_pipeline_forward_mistral3_vlm` returns a forward that:
-
-    1. Retrieves pixel_values from `_vlm_pixel_values_chunks` when
-       called with pixel_values=None and the chunks are pre-staged
-       (this was the bug fix that dropped step-0 loss 6.6 → 3.2).
-    2. Calls `vision_tower` + `multi_modal_projector` on stage 0 when
-       pixel_values are present.
-    3. Resolves `vision_feature_layer` from config when None
-       (HF outer forward does this via @merge_with_config_defaults; we
-       bypass that decorator).
-    4. Skips vision path on non-first stages.
-    """
+    """Stage zero consumes its explicit microbatch images and resolves HF vision defaults."""
 
     def _make_first_stage_model(self, image_token_id=10, vision_feature_layer_default=-1):
         """Construct a stage-0 mock with vision_tower, mm_projector, embed_tokens."""
@@ -1223,40 +1212,6 @@ class TestPipelineForwardMistral3Vlm:
         m.forward = create_pipeline_forward_mistral3_vlm().__get__(m, type(m))
         return m
 
-    def test_chunk_retrieval_fires_when_pixel_values_none(self):
-        """When pixel_values=None and `_vlm_pixel_values_chunks` is set, the
-        forward retrieves the current microbatch's chunk and advances the
-        chunk index — fixing the original PP-VLM bug."""
-        m = self._make_first_stage_model(image_token_id=10)
-        # Pre-stage chunks like the VLM dataloader PP media prep does for schedule.step.
-        chunk0 = torch.zeros(1, 3, 8, 8, dtype=torch.bfloat16)
-        chunk1 = torch.ones(1, 3, 8, 8, dtype=torch.bfloat16)
-        m._vlm_pixel_values_chunks = [chunk0, chunk1]
-        m._vlm_image_grid_hws_chunks = [
-            torch.tensor([[8, 8]]),
-            torch.tensor([[8, 8]]),
-        ]
-        m._vlm_chunk_idx = 0
-
-        # input_ids contains image tokens — required by the chunk-retrieval gate.
-        input_ids = torch.tensor([[10, 10, 1, 2, 3]])
-        # image_features stub: HF returns a tuple-like; cat picks shape [N, D].
-        m.model.get_image_features.return_value = SimpleNamespace(
-            pooler_output=(torch.zeros(2, 4, dtype=torch.bfloat16),)
-        )
-        # Mask everything to True so masked_scatter doesn't shape-mismatch
-        # (we only care that vision_tower fired, not pixel-perfect routing).
-        m.model.get_placeholder_mask.return_value = torch.zeros(1, 5, 4, dtype=torch.bool)
-
-        m(input_ids=input_ids, pixel_values=None)
-
-        # Vision path was entered with the staged chunk — mock receives chunk0.
-        m.model.get_image_features.assert_called_once()
-        call_kwargs = m.model.get_image_features.call_args.kwargs
-        assert torch.equal(call_kwargs["pixel_values"], chunk0)
-        # Index advanced for the next microbatch.
-        assert m._vlm_chunk_idx == 1
-
     def test_vision_feature_layer_resolved_from_config(self):
         """When vision_feature_layer is None, the forward must pull it from
         config — HF's outer forward does this via @merge_with_config_defaults,
@@ -1266,7 +1221,6 @@ class TestPipelineForwardMistral3Vlm:
         m = self._make_first_stage_model(vision_feature_layer_default=-1)
         m.model.get_image_features.return_value = _SN(pooler_output=(torch.zeros(1, 4, dtype=torch.bfloat16),))
         m.model.get_placeholder_mask.return_value = torch.zeros(1, 5, 4, dtype=torch.bool)
-        # Avoid chunk-retrieval branch by passing pixel_values directly.
         m(
             input_ids=torch.tensor([[10, 1, 2, 3, 4]]),
             pixel_values=torch.zeros(1, 3, 8, 8, dtype=torch.bfloat16),
@@ -1276,22 +1230,17 @@ class TestPipelineForwardMistral3Vlm:
         call_kwargs = m.model.get_image_features.call_args.kwargs
         assert call_kwargs["vision_feature_layer"] == -1
 
-    def test_text_microbatch_advances_to_next_image_chunk(self):
-        """Text-only input consumes its empty chunk without calling the vision model."""
+    def test_text_then_explicit_image_microbatch(self):
+        """Text-only input skips the vision model and the next call uses its own pixels."""
         m = self._make_first_stage_model(image_token_id=10)
         image = torch.ones(1, 3, 8, 8)
         sizes = torch.tensor([[8, 8]])
-        m._vlm_pixel_values_chunks = [image[:0], image]
-        m._vlm_image_grid_hws_chunks = [sizes[:0], sizes]
-        m._vlm_chunk_idx = 0
         m(input_ids=torch.tensor([[1, 2, 3, 4, 5]]), pixel_values=None)
         m.model.get_image_features.assert_not_called()
-        assert m._vlm_chunk_idx == 1
 
         m.model.get_image_features.return_value = SimpleNamespace(pooler_output=(torch.zeros(1, 4),))
         m.model.get_placeholder_mask.return_value = torch.zeros(1, 5, 4, dtype=torch.bool)
-        m(input_ids=torch.tensor([[10, 2, 3, 4, 5]]), pixel_values=None)
-        assert m._vlm_chunk_idx == 2
+        m(input_ids=torch.tensor([[10, 2, 3, 4, 5]]), pixel_values=image, image_sizes=sizes)
         m.model.get_image_features.assert_called_once()
         assert m.model.get_image_features.call_args.kwargs["pixel_values"] is image
         assert m.model.get_image_features.call_args.kwargs["image_sizes"] is sizes

@@ -18,20 +18,18 @@ from unittest.mock import MagicMock
 import torch
 from packaging import version
 
-from nemo_automodel.shared.import_utils import MISSING_TRITON_MSG, null_decorator
+from nemo_automodel.shared.import_utils import MISSING_TRITON_MSG, null_decorator, safe_import
 
-try:
-    import triton
-    import triton.language as tl
-
-    if version.parse(triton.__version__) < version.parse("2.0.0") or (
-        version.parse(triton.__version__) < version.parse("3.4.0") and not torch.cuda.is_available()
-    ):
-        raise ImportError("Installed Triton version is unsupported on this device")
-    # Python launchers validate availability; JIT kernels must not read this runtime bool.
-    HAVE_TRITON = True
-except ImportError:
-    HAVE_TRITON = False
+_HAS_TRITON, triton = safe_import("triton")
+_HAS_LANGUAGE, tl = safe_import("triton.language")
+# Python launchers validate availability. JIT kernels must not read this runtime bool.
+HAVE_TRITON = (
+    _HAS_TRITON
+    and _HAS_LANGUAGE
+    and version.parse(triton.__version__) >= version.parse("2.0.0")
+    and (version.parse(triton.__version__) >= version.parse("3.4.0") or torch.cuda.is_available())
+)
+if not HAVE_TRITON:
     triton = MagicMock()
     triton.jit = null_decorator
     triton.autotune = null_decorator

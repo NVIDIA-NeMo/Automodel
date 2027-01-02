@@ -14,8 +14,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, MutableMapping
-from contextlib import contextmanager
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import torch
@@ -24,21 +23,18 @@ from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_
 
 if TYPE_CHECKING:
     from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch
-    from nemo_automodel.components.distributed.pipelining.autopipeline import AutoPipeline
-
-    _HookKwargs = dict[str, torch.Tensor | VisionBatch | None]
 
 VLM_PP_MEDIA_KEY: Final = "_vlm_pp_media_chunks"
+
+_GRID_KEYS = ("grid_thws", "image_grid_hws", "image_grid_thw", "image_sizes", "image_position_ids")
+_Media = torch.Tensor | list[torch.Tensor]
 
 _VLM_MEDIA_KEYS = (
     "pixel_values",
     "patch_pixel_values",
     "num_patches",
     "patch_newline_mask",
-    "image_grid_hws",
-    "image_grid_thw",
-    "image_sizes",
-    "image_position_ids",
+    *_GRID_KEYS,
     "n_images_per_sample",
     "pixel_values_videos",
     "video_grid_thw",
@@ -47,12 +43,12 @@ _VLM_MEDIA_KEYS = (
 
 
 def chunk_vlm_media(
-    pixel_values: torch.Tensor | list[torch.Tensor],
+    pixel_values: _Media,
     image_grid: torch.Tensor,
     batch_size: int,
     n_microbatches: int,
     n_images_per_sample: torch.Tensor | None = None,
-) -> tuple[list[torch.Tensor | list[torch.Tensor]], list[torch.Tensor]]:
+) -> tuple[list[_Media], list[torch.Tensor]]:
     """Split VLM pixel values and media metadata into PP microbatch chunks.
 
     Explicit image counts take precedence over a coincidental equality between
@@ -77,7 +73,7 @@ def chunk_vlm_media(
         references. Inputs are never mutated.
     """
     n_images = image_grid.shape[0]
-    pixel_values_chunks: list[torch.Tensor | list[torch.Tensor]] = []
+    pixel_values_chunks: list[_Media] = []
     image_grid_chunks: list[torch.Tensor] = []
 
     if isinstance(pixel_values, list) or (
@@ -254,21 +250,6 @@ def chunk_step3_media(
     return result
 
 
-def _select_image_grid(
-    image_grid_hws: torch.Tensor | None,
-    image_grid_thw: torch.Tensor | None,
-    image_sizes: torch.Tensor | None,
-    image_position_ids: torch.Tensor | None,
-) -> torch.Tensor | None:
-    if image_grid_hws is not None:
-        return image_grid_hws
-    if image_grid_thw is not None:
-        return image_grid_thw
-    if image_sizes is not None:
-        return image_sizes
-    return image_position_ids
-
-
 def prepare_vlm_media_for_pp(
     batch: MutableMapping[str, Any],
     *,
@@ -292,19 +273,17 @@ def prepare_vlm_media_for_pp(
     patch_pixel_values = batch.pop("patch_pixel_values", None)
     num_patches = batch.pop("num_patches", None)
     patch_newline_mask = batch.pop("patch_newline_mask", None)
-    image_grid_hws = batch.pop("image_grid_hws", None)
-    image_grid_thw = batch.pop("image_grid_thw", None)
-    image_sizes = batch.pop("image_sizes", None)
-    image_position_ids = batch.pop("image_position_ids", None)
+    # Retain the model's grid name. Kimi supplies the full grid and an HW view.
+    grids = {key: batch.pop(key) for key in _GRID_KEYS if key in batch}
+    grid_key = next((key for key, grid in grids.items() if grid is not None), None)
     n_images_per_sample = batch.pop("n_images_per_sample", None)
     pixel_values_videos = batch.pop("pixel_values_videos", None)
     video_grid_thw = batch.pop("video_grid_thw", None)
     n_videos_per_sample = batch.pop("n_videos_per_sample", None)
 
-    image_grid = _select_image_grid(image_grid_hws, image_grid_thw, image_sizes, image_position_ids)
-    pp_media: dict[str, list[torch.Tensor]] = {}
+    pp_media: dict[str, Sequence[_Media]] = {}
 
-    if pixel_values is not None and image_grid is None:
+    if pixel_values is not None and grid_key is None:
         step3_media = chunk_step3_media(
             pixel_values,
             batch_size=batch_size,
@@ -313,21 +292,24 @@ def prepare_vlm_media_for_pp(
             patch_pixel_values=patch_pixel_values,
             patch_newline_mask=patch_newline_mask,
         )
+        # Step3 defaults missing crop counts to zero, but other models only accept pixels.
+        if num_patches is None:
+            del step3_media["num_patches"]
         pp_media.update(step3_media)
 
     if pixel_values_videos is not None and video_grid_thw is None:
         raise ValueError("VLM PP media prep requires video_grid_thw with pixel_values_videos.")
 
-    if pixel_values is not None and image_grid is not None:
+    if pixel_values is not None and grid_key is not None:
         pixel_values_chunks, image_grid_chunks = chunk_vlm_media(
             pixel_values,
-            image_grid,
+            grids[grid_key],
             batch_size=batch_size,
             n_microbatches=n_microbatches,
             n_images_per_sample=n_images_per_sample,
         )
         pp_media["pixel_values"] = pixel_values_chunks
-        pp_media["image_grid_hws"] = image_grid_chunks
+        pp_media[grid_key] = image_grid_chunks
 
     if pixel_values_videos is not None and video_grid_thw is not None:
         pixel_values_videos_chunks, video_grid_thw_chunks = chunk_vlm_media(
@@ -397,8 +379,8 @@ def wrap_vlm_collate_for_pp(
 class PPMediaChunks(TypedDict, total=False):
     """PP fields used to schedule optional media, in microbatch order."""
 
-    pixel_values: list[torch.Tensor | list[torch.Tensor] | None]
-    pixel_values_videos: list[torch.Tensor | list[torch.Tensor] | None]
+    pixel_values: list[_Media | None]
+    pixel_values_videos: list[_Media | None]
 
 
 def pp_vision_slot_counts(chunks: PPMediaChunks, n_microbatches: int) -> list[int]:
@@ -411,93 +393,31 @@ def pp_vision_slot_counts(chunks: PPMediaChunks, n_microbatches: int) -> list[in
     return [int(pixels is not None and len(pixels) > 0) for pair in zip(images, videos, strict=True) for pixels in pair]
 
 
-@contextmanager
-def stage_vlm_media_for_pp(
-    pp: AutoPipeline,
-    model_parts: list[torch.nn.Module],
-    batch: MutableMapping[str, Any],
-) -> Iterator[None]:
-    """Pair the first stage's local media and cross-replica plan by microbatch ID.
+def vlm_microbatch_kwargs(
+    chunks: Mapping[str, Sequence[_Media | VisionBatch | None]],
+) -> list[dict[str, _Media | VisionBatch]] | None:
+    """Map media columns to first-stage kwargs, retaining empty microbatches.
 
-    Pass the updated batch to ``pp.step(..., **batch)`` inside this context.
-    The schedule splits the CPU index tensor into one ID per microbatch.
-    A shape probe receives the first microbatch's kwargs, so replaying a
-    forward selects the same inputs without advancing any schedule state.
+    Args:
+        chunks: Columns in PP schedule order. Only ``vision_batch`` contains
+            cross-replica plans. Other entries are tensors or lists of tensors.
+            Empty slices and ``None`` represent absent local media.
+
+    Returns:
+        One mapping per microbatch, or None if there are no columns.
+        Tensor slices retain their original storage.
     """
-    # The caller may reuse the same nested metadata on a replay.
-    chunks = batch.pop(VLM_PP_MEDIA_KEY, None) or {}
-    media_plans = chunks.get("vision_batch", ())
-    media = {key: values for key, values in chunks.items() if key != "vision_batch" and values is not None}
-    if not (media or media_plans) or not pp.info.has_first_stage:
-        yield
-        return
-
-    count = len(media_plans) if media_plans else len(next(iter(media.values())))
-    if any(len(chunks) != count for chunks in media.values()):
-        raise ValueError("PP media and vision plans must have the same number of microbatches")
-    first = model_parts[0]
-
-    def select_microbatch(
-        module: torch.nn.Module, args: tuple[torch.Tensor, ...], kwargs: _HookKwargs
-    ) -> tuple[tuple[torch.Tensor, ...], _HookKwargs]:
-        """Select the media for one local pipeline forward.
-
-        Args:
-            module: Pipeline stage about to run.
-            args: Unchanged local inputs, typically token IDs [batch, sequence]
-                or hidden states [batch, sequence, hidden].
-            kwargs: Stage inputs including a CPU int64 [1] microbatch ID.
-
-        Returns:
-            The same inputs with the ID removed and the first stage's vision
-            plan inserted when present. All other tensor layouts are unchanged.
-        """
-        # All local virtual stages receive the same keyword inputs. Only
-        # stage zero owns pixels, and no model should see the scheduler ID.
-        index = cast(torch.Tensor | None, kwargs.pop("_vlm_microbatch_id", None))
-        if module is first:
-            if index is None or index.device.type != "cpu" or index.dtype != torch.long or index.numel() != 1:
-                raise ValueError(
-                    "Expected one CPU _vlm_microbatch_id per microbatch. Pass the staged batch to pp.step."
-                )
-            i = int(index.item())
-            if not 0 <= i < count:
-                raise ValueError(f"Invalid PP media index {i} for {count} microbatches")
-            if media:
-                # Older wrappers read this field and increment it. Every
-                # forward overwrites it, including repeats and empty slices.
-                first._vlm_chunk_idx = i
-            if media_plans:
-                kwargs["vision_batch"] = media_plans[i]
-        return args, kwargs
-
-    hooks = []
-    try:
-        batch["_vlm_microbatch_id"] = torch.arange(count, device="cpu")
-        if media:
-            first._vlm_pixel_values_chunks = media.get("pixel_values")
-            first._vlm_image_grid_hws_chunks = media.get("image_grid_hws")
-            first._vlm_pixel_values_videos_chunks = media.get("pixel_values_videos")
-            first._vlm_video_grid_thw_chunks = media.get("video_grid_thw")
-            first._vlm_patch_pixel_values_chunks = media.get("patch_pixel_values")
-            first._vlm_num_patches_chunks = media.get("num_patches")
-            first._vlm_patch_newline_mask_chunks = media.get("patch_newline_mask")
-        for part in model_parts:
-            hooks.append(part.register_forward_pre_hook(select_microbatch, with_kwargs=True, prepend=True))
-        yield
-    finally:
-        for hook in hooks:
-            hook.remove()
-        batch.pop("_vlm_microbatch_id", None)
-        if media:
-            first._vlm_pixel_values_chunks = None
-            first._vlm_image_grid_hws_chunks = None
-            first._vlm_pixel_values_videos_chunks = None
-            first._vlm_video_grid_thw_chunks = None
-            first._vlm_patch_pixel_values_chunks = None
-            first._vlm_num_patches_chunks = None
-            first._vlm_patch_newline_mask_chunks = None
-            first._vlm_chunk_idx = None
+    if not chunks:
+        return None
+    return [
+        {
+            key: value
+            for key, value in zip(chunks, row, strict=True)
+            # Skip empty local media but keep the plan even on text-only ranks.
+            if value is not None and (key == "vision_batch" or len(cast(_Media, value)) > 0)
+        }
+        for row in zip(*chunks.values(), strict=True)
+    ]
 
 
 __all__ = [
@@ -506,6 +426,6 @@ __all__ = [
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",
     "pp_vision_slot_counts",
-    "stage_vlm_media_for_pp",
+    "vlm_microbatch_kwargs",
     "wrap_vlm_collate_for_pp",
 ]

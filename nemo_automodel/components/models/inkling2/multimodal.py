@@ -36,12 +36,6 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
 
     config_class = Inkling2Config
 
-    # Shared VLM pipeline staging installs one image chunk per microbatch and
-    # clears these references after the schedule completes.
-    _vlm_pixel_values_chunks: list[torch.Tensor] | None = None
-    _vlm_image_grid_hws_chunks: list[torch.Tensor] | None = None
-    _vlm_chunk_idx: int | None = None
-
     # The registry owns this class-valued hook; the image subclass narrows its flags.
     @dataclass(frozen=True)
     class ModelCapabilities(Inkling2ForCausalLM.ModelCapabilities):  # ty: ignore[invalid-attribute-override]
@@ -141,6 +135,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         vision_grid_thw: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
+        image_grid_hws: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -162,7 +157,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             pixel_values: Shared VLM alias for vision_patches_bthwc, shape
                 [patches, temporal, side, side, 3]. Mutually exclusive with it.
             image_grid_thw: Shared VLM alias for vision_grid_thw, shape [images, 3].
-                Shared PP staging supplies patch/grid chunks on stage zero only.
+            image_grid_hws: Alternate key for a three-column [images, 3] THW grid
+                when neither vision_grid_thw nor image_grid_thw is supplied.
             mm_token_type_ids: Integer/bool [batch, sequence], 1 only for image-body
                 positions. Content-image headers share token ID 200005 but must remain 0.
             attention_mask: Optional [batch, sequence] real-token validity.
@@ -199,23 +195,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             if vision_grid_thw is not None:
                 raise ValueError("Provide image_grid_thw or vision_grid_thw, not both")
             vision_grid_thw = image_grid_thw
-        if self._vlm_pixel_values_chunks is not None:
-            index = self._vlm_chunk_idx or 0
-            if (
-                self._vlm_image_grid_hws_chunks is None
-                or len(self._vlm_image_grid_hws_chunks) != len(self._vlm_pixel_values_chunks)
-                or index >= len(self._vlm_pixel_values_chunks)
-            ):
-                raise ValueError("Inkling2 pipeline image chunks are missing or exhausted")
-            if vision_patches_bthwc is not None or vision_grid_thw is not None:
-                raise ValueError("Pipeline image chunks cannot be combined with direct image inputs")
-            patches = self._vlm_pixel_values_chunks[index]
-            grid = self._vlm_image_grid_hws_chunks[index]
-            if patches.numel():
-                vision_patches_bthwc, vision_grid_thw = patches, grid
-            elif grid.numel():
-                raise ValueError("Empty Inkling2 pipeline image chunk has nonempty grid metadata")
-            self._vlm_chunk_idx = index + 1
+        elif vision_grid_thw is None:
+            vision_grid_thw = image_grid_hws
         embedded = inputs_embeds
         if vision_patches_bthwc is not None:
             if inputs_embeds is not None:

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,6 +48,7 @@ class LockedInputs(TypedDict):
     torch: str
     torchvision: str
     wheels: list[str]
+    wheel_sources: list[str]
 
 
 def _normalize_registry(url: str) -> str:
@@ -119,14 +119,24 @@ def load_locked_inputs(
     torch_package = _select_package(packages, "torch", registry=torch_index, **selection_args)
     torchvision_package = _select_package(packages, "torchvision", registry=torch_index, **selection_args)
 
-    wheel_packages = {name: _select_package(packages, name, **selection_args) for name in _WHEEL_REQUIREMENTS}
-    wheels = [
-        _locked_requirement(
-            wheel_packages[name],
-            extras="pytorch" if name == "transformer-engine" else None,
-        )
-        for name in _WHEEL_REQUIREMENTS
-    ]
+    # Wheel consumers install offline by version. Only the builder should fetch Git sources.
+    wheels = []
+    wheel_sources = []
+    for name in _WHEEL_REQUIREMENTS:
+        package = _select_package(packages, name, **selection_args)
+        requirement = _locked_requirement(package, extras="pytorch" if name == "transformer-engine" else None)
+        wheels.append(requirement)
+        source = package["source"]
+        if "git" not in source:
+            wheel_sources.append(requirement)
+            continue
+
+        # uv records the requested revision in the query and the resolved commit in the fragment.
+        match = re.fullmatch(r"(https://github\.com/[\w-]+/[\w.-]+\.git)\?rev=([0-9a-f]{40})#\2", source["git"])
+        if not match:
+            raise ValueError(f"Expected a pinned GitHub commit for {name}")
+        url, revision = match.groups()
+        wheel_sources.append(f"{name} @ git+{url}@{revision}")
 
     build_tools = [
         _locked_requirement(_select_package(packages, name, **selection_args)) for name in _LOCKED_BUILD_TOOLS
@@ -148,6 +158,7 @@ def load_locked_inputs(
         "torch": _locked_requirement(torch_package),
         "torchvision": _locked_requirement(torchvision_package),
         "wheels": wheels,
+        "wheel_sources": wheel_sources,
     }
 
 
@@ -197,7 +208,16 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--output",
-        choices=("build-tools", "constraints", "fingerprint", "manifest", "torch", "torchvision", "wheels"),
+        choices=(
+            "build-tools",
+            "constraints",
+            "fingerprint",
+            "manifest",
+            "torch",
+            "torchvision",
+            "wheels",
+            "wheel-sources",
+        ),
         required=True,
     )
     parser.add_argument("--lock", type=Path, default=Path("uv.lock"))
@@ -229,6 +249,8 @@ def main() -> None:
         print(locked_inputs["torch"])
     elif args.output == "torchvision":
         print(locked_inputs["torchvision"])
+    elif args.output == "wheel-sources":
+        _print_lines(locked_inputs["wheel_sources"])
     elif args.output == "wheels":
         _print_lines(locked_inputs["wheels"])
     elif args.output == "build-tools":

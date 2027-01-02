@@ -33,6 +33,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.common.utils import (
     cast_model_to_dtype,
     generation_config_from_model_config,
+    normalize_image_grid_thw,
     restore_pretrained_generation_config,
 )
 from nemo_automodel.components.models.glm5_next.backend import Glm5NextBackendConfig
@@ -308,10 +309,6 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
     _pp_keep_self_forward = True
     _pp_return_hidden_states_supported = True
     _pp_return_hidden_states = False
-    _vlm_pixel_values_chunks: list[torch.Tensor] | None = None
-    _vlm_image_grid_hws_chunks: list[torch.Tensor] | None = None
-    _vlm_pixel_values_videos_chunks: list[torch.Tensor] | None = None
-    _vlm_chunk_idx: int | None = None
 
     @dataclass(frozen=True)
     class ModelCapabilities:
@@ -542,8 +539,6 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
                 nonpositive local document ids.
             pixel_values: Optional flattened image patches of shape
                 [vision_patches, channels * temporal_patch * patch * patch].
-                Under PP microbatching the embedding stage reads its chunk
-                from ``_vlm_pixel_values_chunks`` instead.
             image_grid_thw: Integer tensor of shape [images, 3] holding each
                 image's (t, h, w) patch grid; required with ``pixel_values``.
             pixel_values_videos: Unsupported; must be None. Empty PP chunks
@@ -592,17 +587,9 @@ class Glm5NextForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPS
             )
         if not first_stage:
             inputs_embeds, input_ids = input_ids if inputs_embeds is None else inputs_embeds, None
-        elif self._vlm_chunk_idx is not None:
-            index = self._vlm_chunk_idx
-            if self._vlm_pixel_values_chunks is not None:
-                pixels = self._vlm_pixel_values_chunks[index]
-                pixel_values = pixels if pixels.numel() else None
-                assert self._vlm_image_grid_hws_chunks is not None
-                image_grid_thw = self._vlm_image_grid_hws_chunks[index]
-            if self._vlm_pixel_values_videos_chunks is not None:
-                videos = self._vlm_pixel_values_videos_chunks[index]
-                pixel_values_videos = videos if videos.numel() else None
-            self._vlm_chunk_idx += 1
+        if image_grid_thw is None:
+            image_grid_thw = kwargs.pop("image_grid_hws", None)
+        image_grid_thw = normalize_image_grid_thw(image_grid_thw)
         if pixel_values_videos is not None:
             raise NotImplementedError("GLM-5.3 AutoModel onboarding currently supports images, not video training")
         if input_ids is not None and input_ids.ndim == 1:

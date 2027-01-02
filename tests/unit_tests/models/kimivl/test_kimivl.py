@@ -726,7 +726,7 @@ class TestKimiVLStateDictAdapterConvertSingleTensor:
 class TestKimiVLPipelineParallelismChunking:
     """Exercise the actual wrapper, with its decoder replaced by a local probe."""
 
-    def test_text_then_image_consumes_staged_media_in_schedule_order(self):
+    def test_text_then_image_accepts_explicit_media_in_schedule_order(self):
         from types import SimpleNamespace
 
         class RecordingBackbone(torch.nn.Module):
@@ -746,23 +746,15 @@ class TestKimiVLPipelineParallelismChunking:
         model.model = RecordingBackbone()
         pixels = torch.randn(4, 3, 2, 2)
         grid = torch.tensor([[2, 2]])
-        model._vlm_pixel_values_chunks = [pixels[:0], pixels]
-        model._vlm_image_grid_hws_chunks = [grid[:0], grid]
-        model._vlm_chunk_idx = 0
         ids = torch.tensor([[1, 2, 3]])
 
         model(ids)
         assert model.model.calls[-1]["pixel_values"] is None
-        assert model._vlm_chunk_idx == 1
-        model(ids)
+        model(ids, pixel_values=pixels, image_grid_hws=grid)
         assert model.model.calls[-1]["pixel_values"] is pixels
         assert model.model.calls[-1]["image_grid_hws"] is grid
-        assert model._vlm_chunk_idx == 2
-        # Explicit media bypasses the side channel and leaves its frontier intact.
-        model(ids, pixel_values=pixels, image_grid_hws=grid)
-        assert model._vlm_chunk_idx == 2
-        with pytest.raises(ValueError, match="chunks exhausted"):
-            model(ids)
+        model(ids)
+        assert model.model.calls[-1]["pixel_values"] is None
 
 
 class TestKimiVLRegistration:

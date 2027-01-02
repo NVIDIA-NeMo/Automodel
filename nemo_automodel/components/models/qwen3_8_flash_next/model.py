@@ -54,7 +54,6 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     ContextParallelSharder,
     contiguous_local_indices,
 )
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -1254,17 +1253,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support caches")
         if pixel_values_videos is not None or video_grid_thw is not None:
             raise NotImplementedError("Qwen3.8-Flash-Next video inputs are not supported; only images are implemented")
-        if pixel_values is None:
-            # The VLM recipe stages media on a pipeline stage instead of passing it.
-            staged_media = next_vlm_media_chunk(self)
-            if staged_media is not None and (
-                staged_media.pixel_values is not None or staged_media.pixel_values_videos is not None
-            ):
-                raise NotImplementedError(
-                    "Qwen3.8-Flash-Next image and video inputs are not supported with pipeline parallelism; "
-                    "use pp_size=1"
-                )
-        else:
+        if pixel_values is not None:
             if self._cp_enabled or _qwen3_8_flash_next_cp_context is not None:
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next image inputs are not supported with context parallelism; use cp_size=1"

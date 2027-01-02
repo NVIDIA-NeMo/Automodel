@@ -24,7 +24,11 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
 
-from nemo_automodel.components.datasets.vlm.pp_media import prepare_vlm_media_for_pp, stage_vlm_media_for_pp
+from nemo_automodel.components.datasets.vlm.pp_media import (
+    VLM_PP_MEDIA_KEY,
+    prepare_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
+)
 from nemo_automodel.components.distributed.pipelining import AutoPipeline
 from nemo_automodel.components.models.deepseek_v41.cp import shard_cp_batch
 from nemo_automodel.components.moe.parallelizer import apply_ac
@@ -185,14 +189,14 @@ def main() -> None:
             ids, labels = batch.pop("input_ids"), batch.pop("labels")
             pipeline.update_seq_len(ids.shape[1])
             losses = [] if pipeline.info.has_last_stage else None
-            with stage_vlm_media_for_pp(pipeline, pipeline.parts, batch):
-                output = pipeline.step(
-                    ids,
-                    target=labels if pipeline.info.has_last_stage else None,
-                    losses=losses,
-                    return_outputs=pipeline.info.has_last_stage,
-                    **batch,
-                )
+            output = pipeline.step(
+                ids,
+                target=labels if pipeline.info.has_last_stage else None,
+                losses=losses,
+                return_outputs=pipeline.info.has_last_stage,
+                microbatch_kwargs=vlm_microbatch_kwargs(batch.pop(VLM_PP_MEDIA_KEY, {})),
+                **batch,
+            )
             logit_error = torch.zeros((), device=device)
             if pipeline.info.has_last_stage:
                 expected_output = torch.cat(expected_logits)

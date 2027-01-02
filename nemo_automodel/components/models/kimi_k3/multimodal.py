@@ -17,11 +17,10 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.lm_head import slice_logits_to_keep
 from nemo_automodel.components.models.common.packing import is_indexed_packed_mask
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype
+from nemo_automodel.components.models.common.utils import cast_model_to_dtype, normalize_image_grid_thw
 from nemo_automodel.components.models.kimi_k3.config import KimiK3Config, KimiK31Config
 from nemo_automodel.components.models.kimi_k3.cp import doc_ids_from_cu_seqlens, shard_batch_for_kimi_vlm_cp
 from nemo_automodel.components.models.kimi_k3.model import KimiK3ForCausalLM
@@ -490,26 +489,8 @@ class KimiK3ForConditionalGeneration(KimiK3ForCausalLM):
             elif loss_doc_ids is None and not use_attention and padding is not None:
                 loss_doc_ids = padding.logical_not()
 
-        if pixel_values is None and input_ids is not None and not torch.is_floating_point(input_ids):
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values = media.pixel_values
-                image_grid_hws = media.image_grid
-                if image_grid_hws is not None:
-                    if image_grid_hws.shape[-1] == 2:
-                        ones = torch.ones_like(image_grid_hws[:, :1])
-                        grid_thws = torch.cat((ones, image_grid_hws), dim=-1)
-                    else:
-                        grid_thws = image_grid_hws
-
-        if grid_thws is None and image_grid_thw is not None:
-            grid_thws = image_grid_thw
-
-        if grid_thws is None and image_grid_hws is not None:
-            if image_grid_hws.shape[-1] == 2:
-                grid_thws = torch.cat((torch.ones_like(image_grid_hws[:, :1]), image_grid_hws), dim=-1)
-            else:
-                grid_thws = image_grid_hws
+        if grid_thws is None:
+            grid_thws = normalize_image_grid_thw(image_grid_thw if image_grid_thw is not None else image_grid_hws)
 
         full_primary = kimi_vlm_full_input and input_ids is not None and not input_ids.is_floating_point()
         if full_primary:

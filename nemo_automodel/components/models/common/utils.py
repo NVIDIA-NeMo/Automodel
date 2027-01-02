@@ -1481,6 +1481,22 @@ def get_rope_config(config) -> tuple[float, dict, float]:
     return rope_theta, rope_parameters, partial_rotary_factor
 
 
+def normalize_image_grid_thw(grid: torch.Tensor | None) -> torch.Tensor | None:
+    """Return image patch grids in temporal, height, width order.
+
+    Args:
+        grid: Per-image patch grid with two spatial columns or three THW columns.
+
+    Returns:
+        The original THW grid, an HW grid prefixed with time one, or None.
+    """
+    if grid is None or grid.shape[-1] == 3:
+        return grid
+    if grid.shape[-1] != 2:
+        raise ValueError(f"Image grid must have two or three columns, got {tuple(grid.shape)}")
+    return torch.nn.functional.pad(grid, (1, 0), value=1)
+
+
 def mrope_position_ids_chunk_dims(kwargs: dict[str, Any]) -> dict[str, int]:
     """Return the PP microbatch split dims of mRoPE position ids.
 

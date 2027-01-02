@@ -10,6 +10,7 @@ import pytest
 import torch
 from torch.distributed.pipelining.microbatch import split_args_kwargs_into_chunks
 
+from nemo_automodel.components.datasets.vlm.pp_media import vlm_microbatch_kwargs
 from nemo_automodel.components.models.glm5_next.cp import Glm5NextPackedContext, Glm5NextPackedMetadata
 from nemo_automodel.components.models.glm5_next.model import Glm5NextForConditionalGeneration
 from nemo_automodel.components.moe.parallelizer import apply_ac
@@ -156,23 +157,24 @@ def test_nonfirst_stage_does_not_slice_cp_activations_again():
     torch.testing.assert_close(stage(hidden, glm5_next_packed_context=context).logits, hidden)
 
 
-def test_vision_microbatch_cursor_consumes_empty_slots():
-    """Stage-zero media chunks map to image/text/image samples exactly once."""
+def test_vision_microbatch_replay_preserves_empty_slots():
+    """Stage zero may run the first microbatch twice to infer shape."""
     torch.manual_seed(47)
     reference = tiny_pp_model()
     stage = split_stages(reference, 2)[0]
     first, second = torch.randn(4, 24), torch.randn(4, 24)
     grid = torch.tensor([[1, 2, 2]])
-    stage._vlm_pixel_values_chunks = [first, torch.empty(0, 24), second]
-    stage._vlm_image_grid_hws_chunks = [grid, torch.empty(0, 3, dtype=torch.long), grid]
-    stage._vlm_chunk_idx = 0
-    for index, pixels in enumerate([first, None, second]):
+    chunks = vlm_microbatch_kwargs(
+        {"pixel_values": [first, torch.empty(0, 24), second], "image_grid_thw": [grid, torch.empty(0, 3), grid]}
+    )
+    assert chunks is not None
+    for index in (0, 0, 1, 2):
+        pixels = [first, None, second][index]
         ids = torch.tensor([[1, 63 if pixels is not None else 2, 3, 4, 5, 6]])
         direct = split_stages(reference, 2)[0]
         expected = direct(ids, pixel_values=pixels, image_grid_thw=grid if pixels is not None else None).logits
-        actual = stage(ids).logits
+        actual = stage(ids, **chunks[index]).logits
         torch.testing.assert_close(actual, expected)
-        assert stage._vlm_chunk_idx == index + 1
 
 
 def test_pipeline_packed_documents_match_separate_execution():

@@ -43,17 +43,12 @@ from torch.autograd.function import BackwardCFunction
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components._peft.lora import LinearLoRA
-from nemo_automodel.shared.import_utils import null_decorator
+from nemo_automodel.shared.import_utils import null_decorator, safe_import
 
-try:
-    import triton
-    import triton.language as tl
-
-    if version.parse(triton.__version__) < version.parse("2.0.0"):
-        raise ImportError("Installed Triton version is unsupported")
-    HAVE_TRITON = True
-except ImportError:  # pragma: no cover
-    HAVE_TRITON = False
+_HAS_TRITON, triton = safe_import("triton")
+_HAS_LANGUAGE, tl = safe_import("triton.language")
+HAVE_TRITON = _HAS_TRITON and _HAS_LANGUAGE and version.parse(triton.__version__) >= version.parse("2.0.0")
+if not HAVE_TRITON:  # pragma: no cover
     from unittest.mock import MagicMock
 
     triton = MagicMock()

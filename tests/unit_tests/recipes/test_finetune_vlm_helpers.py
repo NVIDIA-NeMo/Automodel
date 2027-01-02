@@ -29,7 +29,7 @@ from nemo_automodel.components.datasets.vlm.pp_media import (
     chunk_step3_media,
     chunk_vlm_media,
     prepare_vlm_media_for_pp,
-    stage_vlm_media_for_pp,
+    vlm_microbatch_kwargs,
 )
 from nemo_automodel.components.distributed.cp_vision_frame_shard import CpVisionFrameShardingConfig
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
@@ -2006,17 +2006,6 @@ class TestForwardBackwardStepPP:
         }
         _prepare_pp_vlm_batch(batch)
         loss_buffer = []
-        captured_chunks = {}
-
-        def step_side_effect(*args, **kwargs):
-            model = pp_recipe.model_parts[0]
-            captured_chunks["pixel_values"] = [chunk.clone() for chunk in model._vlm_pixel_values_chunks]
-            captured_chunks["image_grid"] = [chunk.clone() for chunk in model._vlm_image_grid_hws_chunks]
-            captured_chunks["ids"] = kwargs["_vlm_microbatch_id"]
-            for _ in range(2):
-                kwargs["losses"].append(torch.tensor(0.5))
-
-        pp_recipe.pp.info.schedule.step = MagicMock(side_effect=step_side_effect)
 
         pp_recipe._forward_backward_step(
             idx=0,
@@ -2027,23 +2016,46 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        # Verify chunking happened correctly
-        model = pp_recipe.model_parts[0]
-        assert captured_chunks["ids"].tolist() == [0, 1]
-        assert torch.equal(captured_chunks["pixel_values"][0], pixel_values[:13])
-        assert torch.equal(captured_chunks["pixel_values"][1], pixel_values[13:])
-        assert torch.equal(captured_chunks["image_grid"][0], image_grid_hws[:2])
-        assert torch.equal(captured_chunks["image_grid"][1], image_grid_hws[2:])
-        assert model._vlm_pixel_values_chunks is None  # Cleared after step
-        assert model._vlm_image_grid_hws_chunks is None
-        assert model._vlm_chunk_idx is None
-
-        # Verify schedule.step was called
+        [call] = pp_recipe.pp.step_batches
+        assert set(call) == {"microbatch_kwargs"}
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["pixel_values"], pixel_values[:13])
+        assert torch.equal(second["pixel_values"], pixel_values[13:])
+        assert torch.equal(first["image_grid_hws"], image_grid_hws[:2])
+        assert torch.equal(second["image_grid_hws"], image_grid_hws[2:])
         pp_recipe.pp.info.schedule.step.assert_called_once()
-        assert pp_recipe.pp.step_batches[0].keys() == {"_vlm_microbatch_id"}
-
-        # Verify loss was computed
         assert len(loss_buffer) == 1
+
+    @pytest.mark.parametrize("local_pixels", [True, False])
+    def test_pp_pairs_vision_plans_with_local_media(self, pp_recipe, monkeypatch, local_pixels):
+        """A rank without local images still needs the same FSDP calls as the other ranks."""
+        from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
+
+        pp_recipe.pp = _MockAutoPipeline(n_microbatches=3)
+        monkeypatch.setattr(
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
+        )
+        images = [torch.ones(2, 4), torch.empty(0, 4), torch.full((4, 4), 3.0)]
+        plans = vision_batches([1, 0, 0, 1, 1, 1], pipeline=True)
+        chunks = {"vision_batch": plans}
+        if local_pixels:
+            chunks["pixel_values"] = images
+        tokens = torch.arange(12).reshape(3, 4)
+        batch = {"input_ids": tokens, "labels": tokens.clone(), VLM_PP_MEDIA_KEY: chunks}
+        pp_recipe._forward_backward_step(idx=0, batch=batch, loss_buffer=[], num_label_tokens=12, num_batches=1)
+        [call] = pp_recipe.pp.step_batches
+        assert set(call) == {"microbatch_kwargs"}
+        assert len(call["microbatch_kwargs"]) == 3
+        for i, row in enumerate(call["microbatch_kwargs"]):
+            assert row["vision_batch"] is plans[i]
+            if local_pixels and i != 1:
+                assert row["pixel_values"] is images[i]
+            else:
+                assert "pixel_values" not in row
+        assert chunks["vision_batch"] is plans
+        with pytest.raises(ValueError):
+            vlm_microbatch_kwargs({"vision_batch": plans, "pixel_values": images[:2]})
 
     def test_pp_step_receives_remaining_kwargs(self, pp_recipe, monkeypatch):
         """The recipe passes remaining model kwargs through AutoPipeline.step."""
@@ -2071,7 +2083,8 @@ class TestForwardBackwardStepPP:
         )
 
         assert len(pp_recipe.pp.step_batches) == 1
-        assert pp_recipe.pp.step_batches[0].keys() == {"position_ids"}
+        assert pp_recipe.pp.step_batches[0].keys() == {"position_ids", "microbatch_kwargs"}
+        assert pp_recipe.pp.step_batches[0]["microbatch_kwargs"] is None
         assert torch.equal(pp_recipe.pp.step_batches[0]["position_ids"], position_ids)
 
     def test_pp_vlm_chunking_videos_uses_video_grid_and_counts(self, pp_recipe, monkeypatch):
@@ -2087,21 +2100,6 @@ class TestForwardBackwardStepPP:
         video_grid_thw = torch.tensor([[1, 2, 2], [1, 3, 3], [1, 2, 3], [1, 4, 4]])
         pixel_values_videos = torch.randn(int(video_grid_thw.prod(dim=1).sum().item()), 64)
         n_videos_per_sample = torch.tensor([1, 0, 2, 1])
-
-        def step_side_effect(*args, **kwargs):
-            model = pp_recipe.model_parts[0]
-            assert "pixel_values_videos" not in kwargs
-            assert "video_grid_thw" not in kwargs
-            assert len(model._vlm_pixel_values_videos_chunks) == 2
-            assert len(model._vlm_video_grid_thw_chunks) == 2
-            assert model._vlm_video_grid_thw_chunks[0].shape[0] == 1
-            assert model._vlm_video_grid_thw_chunks[1].shape[0] == 3
-            assert model._vlm_pixel_values_videos_chunks[0].shape[0] == 4
-            assert model._vlm_pixel_values_videos_chunks[1].shape[0] == 9 + 6 + 16
-            for _ in range(2):
-                kwargs["losses"].append(torch.tensor(0.5))
-
-        pp_recipe.pp.info.schedule.step.side_effect = step_side_effect
 
         batch = {
             "labels": torch.randint(0, 100, (batch_size, 10)),
@@ -2122,15 +2120,17 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        model = pp_recipe.model_parts[0]
-        assert model._vlm_pixel_values_videos_chunks is None
-        assert model._vlm_video_grid_thw_chunks is None
-        assert model._vlm_chunk_idx is None
+        [call] = pp_recipe.pp.step_batches
+        assert set(call) == {"microbatch_kwargs"}
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["pixel_values_videos"], pixel_values_videos[:4])
+        assert torch.equal(second["pixel_values_videos"], pixel_values_videos[4:])
+        assert torch.equal(first["video_grid_thw"], video_grid_thw[:1])
+        assert torch.equal(second["video_grid_thw"], video_grid_thw[1:])
         assert len(loss_buffer) == 1
 
     def test_pp_vlm_chunking_image_and_video_mixed(self, pp_recipe, monkeypatch):
-        """When a batch carries both images and videos, both streams chunk independently
-        and use the same scheduled microbatch IDs. Both clean up to None."""
+        """Image and video kwargs follow their own per-sample counts in the same microbatch."""
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
 
         monkeypatch.setattr(
@@ -2149,38 +2149,6 @@ class TestForwardBackwardStepPP:
         video_grid_thw = torch.tensor([[1, 2, 2], [1, 3, 3], [1, 2, 3], [1, 4, 4]])  # patch counts: 4, 9, 6, 16
         pixel_values_videos = torch.randn(int(video_grid_thw.prod(dim=1).sum().item()), 64)
         n_videos_per_sample = torch.tensor([1, 0, 2, 1])
-
-        def step_side_effect(*args, **kwargs):
-            model = pp_recipe.model_parts[0]
-
-            # Both modalities are popped before schedule.step so the schedule never
-            # tries to chunk the misaligned multimodal tensors along dim 0.
-            assert "pixel_values" not in kwargs
-            assert "image_grid_hws" not in kwargs
-            assert "image_grid_thw" not in kwargs
-            assert "pixel_values_videos" not in kwargs
-            assert "video_grid_thw" not in kwargs
-
-            assert len(model._vlm_pixel_values_chunks) == 2
-            assert len(model._vlm_image_grid_hws_chunks) == 2
-            assert model._vlm_image_grid_hws_chunks[0].shape[0] == 2
-            assert model._vlm_image_grid_hws_chunks[1].shape[0] == 1
-            assert model._vlm_pixel_values_chunks[0].shape[0] == 4 + 9
-            assert model._vlm_pixel_values_chunks[1].shape[0] == 6
-
-            assert len(model._vlm_pixel_values_videos_chunks) == 2
-            assert len(model._vlm_video_grid_thw_chunks) == 2
-            assert model._vlm_video_grid_thw_chunks[0].shape[0] == 1
-            assert model._vlm_video_grid_thw_chunks[1].shape[0] == 3
-            assert model._vlm_pixel_values_videos_chunks[0].shape[0] == 4
-            assert model._vlm_pixel_values_videos_chunks[1].shape[0] == 9 + 6 + 16
-
-            assert kwargs["_vlm_microbatch_id"].tolist() == [0, 1]
-
-            for _ in range(2):
-                kwargs["losses"].append(torch.tensor(0.5))
-
-        pp_recipe.pp.info.schedule.step.side_effect = step_side_effect
 
         batch = {
             "labels": torch.randint(0, 100, (batch_size, 10)),
@@ -2204,12 +2172,17 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        model = pp_recipe.model_parts[0]
-        assert model._vlm_pixel_values_chunks is None
-        assert model._vlm_image_grid_hws_chunks is None
-        assert model._vlm_pixel_values_videos_chunks is None
-        assert model._vlm_video_grid_thw_chunks is None
-        assert model._vlm_chunk_idx is None
+        [call] = pp_recipe.pp.step_batches
+        assert set(call) == {"microbatch_kwargs"}
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["image_grid_thw"], image_grid_thw[:2])
+        assert torch.equal(second["image_grid_thw"], image_grid_thw[2:])
+        assert torch.equal(first["pixel_values"], pixel_values[:13])
+        assert torch.equal(second["pixel_values"], pixel_values[13:])
+        assert torch.equal(first["video_grid_thw"], video_grid_thw[:1])
+        assert torch.equal(second["video_grid_thw"], video_grid_thw[1:])
+        assert torch.equal(first["pixel_values_videos"], pixel_values_videos[:4])
+        assert torch.equal(second["pixel_values_videos"], pixel_values_videos[4:])
         assert len(loss_buffer) == 1
 
     def test_pp_vlm_chunking_with_image_grid_thw(self, pp_recipe, monkeypatch):
@@ -2245,16 +2218,13 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        # Verify chunking happened correctly
-        model = pp_recipe.model_parts[0]
-        assert model._vlm_pixel_values_chunks is None  # Cleared after step
-        assert model._vlm_image_grid_hws_chunks is None
-        assert model._vlm_chunk_idx is None
-
-        # Verify schedule.step was called
+        [call] = pp_recipe.pp.step_batches
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["image_grid_thw"], image_grid_thw[:2])
+        assert torch.equal(second["image_grid_thw"], image_grid_thw[2:])
+        assert torch.equal(first["pixel_values"], pixel_values[:13])
+        assert torch.equal(second["pixel_values"], pixel_values[13:])
         pp_recipe.pp.info.schedule.step.assert_called_once()
-
-        # Verify loss was computed
         assert len(loss_buffer) == 1
 
     def test_pp_vlm_chunking_qwen35_ep4_pp2_local_batch_images(self, pp_recipe, monkeypatch):
@@ -2274,20 +2244,10 @@ class TestForwardBackwardStepPP:
             "input_ids": torch.randint(0, 100, (2, 10)),
             "pixel_values": pixel_values,
             "image_grid_thw": image_grid_thw,
-            "n_images_per_sample": torch.tensor([1, 1]),
+            "n_images_per_sample": torch.tensor([0, 2]),
         }
         _prepare_pp_vlm_batch(batch)
         loss_buffer = []
-        captured_chunks = {}
-
-        def step_side_effect(*args, **kwargs):
-            model = pp_recipe.model_parts[0]
-            captured_chunks["pixel_values"] = [chunk.clone() for chunk in model._vlm_pixel_values_chunks]
-            captured_chunks["image_grid"] = [chunk.clone() for chunk in model._vlm_image_grid_hws_chunks]
-            for _ in range(2):
-                kwargs["losses"].append(torch.tensor(0.5))
-
-        pp_recipe.pp.info.schedule.step = MagicMock(side_effect=step_side_effect)
 
         pp_recipe._forward_backward_step(
             idx=0,
@@ -2298,12 +2258,11 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        split_at = int(patch_counts[0].item())
-        assert torch.equal(captured_chunks["pixel_values"][0], pixel_values[:split_at])
-        assert torch.equal(captured_chunks["pixel_values"][1], pixel_values[split_at:])
-        assert torch.equal(captured_chunks["image_grid"][0], image_grid_thw[:1])
-        assert torch.equal(captured_chunks["image_grid"][1], image_grid_thw[1:])
-        assert pp_recipe.model_parts[0]._vlm_pixel_values_chunks is None
+        [call] = pp_recipe.pp.step_batches
+        first, second = call["microbatch_kwargs"]
+        assert first == {}
+        assert torch.equal(second["pixel_values"], pixel_values)
+        assert torch.equal(second["image_grid_thw"], image_grid_thw)
         assert len(loss_buffer) == 1
 
     def test_pp_vlm_chunking_mismatched_images_raises(self):
@@ -2356,10 +2315,12 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        model = pp_recipe.model_parts[0]
-        assert model._vlm_pixel_values_chunks is None  # Cleared after step
-        assert model._vlm_image_grid_hws_chunks is None
-        assert model._vlm_chunk_idx is None
+        [call] = pp_recipe.pp.step_batches
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["image_sizes"], image_sizes[:2])
+        assert torch.equal(second["image_sizes"], image_sizes[2:])
+        assert torch.equal(first["pixel_values"], pixel_values[:2])
+        assert torch.equal(second["pixel_values"], pixel_values[2:])
         pp_recipe.pp.info.schedule.step.assert_called_once()
         assert len(loss_buffer) == 1
 
@@ -2395,10 +2356,12 @@ class TestForwardBackwardStepPP:
             is_train=True,
         )
 
-        model = pp_recipe.model_parts[0]
-        assert model._vlm_pixel_values_chunks is None  # Cleared after step
-        assert model._vlm_image_grid_hws_chunks is None
-        assert model._vlm_chunk_idx is None
+        [call] = pp_recipe.pp.step_batches
+        first, second = call["microbatch_kwargs"]
+        assert torch.equal(first["image_grid_hws"], image_grid_hws[:2])
+        assert torch.equal(second["image_grid_hws"], image_grid_hws[2:])
+        assert torch.equal(first["pixel_values"], pixel_values[:2])
+        assert torch.equal(second["pixel_values"], pixel_values[2:])
         pp_recipe.pp.info.schedule.step.assert_called_once()
         assert len(loss_buffer) == 1
 
@@ -3683,9 +3646,7 @@ class TestChunkVlmMedia:
         with pytest.raises(ValueError, match="num_patches must have length"):
             chunk_step3_media(pixel_values, batch_size=3, n_microbatches=2, num_patches=torch.tensor([1, 2]))
 
-    def test_prepare_step3_media_without_image_grid_and_stage_cleanup(self):
-        model = nn.Module()
-        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
+    def test_prepare_step3_microbatch_kwargs_without_image_grid(self):
         batch = {
             "input_ids": torch.ones(4, 3, dtype=torch.long),
             "pixel_values": torch.arange(4 * 3, dtype=torch.float32).reshape(4, 3),
@@ -3702,80 +3663,16 @@ class TestChunkVlmMedia:
         assert "patch_newline_mask" not in prepared
         assert VLM_PP_MEDIA_KEY in prepared
 
-        with stage_vlm_media_for_pp(pp, [model], prepared):
-            assert len(model._vlm_pixel_values_chunks) == 2
-            assert len(model._vlm_patch_pixel_values_chunks) == 2
-            assert len(model._vlm_num_patches_chunks) == 2
-            assert len(model._vlm_patch_newline_mask_chunks) == 2
-            assert prepared["_vlm_microbatch_id"].tolist() == [0, 1]
+        first, second = vlm_microbatch_kwargs(prepared[VLM_PP_MEDIA_KEY])
+        assert torch.equal(first["pixel_values"], torch.arange(6, dtype=torch.float32).reshape(2, 3))
+        assert torch.equal(second["pixel_values"], torch.arange(6, 12, dtype=torch.float32).reshape(2, 3))
+        assert first["num_patches"].tolist() == [1, 0]
+        assert second["num_patches"].tolist() == [2, 1]
+        assert first["patch_pixel_values"].tolist() == [[0.0, 1.0]]
+        assert second["patch_pixel_values"].tolist() == [[2.0, 3.0], [4.0, 5.0], [6.0, 7.0]]
+        assert first["patch_newline_mask"].tolist() == [True]
+        assert second["patch_newline_mask"].tolist() == [False, True, False]
 
-        assert model._vlm_pixel_values_chunks is None
-        assert model._vlm_patch_pixel_values_chunks is None
-        assert model._vlm_num_patches_chunks is None
-        assert model._vlm_patch_newline_mask_chunks is None
-        assert model._vlm_chunk_idx is None
-
-    @pytest.mark.parametrize("order", [(0, 1, 2), (0, 0, 1, 2), (0, 0, 0, 2, 1)])
-    @pytest.mark.parametrize("local_pixels", [True, False])
-    def test_pp_indexes_media_and_plans_by_split_kwargs(self, order, local_pixels):
-        from torch.distributed.pipelining.microbatch import split_args_kwargs_into_chunks
-
-        from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
-
-        class First(nn.Module):
-            def forward(self, tokens, *, vision_batch):
-                if not local_pixels:
-                    return None, vision_batch
-                chunk = self._vlm_pixel_values_chunks[self._vlm_chunk_idx]
-                self._vlm_chunk_idx += 1
-                return chunk, vision_batch
-
-        first, later = First(), nn.Identity()
-        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
-        images = [torch.ones(2), torch.empty(0), torch.full((4,), 3.0)]
-        plans = vision_batches([1, 0, 0, 1, 1, 1], pipeline=True)
-        batch = {VLM_PP_MEDIA_KEY: {"pixel_values": images}} if local_pixels else {}
-        tokens = torch.arange(12).reshape(6, 2)
-        batch.setdefault(VLM_PP_MEDIA_KEY, {})["vision_batch"] = plans
-        from nemo_automodel.components.training.batch import move_batch_to_device
-
-        batch = move_batch_to_device(batch, torch.device("cpu"))
-        original_media = batch[VLM_PP_MEDIA_KEY]
-        with stage_vlm_media_for_pp(pp, [first, later], batch):
-            inputs, kwargs = split_args_kwargs_into_chunks((tokens,), batch, 3)
-            for i in order:
-                chunk, plan = first(*inputs[i], **kwargs[i])
-                assert chunk is (images[i] if local_pixels else None)
-                assert plan is plans[i]
-                # Another virtual stage on this rank sees only its own inputs.
-                assert later(*inputs[i], **kwargs[i]) is inputs[i][0]
-        assert not batch
-        assert later(tokens) is tokens
-        if local_pixels:
-            assert first._vlm_chunk_idx is None
-        else:
-            assert first(tokens, vision_batch=None) == (None, None)
-        assert original_media["vision_batch"] == plans
-
-    @pytest.mark.parametrize(
-        "kwargs, message",
-        [
-            ({}, "Expected one CPU"),
-            ({"_vlm_microbatch_id": torch.tensor([0, 1])}, "Expected one CPU"),
-            ({"_vlm_microbatch_id": torch.tensor([-1])}, "Invalid PP media index"),
-        ],
-    )
-    def test_pp_media_invalid_index_cleans_up_after_failure(self, kwargs, message):
-        model = nn.Identity()
-        pp = SimpleNamespace(info=SimpleNamespace(has_first_stage=True))
-        batch = {VLM_PP_MEDIA_KEY: {"pixel_values": [torch.ones(1)]}}
-        with pytest.raises(ValueError, match=message):
-            with stage_vlm_media_for_pp(pp, [model], batch):
-                model(torch.ones(1), **kwargs)
-        assert not batch
-        assert model._vlm_pixel_values_chunks is None
-        assert model._vlm_chunk_idx is None
-        assert model(3) == 3
 
     def test_prepare_flat_patches_without_image_grid(self):
         pixel_values = torch.arange(5 * 2 * 2 * 2 * 3).reshape(5, 2, 2, 2, 3)
@@ -4068,7 +3965,10 @@ def test_media_plan_is_batch_metadata(pipeline):
     recipe._dp_allreduce.assert_called_once()
     first, last = (move_batch_to_device(b, torch.device("cpu")) for b in prepared)
     if pipeline:
-        assert [p.image for p in first[VLM_PP_MEDIA_KEY]["vision_batch"]] == [False, True]
+        rows = vlm_microbatch_kwargs(first[VLM_PP_MEDIA_KEY])
+        assert [row["vision_batch"].image for row in rows] == [False, True]
+        assert "pixel_values" not in rows[0]
+        assert rows[1]["pixel_values"] is pixels
         assert not any(p.image for p in last[VLM_PP_MEDIA_KEY]["vision_batch"])
         assert "vision_batch" not in batches[0][VLM_PP_MEDIA_KEY]
         assert VLM_PP_MEDIA_KEY not in batches[1]

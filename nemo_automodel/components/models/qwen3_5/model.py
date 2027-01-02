@@ -57,7 +57,6 @@ from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     cp_vision_frame_sharding_active,
     maybe_distribute_visual,
 )
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -77,7 +76,11 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
 )
-from nemo_automodel.components.models.common.utils import cast_model_to_dtype, mrope_position_ids_chunk_dims
+from nemo_automodel.components.models.common.utils import (
+    cast_model_to_dtype,
+    mrope_position_ids_chunk_dims,
+    normalize_image_grid_thw,
+)
 from nemo_automodel.components.models.qwen3_5.layers import (
     Qwen3_5FusedMLP,
     Qwen3_5FusedRMSNorm,
@@ -1382,8 +1385,7 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
 
     _uses_native_fa4 = True
     requires_packed_sequence_metadata = True
-    # forward() pulls per-microbatch pixel_values from _vlm_pixel_values_chunks;
-    # patch_hf_model_for_pp must not replace it under PP.
+    # Preserve the VLM forward on the first pipeline stage to merge media with text.
     _pp_keep_self_forward: bool = True
     # CP submesh, installed by the parallelizer's apply_cp when context parallelism
     # is active; None means the forward embeds and shards nothing for CP.
@@ -1519,15 +1521,12 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         )
         return metadata
 
-    def _pop_staged_vlm_media(
+    def _resolve_media_inputs(
         self,
         input_ids: torch.Tensor | None,
         kwargs: dict[str, Any],
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        """Resolve explicit media or consume the next staged pipeline chunk.
-
-        Staged media advances once per microbatch, including text-only inputs.
-        Only explicitly passed media is filtered using token-presence metadata.
+        """Resolve image and video inputs, using cached token presence when available.
 
         Args:
             input_ids: Token IDs of shape [batch, sequence], or ``None``.
@@ -1545,20 +1544,16 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         video_grid_thw = kwargs.get("video_grid_thw", None)
         token_presence = kwargs.pop("_vlm_token_presence", None)
 
-        if pixel_values is None and pixel_values_videos is None:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values, image_grid_thw = media.pixel_values, media.image_grid
-                pixel_values_videos, video_grid_thw = media.pixel_values_videos, media.video_grid
-                if image_grid_thw is not None and image_grid_thw.shape[-1] == 2:
-                    image_grid_thw = torch.nn.functional.pad(image_grid_thw, (1, 0), value=1)
+        image_grid_hws = kwargs.pop("image_grid_hws", None)
+        if image_grid_thw is None and image_grid_hws is not None:
+            image_grid_thw = normalize_image_grid_thw(image_grid_hws)
+        if (pixel_values is None and pixel_values_videos is None) or input_ids is None:
             return pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw
 
         image_token_id = self.config.image_token_id
         video_token_id = self.config.video_token_id
         vision_start_token_id = self.config.vision_start_token_id
-        has_image_tokens = has_video_tokens = False
-        if input_ids is not None and token_presence is None:
+        if token_presence is None:
             # Explicit-media filtering needs host booleans. Transfer the three
             # results together so it has one CUDA synchronization per forward.
             token_presence = torch.stack(
@@ -1567,14 +1562,13 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
                     for token_id in (image_token_id, video_token_id, vision_start_token_id)
                 ]
             ).tolist()
-        if input_ids is not None:
-            has_image_tokens, has_video_tokens, _ = token_presence
-            if pixel_values is not None and image_token_id is not None and not has_image_tokens:
-                pixel_values = None
-                image_grid_thw = None
-            if pixel_values_videos is not None and video_token_id is not None and not has_video_tokens:
-                pixel_values_videos = None
-                video_grid_thw = None
+        has_image_tokens, has_video_tokens, _ = token_presence
+        if pixel_values is not None and image_token_id is not None and not has_image_tokens:
+            pixel_values = None
+            image_grid_thw = None
+        if pixel_values_videos is not None and video_token_id is not None and not has_video_tokens:
+            pixel_values_videos = None
+            video_grid_thw = None
         return pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw
 
     def _encode_vision_for_cp(
@@ -1897,8 +1891,9 @@ class Qwen3_5ForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5ForConditio
         kwargs["pixel_values_videos"] = pixel_values_videos
         kwargs["image_grid_thw"] = image_grid_thw
         kwargs["video_grid_thw"] = video_grid_thw
-        pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw = self._pop_staged_vlm_media(
-            input_ids, kwargs
+        # The PP scheduler already paired these media with the local text rows.
+        pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw = self._resolve_media_inputs(
+            input_ids if self.lm_head is not None else None, kwargs
         )
 
         if "qkv_format" in kwargs and kwargs["qkv_format"] == "thd":

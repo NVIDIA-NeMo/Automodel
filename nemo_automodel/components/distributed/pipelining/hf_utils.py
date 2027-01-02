@@ -20,8 +20,6 @@ from typing import TYPE_CHECKING, Callable, Union
 import torch
 import torch.nn as nn
 
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
-
 if TYPE_CHECKING:
     pass
 
@@ -480,7 +478,7 @@ def create_pipeline_forward_gemma4_vlm() -> Callable:
     """Pipeline-compatible forward for Gemma4ForConditionalGeneration (VLM top-level).
 
     Stage 0: embeds text tokens, merges image features from vision tower (if pixel_values
-    provided or stored in _vlm_pixel_values_chunks), then calls the patched language model.
+    are provided), then calls the patched language model.
     Non-first stages: passes hidden states straight to the patched language model.
     Last stage: applies lm_head and final-logit softcapping.
     """
@@ -516,12 +514,6 @@ def create_pipeline_forward_gemma4_vlm() -> Callable:
         lang_model = self.model.language_model
         embed_tokens = getattr(lang_model, "embed_tokens", None)
         is_first_stage = embed_tokens is not None
-
-        if pixel_values is None and is_first_stage:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values = media.pixel_values
-                image_position_ids = media.image_grid
 
         if is_first_stage:
             if inputs_embeds is None:
@@ -618,12 +610,6 @@ def create_pipeline_forward_mistral3_vlm() -> Callable:
         embed_tokens = getattr(lang_model, "embed_tokens", None)
         is_first_stage = embed_tokens is not None
 
-        if pixel_values is None and is_first_stage:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                pixel_values = media.pixel_values
-                image_sizes = media.image_grid
-
         if is_first_stage:
             if inputs_embeds is None:
                 inputs_embeds = embed_tokens(input_ids)
@@ -711,9 +697,8 @@ def model_keeps_self_forward(model: torch.nn.Module) -> bool:
     """Return True when *model* opts out of pipeline-aware forward patching.
 
     Used by the pipeline split call site to skip ``patch_hf_model_for_pp``
-    entirely for models whose own ``forward`` is already PP-aware (typically
-    because it pulls pixel_values out of ``self._vlm_pixel_values_chunks``
-    set by the training loop). Currently set on Qwen3-VL-MoE, Qwen3.5-MoE,
+    entirely for models whose own ``forward`` is already PP-aware and
+    accepts first-stage media inputs. Currently set on Qwen3-VL-MoE, Qwen3.5-MoE,
     KimiVL, and Kimi-K2.5-VL.
     """
     return bool(getattr(type(model), "_pp_keep_self_forward", False))
@@ -774,7 +759,7 @@ def init_hf_model_buffers(model: torch.nn.Module, device: torch.device) -> None:
 
 
 # VLM model_types whose vision routing is handled inside ``patch_hf_model_for_pp``
-# (a dedicated ``pipeline_forward_*_vlm`` function reads ``_vlm_pixel_values_chunks``).
+# (a dedicated ``pipeline_forward_*_vlm`` function accepts explicit media kwargs).
 _PP_VLM_MODEL_TYPES_WITH_DEDICATED_FORWARD: tuple[str, ...] = ("gemma4", "mistral3")
 
 
@@ -828,9 +813,8 @@ def validate_hf_model_for_pipeline_support(model: torch.nn.Module) -> None:
         if getattr(config, "is_encoder_decoder", False):
             issues.append("Encoder-Decoder models with cross-attention are not supported yet for pipeline parallelism.")
 
-        # VLM PP routing: vision_tower only runs on stage 0, and pixel_values
-        # are passed through the training loop's _vlm_pixel_values_chunks
-        # mechanism. The model class must either (a) be on the dedicated PP
+        # Only stage zero receives media. The model class must either
+        # (a) be on the dedicated PP
         # forward list (Gemma4 / Mistral3) or (b) declare
         # _pp_keep_self_forward = True so its own forward is preserved.
         # Otherwise patch_hf_model_for_pp replaces forward with the generic
@@ -850,8 +834,7 @@ def validate_hf_model_for_pipeline_support(model: torch.nn.Module) -> None:
                     f"({', '.join(_PP_VLM_MODEL_TYPES_WITH_DEDICATED_FORWARD)}) and the model class "
                     f"{type(model).__name__} does not declare ``_pp_keep_self_forward = True``. "
                     "Without one of these, patch_hf_model_for_pp will replace the model's forward "
-                    "with the generic CausalLM forward, and pixel_values stored in "
-                    "``_vlm_pixel_values_chunks`` will never reach the vision tower."
+                    "with the generic CausalLM forward, and pixel_values will never reach the vision tower."
                 )
 
     if issues:

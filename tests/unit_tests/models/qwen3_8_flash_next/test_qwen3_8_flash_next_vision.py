@@ -796,20 +796,6 @@ def test_image_inputs_with_context_parallelism_are_rejected(pair: _Pair, monkeyp
         pair.am(**_image_inputs(batch))
 
 
-def test_image_inputs_with_pipeline_parallelism_are_rejected(pair: _Pair, monkeypatch: pytest.MonkeyPatch) -> None:
-    batch = _make_batch(_ROWS)
-    # The VLM recipe stages media on the first stage instead of passing pixel_values.
-    monkeypatch.setattr(pair.am, "_vlm_pixel_values_chunks", [batch.pixel_values], raising=False)
-    monkeypatch.setattr(pair.am, "_vlm_chunk_idx", 0, raising=False)
-    with pytest.raises(NotImplementedError, match="not supported with pipeline parallelism"):
-        pair.am(input_ids=batch.input_ids, attention_mask=batch.attention_mask)
-    monkeypatch.undo()
-    # A stage that does not own the LM head.
-    monkeypatch.setattr(pair.am, "lm_head", None)
-    with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
-        pair.am(**_image_inputs(batch))
-
-
 def test_image_inputs_with_incomplete_packing_are_rejected(pair: _Pair) -> None:
     batch = _make_batch(_ROWS)
     with pytest.raises(NotImplementedError, match="without them"):

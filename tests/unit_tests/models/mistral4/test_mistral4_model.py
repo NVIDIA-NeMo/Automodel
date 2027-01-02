@@ -814,6 +814,22 @@ class TestMistral3ForConditionalGeneration:
         # The forward path handles lm_head=None gracefully via try/except
         assert model.lm_head is None
 
+    @pytest.mark.parametrize("with_native_sizes", [False, True])
+    def test_first_stage_accepts_image_grid_hws(self, multimodal_config, backend, with_native_sizes):
+        from nemo_automodel.components.models.mistral4.model import Mistral3ForConditionalGeneration
+
+        model = Mistral3ForConditionalGeneration(multimodal_config, backend=backend)
+        model.model.language_model.lm_head = None
+        grid_hws = torch.tensor([[16, 16]])
+        sizes = torch.tensor([[8, 16]]) if with_native_sizes else None
+        pixels = torch.ones(1, 3, 16, 16)
+        with patch.object(model.model, "forward", return_value=torch.zeros(1, 1, 64)) as inner:
+            model(torch.tensor([[10]]), pixel_values=pixels, image_sizes=sizes, image_grid_hws=grid_hws)
+
+        assert inner.call_args.kwargs["pixel_values"] is pixels
+        assert inner.call_args.kwargs["image_sizes"] is (sizes if with_native_sizes else grid_hws)
+        assert "image_grid_hws" not in inner.call_args.kwargs
+
     def test_forward_without_lm_head(self, multimodal_config, backend, device):
         """Forward returns hidden_states when lm_head is None (PP stage without head)."""
         from nemo_automodel.components.models.mistral4.model import (
@@ -826,26 +842,6 @@ class TestMistral3ForConditionalGeneration:
         out = model(input_ids)
         # Without lm_head, output is hidden_states (hidden_size=64) not logits (vocab_size=256)
         assert out.shape == (1, 8, 64)
-
-    def test_pp_vlm_chunk_retrieval(self, multimodal_config, backend):
-        """PP VLM chunk attributes are stored and chunk_idx increments correctly."""
-        from nemo_automodel.components.models.mistral4.model import (
-            Mistral3ForConditionalGeneration as OurMistral3ForCG,
-        )
-
-        model = OurMistral3ForCG(multimodal_config, backend=backend)
-        # Verify model has image_token_index set from config
-        assert model.image_token_index == 10
-        # Verify chunk attributes can be set (used by PP recipe)
-        fake_pixels = torch.randn(1, 3, 16, 16)
-        fake_image_sizes = torch.tensor([[16, 16]])
-        model._vlm_pixel_values_chunks = [fake_pixels, fake_pixels]
-        model._vlm_image_grid_hws_chunks = [fake_image_sizes, fake_image_sizes]
-        model._vlm_chunk_idx = 0
-        assert len(model._vlm_pixel_values_chunks) == 2
-        # Simulate chunk consumption
-        model._vlm_chunk_idx = 1
-        assert model._vlm_chunk_idx == 1
 
 
 @_skip_no_hf_mistral3

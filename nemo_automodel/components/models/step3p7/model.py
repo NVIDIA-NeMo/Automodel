@@ -29,7 +29,6 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_batch_aux_only,
     shard_sequence_for_cp_round_robin,
 )
-from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
@@ -561,7 +560,7 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         output_hidden_states: bool | None = None,
         **kwargs: Any,
     ) -> torch.Tensor | Step3p7CausalLMOutput:
-        """Run one microbatch with direct or explicitly staged patch-based media.
+        """Run one microbatch with its image and crop patches.
 
         Args:
             input_ids: Token IDs [batch, sequence], or packed THD IDs [1, tokens] or [tokens], which this method
@@ -600,23 +599,6 @@ class Step3p7ForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         is_pp_stage = self._is_pipeline_parallel_stage()
         pp_mtp_enabled = is_pp_stage and self.mtp_config.enabled
         use_mtp = self.mtp is not None and self.training
-
-        if kwargs.get("pixel_values") is None:
-            media = next_vlm_media_chunk(self)
-            if media is not None:
-                kwargs.update(
-                    pixel_values=media.pixel_values,
-                    patch_pixel_values=media.patch_pixel_values,
-                    num_patches=media.num_patches,
-                    patch_newline_mask=media.patch_newline_mask,
-                )
-                if _debug_vision_enabled():
-                    _debug_vision_log(
-                        "[step3p7][rank %s] PP consumed vision chunk=%s pixel_values=%s",
-                        _rank(),
-                        self._vlm_chunk_idx - 1,
-                        None if media.pixel_values is None else tuple(media.pixel_values.shape),
-                    )
 
         if (
             inputs_embeds is not None
