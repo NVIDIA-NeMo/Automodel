@@ -631,6 +631,23 @@ def test_repr_contains_paths():
     assert "x:" in s and "y:" in s
 
 
+def test_get_as_string_returns_existing_values_and_handles_missing_keys():
+    cfg = ConfigNode({"_target_": "builtins.len", "my_fn": "builtins.len", "name": "qwen", "lr": 1e-4, "flag": True})
+
+    assert cfg.get_as_string("_target_") == "builtins.len"
+    assert cfg.get_as_string("my_fn") == "builtins.len"
+    assert cfg.get_as_string("name") == "qwen"
+    assert cfg.get_as_string("lr") == str(1e-4)
+    assert cfg.get_as_string("flag") == "True"
+    assert cfg.get_as_string("missing", default="fallback") == "fallback"
+    assert cfg.get_as_string("_original_strings", default="hidden") == "hidden"
+
+    with pytest.raises(KeyError, match="missing"):
+        cfg.get_as_string("missing")
+    with pytest.raises(KeyError, match="_raw_config"):
+        cfg.get_as_string("_raw_config")
+
+
 def test_str_does_not_include_internal_original_strings_mapping():
     """
     ConfigNode keeps a private `_original_strings` mapping for `_target_` and `*_fn` keys.

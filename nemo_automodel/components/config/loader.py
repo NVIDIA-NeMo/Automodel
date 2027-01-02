@@ -785,13 +785,19 @@ class ConfigNode:
 
         Args:
             key (str): The key to look up.
+            default (str | None): Fallback string returned when ``key`` is not found.
 
         Returns:
-            str: The string representation of the value, or None if key not found.
+            str: The string representation of the value, or ``default`` if ``key`` is not found.
+
+        Raises:
+            KeyError: If ``key`` is not found and ``default`` is ``None``.
         """
         # Check if we stored the original string (for _fn and _target_ keys)
         if key in self._original_strings:
             return self._original_strings[key]
+        if key not in ("raise_on_missing_attr", "_raw_config", "_original_strings") and key in self.__dict__:
+            return str(self.__dict__[key])
         if default is not None:
             return default
         raise KeyError(f"Key {key} not found")
