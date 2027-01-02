@@ -112,17 +112,11 @@ def build_packed_dataset(
     while len(examples) < num_blocks:
         sent = gen_sentence_ids(vocab, mean_len, std_len, max_sentence_len)
 
-        # overflow? -> save current block if full
-        if len(current) + len(sent) > block_size:
-            if len(current) == block_size:
-                examples.append(flush_block(current, block_size))
+        # Cut the last sentence at the block end: sentence lengths may never add up to block_size.
+        current = (current + sent)[:block_size]
+        if len(current) == block_size:
+            examples.append(flush_block(current, block_size))
             current = []
-
-        current.extend(sent)
-
-    # Optional: emit last block if exactly full
-    if len(current) == block_size and len(examples) < num_blocks:
-        examples.append(flush_block(current, block_size))
 
     features = Features(
         {
@@ -132,7 +126,7 @@ def build_packed_dataset(
             "position_ids": Sequence(Value("int64")),
         }
     )
-    return Dataset.from_list(examples[:num_blocks], features=features)
+    return Dataset.from_list(examples, features=features)
 
 
 @dataclass

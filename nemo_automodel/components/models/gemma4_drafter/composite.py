@@ -20,7 +20,9 @@ The composite orchestrates a forward pass that:
    ``return_shared_kv_states=True`` and ``output_hidden_states=True``.
 2. Builds the drafter's ``inputs_embeds`` by concatenating the (already
    ``sqrt(H_b)``-scaled) base token embeddings with the base's final hidden
-   state along the feature axis.
+   state of the previous position along the feature axis. This is the pair the
+   drafter gets when it is served: the newest token has been sampled from the
+   previous hidden state, but the base has not processed it yet.
 3. Runs the drafter ``Gemma4AssistantForCausalLM`` with the captured
    ``shared_kv_states`` and the concatenated embeddings.
 4. Returns a :class:`Gemma4JointOutput` that exposes both base logits and a
@@ -494,11 +496,16 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         # Recurrent drafter rounds (k = 0 .. K-1)
         # ------------------------------------------------------------------
         # Round 0: token-side  = embed(input_ids[t])
-        #          backbone    = base.h_final[t]                  (H_b)
+        #          backbone    = base.h_final[t - 1]              (H_b)
         # Round k>=1:
         #          token-side  = embed(input_ids[t + k])          (teacher forced)
         #          backbone    = prev_drafter.last_hidden_state[t]
         #                        (already post-projected to H_b)
+        #
+        # Serving drafts from the newest token before the base has processed it,
+        # so ``h_final[t]`` and the target KV at positions >= t do not exist yet.
+        # The drafter masks that KV in ``create_attention_masks``. Position 0 has
+        # no previous hidden state and gets zeros.
         #
         # ``shared_kv_states`` is captured once from the base forward and
         # reused at every round since the drafter cross-attends to the target
@@ -509,7 +516,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         for k in range(self.drafter_num_steps):
             if k == 0:
                 embed_k = base_embed_layer(input_ids)
-                backbone_k = h_final
+                backbone_k = torch.cat([torch.zeros_like(h_final[:, :1]), h_final[:, :-1]], dim=1)
             else:
                 # Build the teacher-forced shifted token ids: position t of
                 # round k holds ``input_ids[t + k]`` so the drafter is asked to

@@ -509,7 +509,7 @@ To run inference with a PEFT adapter, you must load it on top of the base model.
 uv pip install "peft>=0.19.1"
 ```
 
-LoRA adapters for models with fused MoE expert weights (for example, Qwen3-MoE, MiniMax-M2, and Nemotron 3) are exported in the ParamWrapper layout that `peft` has used since 0.19.1, when `peft` changed it (huggingface/peft#3165); that is why the step above installs `peft>=0.19.1`. If such an adapter has to be loaded by a consumer pinned to an older `peft` version, set `checkpoint.legacy_paramwrapper_layout: true` in the training config to export the pre-0.19.1 layout instead. An adapter exported that way does not load with `peft` 0.19.1 or newer.
+LoRA adapters for models with fused MoE expert weights (for example, Qwen3-MoE, Qwen3-Next, MiniMax-M2, GLM-4.5, GLM-5, and Nemotron 3) are exported in the ParamWrapper layout that `peft` has used since 0.19.1, when `peft` changed it (huggingface/peft#3165); that is why the step above installs `peft>=0.19.1`. If such an adapter has to be loaded by a consumer pinned to an older `peft` version, set `checkpoint.legacy_paramwrapper_layout: true` in the training config to export the pre-0.19.1 layout instead. An adapter exported that way does not load with `peft` 0.19.1 or newer.
 
 Load the base model and adapter to generate an answer:
 

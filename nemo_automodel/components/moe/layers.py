@@ -527,7 +527,7 @@ class Gate(nn.Module):
                 scores = choice
         return scores, indices
 
-    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Replay the selection before computing weights from live scores.
 
         Args:
@@ -535,19 +535,19 @@ class Gate(nn.Module):
 
         Returns:
             Routing weights and expert IDs of shape [tokens, topk], and scores
-            for the auxiliary loss of shape [tokens, experts].
+            for the auxiliary loss of shape [tokens, experts] when needed, otherwise None.
         """
         if self.score_func == "softmax" and not self.softmax_before_topk:
-            # Reuse topk's values on the default path. The auxiliary loss still
-            # needs probabilities over all experts, not the raw logits.
             values, indices = torch.topk(scores, k=self.topk, dim=-1)
             values, indices = replay_and_gather(self.router_replay, scores, indices, topk_values=values)
-            original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)
-            # A normalized top-1 gate (Beam) needs the selected full probability
-            # for the epsilon term, even when selection is based on raw logits.
+            # Keep the graph boundary's tensor outputs stable across train/eval.
+            # Beam's normalized top-1 weight also needs the full probability.
+            needs_scores = self.use_routing_core or (self.training and self.aux_loss_coeff > 0)
             if self.topk == 1 and self._normalization_eps is not None:
+                original_scores = scores.softmax(dim=-1, dtype=self.score_dtype)
                 weights = original_scores.gather(1, indices)
             else:
+                original_scores = scores.softmax(dim=-1, dtype=self.score_dtype) if needs_scores else None
                 weights = values.softmax(dim=1, dtype=self.score_dtype)
         else:
             original_scores, indices = self._select_experts(scores)
@@ -555,9 +555,10 @@ class Gate(nn.Module):
 
         if self._normalization_eps is not None:
             denom_w = weights.sum(dim=-1, keepdim=True) + self._normalization_eps
-            denom_s = original_scores.sum(dim=-1, keepdim=True) + self._normalization_eps
             weights = weights / denom_w
-            original_scores = original_scores / denom_s
+            if original_scores is not None:
+                denom_s = original_scores.sum(dim=-1, keepdim=True) + self._normalization_eps
+                original_scores = original_scores / denom_s
 
         weights = weights * self.route_scale
         return weights, indices, original_scores
@@ -602,9 +603,8 @@ class Gate(nn.Module):
 
         if self.gate_precision is not None and not self.router_weights_fp32:
             weights = weights.to(dtype=original_dtype)
-            original_scores = original_scores.to(dtype=original_dtype)
 
-        if self.bias_update_factor > 0 or self.aux_loss_coeff > 0 or self._track_load_balance:
+        if self._track_load_balance or (self.training and (self.bias_update_factor > 0 or self.aux_loss_coeff > 0)):
             replaying = self.router_replay is not None and self.router_replay.mode == RouterReplayMode.REPLAY
             expert_load = self._compute_expert_load(
                 indices, token_mask, distinct=self._native_routes_distinct and not replaying
@@ -625,6 +625,10 @@ class Gate(nn.Module):
 
         aux_loss = None
         if self.aux_loss_coeff > 0 and self.training:
+            if original_scores is None:
+                raise RuntimeError("The auxiliary loss requires scores for all experts.")
+            if self.gate_precision is not None and not self.router_weights_fp32:
+                original_scores = original_scores.to(dtype=original_dtype)
             aux_loss = self._compute_aux_loss(original_scores, expert_load, token_mask, cp_mesh)
             # Scale the aux_loss by the number of tokens.
             # Training scales all gradients by 1/(number of tokens).
