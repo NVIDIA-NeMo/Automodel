@@ -1571,22 +1571,43 @@ class UnoPlusHeads(nn.Module):
     """Uno-Plus draft heads: a causal rectifier and a confidence head (https://github.com/MBZUAI-IFM/uno-plus).
 
     The rectifier adds a low-rank correction ``W2 W1[x_0[i]]`` to the draft logits at position ``i``, conditioned
-    on the token at that position. The confidence head predicts the draft acceptance probability from the detached
-    final hidden state and ``W1[x_0[i]]``. Weights start from ``N(0, 0.02)`` drawn from a ``seed``-ed generator,
-    so all ranks build the same initial values, and the confidence bias starts at zero.
+    on the token at that position. The confidence head predicts the draft acceptance probability from the final
+    hidden state and (by default) ``W1[x_0[i]]``. Weights start from ``N(0, 0.02)`` drawn from a ``seed``-ed
+    generator, so all ranks build the same initial values, and the confidence bias starts at zero.
 
     Args:
         vocab_size: Vocabulary size of the base model.
         hidden_size: Hidden size of the base model.
         rank: Rank of the rectifier factorization.
         seed: Seed of the initialization.
+        confidence_with_rectifier: If True, concatenate ``W1[x_0[i]]`` with ``hidden`` as input to the
+            confidence head; otherwise use ``hidden`` alone.
+        detach_confidence_features: If True, detach features before the confidence head so its loss does not
+            backpropagate into the base LoRA or rectifier embedding.
     """
 
-    def __init__(self, vocab_size: int, hidden_size: int, rank: int = 256, seed: int = 42):
+    def __init__(
+        self,
+        vocab_size: int,
+        hidden_size: int,
+        rank: int = 256,
+        seed: int = 42,
+        *,
+        confidence_with_rectifier: bool = True,
+        detach_confidence_features: bool = True,
+    ):
         super().__init__()
-        self.markov_w1 = nn.Embedding(vocab_size, rank)
-        self.markov_w2 = nn.Linear(rank, vocab_size, bias=False)
-        self.confidence = nn.Linear(hidden_size + rank, 1)
+        self.vocab_size = int(vocab_size)
+        self.hidden_size = int(hidden_size)
+        self.rank = int(rank)
+        self.confidence_with_rectifier = bool(confidence_with_rectifier)
+        self.detach_confidence_features = bool(detach_confidence_features)
+
+        self.markov_w1 = nn.Embedding(self.vocab_size, self.rank)
+        self.markov_w2 = nn.Linear(self.rank, self.vocab_size, bias=False)
+        conf_in_dim = self.hidden_size + (self.rank if self.confidence_with_rectifier else 0)
+        self.confidence = nn.Linear(conf_in_dim, 1)
+
         generator = torch.Generator().manual_seed(seed)
         with torch.no_grad():
             for param in (self.markov_w1.weight, self.markov_w2.weight, self.confidence.weight):
@@ -1604,7 +1625,10 @@ class UnoPlusHeads(nn.Module):
             ``(correction, confidence_logits)`` of shapes [rows, vocab] and [rows].
         """
         previous = self.markov_w1(previous_ids)
-        features = torch.cat([hidden.to(previous.dtype), previous], dim=-1).detach()
+        hidden_cast = hidden.to(previous.dtype)
+        features = torch.cat([hidden_cast, previous], dim=-1) if self.confidence_with_rectifier else hidden_cast
+        if self.detach_confidence_features:
+            features = features.detach()
         return self.markov_w2(previous), self.confidence(features).squeeze(-1)
 
 
@@ -1627,10 +1651,14 @@ class UnoPlusDistillLoss(nn.Module):
     Args:
         confidence_weight: Weight of the confidence-head loss.
         chunk_size: Rows per checkpointed TV chunk.
+        tv_loss_type: Uniform TV or position_decay to emphasize earlier draft tokens.
     """
 
-    def __init__(self, confidence_weight: float = 1.0, chunk_size: int = 1024):
+    def __init__(self, confidence_weight: float = 1.0, chunk_size: int = 1024, tv_loss_type: str = "uniform"):
         super().__init__()
+        self.tv_loss_type = str(tv_loss_type).strip().lower().replace("-", "_")
+        if self.tv_loss_type not in ("uniform", "position_decay"):
+            raise ValueError("dllm.tv_loss_type must be 'uniform' or 'position_decay'.")
         self.confidence_weight = float(confidence_weight)
         self.chunk_size = _validate_chunk_len(chunk_size)
 
@@ -1646,6 +1674,7 @@ class UnoPlusDistillLoss(nn.Module):
         *,
         block_size: int,
         loss_scale: float,
+        metrics: dict[str, torch.Tensor] | None = None,
     ) -> DLLMLossOutput:
         """Compute the Uno-Plus loss over the response rows of one microbatch.
 
@@ -1659,11 +1688,14 @@ class UnoPlusDistillLoss(nn.Module):
             block_positions: Offset of each row inside its diffusion block, long Tensor of shape [rows].
             block_size: Diffusion block size.
             loss_scale: Factor applied to both microbatch means.
+            metrics: Optional destination for the scaled, detached position-weighted TV.
 
         Returns:
-            :class:`DLLMLossOutput` whose ``dllm_loss`` is the scaled TV and whose ``draft_correct_per_pos`` /
+            :class:`DLLMLossOutput` whose ``dllm_loss`` is the scaled unweighted TV and whose ``draft_correct_per_pos`` /
             ``draft_count_per_pos`` hold the summed acceptance probability and the row count per block offset.
         """
+        if self.tv_loss_type == "position_decay" and block_size < 2:
+            raise ValueError("position_decay requires block sizes >= 2.")
         # The empty leading slice keeps a microbatch without response rows connected to the graph, the rectifier
         # included, so every rank's FSDP reduce-scatter covers the same parameters.
         tv = torch.cat(
@@ -1684,7 +1716,15 @@ class UnoPlusDistillLoss(nn.Module):
         confidence = F.binary_cross_entropy_with_logits(confidence_logits.float(), acceptance, reduction="none")
         tv_mean = tv.sum() / max(tv.numel(), 1)
         confidence_mean = confidence[confidence_mask].sum() / max(int(confidence_mask.sum()), 1)
-        loss = loss_scale * (tv_mean + self.confidence_weight * confidence_mean)
+        objective_tv = tv_mean
+        if self.tv_loss_type == "position_decay":
+            # Uno-Plus dense trainer (MBZUAI-IFM/uno-plus@2a3986c, xllm/training/dense.py).
+            # A single late row can have weight below one. Only the empty case needs a fallback.
+            weights = torch.exp(-block_positions.float() / (block_size - 1))
+            objective_tv = (weights * tv).sum() / weights.sum() if tv.numel() else tv_mean
+            if metrics is not None:
+                metrics["position_decay_tv_loss"] = (loss_scale * objective_tv).detach()
+        loss = loss_scale * (objective_tv + self.confidence_weight * confidence_mean)
         accepted = acceptance.new_zeros(block_size).index_add_(0, block_positions, acceptance)
         counts = acceptance.new_zeros(block_size).index_add_(0, block_positions, torch.ones_like(acceptance))
         return DLLMLossOutput(

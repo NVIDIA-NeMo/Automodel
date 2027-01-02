@@ -225,6 +225,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         # Buffers for dLLM-specific metrics
         self._dllm_loss_buffer = []
+        self._position_decay_tv_buffer = []
         # Per-rank raw (correct, count) sums per block offset for DFlash draft
         # accuracy — SUM-allreduced across DP/CP, then divided to give global
         # per-position acceptance-length proxy plus the overall mean.
@@ -233,6 +234,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         # --- Strategy post-setup hook (e.g. loads frozen target for DFlash) ---
         self.dllm_strategy.setup_extra(self)
+        for addon in self.dllm_strategy.checkpoint_addons():
+            self.checkpointer.add_addon(addon)
         if self.mask_token_id is None:
             raise ValueError(
                 "dllm.mask_token_id must be set in config, resolved by the tokenizer, or set by strategy.setup_extra()."
@@ -646,6 +649,11 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             "draft_acc": draft_acc,
             "mode": self.dllm_mode,
         }
+        if self._position_decay_tv_buffer:
+            metrics["position_decay_tv_loss"] = self._dp_allreduce(
+                torch.stack(self._position_decay_tv_buffer).sum(), include_cp=True
+            ).item()
+            self._position_decay_tv_buffer.clear()
         if draft_acc_per_pos is not None:
             for k, v in enumerate(draft_acc_per_pos, start=1):
                 metrics[f"draft_acc_k{k}"] = v
@@ -712,7 +720,8 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
         val_loss = total_weighted_loss / max(total_norm_tokens, 1e-8)
         val_loss = val_loss.item() if isinstance(val_loss, torch.Tensor) else val_loss
 
-        # Clear dLLM loss buffer from validation
+        # Clear dLLM loss buffers from validation
+        self._position_decay_tv_buffer.clear()
         self._dllm_loss_buffer.clear()
         self._dflash_correct_per_pos_buffer.clear()
         self._dflash_count_per_pos_buffer.clear()
@@ -763,7 +772,9 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
 
         self.metric_logger_train.log(log_data)
         draft_acc = log_data.metrics.get("draft_acc")
-        acc_str = "" if draft_acc is None else " | draft_acc {:.4f}".format(draft_acc)
+        extra_metrics = "" if draft_acc is None else " | draft_acc {:.4f}".format(draft_acc)
+        if "position_decay_tv_loss" in log_data.metrics:
+            extra_metrics += " | position_decay_tv_loss {:.4f}".format(log_data.metrics["position_decay_tv_loss"])
         logging.info(
             "step {} | epoch {} | loss {:.4f} | dllm_loss {:.4f} | grad_norm {:.4f} | "
             "lr {:.2e} | mem {:.2f} GiB | tps {:.2f}({:.2f}/gpu){} | mode {}".format(
@@ -776,7 +787,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
                 log_data.metrics["mem"],
                 log_data.metrics["tps"],
                 log_data.metrics["tps_per_gpu"],
-                acc_str,
+                extra_metrics,
                 log_data.metrics["mode"],
             )
         )

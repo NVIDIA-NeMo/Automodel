@@ -740,6 +740,14 @@ class Checkpointer:
             self._addons.append(PeftAddon())
         _warn_if_inline_consolidation_enabled(self.config)
 
+    def add_addon(self, addon: CheckpointAddon) -> None:
+        """Register an additional :class:`CheckpointAddon` to run on model saves.
+
+        Args:
+            addon: Addon implementing ``pre_save`` and ``post_save`` hooks.
+        """
+        self._addons.append(addon)
+
     def _get_load_process_group(self) -> torch.distributed.ProcessGroup | None:
         """Reuse a world-owned CPU metadata group with the caller's membership."""
         if (

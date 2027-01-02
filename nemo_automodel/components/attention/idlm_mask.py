@@ -42,6 +42,7 @@ def create_idlm_sdpa_mask(
     *,
     device: torch.device,
     dtype: torch.dtype,
+    draft_window: int = 0,
 ) -> torch.Tensor:
     """Build the dense additive ``[x_t | x_0]`` block-diffusion mask for SDPA.
 
@@ -49,17 +50,25 @@ def create_idlm_sdpa_mask(
     and every released I-DLM checkpoint.
 
     Args:
-        seq_len:  Length ``L`` of one copy (the concatenated length is ``2L``).
+        seq_len: Length ``sequence`` of one copy (the concatenated length is ``2 * sequence``).
         block_size: Diffusion block size (``block_length`` in the paper).
-        valid_mask: Padding-validity mask over one copy, shape ``[B, L]``
-            (1 = real token); padded keys are blocked in both copies.
-        device:   torch device.
-        dtype:    dtype for the additive mask (typically the model dtype).
+        valid_mask: Bool or integer Tensor of shape [batch, sequence] marking real
+            (non-padding) tokens; padded keys are blocked in both copies.
+        device: Target torch device.
+        dtype: Dtype for the additive mask (typically the model compute dtype).
+        draft_window: Optional maximum clean-prefix distance ``q_pos - kv_pos`` that
+            noisy ``x_t`` tokens may cross-attend in ``M_OBC`` (Uno-Plus draft context
+            trimming). ``0`` disables trimming (full clean prefix).
 
     Returns:
-        ``[B, 1, 2L, 2L]`` float tensor: ``0`` at attended positions, ``-inf``
-        elsewhere.
+        Float Tensor of shape [batch, 1, 2 * sequence, 2 * sequence] with ``0`` at
+        attended positions and ``-inf`` elsewhere.
+
+    Raises:
+        ValueError: If ``draft_window < 0``.
     """
+    if draft_window < 0:
+        raise ValueError(f"draft_window must be non-negative, got {draft_window}.")
     two_l = 2 * seq_len
     q_idx = torch.arange(two_l, device=device).view(1, 1, -1, 1)
     kv_idx = torch.arange(two_l, device=device).view(1, 1, 1, -1)
@@ -71,6 +80,8 @@ def create_idlm_sdpa_mask(
 
     m_bd = (block_q == block_kv) & (~x0_q) & (~x0_kv) & (q_idx >= kv_idx)
     m_obc = (block_q > block_kv) & x0_kv & (~x0_q)
+    if draft_window > 0:
+        m_obc = m_obc & ((q_idx - (kv_idx - seq_len)) <= draft_window)
     m_bc = (q_idx >= kv_idx) & x0_q & x0_kv
 
     key_valid = torch.cat([valid_mask.bool(), valid_mask.bool()], dim=1).view(valid_mask.size(0), 1, 1, two_l)
@@ -88,24 +99,34 @@ def create_idlm_block_mask(
     *,
     device: torch.device,
     use_compile: bool = True,
+    draft_window: int = 0,
 ) -> "BlockMask":
     """Build a sparse FlexAttention :class:`BlockMask` for I-DLM training.
 
     Same semantics as :func:`create_idlm_sdpa_mask` but avoids materialising the
-    dense ``2L x 2L`` mask — preferred at scale. Consumed by transformers'
-    ``flex_attention`` backend when ``_attn_implementation="flex_attention"``;
+    dense ``2 * sequence x 2 * sequence`` mask — preferred at scale. Consumed by
+    transformers' ``flex_attention`` backend when ``_attn_implementation="flex_attention"``;
     pass it via the ``attention_mask`` kwarg.
 
     Args:
-        seq_len:  Length ``L`` of one copy (concatenated length is ``2L``).
+        seq_len: Length ``sequence`` of one copy (concatenated length is ``2 * sequence``).
         block_size: Diffusion block size.
-        valid_mask: Padding-validity mask over one copy, shape ``[B, L]``.
-        device:   torch device.
+        valid_mask: Bool or integer Tensor of shape [batch, sequence] marking real
+            (non-padding) tokens.
+        device: Target torch device.
         use_compile: Reuse a cached ``torch.compile``'d ``create_block_mask``.
+        draft_window: Optional maximum clean-prefix distance ``q_pos - kv_pos`` that
+            noisy ``x_t`` tokens may cross-attend in ``M_OBC``. ``0`` disables trimming.
 
     Returns:
-        :class:`torch.nn.attention.flex_attention.BlockMask`.
+        :class:`torch.nn.attention.flex_attention.BlockMask` of shape
+        ``[batch, 1, 2 * sequence, 2 * sequence]``.
+
+    Raises:
+        ValueError: If ``draft_window < 0``.
     """
+    if draft_window < 0:
+        raise ValueError(f"draft_window must be non-negative, got {draft_window}.")
     two_l = 2 * seq_len
     B = valid_mask.size(0)
     key_valid = torch.cat([valid_mask.bool(), valid_mask.bool()], dim=1)  # [B, 2L]
@@ -117,6 +138,8 @@ def create_idlm_block_mask(
         block_kv = torch.where(x0_kv, (kv_idx - seq_len) // block_size, kv_idx // block_size)
         m_bd = (block_q == block_kv) & (~x0_q) & (~x0_kv) & (q_idx >= kv_idx)
         m_obc = (block_q > block_kv) & x0_kv & (~x0_q)
+        if draft_window > 0:
+            m_obc = m_obc & ((q_idx - (kv_idx - seq_len)) <= draft_window)
         m_bc = (q_idx >= kv_idx) & x0_q & x0_kv
         return (m_bd | m_obc | m_bc) & key_valid[b, kv_idx]
 
