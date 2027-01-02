@@ -23,6 +23,7 @@ _fake_task_instance = mock.MagicMock()
 _fake_task_class = mock.MagicMock(return_value=_fake_task_instance)
 
 _sky_stub = mock.MagicMock()
+_sky_stub.__version__ = "0.9.0"
 _sky_stub.Task = _fake_task_class
 _sky_stub.Resources = mock.MagicMock(return_value=_fake_resources)
 _sky_stub.GCP = mock.MagicMock(return_value="gcp_obj")
@@ -30,7 +31,14 @@ _sky_stub.AWS = mock.MagicMock(return_value="aws_obj")
 _sky_stub.Azure = mock.MagicMock(return_value="azure_obj")
 _sky_stub.Lambda = mock.MagicMock(return_value="lambda_obj")
 _sky_stub.Kubernetes = mock.MagicMock(return_value="k8s_obj")
-_sky_stub.launch = mock.MagicMock(return_value=(1, mock.MagicMock()))
+
+
+def _launch(task, cluster_name=None):
+    """The part of ``sky.launch`` in SkyPilot 0.9 and later that the launcher may use. Returns a request ID."""
+
+
+_sky_stub.launch = mock.create_autospec(_launch, return_value="request-id")
+_sky_stub.get = mock.MagicMock(return_value=(1, mock.MagicMock()))
 
 sys.modules["sky"] = _sky_stub
 
@@ -49,6 +57,7 @@ def job_dir(tmp_path):
 @pytest.fixture(autouse=True)
 def reset_sky_mocks():
     _sky_stub.launch.reset_mock()
+    _sky_stub.get.reset_mock(side_effect=True)
     _fake_task_class.reset_mock()
     _fake_task_instance.reset_mock()
     _sky_stub.Resources.reset_mock()
@@ -121,11 +130,24 @@ def test_cluster_name_uses_job_name(job_dir):
     assert launch_kwargs["cluster_name"] == "my_experiment"
 
 
-def test_launch_detach_run(job_dir):
-    cfg = _make_config()
-    submit_skypilot_job(cfg, job_dir)
-    launch_kwargs = _sky_stub.launch.call_args[1]
+def test_waits_for_the_launch_request(job_dir):
+    submit_skypilot_job(_make_config(), job_dir)
+    _sky_stub.get.assert_called_once_with("request-id")
+
+
+def test_failed_launch_request_raises(job_dir):
+    _sky_stub.get.side_effect = RuntimeError("no cloud access")
+    with pytest.raises(RuntimeError, match="no cloud access"):
+        submit_skypilot_job(_make_config(), job_dir)
+
+
+def test_old_skypilot_launches_detached(job_dir, monkeypatch):
+    old_sky = mock.MagicMock(spec=["Task", "Resources", "GCP", "launch"], __version__="0.8.1")
+    monkeypatch.setitem(sys.modules, "sky", old_sky)
+    assert submit_skypilot_job(_make_config(), job_dir) == 0
+    launch_kwargs = old_sky.launch.call_args[1]
     assert launch_kwargs["detach_run"] is True
+    assert launch_kwargs["stream_logs"] is False
 
 
 @pytest.mark.parametrize("cloud,expected_attr", [

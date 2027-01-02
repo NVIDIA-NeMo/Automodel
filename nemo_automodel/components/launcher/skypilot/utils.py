@@ -18,6 +18,8 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
+from packaging.version import Version
+
 from nemo_automodel.components.launcher.skypilot.config import SkyPilotConfig
 
 if TYPE_CHECKING:
@@ -59,7 +61,11 @@ def submit_skypilot_job(config: SkyPilotConfig, job_dir: str) -> int:
         job_dir: Local directory holding the job artifacts.
 
     Returns:
-        0 on successful submission.
+        0 once the job is submitted. Its logs are not streamed.
+
+    Raises:
+        ImportError: If SkyPilot is not installed.
+        Exception: Whatever SkyPilot raises when it cannot provision the cluster or submit the job.
     """
     try:
         import sky
@@ -111,10 +117,10 @@ def submit_skypilot_job(config: SkyPilotConfig, job_dir: str) -> int:
         f"({config.accelerators}, spot={config.use_spot}, nodes={config.num_nodes})"
     )
 
-    sky.launch(
-        task,
-        cluster_name=cluster_name,
-        detach_run=True,
-        stream_logs=False,
-    )
+    if Version(sky.__version__) < Version("0.9"):
+        # ``launch`` does the work itself and follows the job's logs unless told not to.
+        sky.launch(task, cluster_name=cluster_name, detach_run=True, stream_logs=False)
+    else:
+        # ``launch`` only queues a request; ``get`` waits until the job is submitted and raises if that failed.
+        sky.get(sky.launch(task, cluster_name=cluster_name))
     return 0
