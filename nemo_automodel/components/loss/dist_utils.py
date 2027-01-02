@@ -10,19 +10,18 @@ class _AllGatherWithGrad(torch.autograd.Function):
     """All-gather on dim-0 with autograd support across distributed ranks."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def forward(ctx: torch.autograd.function.FunctionCtx, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if not dist.is_available() or not dist.is_initialized():
-            ctx.world_size = 1
             return (x,)
         world_size = dist.get_world_size()
-        ctx.world_size = world_size
         out = [torch.zeros_like(x) for _ in range(world_size)]
         dist.all_gather(out, x.contiguous())
         return tuple(out)
 
     @staticmethod
-    def backward(ctx, *grads: torch.Tensor) -> torch.Tensor:
-        if ctx.world_size == 1:
+    def backward(ctx: torch.autograd.function.FunctionCtx, *grads: torch.Tensor) -> torch.Tensor:
+        # One gradient arrives per forward output, so ``len(grads)`` is the world size.
+        if len(grads) == 1:
             return grads[0]
         rank = dist.get_rank()
         stacked = torch.stack(grads, dim=0).contiguous()
