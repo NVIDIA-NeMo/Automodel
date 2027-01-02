@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import time
+import types
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any
@@ -17,6 +18,45 @@ if is_torch_min_version("1.13.0"):
     dist_all_gather_func = torch.distributed.all_gather_into_tensor
 else:
     dist_all_gather_func = torch.distributed._all_gather_base
+
+
+def _parse_composite_backend(backend: str) -> dict[str, str]:
+    """Parse PyTorch composite backend strings such as ``'cpu:gloo,cuda:nccl'``."""
+    device_backends: dict[str, str] = {}
+    for entry in backend.split(","):
+        token = entry.strip()
+        if not token or ":" not in token:
+            return {}
+        device_type, backend_name = token.split(":", 1)
+        device_type = device_type.strip()
+        backend_name = backend_name.strip()
+        if not device_type or not backend_name:
+            return {}
+        device_backends[device_type] = backend_name
+    return device_backends
+
+
+def _get_gather_device() -> torch.device:
+    """Resolve the collective tensor device for the active default process group."""
+    backend = torch.distributed.get_backend()
+    normalized = backend.strip().lower()
+    if normalized == "nccl":
+        if torch.cuda.is_available():
+            return torch.device("cuda", torch.cuda.current_device())
+        return torch.device("cuda")
+    if normalized in {"gloo", "fake"}:
+        return torch.device("cpu")
+    if ":" in normalized or "," in normalized:
+        device_backends = _parse_composite_backend(normalized)
+        has_cuda_nccl = device_backends.get("cuda") == "nccl"
+        has_cpu_gloo = device_backends.get("cpu") == "gloo"
+        if has_cuda_nccl and (torch.cuda.is_available() or not has_cpu_gloo):
+            if torch.cuda.is_available():
+                return torch.device("cuda", torch.cuda.current_device())
+            return torch.device("cuda")
+        if has_cpu_gloo:
+            return torch.device("cpu")
+    raise RuntimeError(f"Unsupported distributed backend: {backend!r}")
 
 
 class TimerBase(ABC):
@@ -58,14 +98,14 @@ class TimerBase(ABC):
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any,
+        exc_tb: types.TracebackType | None,
     ) -> None:
-        """
-        Stop the timer when exiting a context using the configured barrier option.
-        """
-        self.stop(barrier=self._context_barrier)
-        # Reset context barrier to default
-        self._context_barrier = False
+        """Stop the timer when exiting a context using the configured barrier option."""
+        try:
+            self.stop(barrier=self._context_barrier)
+        finally:
+            # Reset context barrier to default even if stop() raises.
+            self._context_barrier = False
 
     @abstractmethod
     def start(self, barrier: bool = False) -> None:
@@ -187,15 +227,15 @@ class Timer(TimerBase):
         self._active_time = 0.0
         self._started = False
         # Note that None will default to the global process group
-        self._barrier_group: Any = None
-        self._start_time = time.time()
+        self._barrier_group: torch.distributed.ProcessGroup | None = None
+        self._start_time = time.perf_counter()
 
-    def set_barrier_group(self, barrier_group: Any) -> None:
+    def set_barrier_group(self, barrier_group: torch.distributed.ProcessGroup | None) -> None:
         """
         Sets barrier group.
 
         Args:
-            barrier_group (ProcessGroup): Torch ProcessGroup for barrier.
+            barrier_group (ProcessGroup | None): Torch ProcessGroup for barrier.
         """
         self._barrier_group = barrier_group
 
@@ -209,8 +249,9 @@ class Timer(TimerBase):
         assert not self._started, "timer has already been started"
         if barrier:
             torch.distributed.barrier(group=self._barrier_group)
-        torch.cuda.synchronize()
-        self._start_time = time.time()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        self._start_time = time.perf_counter()
         self._started = True
 
     def stop(self, barrier: bool = False) -> None:
@@ -223,8 +264,9 @@ class Timer(TimerBase):
         assert self._started, "timer is not started"
         if barrier:
             torch.distributed.barrier(group=self._barrier_group)
-        torch.cuda.synchronize()
-        elapsed = time.time() - self._start_time
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - self._start_time
         self._elapsed += elapsed
         self._active_time += elapsed
         self._started = False
@@ -344,48 +386,49 @@ class Timers:
         return timer.with_barrier(barrier) if barrier else timer
 
     def _get_elapsed_time_all_ranks(self, names: Sequence[str], reset: bool, barrier: bool) -> torch.Tensor:
-        """
-        Returns elapsed times of timers in names.
+        """Return elapsed times of timers in ``names`` across all ranks.
+
+        Short-circuits without collective communication when ``torch.distributed`` is
+        uninitialized, ``world_size == 1``, or ``names`` is empty (still executing any
+        requested collective barrier when ``world_size > 1``). When distributed
+        gathering runs, allocates separate non-aliasing contiguous ``float32`` local
+        and output buffers on the backend-appropriate device.
 
         Assumptions:
             - All the ranks call this function.
-            - `names` are identical on all ranks.
-        If the above assumptions are not met, calling this function will
-        result in hang.
+            - ``names`` are identical on all ranks.
+            If the above assumptions are not met, calling this function will
+            result in hang.
 
         Args:
-            names (List[str]): list of timer names
-            reset (bool): reset the timer after recording the elapsed time
-            barrier (bool): if set, do a global barrier before time measurments
+            names (Sequence[str]): Sequence of timer names.
+            reset (bool): Reset each timer after recording the elapsed time.
+            barrier (bool): If set, do a global barrier before time measurements.
 
         Returns:
-            torch.tensor: Tensor of size [world_size, len(names)] with times in float.
+            torch.Tensor: CPU ``float32`` tensor of shape ``[world_size, len(names)]``
+            containing per-rank elapsed seconds.
         """
-        # First make sure all the callers are in sync.
-        if barrier:
+        distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if distributed else 1
+
+        if distributed and world_size > 1 and barrier:
             torch.distributed.barrier()
 
-        world_size = torch.distributed.get_world_size()
-        rank = torch.distributed.get_rank()
+        if len(names) == 0:
+            return torch.empty((world_size, 0), dtype=torch.float32, device=torch.device("cpu"))
 
-        # Here we can use gather on the rank we want to print the
-        # timing, however, there is no gather_base support in
-        # pytorch yet. It is simpler to deal with a single tensor
-        # and since we are only gathering a small amount of data,
-        # it should be ok to use all-gather instead of gather.
-        rank_name_to_time = torch.zeros((world_size, len(names)), dtype=torch.float, device=torch.cuda.current_device())
-        for i, name in enumerate(names):
-            if name in self._timers:
-                # Here we don't need to pass the barrier flag as all
-                # the processes are already in sync. This avoids the
-                # issue of different timers having different barrier
-                # groups inside their class.
-                rank_name_to_time[rank, i] = self._timers[name].elapsed(reset=reset)
+        # All ranks are already synchronized when barrier=True; avoid per-timer barrier groups.
+        local_values = [self._timers[name].elapsed(reset=reset) if name in self._timers else 0.0 for name in names]
+        if not distributed or world_size == 1:
+            return torch.tensor([local_values], dtype=torch.float32, device=torch.device("cpu"))
 
-        # See the note above for why we are not using gather.
-        dist_all_gather_func(rank_name_to_time.view(-1), rank_name_to_time[rank, :].view(-1))
-
-        return rank_name_to_time
+        device = _get_gather_device()
+        local_tensor = torch.tensor(local_values, dtype=torch.float32, device=device).contiguous()
+        gathered = torch.empty((world_size, len(names)), dtype=torch.float32, device=device).contiguous()
+        # Pass a flat 1D [W * P] view so ProcessGroupGloo and ProcessGroupNCCL both match [P] local_tensor.
+        dist_all_gather_func(gathered.view(-1), local_tensor)
+        return gathered.cpu()
 
     def _get_global_min_max_time(
         self, names: Sequence[str], reset: bool, barrier: bool, normalizer: float
@@ -440,7 +483,7 @@ class Timers:
         no_reported_timing = True
         for i, name in enumerate(names):
             not_yet_found = True
-            for rank in range(torch.distributed.get_world_size()):
+            for rank in range(rank_name_to_time.shape[0]):
                 if rank_name_to_time[rank, i] > 0:
                     no_reported_timing = False
                     if not_yet_found:
@@ -516,10 +559,13 @@ class Timers:
                                       Defaults to False.
         """
         output_string = self.get_all_timers_string(names, normalizer, reset, barrier)
+        distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+        world_size = torch.distributed.get_world_size() if distributed else 1
+        current_rank = torch.distributed.get_rank() if distributed else 0
         # If no input rank is provided, log on last rank.
         if rank is None:
-            rank = torch.distributed.get_world_size() - 1
-        if rank == torch.distributed.get_rank() and output_string is not None:
+            rank = world_size - 1
+        if rank == current_rank and output_string is not None:
             print(output_string, flush=True)
 
     def write(

@@ -14,6 +14,7 @@
 
 import json
 import logging
+import os
 
 import pytest
 
@@ -25,6 +26,10 @@ from nemo_automodel.components.training.benchmark_summary import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+_EXPECTED_SUMMARY_LINE = (
+    "benchmark summary: 1 steps after 1 warmup steps | avg step time 10.000 s | tps 8192.00(1024.00/gpu)"
+)
 
 
 def _summary(
@@ -93,9 +98,7 @@ def test_a_step_without_tokens_has_no_time_and_is_left_out():
 @pytest.mark.parametrize("mfu, tail", [(41.5, " | mfu 41.500000"), (None, "")])
 def test_the_log_line(mfu, tail):
     result = _summary(1, [(1, 81920, 1000.0, mfu), (2, 81920, 8192.0, mfu)]).summarize(world_size=8)
-    assert format_benchmark_summary(result) == (
-        "benchmark summary: 1 steps after 1 warmup steps | avg step time 10.000 s | tps 8192.00(1024.00/gpu)" + tail
-    )
+    assert format_benchmark_summary(result) == _EXPECTED_SUMMARY_LINE + tail
 
 
 def test_the_json_file_has_every_field(tmp_path):
@@ -111,10 +114,7 @@ def test_report_logs_the_summary_and_writes_the_json(tmp_path, caplog):
     summary = _summary(1, steps, json_output_path=str(path), global_batch_size=64, local_batch_size=2)
     with caplog.at_level(logging.INFO):
         result = summary.report(world_size=8)
-    assert (
-        "benchmark summary: 1 steps after 1 warmup steps | avg step time 10.000 s | tps 8192.00(1024.00/gpu)"
-        " | mfu 41.500000" in caplog.text
-    )
+    assert f"{_EXPECTED_SUMMARY_LINE} | mfu 41.500000" in caplog.text
     assert json.loads(path.read_text()) == result
     assert (result["global_batch_size"], result["local_batch_size"]) == (64, 2)
 
@@ -125,3 +125,104 @@ def test_report_writes_no_json_without_a_path(tmp_path, caplog, monkeypatch):
         _summary(0, [(1, 81920, 8192.0, 41.5)]).report(world_size=8)
     assert "benchmark summary: 1 steps after 0 warmup steps" in caplog.text
     assert list(tmp_path.iterdir()) == []
+
+
+def test_write_benchmark_summary_atomic_fsync_lf_and_no_temp_files(tmp_path, monkeypatch):
+    target = tmp_path / "nested" / "metrics.json"
+    payload = {"world_size": 4, "avg_iter_time_seconds": 0.25}
+    fsync_fds: list[int] = []
+    replaced: list[tuple[str, str]] = []
+    real_fsync = os.fsync
+    real_replace = os.replace
+
+    def _spy_fsync(fd: int) -> None:
+        fsync_fds.append(fd)
+        real_fsync(fd)
+
+    def _spy_replace(src, dst) -> None:
+        replaced.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    monkeypatch.setattr(os, "replace", _spy_replace)
+
+    written = write_benchmark_summary(payload, target)
+    assert written == target
+    raw_bytes = target.read_bytes()
+    assert b"\r\n" not in raw_bytes
+    assert raw_bytes == (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+    assert len(fsync_fds) == 1
+    assert len(replaced) == 1
+    assert replaced[0][1] == str(target)
+    assert [p.name for p in target.parent.iterdir()] == ["metrics.json"]
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_write_benchmark_summary_rejects_non_finite_without_modifying_existing_file(tmp_path, bad_value):
+    target = tmp_path / "summary.json"
+    original = json.dumps({"ok": 1}, indent=2) + "\n"
+    target.write_text(original, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        write_benchmark_summary({"bad": bad_value}, target)
+
+    assert target.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+    missing_dir_target = tmp_path / "never_created" / "summary.json"
+    with pytest.raises(ValueError):
+        write_benchmark_summary({"bad": bad_value}, missing_dir_target)
+    assert not missing_dir_target.parent.exists()
+
+
+def test_write_benchmark_summary_cleans_up_temp_file_on_replace_and_fsync_failure(tmp_path, monkeypatch):
+    target = tmp_path / "summary.json"
+    original = json.dumps({"version": 1}, indent=2) + "\n"
+    target.write_text(original, encoding="utf-8")
+
+    def _fail_replace(_src, _dst) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        write_benchmark_summary({"version": 2}, target)
+
+    assert target.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+    monkeypatch.undo()
+
+    def _fail_fsync(_fd: int) -> None:
+        raise OSError("simulated fsync failure")
+
+    monkeypatch.setattr(os, "fsync", _fail_fsync)
+    with pytest.raises(OSError, match="simulated fsync failure"):
+        write_benchmark_summary({"version": 3}, target)
+
+    assert target.read_text(encoding="utf-8") == original
+    assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+
+def test_write_benchmark_summary_uses_short_temp_name_for_long_filename(tmp_path, monkeypatch):
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src, dst) -> None:
+        replaced.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+
+    # Verify temp filename is short and independent of destination filename on all platforms.
+    long_name = "a" * 250 + ".json" if os.name != "nt" else "a" * 100 + ".json"
+    target = tmp_path / long_name
+    target.write_text(json.dumps({"version": 1}) + "\n", encoding="utf-8")
+
+    written = write_benchmark_summary({"version": 2}, target)
+    assert written == target
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 2}
+    assert len(replaced) == 1
+    tmp_name = os.path.basename(replaced[0][0])
+    assert len(tmp_name) <= 32
+    assert long_name not in tmp_name
+    assert [p.name for p in tmp_path.iterdir()] == [long_name]
