@@ -4078,11 +4078,15 @@ class _FakeFSDPSubmodule(_StubFSDPModule):
         return iter(self._params)
 
 
-class _FakePrefetchBlock(DummyBlock):
+class _FakePrefetchExperts(DummyExperts, _StubFSDPModule):
+    """Expert unit wrapped on the expert-shard mesh."""
+
+
+class _FakePrefetchBlock(DummyBlock, _StubFSDPModule):
     """Stub decoder block supporting ``modules()`` and FSDP2 prefetch hooks."""
 
     def __init__(self, submodules=None):
-        super().__init__(mlp=DummyMoE())
+        super().__init__(mlp=DummyMoE(_FakePrefetchExperts()))
         self._submodules = list(submodules or [])
         self.set_reshard_after_forward = MagicMock()
         self.set_modules_to_forward_prefetch = MagicMock()
@@ -4104,12 +4108,16 @@ def _import_parallelizer_with_real_distributed_pkg(monkeypatch):
     # Ensure the real distributed package is initialized under real torch before
     # _import_parallelizer_with_stubs replaces sys.modules["torch"].
     importlib.import_module("nemo_automodel.components.distributed.fsdp_patches")
-    return _import_parallelizer_with_stubs(monkeypatch)
+    utils = importlib.import_module("nemo_automodel.components.distributed.parallelizer_utils")
+    monkeypatch.setattr(utils, "FSDPModule", _StubFSDPModule)
+    parallelizer = _import_parallelizer_with_stubs(monkeypatch)
+    parallelizer.parallelizer_utils.configure_fsdp_prefetch = utils.configure_fsdp_prefetch
+    return parallelizer
 
 
 @pytest.mark.parametrize("reshard_after_forward", [True, False])
 def test_apply_fsdp_configures_prefetch_chains_for_backbone_and_experts(monkeypatch, reshard_after_forward):
-    """Depth-1 forward/backward prefetch chains wire backbone blocks and EP-sharded experts only when resharding."""
+    """The default depths (forward 1, backward 2) apply separately to resharded blocks and experts."""
     P = _import_parallelizer_with_real_distributed_pkg(monkeypatch)
     monkeypatch.setattr(P, "MoE", DummyMoE)
     monkeypatch.setattr(P, "fully_shard", MagicMock())
@@ -4141,7 +4149,9 @@ def test_apply_fsdp_configures_prefetch_chains_for_backbone_and_experts(monkeypa
 
         backbone_blocks[0].set_modules_to_backward_prefetch.assert_not_called()
         backbone_blocks[1].set_modules_to_backward_prefetch.assert_called_once_with([backbone_blocks[0]])
-        backbone_blocks[2].set_modules_to_backward_prefetch.assert_called_once_with([backbone_blocks[1]])
+        backbone_blocks[2].set_modules_to_backward_prefetch.assert_called_once_with(
+            [backbone_blocks[1], backbone_blocks[0]]
+        )
 
         backbone_experts[0].set_modules_to_forward_prefetch.assert_called_once_with([backbone_experts[1]])
         backbone_experts[1].set_modules_to_forward_prefetch.assert_called_once_with([backbone_experts[2]])
@@ -4149,7 +4159,9 @@ def test_apply_fsdp_configures_prefetch_chains_for_backbone_and_experts(monkeypa
 
         backbone_experts[0].set_modules_to_backward_prefetch.assert_not_called()
         backbone_experts[1].set_modules_to_backward_prefetch.assert_called_once_with([backbone_experts[0]])
-        backbone_experts[2].set_modules_to_backward_prefetch.assert_called_once_with([backbone_experts[1]])
+        backbone_experts[2].set_modules_to_backward_prefetch.assert_called_once_with(
+            [backbone_experts[1], backbone_experts[0]]
+        )
     else:
         for unit in (*backbone_blocks, *backbone_experts):
             unit.set_modules_to_forward_prefetch.assert_not_called()
@@ -4180,9 +4192,10 @@ def test_apply_fsdp_skips_expert_prefetch_when_ep_shard_disabled(monkeypatch):
         ep_shard_enabled=False,
         reshard_after_forward=True,
         enable_fsdp2_prefetch=True,
+        fsdp2_forward_prefetch_depth=0,
     )
 
-    blocks[0].set_modules_to_forward_prefetch.assert_called_once_with([blocks[1]])
+    blocks[0].set_modules_to_forward_prefetch.assert_not_called()
     blocks[1].set_modules_to_backward_prefetch.assert_called_once_with([blocks[0]])
     for block in blocks:
         block.mlp.experts.set_modules_to_forward_prefetch.assert_not_called()
@@ -4198,8 +4211,9 @@ def test_apply_fsdp_unreshards_tiny_internal_subunits_only(monkeypatch, reshard_
     monkeypatch.setattr(P, "MixedPrecisionPolicy", MagicMock(return_value="MP_POLICY"))
 
     tiny_sub = _FakeFSDPSubmodule([_FakeSizedParam(numel=64, element_size=4)])  # 256 B
-    boundary_sub = _FakeFSDPSubmodule([_FakeSizedParam(numel=16384, element_size=4)])  # 65536 B
-    large_sub = _FakeFSDPSubmodule([_FakeSizedParam(numel=16385, element_size=4)])  # 65540 B
+    params = [_FakeSizedParam(8192, 4), _FakeSizedParam(16384, 2)]  # 65536 B in total
+    boundary_sub = _FakeFSDPSubmodule(params)
+    large_sub = _FakeFSDPSubmodule([*params, _FakeSizedParam(1, 1)])
     empty_sub = _FakeFSDPSubmodule([])  # 0 B
     non_fsdp_tiny_sub = types.SimpleNamespace(
         parameters=lambda: iter([_FakeSizedParam(numel=64, element_size=4)]),
@@ -4285,9 +4299,13 @@ def test_parallelize_model_forwards_enable_fsdp2_prefetch_to_apply_fsdp(monkeypa
         world_mesh=world_mesh,
         moe_mesh=None,
         dp_axis_names=("dp",),
+        fsdp2_forward_prefetch_depth=3,
+        fsdp2_backward_prefetch_depth=0,
         **extra_kwargs,
     )
 
     apply_fsdp_mock.assert_called_once()
     expected = False if enable_fsdp2_prefetch is None else enable_fsdp2_prefetch
     assert apply_fsdp_mock.call_args.kwargs["enable_fsdp2_prefetch"] is expected
+    assert apply_fsdp_mock.call_args.kwargs["fsdp2_forward_prefetch_depth"] == 3
+    assert apply_fsdp_mock.call_args.kwargs["fsdp2_backward_prefetch_depth"] == 0

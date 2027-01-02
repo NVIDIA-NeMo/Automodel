@@ -51,7 +51,12 @@ def test_parallelize_moe_forwards_the_moe_checkpointing_mode() -> None:
 @pytest.mark.parametrize(
     ("strategy_config", "pp_enabled", "expected_prefetch"),
     [
-        (FSDP2Config(enable_fsdp2_prefetch=True), False, True),
+        (FSDP2Config(), False, False),
+        (
+            FSDP2Config(enable_fsdp2_prefetch=True, fsdp2_forward_prefetch_depth=3, fsdp2_backward_prefetch_depth=0),
+            False,
+            True,
+        ),
         (FSDP2Config(enable_fsdp2_prefetch=True), True, False),
         (FSDP2Config(enable_fsdp2_prefetch=False), False, False),
         (FSDP2Config(enable_fsdp2_prefetch=False), True, False),
@@ -81,3 +86,11 @@ def test_parallelize_moe_gates_fsdp2_prefetch_on_config_and_pipeline_parallel(
         assert model_parallelizer._parallelize_moe(model, mesh_context, parallelizer=parallelizer) is model
 
     assert parallelize.call_args.kwargs["enable_fsdp2_prefetch"] is expected_prefetch
+    if strategy_config is not None:
+        assert (
+            parallelize.call_args.kwargs["fsdp2_forward_prefetch_depth"] == strategy_config.fsdp2_forward_prefetch_depth
+        )
+        assert (
+            parallelize.call_args.kwargs["fsdp2_backward_prefetch_depth"]
+            == strategy_config.fsdp2_backward_prefetch_depth
+        )

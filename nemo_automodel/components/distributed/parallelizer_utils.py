@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 UniformSubtreeItem = Union[Tuple[nn.Module, torch.dtype], Tuple[str, nn.Module, torch.dtype]]
 
 __all__ = [
+    "configure_fsdp_prefetch",
     "fully_shard_by_dtype",
     "get_internal_fsdp_mp_policy",
     "reject_unsupported_mtp_cp",
@@ -366,6 +367,37 @@ def _make_compute_dtype_fn(
         return t.dtype
 
     return compute_dtype_of
+
+
+def configure_fsdp_prefetch(
+    modules: Sequence[nn.Module],
+    *,
+    forward_depth: int,
+    backward_depth: int,
+) -> None:
+    """Configure explicit prefetch for an ordered sequence of FSDP blocks.
+
+    Args:
+        modules: One chain of modules in forward execution order. Non-FSDP modules are skipped.
+        forward_depth: Number of subsequent blocks to prefetch, or zero to retain native scheduling.
+        backward_depth: Number of preceding blocks to prefetch, or zero to retain native scheduling.
+
+    Raises:
+        TypeError: If either depth is not an integer.
+        ValueError: If either depth is negative.
+    """
+    if type(forward_depth) is not int or type(backward_depth) is not int:
+        raise TypeError("FSDP prefetch depths must be integers")
+    if forward_depth < 0 or backward_depth < 0:
+        raise ValueError("FSDP prefetch depths must be nonnegative")
+    units = [module for module in modules if isinstance(module, FSDPModule)]
+    for index, module in enumerate(units):
+        forward = units[index + 1 : index + 1 + forward_depth]
+        backward = units[max(0, index - backward_depth) : index][::-1]
+        if forward:
+            module.set_modules_to_forward_prefetch(forward)
+        if backward:
+            module.set_modules_to_backward_prefetch(backward)
 
 
 def fully_shard_across_blocks(

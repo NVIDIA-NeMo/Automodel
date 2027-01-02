@@ -1009,6 +1009,9 @@ def apply_fsdp(
     frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
     enable_fsdp2_prefetch: bool = False,
     model_parallelizer: "ModelParallelizer | None" = None,
+    *,
+    fsdp2_forward_prefetch_depth: int = 1,
+    fsdp2_backward_prefetch_depth: int = 2,
 ) -> None:
     """Apply FSDP wrapping to MoE transformer blocks and model-level modules.
 
@@ -1024,10 +1027,12 @@ def apply_fsdp(
         lm_head_precision: Optional dtype override for an untied ``lm_head``.
         wrap_outer_model: Whether to wrap the outer model wrapper as an FSDP root.
         frozen_multimodal_sharding: Policy for fully frozen multimodal towers.
-        enable_fsdp2_prefetch: Whether to wire explicit depth-1 forward/backward
+        enable_fsdp2_prefetch: Whether to wire explicit forward/backward
             prefetch chains across resharded backbone blocks and EP-sharded
             expert units (mirrors ``FSDP2Config.enable_fsdp2_prefetch``; kept off
             under pipeline parallelism).
+        fsdp2_forward_prefetch_depth: Number of subsequent units to prefetch in each chain.
+        fsdp2_backward_prefetch_depth: Number of preceding units to prefetch in each chain.
         model_parallelizer: Optional model-owned parallelizer overriding
             ``fully_shard`` dispatch.
     """
@@ -1242,16 +1247,11 @@ def apply_fsdp(
             if isinstance(moe_module, MoE) and ep_shard_enabled:
                 backbone_expert_units.append(moe_module.experts)
 
-    # Set up explicit depth-1 forward/backward prefetch chains across resharded
-    # backbone blocks and EP-sharded expert units, under the switch of the dense
-    # FSDP2 path (``FSDP2Config.enable_fsdp2_prefetch``; off under pipeline parallelism).
     if enable_fsdp2_prefetch and reshard_after_forward is not False:
         for units in (backbone_block_units, backbone_expert_units):
-            if len(units) > 1:
-                for i in range(len(units) - 1):
-                    units[i].set_modules_to_forward_prefetch([units[i + 1]])
-                for i in range(1, len(units)):
-                    units[i].set_modules_to_backward_prefetch([units[i - 1]])
+            parallelizer_utils.configure_fsdp_prefetch(
+                units, forward_depth=fsdp2_forward_prefetch_depth, backward_depth=fsdp2_backward_prefetch_depth
+            )
 
     # Re-establish weight tying before detecting it: a device/dtype move during
     # from_pretrained (HF replaces param tensors) can silently break a tie set in
@@ -1464,15 +1464,19 @@ def parallelize_model(
     enable_async_tensor_parallel: bool = False,
     frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
     enable_fsdp2_prefetch: bool = False,
+    fsdp2_forward_prefetch_depth: int = 1,
+    fsdp2_backward_prefetch_depth: int = 2,
     reapply_trainability: Callable[[nn.Module], None] | None = None,
     model_parallelizer: "ModelParallelizer | None" = None,
 ) -> None:
     """Apply tensor, context, expert, activation-checkpointing, and FSDP parallelism.
 
     Args:
-        enable_fsdp2_prefetch: Whether to wire explicit depth-1 forward/backward
+        enable_fsdp2_prefetch: Whether to wire explicit forward/backward
             prefetch chains across resharded FSDP2 backbone blocks and EP-sharded
             expert units.
+        fsdp2_forward_prefetch_depth: Number of subsequent units to prefetch in each chain.
+        fsdp2_backward_prefetch_depth: Number of preceding units to prefetch in each chain.
         reapply_trainability: Optional callback that re-resolves parameter
             trainability after TP/EP/AC surgery and immediately before FSDP
             construction.
@@ -1573,6 +1577,8 @@ def parallelize_model(
             wrap_outer_model=wrap_outer_model,
             frozen_multimodal_sharding=frozen_multimodal_sharding,
             enable_fsdp2_prefetch=enable_fsdp2_prefetch,
+            fsdp2_forward_prefetch_depth=fsdp2_forward_prefetch_depth,
+            fsdp2_backward_prefetch_depth=fsdp2_backward_prefetch_depth,
             model_parallelizer=model_parallelizer,
         )
         if cp_enabled:

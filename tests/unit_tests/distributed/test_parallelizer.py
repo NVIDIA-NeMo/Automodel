@@ -1269,6 +1269,44 @@ class TestApplyFsdpShardingRecursively:
             expected_reshard = i < len(mock_module_list) - 1
             assert kwargs["reshard_after_forward"] == expected_reshard
 
+    @pytest.mark.parametrize(
+        "enabled, pp_size, reshard, expected",
+        [(True, 1, None, True), (False, 1, True, False), (True, 2, True, False), (True, 1, False, False)],
+    )
+    @patch("nemo_automodel.components.distributed.parallelizer.parallelizer_utils.configure_fsdp_prefetch")
+    @patch("nemo_automodel.components.distributed.parallelizer.fully_shard")
+    def test_apply_fsdp_sharding_module_list_forwards_prefetch_depths(
+        self,
+        mock_fully_shard,
+        mock_configure_prefetch,
+        mock_module_list,
+        mock_mesh,
+        mock_mp_policy,
+        enabled,
+        pp_size,
+        reshard,
+        expected,
+    ):
+        """The dense layer list and both prefetch depths reach the shared helper unchanged."""
+        mock_fully_shard.side_effect = lambda module, **kwargs: module
+
+        mock_mesh.mesh_dim_names = ("pp", "dp", "tp")
+        mock_mesh["pp"].size.return_value = pp_size
+        apply_fsdp2_sharding_recursively(
+            module=mock_module_list,
+            mesh=mock_mesh,
+            mp_policy=mock_mp_policy,
+            enable_fsdp2_prefetch=enabled,
+            reshard_after_forward=reshard,
+            fsdp2_forward_prefetch_depth=2,
+            fsdp2_backward_prefetch_depth=3,
+        )
+
+        if expected:
+            mock_configure_prefetch.assert_called_once_with(list(mock_module_list), forward_depth=2, backward_depth=3)
+        else:
+            mock_configure_prefetch.assert_not_called()
+
     @patch("nemo_automodel.components.distributed.parallelizer.fully_shard")
     def test_apply_fsdp_sharding_module_list_without_offload_policy(
         self, mock_fully_shard, mock_module_list, mock_mesh, mock_mp_policy
