@@ -274,7 +274,7 @@ def dequantize_model(model, dtype=torch.float16, device="cpu"):
             if isinstance(module, bnb.nn.Linear4bit):
                 logger.info("Dequantizing %s", name)
                 quant_state = copy.deepcopy(module.weight.quant_state)
-                quant_state[2] = dtype
+                quant_state.dtype = dtype
                 weights = dequantize_4bit(module.weight.data, quant_state=quant_state, quant_type="nf4").to(dtype)
 
                 new_module = torch.nn.Linear(
