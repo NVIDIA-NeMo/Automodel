@@ -721,6 +721,98 @@ def test_patch_liger_kernel_uses_model_owned_hook(monkeypatch):
     backbone.liger_patch.assert_called_once_with(tgt.liger_kernel_trf)
 
 
+def _tiny_falcon_h1():
+    from transformers import FalconH1Config, FalconH1ForCausalLM
+
+    config = FalconH1Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        mamba_d_ssm=32,
+        mamba_n_heads=4,
+        mamba_d_head=8,
+        mamba_d_state=8,
+        lm_head_multiplier=0.013020833333333334,  # Falcon-H1-7B-Instruct
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+    )
+    torch.manual_seed(0)
+    return FalconH1ForCausalLM(config).float().eval()
+
+
+def _tiny_falcon_h1_head_only(device="cpu"):
+    """A tiny Falcon-H1 whose backbone returns fixed hidden states.
+
+    Only the forward that Liger replaces and the output head run. The Mamba mixer would call the causal-conv1d
+    kernels where they are installed; they need CUDA tensors and a stride layout that this tiny config does not have.
+    """
+    from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    model = _tiny_falcon_h1().to(device)
+    hidden_states = torch.randn(2, 8, 32, generator=torch.Generator().manual_seed(1)).to(device)
+    model.model.forward = lambda *args, **kwargs: BaseModelOutputWithPast(last_hidden_state=hidden_states)
+    return model
+
+
+def test_patch_liger_kernel_keeps_falcon_h1_lm_head_multiplier(monkeypatch):
+    """Liger 0.6.5's Falcon-H1 forward drops lm_head_multiplier; the patched model must give the Transformers logits."""
+    import nemo_automodel._transformers.kernel_patches as tgt
+
+    def apply_liger_kernel_to_falcon_h1(model, fused_linear_cross_entropy=True, **kwargs):
+        # The forward that liger_kernel 0.6.5 installs (transformers/model/falcon_h1.py): logits without the multiplier.
+        if fused_linear_cross_entropy:
+            base = model.model
+
+            def lce_forward(input_ids=None, **forward_kwargs):
+                hidden_states = base(input_ids=input_ids, **forward_kwargs).last_hidden_state
+                return types.SimpleNamespace(logits=model.lm_head(hidden_states))
+
+            model.forward = lce_forward
+
+    monkeypatch.setattr(tgt, "HAS_LIGER_KERNEL", True, raising=False)
+    liger_stub = types.SimpleNamespace(_apply_liger_kernel_to_instance=apply_liger_kernel_to_falcon_h1)
+    monkeypatch.setattr(tgt, "liger_kernel_trf", liger_stub, raising=False)
+
+    model = _tiny_falcon_h1_head_only()
+    input_ids = torch.randint(3, 64, (2, 8), generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        expected = model(input_ids=input_ids, use_cache=False).logits
+        patched = tgt._patch_liger_kernel(model)
+        actual = patched(input_ids=input_ids, use_cache=False).logits
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.run_only_on("GPU")
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Liger's kernels need CUDA")
+def test_patch_liger_kernel_falcon_h1_matches_transformers_with_liger(monkeypatch):
+    """With the installed liger_kernel, a patched Falcon-H1 gives the Transformers logits."""
+    pytest.importorskip("liger_kernel")
+    import transformers.models.falcon_h1.modeling_falcon_h1 as modeling_falcon_h1
+
+    import nemo_automodel._transformers.kernel_patches as tgt
+
+    # Liger patches these module attributes; register them so monkeypatch restores them after the test.
+    for name in ("apply_rotary_pos_emb", "FalconH1RMSNorm"):
+        monkeypatch.setattr(modeling_falcon_h1, name, getattr(modeling_falcon_h1, name))
+    monkeypatch.setattr(
+        modeling_falcon_h1.FalconH1ForCausalLM, "forward", modeling_falcon_h1.FalconH1ForCausalLM.forward
+    )
+    monkeypatch.setattr(tgt, "liger_kernel_trf", None, raising=False)
+
+    model = _tiny_falcon_h1_head_only("cuda")
+    input_ids = torch.randint(3, 64, (2, 8), generator=torch.Generator().manual_seed(0)).cuda()
+    with torch.no_grad():
+        expected = model(input_ids=input_ids, use_cache=False).logits
+        patched = tgt._patch_liger_kernel(model)
+        actual = patched(input_ids=input_ids, use_cache=False).logits
+    torch.testing.assert_close(actual, expected, rtol=1e-3, atol=1e-3)
+
+
 def test_liger_not_available(monkeypatch):
     """
     Asked for Liger but HAS_LIGER_KERNEL is False.
