@@ -2362,3 +2362,25 @@ def test_make_spider_dataset_joins_schema_and_collapses_query_whitespace(monkeyp
     )
     assert "How many perpetrators?" in user_turn["content"][0]["text"]
     assert assistant_turn["content"][0]["text"] == "SELECT count(*) FROM perpetrator"
+
+
+def test_media_token_mismatch_defers_to_the_processor_check():
+    import torch
+
+    calls = []
+
+    class OwnCheck:
+        image_token_id = 7
+
+        def media_token_mismatch(self, input_ids, result):
+            calls.append((input_ids, result))
+            return "own check"
+
+    input_ids = torch.tensor([7, 7, 7])
+    result = {"image_grid_thw": torch.tensor([[1, 2, 2]])}
+    # The generic count (4 / 2**2 = 1 image token) disagrees with 3 tokens, but the processor decides.
+    assert ds._media_token_mismatch(input_ids, result, OwnCheck()) == "own check"
+    assert calls == [(input_ids, result)]
+    assert ds._media_token_mismatch(input_ids, result, SimpleNamespace(image_token_id=7)) == (
+        "image tokens=3, expected=1"
+    )

@@ -225,8 +225,12 @@ def test_multimodal_feature_ownership_and_checkpoint_roundtrip() -> None:
     torch.testing.assert_close(captured[0][:, 2], features, rtol=0, atol=0)
     torch.testing.assert_close(captured[0][:, 1], embedded[:, 1], rtol=0, atol=0)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    with pytest.raises(ValueError, match="counts disagree"):
+    with pytest.raises(ValueError, match="placeholder tokens do not match"):
         model(ids, vision_patches_bthwc=patches, vision_grid_thw=grid, mm_token_type_ids=(ids == 200005).long())
+    with pytest.raises(ValueError, match="metadata requires image patches"):
+        model(ids, vision_patches_bthwc=patches[:0], vision_grid_thw=grid, mm_token_type_ids=mask)
+    with pytest.raises(ValueError, match="patches must be BF16"):
+        model(ids, vision_patches_bthwc=patches.float(), vision_grid_thw=grid, mm_token_type_ids=mask)
     adapter = Inkling2StateDictAdapter(cfg)
     exported = dict(
         pair for key, value in model.state_dict().items() for pair in adapter.convert_single_tensor_to_hf(key, value)

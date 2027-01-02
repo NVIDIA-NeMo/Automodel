@@ -28,7 +28,6 @@ from typing import NamedTuple
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.distributed.device_mesh import DeviceMesh
 from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from .config import Inkling2VisionConfig
@@ -313,10 +312,12 @@ class Inkling2VisionEncoder(nn.Module):
     # The shared frame sharder counts input rows per output token. Each row here is
     # already one merged patch, and the projector returns one feature for it.
     spatial_merge_size: int = 1
+    # The shared vision entry point casts pixels to this dtype. Patches stay BF16 for the
+    # release's renormalization whatever dtype the weights compute in.
+    dtype: torch.dtype = torch.bfloat16
 
     def __init__(self, config: Inkling2VisionConfig, text_hidden_size: int, *, dtype: torch.dtype) -> None:
         super().__init__()
-        self.image_cp_mesh: DeviceMesh | None = None
         self.config = config
         self.text_hidden_size = text_hidden_size
         self.backbone = Inkling2VisionBackbone(config, dtype=dtype)
@@ -386,14 +387,7 @@ class Inkling2VisionEncoder(nn.Module):
         ):
             raise ValueError("Inkling2 image grids and patch counts disagree")
         grids = [(h, w) for t, h, w in rows for _ in range(t)]
-        blank = not grids and self.image_cp_mesh is not None
-        if blank:
-            # Trainable layers are FSDP units shared by all DP and CP peers, and each peer must
-            # call them once. A peer without images encodes a blank one; its features are dropped
-            # below and give every vision parameter a zero gradient.
-            vision_patches_bthwc = vision_patches_bthwc.new_zeros((1, *vision_patches_bthwc.shape[1:]))
-            grids = [(1, 1)]
-        elif not grids:
+        if not grids:
             features = self.proj_out.weight.new_empty((0, self.text_hidden_size))
             return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features
         # Preserve the release's BF16 input renormalization before projection.
@@ -409,7 +403,5 @@ class Inkling2VisionEncoder(nn.Module):
         # One row per native patch, the m * m patches of a merged patch next to each other.
         native = pixels.reshape(-1, 3, m, p, m, p).permute(0, 2, 4, 3, 5, 1).reshape(-1, p * p * 3)
         merged = self.backbone(native, grids).reshape(-1, m * m * cfg.hidden_size)
-        if blank:
-            merged = merged[:0]
         features = self.proj_out(F.gelu(self.proj_in(merged)))
         return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features

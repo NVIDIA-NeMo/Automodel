@@ -16,12 +16,13 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
+from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch, apply_vision, register_vision_tower
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -46,7 +47,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
     # The registry owns this class-valued hook; the image subclass narrows its flags.
     @dataclass(frozen=True)
     class ModelCapabilities(Inkling2ForCausalLM.ModelCapabilities):  # ty: ignore[invalid-attribute-override]
-        """Image training uses FSDP2, EP, PP and unpacked CP; TP remains unsupported."""
+        """Image training uses FSDP2, EP, PP and CP; TP remains unsupported."""
 
         supports_tp: bool = False
         supports_cp: bool = True
@@ -89,8 +90,21 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         self.visual = Inkling2VisionEncoder(
             config.vision_config, config.text_config.hidden_size, dtype=self.embed_tokens.weight.dtype
         )
+        register_vision_tower(self.visual, prefetch_modules=self._vision_prefetch_modules)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = Inkling2StateDictAdapter(config)
+
+    @staticmethod
+    def _vision_prefetch_modules(stage: nn.Module) -> tuple[nn.Module | None, nn.Module | None]:
+        """Resolve the embedding and first local decoder block after the pipeline split."""
+        model = cast(Inkling2ForConditionalGeneration, stage)
+        return next(model.layers.children(), None), model.embed_tokens
+
+    def embed_for_vision(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Normalize [batch, sequence] token IDs to [batch, sequence, hidden] before image insertion."""
+        assert self.embed_tokens is not None and self.embed_norm is not None
+        text = self.embed_tokens(input_ids)
+        return self.embed_norm(text.float()).to(text.dtype)
 
     @classmethod
     def from_config(
@@ -144,13 +158,16 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         pixel_values: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
         mm_token_type_ids: torch.Tensor | None = None,
+        vision_batch: VisionBatch | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        seq_lens: torch.Tensor | None = None,
+        seq_lens_padded: torch.Tensor | None = None,
         logits_to_keep: int | torch.Tensor = 0,
         output_hidden_states: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | CausalLMOutputWithPast:
-        """Fuse images into unpacked image/text sequences.
+        """Fuse images into image/text sequences, unpacked or THD-packed.
 
         Args:
             input_ids: Integer [batch, sequence] tokens, including image markers and bodies.
@@ -167,9 +184,13 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                 Shared PP staging supplies patch/grid chunks on stage zero only.
             mm_token_type_ids: Integer/bool [batch, sequence], 1 only for image-body
                 positions. Content-image headers share token ID 200005 but must remain 0.
+            vision_batch: Cross-replica image participation for this microbatch.
             attention_mask: Optional [batch, sequence] real-token validity.
             padding_mask: Optional boolean [batch, sequence], true for padding.
             position_ids: Optional integer [batch, sequence] consecutive positions.
+            seq_lens: Optional packer real lengths [batch, documents] of a THD pack,
+                passed to the text decoder.
+            seq_lens_padded: Corresponding padded lengths covering each physical row.
             logits_to_keep: Tail length or sequence indices for the shared loss path.
             output_hidden_states: Return final decoder features for external loss.
 
@@ -188,6 +209,8 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                 attention_mask=attention_mask,
                 padding_mask=padding_mask,
                 position_ids=position_ids,
+                seq_lens=seq_lens,
+                seq_lens_padded=seq_lens_padded,
                 logits_to_keep=logits_to_keep,
                 output_hidden_states=output_hidden_states,
             )
@@ -218,7 +241,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             elif grid.numel():
                 raise ValueError("Empty Inkling2 pipeline image chunk has nonempty grid metadata")
             self._vlm_chunk_idx = index + 1
-        embedded = inputs_embeds
+        mask = None
         if vision_patches_bthwc is not None:
             if inputs_embeds is not None:
                 raise ValueError("Provide image patches or inputs_embeds, not both")
@@ -235,44 +258,39 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
                 raise ValueError("Inkling2 image grids must describe single images")
             if torch.any(input_ids[mask] != 200005):
                 raise ValueError("Inkling2 image-body positions must contain token ID 200005")
-            with torch.autocast(device_type=input_ids.device.type, enabled=False):
-                if self.visual is None:
-                    raise ValueError("Only the first Inkling2 pipeline stage owns the vision encoder")
-                # Under CP every peer holds all images of the pack; frame sharding, when
-                # enabled, encodes each image on one peer and returns the same features.
-                features = maybe_distribute_visual(self.visual, vision_patches_bthwc, vision_grid_thw).pooler_output
-                if mask.sum().item() != features.shape[0]:
-                    raise ValueError("Inkling2 image-body tokens and projected patch counts disagree")
-                assert self.embed_tokens is not None
-                assert self.embed_norm is not None
-                text = self.embed_tokens(input_ids)
-                # The release embeds text through embed_norm, then replaces image
-                # body positions with the projector output without another norm.
-                embedded = self.embed_norm(text.float()).to(text.dtype).masked_scatter(mask.unsqueeze(-1), features)
+            if not vision_patches_bthwc.numel() and (vision_grid_thw.numel() or mask.any()):
+                raise ValueError("Inkling2 image metadata requires image patches")
+            if vision_patches_bthwc.dtype != torch.bfloat16:
+                # apply_vision would otherwise cast other dtypes silently.
+                raise ValueError("Inkling2 patches must be BF16 [patches, temporal, side, side, 3]")
         elif vision_grid_thw is not None or (mm_token_type_ids is not None and torch.any(mm_token_type_ids != 0)):
             raise ValueError("Inkling2 image metadata requires image patches")
-        if vision_patches_bthwc is None and self.visual is not None and self.visual.image_cp_mesh is not None:
-            # Trainable vision is sharded per layer. Even a text-only DP peer
-            # joins the encoder call, with empty features contributing zero.
-            cfg = self.visual.config
-            side = cfg.adapter_merge_size * cfg.native_patch_size
-            patches = torch.empty(
-                (0, cfg.temporal_patch_size, side, side, 3), device=input_ids.device, dtype=torch.bfloat16
+
+        if self.visual is None:
+            raise ValueError("Only the first Inkling2 pipeline stage owns the vision encoder")
+        with torch.autocast(device_type=input_ids.device.type, enabled=False):
+            # Every peer enters the embedding unit before vision, including text-only peers.
+            text = self.embed_for_vision(input_ids) if inputs_embeds is None else inputs_embeds
+            # The release embeds text through embed_norm, then replaces image body positions
+            # with the projector output without another norm. Under CP every peer holds all
+            # images of the pack; frame sharding, when enabled, encodes each image on one peer.
+            embedded = apply_vision(
+                self.visual,
+                text,
+                vision_patches_bthwc,
+                vision_grid_thw,
+                mask,
+                vision_batch=vision_batch,
+                cp_mesh=self.cp_mesh,
             )
-            grids = torch.empty((0, 3), device=input_ids.device, dtype=torch.long)
-            with torch.autocast(device_type=input_ids.device.type, enabled=False):
-                empty_features = self.visual(patches, grids)
-                if embedded is None:
-                    assert self.embed_norm is not None
-                    text = self.embed_tokens(input_ids)
-                    embedded = self.embed_norm(text.float()).to(text.dtype)
-                embedded = embedded + empty_features.sum() * 0
         return super().forward(
             input_ids,
             inputs_embeds=embedded,
             attention_mask=attention_mask,
             padding_mask=padding_mask,
             position_ids=position_ids,
+            seq_lens=seq_lens,
+            seq_lens_padded=seq_lens_padded,
             logits_to_keep=logits_to_keep,
             output_hidden_states=output_hidden_states,
         )

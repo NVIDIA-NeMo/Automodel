@@ -23,12 +23,18 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
 
 from nemo_automodel.components.distributed.cp_vision_frame_shard import (
     CpVisionFrameShardingConfig,
-    maybe_distribute_visual,
     reset_cp_vision_group,
     set_cp_vision_group,
+)
+from nemo_automodel.components.distributed.multimodal_fsdp import (
+    apply_vision,
+    configure_vision_fsdp,
+    register_vision_tower,
+    vision_batches,
 )
 from nemo_automodel.components.models.inkling2 import vision
 from nemo_automodel.components.models.inkling2.vision import Inkling2VisionEncoder
@@ -89,7 +95,11 @@ def test_one_grid_row_can_describe_several_images() -> None:
 
 
 def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
-    """Each DP lane encodes its own pack; every CP peer backpropagates only its slice of the features."""
+    """Each DP lane encodes its own pack; every CP peer backpropagates only its slice of the features.
+
+    The encoder is one FSDP unit over all peers and runs through the shared vision entry point,
+    as in Inkling2ForConditionalGeneration.
+    """
     torch.set_num_threads(1)
     world = dp * cp
     dist.init_process_group(
@@ -100,8 +110,9 @@ def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
         torch.manual_seed(5)
         reference = Inkling2VisionEncoder(vision_config(), 16, dtype=torch.float32)
         encoder = copy.deepcopy(reference)
-        # As for a trainable encoder: every DP and CP peer calls it, with or without images.
-        encoder.image_cp_mesh = mesh[("dp", "cp")]._flatten("dp_cp")
+        register_vision_tower(encoder)
+        fully_shard(encoder, mesh=mesh[("dp", "cp")]._flatten("dp_cp"), reshard_after_forward=True)
+        configure_vision_fsdp(encoder)
         encoded = []
         encoder.backbone.register_forward_pre_hook(lambda module, args: encoded.append(len(args[1])))
         names = list(PACKS)
@@ -124,22 +135,26 @@ def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
                 encoder.zero_grad(set_to_none=True)
                 encoded.clear()
                 case = f"packs={packs} rows={min_local_patch_rows} rank={rank}"
+                plan = vision_batches([sum(bool(sizes) for sizes in packs), 0])[0]
+                patches, grid = _images(packs[lane], 11 + lane) if packs[lane] else (None, None)
+                text = torch.zeros(1, max(1, 0 if expected is None else len(expected)), 16, requires_grad=True)
+                mask = torch.ones(text.shape[:2], dtype=torch.bool)
+                token = set_cp_vision_group(
+                    mesh["cp"].get_group(),
+                    config=CpVisionFrameShardingConfig(
+                        enabled=True, min_tokens=0, min_frames=0, min_local_patch_rows=min_local_patch_rows
+                    ),
+                )
+                try:
+                    actual = apply_vision(encoder, text, patches, grid, mask, vision_batch=plan, cp_mesh=mesh["cp"])[0]
+                finally:
+                    reset_cp_vision_group(token)
                 if expected is None:
-                    # As Inkling2ForConditionalGeneration does for a text-only pack.
-                    encoder(*_images([], 0)).sum().backward()
-                    assert encoded == [1], (case, encoded)
+                    # A text-only lane joins the FSDP collectives without encoding anything.
+                    assert encoded == [], (case, encoded)
+                    torch.testing.assert_close(actual, text[0], rtol=0, atol=0)
+                    actual.sum().backward()
                 else:
-                    token = set_cp_vision_group(
-                        mesh["cp"].get_group(),
-                        config=CpVisionFrameShardingConfig(
-                            enabled=True, min_tokens=0, min_frames=0, min_local_patch_rows=min_local_patch_rows
-                        ),
-                    )
-                    try:
-                        output = maybe_distribute_visual(encoder, *_images(packs[lane], 11 + lane))
-                    finally:
-                        reset_cp_vision_group(token)
-                    actual = output.pooler_output
                     torch.testing.assert_close(actual, expected, msg=lambda error, case=case: f"{case}: {error}")
                     if min_local_patch_rows == 0:
                         # Really split: no peer encodes a whole pack of several images.
@@ -147,10 +162,14 @@ def _worker(rank: int, rendezvous: str, dp: int, cp: int) -> None:
                     begin, end = (len(expected) * (peer + step) // cp for step in (0, 1))
                     (actual[begin:end] * local_weights[begin:end]).sum().backward()
                 for (name, parameter), target in zip(encoder.named_parameters(), expected_grads):
+                    if not plan.image:
+                        # No lane has an image, so the optimizer must skip the encoder.
+                        assert parameter.grad is None, (case, name)
+                        continue
                     assert parameter.grad is not None, (case, name)
-                    dist.all_reduce(parameter.grad)
+                    # FSDP averages over all peers.
                     torch.testing.assert_close(
-                        parameter.grad,
+                        parameter.grad.full_tensor() * world,
                         target,
                         rtol=1e-4,
                         atol=1e-5,
