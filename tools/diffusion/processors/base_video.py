@@ -63,6 +63,16 @@ class BaseVideoProcessor(BaseModelProcessor):
         return None
 
     @property
+    def requires_frame_count(self) -> bool:
+        """
+        Whether 'video' mode needs an explicit frame count.
+
+        Returns:
+            False if the processor can encode the full video without one
+        """
+        return False
+
+    @property
     def quantization(self) -> int:
         """
         VAE quantization requirement.

@@ -3,6 +3,19 @@ title: "Breaking Changes"
 description: "Review breaking changes by release, including required opt-ins, changed defaults, and CLI and configuration updates."
 position: 6
 ---
+## 0.9.0
+
+### Video Preprocessing Encodes Full Clips by Default
+
+In `video` mode, `tools/diffusion/preprocessing_multiprocess.py` now encodes the full clip when you set neither
+`--target_frames` nor `--num_frames`. Previously, it used 10 frames spread over the clip for Wan, and HunyuanVideo
+rejected that count. LTX-2.3 now stops with an error, because it requires a frame count. Existing caches are not
+affected.
+
+Full clips need more memory and time, and clips of different lengths never share a batch. To restore the previous
+behavior for Wan, pass `--target_frames 10`. See
+[Diffusion Dataset Preparation](/datasets/diffusion-dataset) for how to choose a frame count.
+
 ## 0.8.0
 
 ### Speculative-Decoding Recipes Moved to `recipes/speculative_decoding/`

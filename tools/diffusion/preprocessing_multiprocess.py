@@ -890,7 +890,7 @@ def preprocess_video_dataset(
     processor_name: str,
     model_name: str | None = None,
     mode: str = "video",
-    num_frames: int = 10,
+    num_frames: int | None = None,
     target_frames: int | None = None,
     resolution_preset: str | None = None,
     max_pixels: int | None = None,
@@ -913,7 +913,7 @@ def preprocess_video_dataset(
     dataset_dir: str | None = None,
     dataset_streaming: bool = False,
     dataset_trust_remote_code: bool | None = None,
-):
+) -> None:
     """
     Preprocess video dataset with one process per GPU.
 
@@ -923,8 +923,10 @@ def preprocess_video_dataset(
         processor_name: Name of processor ('wan', 'hunyuan')
         model_name: HuggingFace model name (uses processor default if None)
         mode: Processing mode ('video' or 'frames')
-        num_frames: Number of frames for 'frames' mode
-        target_frames: Target frame count (for HunyuanVideo 4n+1)
+        num_frames: Number of frames for 'frames' mode (default: 10). In 'video' mode, used when target_frames
+            is not given.
+        target_frames: Target frame count for 'video' mode (for HunyuanVideo 4n+1). Without a frame count, the
+            full video is encoded, at the nearest length the model supports. 'ltx2' requires a frame count.
         resolution_preset: Resolution preset ('256p', '512p', '768p', '1024p', '1536p')
         max_pixels: Custom pixel budget (mutually exclusive with resolution_preset)
         target_height: Explicit target height (disables bucketing)
@@ -945,7 +947,14 @@ def preprocess_video_dataset(
         dataset_dir: Optional directory for materialized HF media.
         dataset_streaming: Whether to stream the HF dataset.
         dataset_trust_remote_code: Optional trust_remote_code value for HF datasets.
+
+    Raises:
+        ValueError: If the processor requires a frame count in 'video' mode and none is given.
     """
+    processor = ProcessorRegistry.get(processor_name)
+    if mode == "video" and not (target_frames or num_frames) and getattr(processor, "requires_frame_count", False):
+        raise ValueError(f"'{processor_name}' requires a frame count: set --target_frames or --num_frames")
+
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -982,8 +991,10 @@ def preprocess_video_dataset(
 
     video_dir = Path(video_dir)
 
-    # Get processor and resolve model name
-    processor = ProcessorRegistry.get(processor_name)
+    # The default belongs to 'frames' mode only: in 'video' mode, None lets the processor use the full video.
+    if num_frames is None and mode == "frames":
+        num_frames = 10
+
     if model_name is None:
         model_name = processor.default_model_name
 
@@ -1370,9 +1381,18 @@ Examples:
     )
     video_parser.add_argument("--model_name", type=str, default=None, help="Model name (uses processor default)")
     video_parser.add_argument("--mode", type=str, default="video", choices=["video", "frames"], help="Processing mode")
-    video_parser.add_argument("--num_frames", type=int, default=10, help="Frames to extract in 'frames' mode")
     video_parser.add_argument(
-        "--target_frames", type=int, default=None, help="Target frame count (e.g., 121 for HunyuanVideo)"
+        "--num_frames",
+        type=int,
+        default=None,
+        help="Frames to extract in 'frames' mode (default: 10). In 'video' mode, used without --target_frames",
+    )
+    video_parser.add_argument(
+        "--target_frames",
+        type=int,
+        default=None,
+        help="Target frame count in 'video' mode (e.g., 121 for HunyuanVideo). Default: the full video. "
+        "ltx2 requires a frame count",
     )
 
     # Resolution options

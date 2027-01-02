@@ -81,6 +81,8 @@ python -m tools.diffusion.preprocessing_multiprocess video \
   --caption_format sidecar
 ```
 
+Long clips need more memory and time. To limit them, set `--target_frames`. Clips of different lengths never share a batch, so for a batch size above 1, trim the clips to the same length or set `--target_frames` to at most the length of the shortest clip.
+
 **Frames mode** (extracts evenly-spaced frames, each becomes a separate sample):
 
 ```bash
@@ -134,8 +136,8 @@ python -m tools.diffusion.preprocessing_multiprocess video \
 |----------|-------------|
 | `--video_dir` | Input video directory |
 | `--mode` | `video` (full video) or `frames` (extract evenly-spaced frames) |
-| `--num_frames` | Number of frames to extract in `frames` mode |
-| `--target_frames` | Target frame count (for example, 121 for HunyuanVideo 4n+1 constraint) |
+| `--num_frames` | Number of frames to extract in `frames` mode (default: 10). In `video` mode, used when `--target_frames` is not set |
+| `--target_frames` | Target frame count in `video` mode (for example, 121 for HunyuanVideo 4n+1 constraint). By default, the full video is encoded, at the nearest length the model supports. LTX-2.3 requires a frame count |
 | `--resolution_preset` | Resolution preset for bucketing |
 | `--height` / `--width` | Explicit target size (disables bucketing) |
 | `--resize_mode` | Interpolation: `bilinear`, `bicubic`, `nearest`, `area`, `lanczos` |
