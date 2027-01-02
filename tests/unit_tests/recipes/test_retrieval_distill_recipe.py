@@ -17,8 +17,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-import torch.nn as nn
+from transformers import AutoModel, LlamaConfig
 
+from nemo_automodel._transformers.retrieval import BiEncoderModel, RetrieverStudentWithProjection
 from nemo_automodel.recipes.retrieval import distill_bi_encoder as mod
 from nemo_automodel.recipes.retrieval.distill_bi_encoder import (
     _build_or_none,
@@ -368,29 +369,27 @@ def test_extract_scoring_reps_distill_unpacks_pooled():
     assert recipe._extract_scoring_reps(plain) is plain
 
 
-class _TupleStudent(nn.Module):
-    """Student whose forward mimics RetrieverStudentWithProjection's 3-tuple output."""
-
-    pooling = "avg"
-    l2_normalize = False
-
-    def __init__(self, hidden=4):
-        super().__init__()
-        self.hidden = hidden
-
-    def forward(self, inputs):
-        ids = inputs["input_ids"].float()
-        n = ids.shape[0]
-        pooled = ids.mean(dim=1, keepdim=True).expand(n, self.hidden).contiguous()
-        projected = pooled.clone()
-        return pooled, projected, {}
+def _projection_student(l2_normalize: bool) -> RetrieverStudentWithProjection:
+    config = LlamaConfig(
+        hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2, vocab_size=32
+    )
+    student = BiEncoderModel(AutoModel.from_config(config), pooling="avg", l2_normalize=l2_normalize)
+    return RetrieverStudentWithProjection(student, teacher_hidden_size=8)
 
 
-def test_validation_epoch_runs_with_tuple_student_output(monkeypatch):
-    """Regression: inherited validation must handle the student's tuple forward output."""
+@pytest.mark.parametrize("l2_normalize", [False, True])
+def test_validation_epoch_runs_with_projection_student(monkeypatch: pytest.MonkeyPatch, l2_normalize: bool) -> None:
+    """Regression: inherited validation must score the pooled embeddings of the real student wrapper.
+
+    Queries have shape [batch, sequence], passages [batch * passages per query, sequence].
+    """
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
     recipe = mod.EmbeddingDistillRecipe.__new__(mod.EmbeddingDistillRecipe)
-    recipe.model_parts = [_TupleStudent(hidden=4)]
+    # The constructor puts the projection on the current GPU when there is one.
+    model = _projection_student(l2_normalize).cpu()
+    # Validation falls back to single-vector scoring when the wrapper has no pooling mode.
+    assert model.pooling == model.student.pooling
+    recipe.model_parts = [model]
     recipe.dist_env = SimpleNamespace(device=torch.device("cpu"))
     recipe.step_scheduler = SimpleNamespace(step=1, epoch=0)
     recipe.val_n_passages = 2
@@ -405,5 +404,13 @@ def test_validation_epoch_runs_with_tuple_student_output(monkeypatch):
 
     result = recipe._run_validation_epoch([batch])
 
+    with torch.no_grad():
+        queries = model.student({"input_ids": batch["q_input_ids"], "attention_mask": batch["q_attention_mask"]})
+        passages = model.student({"input_ids": batch["d_input_ids"], "attention_mask": batch["d_attention_mask"]})
+    scores = torch.einsum("bd,bpd->bp", queries, passages.view(2, 2, -1))
+    if l2_normalize:
+        scores = scores / recipe.temperature
+    expected = torch.nn.functional.cross_entropy(scores, torch.zeros(2, dtype=torch.long))
+
     assert set(result.metrics) == {"val_loss", "val_acc1", "val_mrr"}
-    assert all(torch.isfinite(torch.tensor(v)) for v in result.metrics.values())
+    assert result.metrics["val_loss"] == pytest.approx(expected.item(), rel=1e-5)
