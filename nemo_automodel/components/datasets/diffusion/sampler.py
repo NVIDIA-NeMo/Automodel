@@ -165,7 +165,16 @@ class SequentialBucketSampler(Sampler[List[int]]):
     def _rank_indices(self, indices: list[int], generator: torch.Generator) -> list[int]:
         """Select this rank's stride of the shuffled, cyclically padded bucket."""
         size = len(indices)
-        order = torch.randperm(size, generator=generator) if self.shuffle_within_bucket else None
+        order = None
+        if self.shuffle_within_bucket:
+            perm = torch.randperm(size, generator=generator)
+            # For short buckets, converting a few IDs costs less than a strided
+            # tensor slice and a possible scalar read for padding.
+            if size <= 64:
+                indices = [indices[i] for i in perm.tolist()]
+            else:
+                order = perm
+
         if order is None:
             local = indices[self.rank :: self.num_replicas]
         else:
