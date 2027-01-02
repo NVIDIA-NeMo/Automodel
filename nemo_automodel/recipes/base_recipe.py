@@ -53,7 +53,16 @@ from nemo_automodel.components.checkpoint.utils import (
 from nemo_automodel.components.config.loader import ConfigNode, config_to_yaml_str
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.fsdp2 import fsdp2_sharding_enabled
-from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+from nemo_automodel.components.distributed.mesh_utils import (
+    dp_allreduce,
+    get_cp_group_size,
+    get_dp_group,
+    get_dp_group_size,
+    get_dp_rank,
+    get_pp_group,
+    get_pp_rank,
+    get_tp_rank,
+)
 from nemo_automodel.components.models.common.utils import HAVE_TE, TEFp8Config, TENvfp4Config
 from nemo_automodel.components.moe.megatron.moe_utils import MoEAuxLossAutoScaler
 from nemo_automodel.components.moe.mxfp8 import uses_native_mxfp8_experts
@@ -889,34 +898,13 @@ class BaseRecipe:
         garbage_collector.run(step_scheduler.step)
 
     def _get_dp_group(self, include_cp: bool = False):
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh:
-            return None
-
-        dp_mesh = get_flat_mesh(device_mesh, "dp")
-        if include_cp and device_mesh["cp"].size() > 1:
-            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
-        if dp_mesh.size() == 1:
-            return None
-        return dp_mesh.get_group()
+        return get_dp_group(getattr(self, "device_mesh", None), include_cp=include_cp)
 
     def _get_dp_group_size(self, include_cp: bool = False):
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh:
-            if dist.is_initialized():
-                return dist.get_world_size()
-            return 1
-
-        dp_mesh = get_flat_mesh(device_mesh, "dp")
-        if include_cp and device_mesh["cp"].size() > 1:
-            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
-        return dp_mesh.size()
+        return get_dp_group_size(getattr(self, "device_mesh", None), include_cp=include_cp)
 
     def _get_cp_group_size(self):
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh or device_mesh["cp"].size() == 1:
-            return 1
-        return device_mesh["cp"].size()
+        return get_cp_group_size(getattr(self, "device_mesh", None))
 
     def _set_moe_aux_loss_backward_scale(self, *, num_batches: int, num_label_tokens: int) -> None:
         """Set the per-microbatch MoE auxiliary-loss scale for one optimizer step.
@@ -935,32 +923,13 @@ class BaseRecipe:
         MoEAuxLossAutoScaler.main_loss_backward_scale = torch.tensor(scale)
 
     def _get_dp_rank(self, include_cp: bool = False):
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh:
-            # For DDP without a device mesh, the global rank is the DP rank.
-            if dist.is_initialized():
-                return dist.get_rank()
-            return 0
-
-        dp_mesh = get_flat_mesh(device_mesh, "dp")
-        if include_cp and device_mesh["cp"].size() > 1:
-            dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
-        if dp_mesh.size() == 1:
-            return 0
-        return dp_mesh.get_local_rank()
+        return get_dp_rank(getattr(self, "device_mesh", None), include_cp=include_cp)
 
     def _get_tp_rank(self):
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh or device_mesh["tp"].size() == 1:
-            return 0
-        return device_mesh.get_local_rank("tp")
+        return get_tp_rank(getattr(self, "device_mesh", None))
 
     def _get_pp_rank(self):
-        # PP is a special case because it'll only be present in the device mesh if pp is enabled
-        device_mesh = getattr(self, "device_mesh", None)
-        if not device_mesh or "pp" not in device_mesh.mesh_dim_names or device_mesh["pp"].size() == 1:
-            return 0
-        return device_mesh.get_local_rank("pp")
+        return get_pp_rank(getattr(self, "device_mesh", None))
 
     def _get_pp_group(self):
         """Return the pipeline-parallel process group, or None when pp is disabled.
@@ -969,10 +938,7 @@ class BaseRecipe:
         stages at save time; without it the on-disk adapter only contains the
         local stage's layers (see ``_gather_peft_state_dict_across_pp``).
         """
-        dm = self.device_mesh
-        if dm is None or "pp" not in dm.mesh_dim_names or dm["pp"].size() == 1:
-            return None
-        return dm["pp"].get_group()
+        return get_pp_group(self.device_mesh)
 
     def _get_optimizer_checkpoint_part_ids(self) -> list[int] | None:
         """Return globally unique stage indices for local pipeline optimizers."""
@@ -985,17 +951,7 @@ class BaseRecipe:
         return [stage.stage_index for stage in stages]
 
     def _dp_allreduce(self, tensor, op=dist.ReduceOp.SUM, include_cp: bool = False):
-        dp_group = self._get_dp_group(include_cp=include_cp)
-        if getattr(self, "device_mesh", None) and dp_group is None:
-            return tensor
-        if dp_group is not None or dist.is_initialized():
-            if not tensor.is_cuda and torch.cuda.is_available():
-                tensor = tensor.pin_memory().to(
-                    device=torch.device("cuda", torch.cuda.current_device()), non_blocking=True
-                )
-            dist.all_reduce(tensor, op=op, group=dp_group)
-            tensor = tensor.cpu()
-        return tensor
+        return dp_allreduce(getattr(self, "device_mesh", None), tensor, op=op, include_cp=include_cp)
 
     def _step_throughput(
         self, batches: Sequence[Mapping[str, torch.Tensor]], num_tokens_in_batch: float

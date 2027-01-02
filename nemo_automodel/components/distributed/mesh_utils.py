@@ -38,6 +38,15 @@ __all__ = [
     "get_flat_mesh",
     "get_submesh",
     "get_fsdp_dp_mesh",
+    "get_dp_group",
+    "get_dp_process_group",
+    "get_dp_group_size",
+    "get_cp_group_size",
+    "get_dp_rank",
+    "get_tp_rank",
+    "get_pp_rank",
+    "get_pp_group",
+    "dp_allreduce",
 ]
 
 
@@ -638,3 +647,186 @@ def create_ring_ulysses_mesh(
             f"the cp mesh size ({cp_mesh.size()})."
         )
     return _unflatten_compat(cp_mesh, 0, (ring_degree, ulysses_degree), ("ring", "ulysses"))
+
+
+def get_dp_group(device_mesh: DeviceMesh | None, *, include_cp: bool = False) -> dist.ProcessGroup | None:
+    """Return the process group of the data-parallel axis, or ``None`` when that axis has one rank.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+        include_cp: Select the flattened ``dp_cp`` axis instead of ``dp`` when the ``cp``
+            axis has more than one rank.
+
+    Returns:
+        The group of the selected axis; ``None`` without a mesh or when that axis has one rank.
+    """
+    if not device_mesh:
+        return None
+
+    dp_mesh = get_flat_mesh(device_mesh, "dp")
+    if include_cp and device_mesh["cp"].size() > 1:
+        dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+    if dp_mesh.size() == 1:
+        return None
+    return dp_mesh.get_group()
+
+
+def get_dp_process_group(device_mesh: DeviceMesh | None, *, include_cp: bool = True) -> dist.ProcessGroup | None:
+    """Return the process group over which ranks hold the same parameters (dp, plus cp when enabled).
+
+    Unlike :func:`get_dp_group` this returns the group even when its size is 1, so callers never
+    fall back to the default (world) group.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+        include_cp: Select the flattened ``dp_cp`` axis instead of ``dp`` when the ``cp``
+            axis has more than one rank.
+
+    Returns:
+        The group of the selected axis; ``None`` only without a mesh.
+    """
+    if not device_mesh:
+        return None
+    dp_mesh = get_flat_mesh(device_mesh, "dp")
+    if include_cp and device_mesh["cp"].size() > 1:
+        dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+    return dp_mesh.get_group()
+
+
+def get_dp_group_size(device_mesh: DeviceMesh | None, *, include_cp: bool = False) -> int:
+    """Return the number of ranks on the data-parallel axis.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+        include_cp: Count the flattened ``dp_cp`` axis instead of ``dp`` when the ``cp``
+            axis has more than one rank.
+
+    Returns:
+        The size of the selected axis. Without a mesh, the world size when
+        ``torch.distributed`` is initialized, otherwise 1.
+    """
+    if not device_mesh:
+        if dist.is_initialized():
+            return dist.get_world_size()
+        return 1
+
+    dp_mesh = get_flat_mesh(device_mesh, "dp")
+    if include_cp and device_mesh["cp"].size() > 1:
+        dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+    return dp_mesh.size()
+
+
+def get_cp_group_size(device_mesh: DeviceMesh | None) -> int:
+    """Return the number of ranks on the context-parallel axis (1 without a mesh).
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+    """
+    if not device_mesh or device_mesh["cp"].size() == 1:
+        return 1
+    return device_mesh["cp"].size()
+
+
+def get_dp_rank(device_mesh: DeviceMesh | None, *, include_cp: bool = False) -> int:
+    """Return this rank's index on the data-parallel axis.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+        include_cp: Index the flattened ``dp_cp`` axis instead of ``dp`` when the ``cp``
+            axis has more than one rank.
+
+    Returns:
+        The local rank on the selected axis, 0 when that axis has one rank. Without a mesh,
+        the global rank when ``torch.distributed`` is initialized, otherwise 0.
+    """
+    if not device_mesh:
+        # For DDP without a device mesh, the global rank is the DP rank.
+        if dist.is_initialized():
+            return dist.get_rank()
+        return 0
+
+    dp_mesh = get_flat_mesh(device_mesh, "dp")
+    if include_cp and device_mesh["cp"].size() > 1:
+        dp_mesh = get_flat_mesh(device_mesh, "dp_cp")
+    if dp_mesh.size() == 1:
+        return 0
+    return dp_mesh.get_local_rank()
+
+
+def get_tp_rank(device_mesh: DeviceMesh | None) -> int:
+    """Return this rank's index on the tensor-parallel axis (0 without a mesh).
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+    """
+    if not device_mesh or device_mesh["tp"].size() == 1:
+        return 0
+    return device_mesh.get_local_rank("tp")
+
+
+def get_pp_rank(device_mesh: DeviceMesh | None) -> int:
+    """Return this rank's index on the pipeline-parallel axis (0 when pp is disabled).
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+    """
+    # PP is a special case because it'll only be present in the device mesh if pp is enabled
+    if not device_mesh or "pp" not in device_mesh.mesh_dim_names or device_mesh["pp"].size() == 1:
+        return 0
+    return device_mesh.get_local_rank("pp")
+
+
+def get_pp_group(device_mesh: DeviceMesh | None) -> dist.ProcessGroup | None:
+    """Return the pipeline-parallel process group, or ``None`` when pp is disabled.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+    """
+    if device_mesh is None or "pp" not in device_mesh.mesh_dim_names or device_mesh["pp"].size() == 1:
+        return None
+    return device_mesh["pp"].get_group()
+
+
+def dp_allreduce(
+    device_mesh: DeviceMesh | None,
+    tensor: torch.Tensor,
+    op: dist.ReduceOp.RedOpType | dist.ReduceOp = dist.ReduceOp.SUM,
+    *,
+    include_cp: bool = False,
+) -> torch.Tensor:
+    """All-reduce a tensor across the data-parallel axis.
+
+    Args:
+        device_mesh: Device mesh of the model, or ``None`` when the strategy builds none
+            (DDP, single process).
+        tensor: Rank-local values of any shape; the shape and dtype must match on every
+            rank. Reduced elementwise. A CPU tensor is copied to the current CUDA device
+            for the collective when CUDA is available; in every other case the collective
+            writes into ``tensor``.
+        op: Reduction applied across ranks.
+        include_cp: Reduce over the flattened ``dp_cp`` axis instead of ``dp`` when the
+            ``cp`` axis has more than one rank.
+
+    Returns:
+        The reduced values on CPU, in the shape of ``tensor``. With a mesh whose selected
+        axis has one rank, or without a mesh while ``torch.distributed`` is not initialized,
+        ``tensor`` is returned as passed. Without a mesh while ``torch.distributed`` is
+        initialized (DDP), the reduction runs over the default group.
+    """
+    dp_group = get_dp_group(device_mesh, include_cp=include_cp)
+    if device_mesh and dp_group is None:
+        return tensor
+    if dp_group is not None or dist.is_initialized():
+        if not tensor.is_cuda and torch.cuda.is_available():
+            tensor = tensor.pin_memory().to(device=torch.device("cuda", torch.cuda.current_device()), non_blocking=True)
+        dist.all_reduce(tensor, op=op, group=dp_group)
+        tensor = tensor.cpu()
+    return tensor
