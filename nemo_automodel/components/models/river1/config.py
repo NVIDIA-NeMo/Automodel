@@ -71,6 +71,15 @@ DEFAULT_NUMERICAL_CONTRACT: NumericalContract = {
 }
 
 
+DEFAULT_ENGRAM_CONFIG: EngramConfig = {
+    "dim": 160,
+    "heads": 8,
+    "layers": [1, 30],
+    "max_ngram": 4,
+    "table_rows": {"1": 733337300, "30": 733351712},
+}
+
+
 class River1Config(PretrainedConfig):
     """Configure local GQA, global MLA, latent experts, and n-gram memory."""
 
@@ -126,7 +135,8 @@ class River1Config(PretrainedConfig):
         router_combine_sum: float = 2.5,
         router_combine_eps: float = 1e-09,
         max_position_embeddings: int = 1048576,
-        engram_config: EngramConfig | None = None,
+        # An explicit None builds the model without Engram.
+        engram_config: EngramConfig | None = DEFAULT_ENGRAM_CONFIG,
         engram_file: str = "engram.json",
         tanh_bf16_file: str = "tanh_bf16.npz",
         numerical_contract: NumericalContract | None = None,

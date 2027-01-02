@@ -77,6 +77,7 @@ def test_reduced_geometry_and_explicit_bf16_contract() -> None:
         num_hidden_layers=2,
         final_layer_global=False,
         numerical_contract={"fp8_gemms": "off"},
+        engram_config=None,
     )
     assert not config.is_global_layer(1)
     assert config.global_mla_latent_dim == 32
@@ -97,16 +98,7 @@ def test_unsupported_semantic_settings_raise() -> None:
 
 def test_released_checkpoint_layout_on_meta() -> None:
     """Guard the shapes and precision of the complete released model without allocating its tables."""
-    config = River1Config(
-        dtype="bfloat16",
-        engram_config={
-            "layers": [1, 30],
-            "dim": 160,
-            "heads": 8,
-            "max_ngram": 4,
-            "table_rows": {"1": 733337300, "30": 733351712},
-        },
-    )
+    config = River1Config(dtype="bfloat16")
     with torch.device("meta"):
         model = River1ForCausalLM(config)
     state = model.state_dict_adapter.to_hf(model.state_dict())

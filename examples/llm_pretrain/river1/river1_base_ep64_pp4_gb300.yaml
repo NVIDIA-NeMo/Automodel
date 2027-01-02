@@ -5,9 +5,9 @@
 # EP64 / PP4 / CP1 / TP1 / FSDP64, PP microbatch 2. Fixed 4096-token mock rows, random
 # initialization. Only the Engram hash metadata (engram.json) is read; no weights are loaded.
 #
-# Measured with --benchmark (16 nodes per NVLink domain, 3 warmup and 80 measured
-# steps): 31.72 s per step, 528,829 tokens/s (2,066 per GPU), 27.69% MFU
-# (692 model TFLOPs/s/GPU of the 2,500 GB300 BF16 peak), 220.8 GiB peak allocated per GPU.
+# Measured with --benchmark (16 nodes per NVLink domain, 3 warmup and 97 measured
+# steps): 31.64 s per step, 530,059 tokens/s (2,071 per GPU), 27.76% MFU
+# (694 model TFLOPs/s/GPU of the 2,500 GB300 BF16 peak), 220.8 GiB peak allocated per GPU.
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
@@ -40,12 +40,6 @@ model:
     _target_: nemo_automodel.components.models.river1.config.River1Config
     architectures: [River1ForCausalLM]
     dtype: bfloat16
-    engram_config:
-      dim: 160
-      heads: 8
-      max_ngram: 4
-      layers: [1, 30]
-      table_rows: {"1": 733337300, "30": 733351712}
   # Override with a local directory that holds engram.json.
   engram_source: riverai-org/River-1-Base
   revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc  # pragma: allowlist secret (public model commit SHA)
@@ -127,7 +121,7 @@ loss_fn:
 
 dataset:
   _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDatasetConfig
-  # Stop below the BOS, EOS and padding ids.
+  # Keep the special tokens at ids 128000 and 128001 out of the mock data.
   vocab_size: 128000
   seq_len: 4096
   include_position_ids: false
