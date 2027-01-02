@@ -849,3 +849,51 @@ def test_forked_tokenizer_is_safe_after_parent_encoding(
         assert os.environ.get("TOKENIZERS_PARALLELISM") == parent_setting
         """
     )
+
+
+def test_pack_dataset_does_not_mutate_input_samples():
+    """pack_dataset must not pop loss_mask or overwrite labels in caller-provided dicts."""
+    import copy
+
+    samples = [
+        {"input_ids": [1, 2, 3, 4], "labels": [1, 2, 3, 4], "loss_mask": [0, 1, 1, 0]},
+        {"input_ids": [5, 6], "labels": [5, 6], "loss_mask": [1, 0]},
+    ]
+    snapshot = copy.deepcopy(samples)
+
+    first_packed = pack_dataset(samples, split="train", packed_sequence_size=8)
+    assert samples == snapshot
+
+    second_packed = pack_dataset(samples, split="train", packed_sequence_size=8)
+    assert samples == snapshot
+    assert second_packed.to_list() == first_packed.to_list()
+    assert first_packed[0]["labels"][:4] == [-100, 2, 3, -100]
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_pack_dataset_repeated_calls_preserve_loss_mask_and_labels(cp_size: int):
+    """Re-packing an in-memory list[dict] with CP padding keeps inputs intact."""
+    import copy
+
+    samples = [
+        {"input_ids": [10, 11, 12], "labels": [10, 11, 12], "loss_mask": [0, 0, 1]},
+        {"input_ids": [20, 21, 22, 23], "labels": [20, 21, 22, 23], "loss_mask": [0, 1, 1, 0]},
+    ]
+    snapshot = copy.deepcopy(samples)
+
+    packed_1 = pack_dataset(samples, split="train", packed_sequence_size=16, cp_size=cp_size)
+    packed_2 = pack_dataset(samples, split="train", packed_sequence_size=16, cp_size=cp_size)
+
+    assert samples == snapshot
+    assert packed_2.to_list() == packed_1.to_list()
+
+
+def test_fill_labels_with_cross_entropy_ignore_idx_does_not_mutate_input():
+    from nemo_automodel.components.datasets.llm.packed_sequence import _fill_labels_with_cross_entropy_ignore_idx
+
+    original = [1, 2, 3, 4]
+    result = _fill_labels_with_cross_entropy_ignore_idx(original, [0, 1, 0, 1])
+
+    assert result == [-100, 2, -100, 4]
+    assert original == [1, 2, 3, 4]
+    assert result is not original
