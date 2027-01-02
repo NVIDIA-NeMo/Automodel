@@ -17,13 +17,13 @@ Complete the following setup steps before launching your first AutoModel job on 
 uv venv
 source .venv/bin/activate
 
-uv pip install "skypilot[gcp]==0.8.1"         # Google Cloud
-# uv pip install "skypilot[aws]==0.8.1"         # Amazon Web Services
-# uv pip install "skypilot[lambda]==0.8.1"      # Lambda Cloud
-# uv pip install "skypilot[kubernetes]==0.8.1"  # Any Kubernetes cluster
+uv pip install "skypilot[gcp]>=0.15"         # Google Cloud
+# uv pip install "skypilot[aws]>=0.15"         # Amazon Web Services
+# uv pip install "skypilot[lambda]>=0.15"      # Lambda Cloud
+# uv pip install "skypilot[kubernetes]>=0.15"  # Any Kubernetes cluster
 ```
 
-NeMo AutoModel's current launcher passes `detach_run` and `stream_logs` to `sky.launch()`. These SDK arguments are supported by SkyPilot 0.8.1 and were removed in later releases, so keep this version pin until the launcher is migrated to the newer SkyPilot API. Azure is not currently usable with this integration: `skypilot[azure]==0.8.1` no longer resolves because its `azure-cli` dependency requires unavailable `azure-batch` versions.
+SkyPilot 0.8.1 also works with the launcher. Azure needs pre-release dependencies (`uv pip install --prerelease=allow "skypilot[azure]>=0.15"`), and has not been tested with this integration.
 
 2. **Configure access** for your target infrastructure, then verify:
 
@@ -96,7 +96,7 @@ model:
 
 | Field | Default | Description |
 |---|---|---|
-| `cloud` | *(required)* | Cloud provider supported by the pinned install: `aws`, `gcp`, `lambda`, or `kubernetes`. The config accepts `azure`, but its required 0.8.1 connector does not currently resolve. |
+| `cloud` | *(required)* | Cloud provider: `aws`, `gcp`, `lambda`, or `kubernetes`. The config also accepts `azure`, which has not been tested. |
 | `accelerators` | `T4:1` | GPU type and count per node, e.g. `A100:8`, `V100:4` |
 | `num_nodes` | `1` | Number of VMs for distributed training |
 | `use_spot` | `true` | Use spot/preemptible instances |
@@ -180,7 +180,7 @@ The launcher's local `job_dir` contains only the timestamped `job_config.yaml` s
    - **file_mounts** — the job config uploaded to `/tmp/automodel_job_config.yaml`.
    - **setup** — defaults to `cd ~/sky_workdir && pip install -e . --quiet`. A non-empty custom `setup:` value replaces this command rather than being appended, so the override must include any required package installation.
    - **run** — a `torchrun` command pointing at the recipe script and config.
-4. `sky.launch()` provisions the VM, runs setup, then executes training. With `detach_run=True`, it returns after job submission without streaming execution logs; use `sky logs` to follow progress.
+4. `sky.launch()` provisions the VM, runs setup, then executes training. The launcher waits until the job is submitted, without streaming its logs; use `sky logs` to follow progress.
 
 ## Customize Configuration
 
