@@ -121,7 +121,25 @@ class _AllReduceSecondSum(torch.autograd.Function):
         second: torch.Tensor,
         group: torch.distributed.ProcessGroup | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Reduce ``first`` (detached) and ``second`` in one ``SUM`` collective."""
+        """Reduce a detached teacher tensor and a student tensor in one ``SUM`` collective.
+
+        Args:
+            ctx: Autograd context storing ``group`` for the backward pass.
+            first: Local ``[tokens, 1]`` teacher denominator contribution on the
+                same device as ``second``, with matching token order across
+                ``group``. Always treated as detached in forward and backward.
+            second: Local ``[tokens, 1]`` student denominator contribution on the
+                same device as ``first``, with matching token order across
+                ``group``.
+            group: Tensor-parallel process group over which to sum both columns.
+
+        Returns:
+            Tuple ``(reduced_first, reduced_second)`` of two disjoint
+            ``[tokens, 1]`` column views (offsets 0 and 1, strides ``[2, 1]``)
+            sharing storage of one newly allocated ``[tokens, 2]`` buffer in
+            ``torch.promote_types(first.dtype, second.dtype)``. Neither output
+            aliases any input tensor.
+        """
         ctx.group = group
         out_dtype = torch.promote_types(first.dtype, second.dtype)
         stacked = torch.cat((first.detach().to(out_dtype), second.to(out_dtype)), dim=-1)
@@ -130,7 +148,19 @@ class _AllReduceSecondSum(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: _ReduceGroupCtx, *grad_outputs: torch.Tensor | None) -> tuple[None, torch.Tensor | None, None]:
-        """All-reduce only ``second``'s incoming gradient over ``group``."""
+        """All-reduce only ``second``'s incoming gradient over ``group``.
+
+        Args:
+            ctx: Autograd context carrying ``group``.
+            *grad_outputs: Two-element tuple ``(grad_first, grad_second)`` of
+                local ``[tokens, 1]`` gradients matching the forward column
+                views. ``grad_first`` is ignored.
+
+        Returns:
+            ``(None, reduced_grad_second, None)``, where ``reduced_grad_second``
+            is a newly allocated contiguous copy summed over ``group`` (or
+            ``None`` if ``grad_second`` is ``None``).
+        """
         _, grad_second = grad_outputs
         if grad_second is not None:
             grad_second = grad_second.clone(memory_format=torch.contiguous_format)
@@ -141,7 +171,7 @@ class _AllReduceSecondSum(torch.autograd.Function):
 def _kl_forward_tp(
     t_logits: torch.Tensor,
     s_logits: torch.Tensor,
-    tp_group: torch.distributed.ProcessGroup,
+    tp_group: torch.distributed.ProcessGroup | None,
 ) -> torch.Tensor:
     """Compute per-token forward KL with tensor parallelism.
 
@@ -150,7 +180,8 @@ def _kl_forward_tp(
             teacher vocabulary shard.
         s_logits: Tensor of shape ``[tokens, local_vocab]`` containing the local
             student vocabulary shard.
-        tp_group: Process group spanning the tensor-parallel ranks.
+        tp_group: Process group spanning the tensor-parallel ranks (or ``None``
+            for the default process group).
 
     Returns:
         Tensor of shape ``[tokens]`` containing per-token forward KL. The local
@@ -184,6 +215,7 @@ def _kl_forward_tp(
         denom_student = dist_nn_func.all_reduce(denom_student, op=torch.distributed.ReduceOp.SUM, group=tp_group)
     else:
         denom_teacher, denom_student = _AllReduceSecondSum.apply(denom_teacher, denom_student, tp_group)
+        denom_teacher = denom_teacher.detach()
 
     teacher_log_prob = output_teacher - torch.log(denom_teacher.clamp(min=1e-12))
     student_log_prob = output_student - torch.log(denom_student.clamp(min=1e-12))

@@ -23,6 +23,7 @@ import sys
 import pytest
 import torch
 import torch.distributed as dist
+import torch.distributed.nn.functional as dist_nn_func
 import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.distributed.device_mesh import init_device_mesh
@@ -74,8 +75,53 @@ def test_all_reduce_second_sum_does_not_mutate_inputs(monkeypatch):
     assert torch.equal(a, a_copy)
     assert torch.equal(b.detach(), b_copy)
     assert out_a.shape == (8, 1) and out_b.shape == (8, 1)
+    assert out_a.untyped_storage().data_ptr() == out_b.untyped_storage().data_ptr()
+    assert out_a.storage_offset() == 0 and out_b.storage_offset() == 1
     out_b.sum().backward()
     assert b.grad is not None and torch.equal(b.grad, torch.ones_like(b))
+
+
+def test_kl_forward_tp_detaches_frozen_teacher_denom_and_preserves_trainable_fallback(monkeypatch):
+    """Frozen teacher path severs the teacher denom autograd edge; trainable teacher still gets gradients."""
+    monkeypatch.setattr(dist, "all_reduce", lambda *a, **k: None)
+    monkeypatch.setattr(dist_nn_func, "all_reduce", lambda x, **k: x)
+
+    orig_apply = _AllReduceSecondSum.apply
+    fused_calls = 0
+
+    def spy_apply(first: torch.Tensor, second: torch.Tensor, group: dist.ProcessGroup | None):
+        nonlocal fused_calls
+        fused_calls += 1
+        return orig_apply(first, second, group)
+
+    monkeypatch.setattr(_AllReduceSecondSum, "apply", spy_apply)
+
+    orig_log = torch.log
+    denom_requires_grad_at_log: list[bool] = []
+
+    def spy_log(x: torch.Tensor) -> torch.Tensor:
+        if fused_calls > 0 and not denom_requires_grad_at_log:
+            denom_requires_grad_at_log.append(x.requires_grad)
+        return orig_log(x)
+
+    monkeypatch.setattr(torch, "log", spy_log)
+
+    # Frozen teacher: teacher denom is detached immediately so teacher_log_prob has no autograd graph.
+    t_frozen = torch.randn(8, 16, dtype=torch.float32)
+    s_student = torch.randn(8, 16, dtype=torch.float32, requires_grad=True)
+    loss_frozen = _kl_forward_tp(t_frozen, s_student, None)
+    loss_frozen.sum().backward()
+    assert fused_calls == 1
+    assert denom_requires_grad_at_log == [False]
+    assert s_student.grad is not None
+
+    # Trainable teacher: falls back cleanly without calling _AllReduceSecondSum and propagates teacher grads.
+    t_train = torch.randn(8, 16, dtype=torch.float32, requires_grad=True)
+    s_train = torch.randn(8, 16, dtype=torch.float32, requires_grad=True)
+    loss_train = _kl_forward_tp(t_train, s_train, None)
+    loss_train.sum().backward()
+    assert fused_calls == 1
+    assert t_train.grad is not None and s_train.grad is not None
 
 
 def _tp_fusion_worker(rank: int, world_size: int, init_file: str) -> None:
