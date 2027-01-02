@@ -25,6 +25,7 @@ import nemo_automodel.components.training.utils as training_utils
 from nemo_automodel.components.training.utils import (
     ScopedModuleOffloading,
     _all_reduce_scalar,
+    _foreach_div_by_device_and_dtype,
     clip_grad_norm,
     count_tail_padding,
     get_expert_tp_replication_factor,
@@ -35,6 +36,22 @@ from nemo_automodel.components.training.utils import (
 # Over the default 5s budget on purpose: this module spawns worker processes; every child re-imports torch from scratch.
 # Shrink the work or the process count before raising this further.
 pytestmark = pytest.mark.timeout(70)
+
+
+@pytest.mark.parametrize("divisor", [2.0, 3.0, 72.0, 0.001])
+def test_gradient_division_matches_the_per_tensor_division_bit_for_bit(divisor):
+    """The pipeline and expert-parallel scalings divide like ``div_`` on each gradient, as before."""
+    devices = ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+    dtypes = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+    gradients = [torch.linspace(-3, 3, 4099, device=device).to(dtype) for device in devices for dtype in dtypes]
+    gradients += [torch.linspace(-1, 1, 64).to(torch.bfloat16)[::2], torch.empty(0)]
+    expected = [gradient.clone().div_(divisor) for gradient in gradients]
+
+    _foreach_div_by_device_and_dtype(gradients, divisor)
+
+    for actual, reference in zip(gradients, expected, strict=True):
+        assert actual.dtype == reference.dtype
+        assert torch.equal(actual, reference)
 
 
 def test_docstring_example():

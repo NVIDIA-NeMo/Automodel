@@ -16,9 +16,30 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nemo_automodel.components.moe.layers import _clamped_swiglu_act
+from nemo_automodel.components.moe.layers import MLP, _clamped_swiglu_act
 
 pytestmark = pytest.mark.timeout(600)  # one inductor graph compiles on the CPU
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"))],
+)
+def test_relu2_mlp_matches_the_eager_chain(device):
+    """The non-gated MLP returns the eager chain's output and input gradient bit for bit."""
+    torch.manual_seed(4)
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    mlp = MLP(dim=64, inter_dim=128, backend="torch", dtype=dtype, activation="relu2").to(device)
+    x = torch.randn(3, 32, 64, device=device).to(dtype).requires_grad_(True)
+    out = mlp(x)
+    out.float().sum().backward()
+
+    x_e = x.detach().clone().requires_grad_(True)
+    ref = mlp.down_proj(F.relu(mlp.up_proj(x_e)).pow(2))
+    ref.float().sum().backward()
+
+    assert torch.equal(out, ref)
+    assert torch.equal(x.grad, x_e.grad)
 
 
 def _eager(gate, up, limit):
