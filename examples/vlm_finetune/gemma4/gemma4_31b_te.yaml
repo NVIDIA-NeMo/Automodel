@@ -15,6 +15,9 @@
 # Fine-tuning Gemma4 31B (dense) with TransformerEngine DotProductAttention (FlashAttention-3).
 # attn_implementation: te  injects TE into all self_attn modules post-init,
 # enabling FA3 kernels and ~29-40% prefill throughput improvement at long sequences.
+# With image batches the sliding-attention layers (50 of 60 for 31B) fall back to native SDPA, because
+# Gemma4 31B uses same-image bidirectional attention there, which TE's causal kernel cannot express.
+# The speed-up above therefore applies to the remaining layers and to text-only batches.
 # Requires 8 GPUs (FSDP2 with activation checkpointing).
 #
 # torchrun --nproc-per-node=8 examples/vlm_finetune/finetune.py \
