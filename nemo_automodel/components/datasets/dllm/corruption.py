@@ -246,6 +246,7 @@ def corrupt_mix(
     u = torch.rand((B, L), device=device, generator=generator)
     supervised = loss_mask.bool()
     absorbed = (u < mask_prob) & supervised
+    absorbed &= input_ids != mask_token_id
     transitioned = (u >= mask_prob) & (u < channel_split) & supervised
     transitioned &= input_ids != mask_token_id
 
