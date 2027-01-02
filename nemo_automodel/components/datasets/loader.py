@@ -793,6 +793,7 @@ class ParallelAwareDataloader(StatefulDataLoader):
         super().__init__(dataset, collate_fn=collate_fn, **loader_kwargs)
         self.dp_rank = dp_rank
         self.dp_world_size = dp_world_size
+        self.channel_names: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -1028,10 +1029,12 @@ class DataloaderConfig:
                 )
 
             build_scope = dataset_build_context or nullcontext()
+            channel_names = None
             if packing is not None and (cache_dir := packing._effective_cache_dir) is not None:
                 # The first rank packs and publishes while the others wait, then they load its entry.
                 with build_scope:
                     dataset = self._build_dataset(tokenizer=tokenizer)
+                    channel_names = getattr(dataset, "channel_names", None)
                     # Dataset construction may apply a chat-template override to the tokenizer.
                     packing = replace(packing, cache_dir=self._packing_cache_dir(cache_dir, tokenizer))
                     dataset, collate_override = pack(dataset)
@@ -1039,6 +1042,7 @@ class DataloaderConfig:
                 # Every rank packs for itself, so only dataset construction is ordered.
                 with build_scope:
                     dataset = self._build_dataset(tokenizer=tokenizer)
+                    channel_names = getattr(dataset, "channel_names", None)
                 dataset, collate_override = pack(dataset)
 
             # Collate: packing override -> custom collate_fn -> shared default.
@@ -1067,7 +1071,7 @@ class DataloaderConfig:
                     dataset_len=len(dataset), rank=dp_rank, world_size=dp_world_size
                 )
 
-            return ParallelAwareDataloader(
+            loader = ParallelAwareDataloader(
                 dataset,
                 dp_rank=dp_rank,
                 dp_world_size=dp_world_size,
@@ -1085,6 +1089,9 @@ class DataloaderConfig:
                 prefetch_factor=self.prefetch_factor,
                 drop_last=self.drop_last,
             )
+            if channel_names is not None:
+                loader.channel_names = channel_names
+            return loader
 
 
 __all__ = [

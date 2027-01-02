@@ -99,6 +99,7 @@ def _differentiate_chunks(
     *,
     grad_out: torch.Tensor,
     loss_sum: torch.Tensor | None = None,
+    per_token_loss: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Differentiate local token chunks against a dense, unsharded projection.
 
@@ -112,6 +113,7 @@ def _differentiate_chunks(
         compute_loss: Per-chunk function returning FP32 losses of shape [chunk_tokens].
         grad_out: Upstream loss gradients of shape [tokens].
         loss_sum: Optional FP32 scalar updated in place with each chunk's detached loss sum.
+        per_token_loss: Optional FP32 tensor of shape [tokens] populated with detached per-token losses.
 
     Returns:
         Gradients in input order, or None for each frozen input. The hidden gradient matches hidden's shape and
@@ -129,8 +131,12 @@ def _differentiate_chunks(
             local_hidden = hidden[start:end].detach().requires_grad_(hidden.requires_grad)
             inputs = [x for x in (local_hidden, local_weight) if x.requires_grad]
             loss = compute_loss(local_hidden, local_weight, labels[start:end])
-            if loss_sum is not None:
-                loss_sum.add_(loss.detach().sum())
+            if loss_sum is not None or per_token_loss is not None:
+                detached_loss = loss.detach()
+                if loss_sum is not None:
+                    loss_sum.add_(detached_loss.sum())
+                if per_token_loss is not None:
+                    per_token_loss[start:end] = detached_loss
             grads = torch.autograd.grad(loss, inputs, grad_out[start:end])
             if grad_hidden is not None:
                 grad_hidden[start:end] = grads[0]
@@ -151,6 +157,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
         chunk_len: int,
         compute_loss: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
         precompute_grads: bool,
+        per_token_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute chunk losses without retaining logits.
 
@@ -162,6 +169,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
             chunk_len: Maximum token rows per projection.
             compute_loss: Eager or compiled per-chunk loss including any output cast.
             precompute_grads: Compute the gradients of the summed loss in forward.
+            per_token_out: Optional FP32 tensor shaped [tokens] populated when ``precompute_grads`` is True.
 
         Returns:
             FP32 scalar with precomputed gradients, otherwise FP32 losses shaped [tokens].
@@ -177,6 +185,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 compute_loss,
                 grad_out=torch.ones_like(loss).expand_as(labels),
                 loss_sum=loss,
+                per_token_loss=per_token_out,
             )
             ctx.save_for_backward(grad_hidden, grad_weight)
             ctx.weight_dtype = weight.dtype
@@ -196,7 +205,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(
         ctx: Any, grad_out: torch.Tensor
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None, None]:
         """Scale saved gradients or recompute each token chunk.
 
         Args:
@@ -207,7 +216,7 @@ class _ChunkedLinearCE(torch.autograd.Function):
 
         Returns:
             Hidden and weight gradients in the respective input shapes and dtypes, or None for frozen inputs,
-            followed by four None entries. No input is mutated.
+            followed by five None entries. No input is mutated.
         """
         if ctx.precompute_grads:
             grad_hidden, grad_weight = ctx.saved_tensors
@@ -218,13 +227,22 @@ class _ChunkedLinearCE(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
             )
 
         hidden, weight, labels = ctx.saved_tensors
         grad_hidden, grad_weight = _differentiate_chunks(
             hidden, weight, labels, ctx.chunk_len, ctx.compute_loss, grad_out=grad_out
         )
-        return grad_hidden, grad_weight.to(weight.dtype) if grad_weight is not None else None, None, None, None, None
+        return (
+            grad_hidden,
+            grad_weight.to(weight.dtype) if grad_weight is not None else None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
 
 
 class ChunkedCrossEntropy(LinearCrossEntropy):
@@ -350,6 +368,7 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
         mask: torch.Tensor | None = None,
         logits_dtype: torch.dtype | None = None,
         lm_head: LMHead | None = None,
+        on_per_token_loss: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         """Compute CE directly from hidden states, with no full-logit allocation.
 
@@ -370,6 +389,8 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
                 hidden states are converted per chunk, never the full weight.
             lm_head: The model's ``LMHead``, whose ``project`` each chunk calls with the
                 materialized weight; None projects like a plain bias-free linear head.
+            on_per_token_loss: Optional observer receiving detached unweighted per-token
+                losses shaped like ``labels`` before ``loss_weights`` or reduction.
 
         Returns:
             FP32 scalar, or losses shaped [...] for reduction="none". Inputs
@@ -406,10 +427,13 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
                 and torch.get_autocast_dtype(hidden.device.type) == torch.float16
             )
         )
+        per_token_out: torch.Tensor | None = None
         if precompute:
             rows = torch.where(targets != self.ignore_index)[0]
             hidden = hidden.index_select(0, rows)
             targets = targets.index_select(0, rows)
+            if on_per_token_loss is not None:
+                per_token_out = torch.empty(targets.shape, dtype=torch.float32, device=hidden.device)
         losses = _ChunkedLinearCE.apply(
             hidden,
             weight,
@@ -417,9 +441,18 @@ class ChunkedCrossEntropy(LinearCrossEntropy):
             self.chunk_len,
             partial(self._compute_loss, ignore_index=self.ignore_index, logits_dtype=logits_dtype, lm_head=lm_head),
             precompute,
+            per_token_out,
         )
         if not precompute:
             losses = losses.reshape(labels.shape)
+        if on_per_token_loss is not None:
+            if precompute:
+                assert per_token_out is not None
+                full_losses = torch.zeros(labels.numel(), dtype=torch.float32, device=hidden.device)
+                full_losses.index_copy_(0, rows, per_token_out)
+                on_per_token_loss(full_losses.reshape(labels.shape))
+            else:
+                on_per_token_loss(losses.detach())
         if loss_weights is not None:
             losses = losses * loss_weights.to(device=losses.device, dtype=torch.float32)
         if self.reduction == "none":

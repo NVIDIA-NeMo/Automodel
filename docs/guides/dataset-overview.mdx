@@ -253,6 +253,39 @@ dataset:
 See the [Function Calling guide](/recipes-e2e-examples/function-calling) for an end-to-end example with FunctionGemma.
 For a small reasoning-style chat SFT starting point, see [qwen2_5_0p5b_instruct_fineproofs_chat.yaml](https://github.com/NVIDIA-NeMo/Automodel/blob/main/examples/llm_finetune/qwen/qwen2_5_0p5b_instruct_fineproofs_chat.yaml).
 
+#### Track training loss by channel
+
+When fine-tuning on a mixture of chat datasets, use a channel to identify each
+sample's source or task. For example, a JSONL row can label a coding task with
+the top-level field `channel`.
+
+```json
+{"channel":"code","messages":[{"role":"user","content":"How do I count items in a Python list?"},{"role":"assistant","content":"Use len(items)."}]}
+```
+
+Add this top-level section to an LLM `train_ft.py` recipe that uses `ChatDataset`.
+Tracking is disabled by default. Set `channel_key` to the column that identifies
+the channel. Missing, null, or blank values use `default_channel`.
+
+```yaml
+channel_loss:
+  enabled: true
+  channel_key: channel
+  default_channel: default
+```
+
+For each optimizer step, the recipe combines all microbatches across data and
+context parallel ranks. For the example above, `tokens_code` counts supervised
+tokens and `loss_code` is their mean cross-entropy. If a channel has no supervised
+tokens in a step, its count is zero and its loss is omitted. Tracking leaves the
+training objective unchanged and applies only to training batches.
+
+Use a loss function that accepts `on_per_token_loss` with `reduction: sum`.
+Pipeline parallelism is unsupported. Custom datasets must expose the same ordered
+`channel_names` on every rank and provide one-based `channel_id` values per sample
+or `channel_ids` per packed document or token. ID zero is reserved for ignored
+positions. An invalid ID on a supervised token stops training before the optimizer update.
+
 ### Retrieval Fine-Tuning
 - Dataset config for corpus ID JSON, `hf://` AutoModel-schema sources, and inline JSONL:
   `nemo_automodel.components.datasets.llm.retrieval_dataset.RetrievalDatasetConfig`

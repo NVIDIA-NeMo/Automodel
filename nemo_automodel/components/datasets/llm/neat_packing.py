@@ -323,4 +323,10 @@ def neat_pack_dataset(
 
     logger.info("Total number of packs created: %d", len(bins))
     # An explicit fingerprint: without one, Dataset() pickles and hashes the whole packed table.
-    return Dataset(pa.Table.from_batches(batches, schema=schema), fingerprint=generate_random_fingerprint())
+    packed = pa.Table.from_batches(batches, schema=schema)
+    if "channel_id" in table.column_names:
+        # The knapsack reorders documents and may drop long samples.
+        channels = table.column("channel_id").take(order).combine_chunks()
+        offsets = np.concatenate(([0], per_pack.cumsum()))
+        packed = packed.append_column("channel_ids", pa.LargeListArray.from_arrays(offsets, channels))
+    return Dataset(packed, fingerprint=generate_random_fingerprint())

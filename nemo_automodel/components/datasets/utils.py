@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import math
+from numbers import Integral
+from typing import Any
 
 import numpy as np
 import torch
@@ -131,6 +133,7 @@ def get_pad_token_from_key(val: str, pad_token_ids: dict[str, int] | None = None
         "labels": -100,
         "attention_mask": 0,
         "loss_mask": 0,
+        "channel_ids": 0,
         "input_ids": 0,
     }
     if pad_token_ids is None:
@@ -156,6 +159,46 @@ def make_attention_mask_from_labels(ids: list[int], ignore_token: int = -100) ->
         ans = ans + [0] * (len(ids) - len(ans))
     assert len(ans) == len(ids)
     return ans
+
+
+def channel_id_or_zero(value: Any) -> int:
+    """Keep valid positive integer channel IDs and map malformed values to ``0``.
+
+    Validate before Arrow or tensor construction can promote booleans to integers
+    or truncate floats. Zero is safe on padding and fails on supervised tokens
+    after all ranks have reduced their counters.
+
+    Args:
+        value: Scalar integer or scalar ``int32``/``int64`` tensor of shape ``[]``.
+
+    Returns:
+        Positive 1-based channel ID in ``1..2**63 - 1``, or ``0`` if invalid.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.ndim or value.dtype not in (torch.int32, torch.int64):
+            return 0
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        return 0
+    number = int(value)
+    return number if 0 < number < 2**63 else 0
+
+
+def _channel_row(values: Any) -> list[int]:
+    """Validate a single row of per-document channel IDs before padding or indexing.
+
+    Args:
+        values: 1-D ``torch.Tensor`` or ``np.ndarray`` of shape ``[num_docs]``,
+            or a list/tuple of scalar integer channel IDs.
+
+    Returns:
+        List of validated non-negative integer channel IDs (``[0]`` if malformed).
+    """
+    if isinstance(values, (torch.Tensor, np.ndarray)) and values.ndim != 1:
+        return [0]
+    if not isinstance(values, (list, tuple, torch.Tensor, np.ndarray)):
+        return [0]
+    return [channel_id_or_zero(item) for item in values]
 
 
 def default_collater(
@@ -195,10 +238,42 @@ def default_collater(
     # value: list[list[int]] (e.g., [[1, 2, 3], [4, 5, 6]])
     ans = {}
     scalar_keys = set()
-    for key in batch[0].keys():
+    # A custom dataset may omit channel metadata on the first sample.
+    keys = list(batch[0])
+    for field in ("channel_id", "channel_ids"):
+        if field not in batch[0] and any(field in row for row in batch[1:]):
+            keys.append(field)
+    for key in keys:
         if key == "___PAD_TOKEN_IDS___":
             continue
-        values = extract_key_from_dicts(batch, key)
+        if key in ("channel_id", "channel_ids"):
+            values = [row.get(key) for row in batch]
+            if all(isinstance(v, torch.Tensor) and v.ndim > 0 for v in values):
+                # Validate before cat can promote a boolean tensor to an integer one.
+                values = [
+                    v if v.dtype in (torch.int32, torch.int64) else torch.zeros_like(v, dtype=torch.long)
+                    for v in values
+                ]
+                if key == "channel_id" and all(v.ndim == 1 for v in values):
+                    # Each vector already indexes the rows of one prebatched record.
+                    # Keep the concatenated IDs flat through the final batchify pass.
+                    # A short vector must not shift IDs across record boundaries
+                    # when another record happens to supply extra IDs.
+                    for i, (row, vector) in enumerate(zip(batch, values, strict=True)):
+                        labels = row.get("labels")
+                        if isinstance(labels, torch.Tensor):
+                            size = labels.shape[0] if labels.ndim > 1 else 1
+                            if vector.numel() != size:
+                                values[i] = vector.new_zeros(size)
+                    ans[key] = torch.cat(values)
+                    scalar_keys.add(key)
+                    continue
+            elif key == "channel_id":
+                values = [channel_id_or_zero(v) for v in values]
+            else:
+                values = [_channel_row(row) for row in values]
+        else:
+            values = extract_key_from_dicts(batch, key)
         if all(isinstance(v, torch.Tensor) and v.ndim > 0 for v in values):
             # Pre-batched fields: each value is a [batch_size, seq_len] tensor; concatenate along the
             # batch dim rather than treating it as a ragged list[int] to be padded.
@@ -336,17 +411,18 @@ def packed_sequence_thd_collater(batch):
             if pad_amount > 0:
                 input_ids = list(input_ids) + [input_ids_pad] * pad_amount
                 labels = list(labels) + [-100] * pad_amount
-            unpacked.append(
-                {
-                    "input_ids": input_ids,
-                    "labels": labels,
-                    # seq_lens_padded must cover the full padded length so that
-                    # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
-                    "seq_lens": [actual_len],
-                    "seq_lens_padded": [max_len],
-                    "position_ids": list(range(max_len)),
-                }
-            )
+            entry = {
+                "input_ids": input_ids,
+                "labels": labels,
+                # seq_lens_padded must cover the full padded length so that
+                # cu_seqlens_padded[-1] == total_tokens in the downstream THD pipeline.
+                "seq_lens": [actual_len],
+                "seq_lens_padded": [max_len],
+                "position_ids": list(range(max_len)),
+            }
+            if "channel_id" in item:
+                entry["channel_ids"] = [item["channel_id"]]
+            unpacked.append(entry)
         batch = unpacked
 
     tokens = batchify(torch.stack([torch.tensor(x["input_ids"]) for x in batch]))
@@ -356,7 +432,7 @@ def packed_sequence_thd_collater(batch):
     seq_lens = batchify(torch.LongTensor(pad_within_micro([x["seq_lens"] for x in batch], -1000)))
     seq_lens_padded = batchify(torch.LongTensor(pad_within_micro([x["seq_lens_padded"] for x in batch], -1000)))
 
-    return {
+    out = {
         "input_ids": tokens,
         "labels": labels,
         "position_ids": position_ids,
@@ -364,6 +440,10 @@ def packed_sequence_thd_collater(batch):
         "seq_lens_padded": seq_lens_padded,
         "qkv_format": "thd",
     }
+    if any("channel_ids" in row for row in batch):
+        channels = [_channel_row(row.get("channel_ids", [0] * len(row["seq_lens"]))) for row in batch]
+        out["channel_ids"] = batchify(torch.LongTensor(pad_within_micro(channels, 0)))
+    return out
 
 
 def pack_features_for_thd(features: list[dict], *, ignore_index: int = -100) -> dict:
@@ -482,6 +562,9 @@ def neat_packed_collater(
         Model entry flattens these into [tokens] indices into batch * sequence
         and [documents + 1] boundaries over the unpadded token stream. These
         are not physical offsets for pre-packed THD buffers.
+        When any input pack supplies ``channel_ids``, also emits int64
+        ``channel_ids`` of shape [batch, sequence] holding 1-based channel IDs
+        on document tokens and 0 on padding or out-of-range document slots.
     """
     packing = resolve_packing_contract(packing, attn_implementation)
     if not batch:
@@ -512,6 +595,15 @@ def neat_packed_collater(
     if packing.return_packed_sequence_metadata:
         result.update(build_packed_sequence_metadata(attention_mask))
     # Original boundaries are data, including when a pack contains one document.
+    if any("channel_ids" in row for row in batch):
+        # Document IDs are one-based and zero denotes padding, including internal THD gaps.
+        mapped_channels = []
+        for row, doc_ids in zip(batch, attention_mask, strict=True):
+            lookup = torch.tensor([0, *_channel_row(row.get("channel_ids"))], dtype=torch.long)
+            indices = doc_ids.long()
+            safe_indices = indices.masked_fill((indices < 0) | (indices >= lookup.numel()), 0)
+            mapped_channels.append(lookup[safe_indices])
+        result["channel_ids"] = torch.stack(mapped_channels)
     result["_packed_seq_ids"] = attention_mask
     return result
 

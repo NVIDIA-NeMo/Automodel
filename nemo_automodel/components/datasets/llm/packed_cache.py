@@ -32,7 +32,7 @@ import shutil
 import socket
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypedDict
 from uuid import uuid4
 
 import pyarrow as pa
@@ -58,12 +58,27 @@ _LIBRARIES = ("datasets", "pyarrow", "tokenizers", "transformers")
 _ADDRESS_REPR = re.compile(r"<(?:[^<>\r\n]|<locals>)+ at 0x[0-9a-fA-F]+>")
 
 
+class TokenizedSample(TypedDict, total=False):
+    """Fields read by packing, including an optional per-sample channel ID.
+
+    The cache fingerprints only fields present in the row. Shifted examples
+    carry labels, while unshifted examples can carry a loss mask instead.
+    """
+
+    input_ids: list[int]
+    labels: list[int]
+    loss_mask: list[int]
+    attention_mask: list[int]
+    ___PAD_TOKEN_IDS___: dict[str, int]
+    channel_id: int
+
+
 class TokenizedSamples(Protocol):
     """Map-style dataset of tokenized samples: a length, and the sample at each index."""
 
     def __len__(self) -> int: ...
 
-    def __getitem__(self, index: int, /) -> Mapping[str, list[int]]: ...
+    def __getitem__(self, index: int, /) -> Mapping[str, list[int]] | TokenizedSample: ...
 
 
 def _require_process_independent(description: str) -> None:
@@ -159,7 +174,7 @@ def packed_dataset_key(
 ) -> str:
     """Return the cache key of packing ``dataset`` with ``settings``.
 
-    The key covers ``settings``, the number of samples, the token IDs, labels and optional loss masks of up to
+    The key covers ``settings``, the number of samples, the token IDs, labels, optional loss masks and channel IDs of up to
     ``_SAMPLED_ROWS`` evenly spaced samples, the source of the dataset packages that build samples and packs, and
     the versions of the libraries that tokenize and store them. It does not cover the dataset's configuration:
     each configuration keeps its entries in its own directory, from :func:`dataset_cache_dir`.
@@ -180,9 +195,11 @@ def packed_dataset_key(
     if isinstance(dataset, DatasetDict):
         if not isinstance(split, str) or split not in dataset:
             raise ValueError(f"packed_sequence.cache_dir needs a dataset split from {list(dataset)}, got {split!r}")
-        dataset = dataset[split]
+        samples = dataset[split]
+    else:
+        samples = dataset
     try:
-        n = len(dataset)
+        n = len(samples)
     except TypeError as error:
         raise TypeError(
             "packed_sequence.cache_dir needs a map-style dataset to key; unset cache_dir to pack a streaming dataset"
@@ -190,8 +207,8 @@ def packed_dataset_key(
     indices = sorted({round(i * (n - 1) / (_SAMPLED_ROWS - 1)) for i in range(_SAMPLED_ROWS)}) if n else []
     # Only the fields that packing reads, so metadata that Arrow cannot store does not fail the key.
     rows = [
-        {field: row[field] for field in ("input_ids", "labels", "loss_mask") if field in row}
-        for row in (dataset[index] for index in indices)
+        {field: row[field] for field in ("input_ids", "labels", "loss_mask", "channel_id") if field in row}
+        for row in (samples[index] for index in indices)
     ]
     rendered_settings = json.dumps(dict(settings), sort_keys=True)
     _require_process_independent(rendered_settings)

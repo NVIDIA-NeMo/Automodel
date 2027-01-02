@@ -246,6 +246,9 @@ def calculate_loss(loss_fn: nn.Module, **kwargs: Any) -> torch.Tensor:
     loss_weights = kwargs.pop("loss_weights", None)
     if loss_weights is not None:
         loss_fn_kwargs["loss_weights"] = loss_weights
+    on_per_token_loss = kwargs.pop("on_per_token_loss", None)
+    if on_per_token_loss is not None:
+        loss_fn_kwargs["on_per_token_loss"] = on_per_token_loss
     if isinstance(loss_fn, LinearCrossEntropy):
         model = kwargs.pop("model")
         unwrapped = model.module if isinstance(model, nn.parallel.DistributedDataParallel) else model

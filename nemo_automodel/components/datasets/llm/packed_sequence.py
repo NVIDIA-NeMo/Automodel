@@ -26,6 +26,8 @@ from datasets import Dataset, DatasetDict
 from datasets.fingerprint import generate_random_fingerprint
 from torch.nn import functional as F
 
+from nemo_automodel.components.datasets.utils import channel_id_or_zero
+
 logger = logging.getLogger(__name__)
 
 CROSS_ENTROPY_IGNORE_IDX = -100
@@ -67,7 +69,10 @@ def _rows_to_table(rows: list[dict]) -> pa.Table:
         A table with one row per sample and one column per key.
     """
     keys = dict.fromkeys(key for row in rows for key in row)
-    return Dataset.from_dict({key: [row.get(key) for row in rows] for key in keys}).data.table
+    columns = {key: [row.get(key) for row in rows] for key in keys}
+    if "channel_id" in columns:
+        columns["channel_id"] = [channel_id_or_zero(value) for value in columns["channel_id"]]
+    return Dataset.from_dict(columns).data.table
 
 
 def _tokenize_index_range(bounds: tuple[int, int]) -> pa.Table:
@@ -241,6 +246,8 @@ def _pad_pack(
         "seq_lens": original_seq_lens,
         "seq_lens_padded": padded_seq_lens,
     }
+    if "channel_ids" in pack:
+        padded_pack["channel_ids"] = torch.as_tensor(pack["channel_ids"], dtype=torch.long).clone()
 
     return padded_pack
 
@@ -255,6 +262,8 @@ def _convert_to_tensors(pack: PACK_TYPE) -> PACK_TYPE:
         "position_ids": torch.tensor(pack["position_ids"], dtype=torch.long),
         "seq_lens": torch.tensor(pack["seq_lens"], dtype=torch.long),
     }
+    if "channel_ids" in pack:
+        tensor_pack["channel_ids"] = torch.tensor(pack["channel_ids"], dtype=torch.long)
     return tensor_pack
 
 
@@ -331,6 +340,8 @@ def _split_and_add_pack(
         "position_ids": current_pack["position_ids"][:previous_sample_boundary],
         "seq_lens": current_pack["seq_lens"][:-1],
     }
+    if "channel_ids" in current_pack:
+        pack["channel_ids"] = current_pack["channel_ids"][:-1]
 
     # Process and add the pack
     packs.append(
@@ -353,6 +364,8 @@ def _split_and_add_pack(
         "position_ids": current_pack["position_ids"][previous_sample_boundary:],
         "seq_lens": [next_seq_len],
     }
+    if "channel_ids" in current_pack:
+        output_dict["channel_ids"] = current_pack["channel_ids"][-1:]
     return output_dict
 
 
@@ -454,6 +467,14 @@ def pack_dataset(
         current_pack["position_ids"] += [x % packed_sequence_size for x in range(len(input_ids))]
         # Always store original length in seq_lens
         current_pack["seq_lens"] += [seq_len]
+        # The first channel can appear after several completed packs. Backfill
+        # once, keeping the original schema when no sample has channel metadata.
+        if "channel_id" in sample and "channel_ids" not in current_pack:
+            for previous in packs:
+                previous["channel_ids"] = torch.zeros(len(previous["seq_lens"]), dtype=torch.long)
+            current_pack["channel_ids"] = [0] * (len(current_pack["seq_lens"]) - 1)
+        if "channel_ids" in current_pack:
+            current_pack["channel_ids"].append(channel_id_or_zero(sample.get("channel_id")))
 
         # If the current pack is over the packed_sequence_size, add it to packs and
         # retain any truncated or bumped samples for next pack

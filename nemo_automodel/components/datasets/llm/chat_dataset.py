@@ -17,14 +17,18 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, Union
+from typing import TYPE_CHECKING, Any, ClassVar, Dict, Iterator, List, Sequence, TypeAlias, Union
 
+from datasets import Dataset as HFDataset
 from datasets import DatasetDict, ReadInstruction, VerificationMode, load_dataset
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
+
+    from nemo_automodel.components.datasets.llm.packed_cache import TokenizedSample
 from torch.utils.data import Dataset
 
 from nemo_automodel.components.datasets.llm.formatting_utils import (
@@ -34,6 +38,56 @@ from nemo_automodel.components.datasets.llm.formatting_utils import (
     _validate_chat_template_kwargs,
     format_chat_template,
 )
+
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+def normalize_channel_name(value: Any, default_channel: str = "default") -> str:
+    """Normalize a raw dataset channel value to a non-empty string."""
+    if value is None:
+        return default_channel
+    text = str(value).strip()
+    return text if text else default_channel
+
+
+def extract_channel_vocabulary(
+    raw_dataset: HFDataset | DatasetDict | Sequence[JsonValue],
+    *,
+    channel_key: str = "channel",
+    default_channel: str = "default",
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Collect sorted unique channel names from a dataset and assign 1-based IDs.
+
+    ID ``0`` is reserved for padding/unassigned tokens so packed and CP-sharded
+    tensors can pad safely with zeros.
+
+    Args:
+        raw_dataset: Hugging Face dataset or split mapping, or a sequence of local JSON values.
+        channel_key: Column/field name holding per-sample string channel labels.
+        default_channel: Channel name used when the field is absent, ``None``, or blank.
+
+    Returns:
+        ``(channel_names, channel_to_id)`` where ``channel_names`` is sorted
+        deterministically across ranks and ``channel_to_id[name]`` is in ``1..len(names)``.
+    """
+    names_set: set[str] = set()
+    if isinstance(raw_dataset, HFDataset):
+        if channel_key in raw_dataset.column_names:
+            for value in raw_dataset[channel_key]:
+                names_set.add(normalize_channel_name(value, default_channel))
+        elif len(raw_dataset) > 0:
+            names_set.add(default_channel)
+    else:
+        for row in raw_dataset:
+            if isinstance(row, Mapping):
+                names_set.add(normalize_channel_name(row.get(channel_key), default_channel))
+            else:
+                names_set.add(default_channel)
+
+    if not names_set:
+        names_set.add(default_channel)
+    names = tuple(sorted(names_set))
+    return names, {name: idx + 1 for idx, name in enumerate(names)}
 
 
 def _is_hf_repo_id(val: str) -> bool:
@@ -394,6 +448,10 @@ class ChatDatasetConfig:
     empty reasoning block such as ``<think></think>``) from the loss mask."""
     chat_template_kwargs: dict[str, Any] | None = None
     """Extra chat template variables (e.g. ``{enable_thinking: false}``) for every render."""
+    channel_key: str | None = None
+    """Optional column name holding per-sample string channel labels for channel loss tracking."""
+    default_channel: str = "default"
+    """Fallback channel name when ``channel_key`` is enabled and a row omits or leaves it blank."""
 
     def build(self, *, tokenizer: "PreTrainedTokenizerBase | None") -> "ChatDataset":
         """Build a :class:`ChatDataset` from this :class:`ChatDatasetConfig` and a runtime tokenizer."""
@@ -414,6 +472,8 @@ class ChatDatasetConfig:
             mask_history=self.mask_history,
             unshifted=self.unshifted,
             skip_invalid_samples=self.skip_invalid_samples,
+            channel_key=self.channel_key,
+            default_channel=self.default_channel,
         )
 
 
@@ -427,6 +487,11 @@ class ChatDataset(Dataset):
     needed. The conversation is formatted via the tokenizer's chat template to
     produce `input_ids`, `labels`, and `attention_mask` suitable for SFT.
     """
+
+    channel_key: str | None = None
+    default_channel: str = "default"
+    channel_names: tuple[str, ...] | None = None
+    channel_to_id: dict[str, int] | None = None
 
     def __init__(
         self,
@@ -447,6 +512,8 @@ class ChatDataset(Dataset):
         skip_invalid_samples: bool = False,
         mask_generation_prompt: bool = False,
         chat_template_kwargs: dict[str, Any] | None = None,
+        channel_key: str | None = None,
+        default_channel: str = "default",
     ) -> None:
         """Load OpenAI-format chat rows and tokenize via the chat template.
 
@@ -512,6 +579,8 @@ class ChatDataset(Dataset):
         self.mask_history = mask_history
         self.unshifted = unshifted
         self.skip_invalid_samples = skip_invalid_samples
+        self.channel_key = channel_key
+        self.default_channel = default_channel
 
         self.dataset = _load_openai_messages(
             path_or_dataset_id,
@@ -521,16 +590,32 @@ class ChatDataset(Dataset):
             skip_invalid_samples=skip_invalid_samples,
         )
 
+        self.channel_names: tuple[str, ...] | None = None
+        self.channel_to_id: dict[str, int] | None = None
+        if self.channel_key is not None:
+            self.channel_names, self.channel_to_id = extract_channel_vocabulary(
+                self.dataset,
+                channel_key=self.channel_key,
+                default_channel=self.default_channel,
+            )
+
         # Ensure pad token presence for downstream padding
         eos_token_id = getattr(self.tokenizer, "eos_token_id", 0)
         self.pad_token_id = _add_pad_token(self.tokenizer)
         if self.pad_token_id is None:
             self.pad_token_id = eos_token_id
 
+    def _row_channel_id(self, row: Mapping[str, Any]) -> int | None:
+        """Resolve a row's integer channel ID when ``channel_key`` is configured."""
+        if self.channel_key is None or self.channel_to_id is None:
+            return None
+        name = normalize_channel_name(row.get(self.channel_key), self.default_channel)
+        return self.channel_to_id[name]
+
     def __len__(self) -> int:
         return len(self.dataset)
 
-    def __getitem__(self, idx: int) -> Dict[str, List[int]]:
+    def __getitem__(self, idx: int) -> TokenizedSample:
         row = self.dataset[idx]
         messages = row.get("messages")
         if messages is None and row.get("conversations") is not None:
@@ -577,4 +662,8 @@ class ChatDataset(Dataset):
             mask_generation_prompt=self.mask_generation_prompt,
             chat_template_kwargs=self.chat_template_kwargs,
         )
-        return sample
+        result: TokenizedSample = {**sample}
+        channel_id = self._row_channel_id(row)
+        if channel_id is not None:
+            result["channel_id"] = channel_id
+        return result
