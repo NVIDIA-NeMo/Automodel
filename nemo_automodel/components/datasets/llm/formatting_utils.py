@@ -253,8 +253,9 @@ def _build_multiturn_assistant_mask(
 
     Every tokenized prefix is validated against ``unpadded_full_ids`` (see
     :func:`_is_consistent_render_prefix`). A known trailing EOS may differ when
-    the prefix is rendered alone. Any other mismatch raises :class:`ValueError`
-    because prefix arithmetic cannot place the spans safely.
+    the prefix is rendered alone; a replaced EOS does not count toward the
+    boundary. Any other mismatch raises :class:`ValueError` because prefix
+    arithmetic cannot place the spans safely.
 
     ``template_kwargs`` (chat template arguments) apply to every render.
     """
@@ -282,7 +283,10 @@ def _build_multiturn_assistant_mask(
                     f"wraps assistant turns in {{% generation %}}...{{% endgeneration %}} so the "
                     f"tokenizer returns the assistant mask directly."
                 )
-            length_cache[k] = len(prefix_ids)
+            prefix_len = len(prefix_ids)
+            if prefix_ids != unpadded_full_ids[:prefix_len]:
+                prefix_len -= 1  # The only accepted mismatch is a replaced standalone EOS.
+            length_cache[k] = prefix_len
             if prefix_cache is not None:
                 prefix_cache[k] = prefix_ids
         return length_cache[k]
