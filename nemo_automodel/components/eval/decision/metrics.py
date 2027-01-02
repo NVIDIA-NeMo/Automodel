@@ -20,7 +20,7 @@ import json
 import math
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, NotRequired, Protocol, Sequence, TypeAlias, TypedDict
 
 
 class EvaluationTargetProtocol(Protocol):
@@ -47,6 +47,31 @@ class EvaluationTargetProtocol(Protocol):
         ...
 
 
+JsonValue: TypeAlias = str | int | float | bool | None | list["JsonValue"] | dict[str, "JsonValue"]
+
+
+class PredictionRow(TypedDict):
+    """One evaluated decision with aligned probabilities and metadata."""
+
+    record_id: str
+    question_id: str
+    option_ids: list[str]
+    probs: list[float]
+    pred: int
+    label: int
+    rewards: list[float] | None
+    meta: dict[str, JsonValue]
+
+
+class EvaluationSummary(TypedDict):
+    """Aggregate, per-question and sliced metrics with optional run metadata."""
+
+    overall: dict[str, float]
+    questions: dict[str, dict[str, float]]
+    slices: dict[str, dict[str, dict[str, float]]]
+    run: NotRequired[dict[str, str | int]]
+
+
 class DecisionEvaluator:
     """Accumulates per-question predictions and summarises them.
 
@@ -59,7 +84,7 @@ class DecisionEvaluator:
             raise ValueError("num_bins must be positive")
         self.slice_keys = tuple(slice_keys)
         self.num_bins = num_bins
-        self.rows: list[dict[str, Any]] = []
+        self.rows: list[PredictionRow] = []
 
     def add(
         self,
@@ -69,7 +94,7 @@ class DecisionEvaluator:
         probabilities: Sequence[float],
         label: int,
         rewards: Sequence[float] | None = None,
-        meta: dict[str, Any] | None = None,
+        meta: dict[str, JsonValue] | None = None,
     ) -> None:
         """Add one identified decision with probabilities in option_ids order.
 
@@ -132,7 +157,7 @@ class DecisionEvaluator:
                 )
 
     # ------------------------------------------------------------------------------------------------------------------
-    def _question_summary(self, rows: list[dict]) -> dict[str, float]:
+    def _question_summary(self, rows: list[PredictionRow]) -> dict[str, float]:
         labelled = [r for r in rows if r["label"] >= 0]
         out: dict[str, float] = {"n": float(len(rows))}
         if labelled:
@@ -142,15 +167,15 @@ class DecisionEvaluator:
                 sum((p - (i == r["label"])) ** 2 for i, p in enumerate(r["probs"])) for r in labelled
             ) / len(labelled)
             out["ece"] = self._ece(labelled)
-        rewarded = [r for r in rows if r["rewards"] is not None]
+        rewarded = [(r, rewards) for r in rows if (rewards := r["rewards"]) is not None]
         if rewarded:
-            out["reward"] = sum(r["rewards"][r["pred"]] for r in rewarded) / len(rewarded)
-            out["expected_reward"] = sum(sum(p * x for p, x in zip(r["probs"], r["rewards"])) for r in rewarded) / len(
-                rewarded
-            )
+            out["reward"] = sum(rewards[r["pred"]] for r, rewards in rewarded) / len(rewarded)
+            out["expected_reward"] = sum(
+                sum(p * x for p, x in zip(r["probs"], rewards)) for r, rewards in rewarded
+            ) / len(rewarded)
         return out
 
-    def _ece(self, rows: list[dict]) -> float:
+    def _ece(self, rows: list[PredictionRow]) -> float:
         bins: list[list[tuple[float, bool]]] = [[] for _ in range(self.num_bins)]
         for r in rows:
             conf = r["probs"][r["pred"]]
@@ -160,7 +185,7 @@ class DecisionEvaluator:
             len(b) / total * abs(sum(c for c, _ in b) / len(b) - sum(ok for _, ok in b) / len(b)) for b in bins if b
         )
 
-    def _exact_match(self, rows: list[dict]) -> float:
+    def _exact_match(self, rows: list[PredictionRow]) -> float:
         by_record: dict[str, bool] = {}
         for r in rows:
             if r["label"] < 0:
@@ -168,9 +193,9 @@ class DecisionEvaluator:
             by_record[r["record_id"]] = by_record.get(r["record_id"], True) and r["pred"] == r["label"]
         return sum(by_record.values()) / max(len(by_record), 1)
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self) -> EvaluationSummary:
         """Return ``{"overall": {...}, "questions": {qid: {...}}, "slices": {key: {value: {...}}}}``."""
-        by_question: dict[str, list[dict]] = defaultdict(list)
+        by_question: dict[str, list[PredictionRow]] = defaultdict(list)
         for r in self.rows:
             by_question[r["question_id"]].append(r)
         questions = {qid: self._question_summary(rows) for qid, rows in by_question.items()}
@@ -179,7 +204,7 @@ class DecisionEvaluator:
         overall["records"] = float(len({r["record_id"] for r in self.rows}))
         slices: dict[str, dict[str, dict[str, float]]] = {}
         for key in self.slice_keys:
-            groups: dict[str, list[dict]] = defaultdict(list)
+            groups: dict[str, list[PredictionRow]] = defaultdict(list)
             for r in self.rows:
                 groups[str(r["meta"].get(key))].append(r)
             slices[key] = {
@@ -188,12 +213,12 @@ class DecisionEvaluator:
             }
         return {"overall": overall, "questions": questions, "slices": slices}
 
-    def predictions(self) -> list[dict[str, Any]]:
+    def predictions(self) -> list[PredictionRow]:
         """Return the accumulated identified decisions and their aligned probabilities."""
         return list(self.rows)
 
 
-def save_summary(summary: dict[str, Any], path: str | Path) -> None:
+def save_summary(summary: EvaluationSummary, path: str | Path) -> None:
     """Write a :meth:`DecisionEvaluator.summary` dictionary as JSON."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

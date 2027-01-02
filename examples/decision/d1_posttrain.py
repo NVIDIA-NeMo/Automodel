@@ -47,7 +47,7 @@ from nemo_automodel.components.datasets.decision.records import (
     question_targets,
     validate_record,
 )
-from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, save_summary
+from nemo_automodel.components.eval.decision.metrics import DecisionEvaluator, EvaluationSummary, save_summary
 from nemo_automodel.components.loss.decision import DecisionLossConfig
 from nemo_automodel.components.loss.decision_batch import DecisionTargets, QuestionLogits, assemble_decision_batch
 from nemo_automodel.components.models.d1.model import D1OmniModel
@@ -222,7 +222,7 @@ class D1PostTraining:
         features = [self.feature(split, index) for index in indices]
         return self.readout.score(features, examples, head=head)
 
-    def evaluate(self, split: str, destination: Path | None = None) -> dict:
+    def evaluate(self, split: str, destination: Path | None = None) -> EvaluationSummary:
         """Evaluate every decision; selection callers use validation only."""
         self.head.eval()
         evaluator = DecisionEvaluator()
