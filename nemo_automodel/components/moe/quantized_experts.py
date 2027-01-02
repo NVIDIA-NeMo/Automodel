@@ -466,6 +466,8 @@ class GroupedExpertsDeepEPMXFP4(MXFP4ExpertStorageMixin, GroupedExpertsDeepEP):
 
     def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
         """Adopt frozen weights, or create packed placeholders when the original is meta."""
+        if orig_module.eplb_replicas:
+            raise ValueError("EPLB does not support quantized experts or expert LoRA adapters")
         with torch.device(orig_module.gate_and_up_projs.device):
             super().__init__(
                 orig_module.config,
@@ -914,6 +916,8 @@ class GroupedExpertsDeepEPNVFP4(NVFP4ExpertStorageMixin, GroupedExpertsDeepEP):
 
     def __init__(self, orig_module: GroupedExpertsDeepEP) -> None:
         """Adopt frozen weights, or create packed placeholders when the original is meta."""
+        if orig_module.eplb_replicas:
+            raise ValueError("EPLB does not support quantized experts or expert LoRA adapters")
         with torch.device(orig_module.gate_and_up_projs.device):
             super().__init__(
                 orig_module.config,

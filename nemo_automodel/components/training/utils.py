@@ -28,6 +28,7 @@ from nemo_automodel.components.training.triton.grad_norm import (
 )
 from nemo_automodel.components.training.triton.grad_norm import multi_tensor_absmax, multi_tensor_sumsq
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
+from nemo_automodel.shared.training_step import begin_step
 
 _GradNormBackend = Literal["triton", "te"]
 
@@ -621,6 +622,7 @@ def prepare_for_grad_accumulation(model_parts: list[torch.nn.Module], pp_enabled
         model_parts: List of model parts (modules) to prepare.
         pp_enabled: Whether pipeline parallelism is enabled.
     """
+    begin_step(model_parts)
     set_is_optim_step(False)
     set_is_first_microbatch(True)
     if pp_enabled:

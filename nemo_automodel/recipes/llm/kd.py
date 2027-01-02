@@ -91,6 +91,7 @@ from nemo_automodel.recipes.llm.train_ft import (
     TrainFinetuneRecipeForNextTokenPrediction,
     build_model,
 )
+from nemo_automodel.shared.training_step import begin_step
 
 logger = logging.getLogger(__name__)
 
@@ -895,6 +896,9 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
             dtype=torch.long,
         )
         num_tokens_in_batch = self._dp_allreduce(num_tokens_in_batch).item()
+        # This path controls FSDP sync via get_sync_ctx on each microbatch.
+        # Advance the student's runtime state once, as the PP path does in prepare_for_grad_accumulation.
+        begin_step(self.model_parts)
         for i, batch in enumerate(batches):
             local_loss, kd_loss, ce_loss = self._forward_backward_step(
                 i, batch, num_label_tokens=num_label_tokens, num_batches=num_batches, num_loops=num_loops

@@ -907,8 +907,15 @@ class _HybridEPManager(_DispatchManager):
 class HybridEPPipelineRuntimeInitializer:
     """Prepare HybridEP's process-global buffer before pipeline traffic."""
 
-    def __init__(self, manager: _HybridEPManager, hidden_dim: int, dtype: torch.dtype) -> None:
+    def __init__(
+        self,
+        manager: _HybridEPManager,
+        hidden_dim: int,
+        dtype: torch.dtype,
+        owner_manager: _HybridEPManager | None = None,
+    ) -> None:
         self.manager = manager
+        self.owner_manager = owner_manager
         self.hidden_dim = hidden_dim
         self.dtype = dtype
 
@@ -926,6 +933,8 @@ class HybridEPPipelineRuntimeInitializer:
             self.dtype,
             self.manager.num_local_experts,
             self.manager.num_experts,
+            self.manager.max_num_local_experts,
+            self.owner_manager.num_local_experts if self.owner_manager is not None else None,
             self.manager.router_topk,
             self.manager.moe_hybridep_num_sms,
             self.manager.moe_hybridep_compact_routing,
@@ -1006,12 +1015,15 @@ class HybridEPPipelineRuntimeInitializer:
             return
 
         try:
-            self.manager.initialize_runtime(
-                num_tokens=required_capacity,
-                hidden_dim=self.hidden_dim,
-                dtype=self.dtype,
-                device=device,
-            )
+            # Reserve the widest layout first. Publish only after all per-width kernels are ready.
+            managers = (self.manager,) if self.owner_manager is None else (self.manager, self.owner_manager)
+            for manager in managers:
+                manager.initialize_runtime(
+                    num_tokens=required_capacity,
+                    hidden_dim=self.hidden_dim,
+                    dtype=self.dtype,
+                    device=device,
+                )
         except Exception:
             logging.getLogger(__name__).exception(
                 "HybridEP runtime initialization failed before the requested capacity was initialized."
@@ -1312,19 +1324,24 @@ class MoEFlexTokenDispatcher:
         *,
         hidden_dim: int,
         dtype: torch.dtype,
+        owner_dispatcher: "MoEFlexTokenDispatcher | None" = None,
     ) -> tuple[HybridEPPipelineRuntimeInitializer, ...]:
         """Return model-owned initializers needed before a pipeline step.
 
         Args:
             hidden_dim: Hidden dimension dispatched to experts.
             dtype: Hidden-state data type used by the expert module.
+            owner_dispatcher: Optional compact owner layout sharing the wide HybridEP buffer.
 
         Returns:
             A HybridEP initializer for HybridEP dispatchers, otherwise an empty tuple.
         """
         if not isinstance(self._comm_manager, _HybridEPManager):
             return ()
-        return (HybridEPPipelineRuntimeInitializer(self._comm_manager, hidden_dim, dtype),)
+        owner_manager = owner_dispatcher._comm_manager if owner_dispatcher is not None else None
+        if owner_manager is not None and not isinstance(owner_manager, _HybridEPManager):
+            raise TypeError("A compact HybridEP layout requires a HybridEP dispatcher")
+        return (HybridEPPipelineRuntimeInitializer(self._comm_manager, hidden_dim, dtype, owner_manager),)
 
     def _initialize_metadata(self, num_local_tokens: int, probs: torch.Tensor) -> torch.Tensor:
         """

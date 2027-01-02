@@ -5080,3 +5080,36 @@ class TestInitializeModelWeightsPaddingIdxDTensor:
 
         assert model.padding_idx_seen_by_init == 2  # regular tensors: HF's own zeroing path is fine
         assert torch.all(model.embed.weight == 1)
+
+
+def test_native_load_clears_only_restored_models_step_history(tmp_path):
+    """Loading into a live module resets its runtime history while leaving other models alone."""
+    from nemo_automodel.shared.training_step import register_step_hook
+
+    restored = torch.nn.Linear(2, 1)
+    other = torch.nn.Linear(2, 1)
+    reset_models = []
+
+    def record_reset(modules, reset):
+        assert reset
+        reset_models.extend(modules)
+
+    register_step_hook(restored, record_reset)
+    register_step_hook(other, record_reset)
+    model_path = tmp_path / "model"
+    model_path.mkdir()
+    weights = {"weight": torch.tensor([[2.0, 3.0]]), "bias": torch.tensor([4.0])}
+    save_file(weights, model_path / "model.safetensors")
+    cfg = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str(tmp_path),
+        model_save_format="safetensors",
+        model_cache_dir=str(tmp_path / "cache"),
+        model_repo_id="test/step-history",
+        save_consolidated=False,
+        is_peft=False,
+    )
+    ckpt = Checkpointer(cfg, dp_rank=0, tp_rank=0, pp_rank=0, moe_mesh=None)
+    ckpt.load_model(restored, str(model_path))
+    assert reset_models == [restored]
+    torch.testing.assert_close(restored.weight, weights["weight"])

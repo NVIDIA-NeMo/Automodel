@@ -1314,3 +1314,36 @@ def test_hybridep_first_capacity_dispatch_backward(
     torch.testing.assert_close(values.grad, values.detach().cos(), rtol=0, atol=0)
     assert manager._hybridep_capacity == 8
     assert transport.call_count == (2 if checkpointed else 1)
+
+
+def test_hybridep_pipeline_warms_both_widths_before_publish(hybrid_ep_manager, monkeypatch):
+    """A failed second warmup must leave the single process-wide capacity unpublished."""
+    import copy
+
+    owner = copy.copy(hybrid_ep_manager)
+    owner.num_local_experts = 1
+    owner.num_experts = 4
+    hybrid_ep_manager.equal_token_counts = True
+    calls = []
+    monkeypatch.setattr(hybrid_ep_manager, "initialize_runtime", lambda **kwargs: calls.append("wide"))
+
+    def warm_owner(**kwargs):
+        calls.append("owner")
+        if calls.count("owner") == 1:
+            raise RuntimeError("owner warmup failed")
+
+    monkeypatch.setattr(owner, "initialize_runtime", warm_owner)
+    fused_a2a.reset_hybrid_ep_buffer()
+    try:
+        plain = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16)
+        initializer = HybridEPPipelineRuntimeInitializer(hybrid_ep_manager, 16, torch.bfloat16, owner)
+        assert initializer.resource_key == plain.resource_key
+        assert initializer.signature != plain.signature
+        with pytest.raises(RuntimeError, match="owner warmup failed"):
+            initializer.prepare(num_tokens=128, device=torch.device("cpu"))
+        assert fused_a2a._hybrid_ep_initialized_capacity == 0
+        initializer.prepare(num_tokens=128, device=torch.device("cpu"))
+        initializer.prepare(num_tokens=128, device=torch.device("cpu"))
+        assert calls == ["wide", "owner", "wide", "owner"]
+    finally:
+        fused_a2a.reset_hybrid_ep_buffer()

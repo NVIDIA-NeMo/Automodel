@@ -67,6 +67,12 @@ class DummyDispatcherExperts(DummyExperts):
 
 
 class DummyBlock:
+    def modules(self):
+        yield self
+        yield self.mlp
+        if isinstance(self.mlp, DummyMoE):
+            yield self.mlp.experts
+
     def __init__(self, mlp=None):
         self.mlp = mlp if mlp is not None else DummyMoE()
 
@@ -339,7 +345,7 @@ def _install_torch_and_layers_stubs(monkeypatch):
     layers_stub = types.ModuleType("nemo_automodel.components.moe.layers")
 
     class GroupedExpertsDeepEP:
-        pass
+        eplb_replicas = 0
 
     class MoE:
         pass
@@ -349,6 +355,8 @@ def _install_torch_and_layers_stubs(monkeypatch):
 
     layers_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
     layers_stub.Gate = Gate
+    layers_stub.bind_gate_sac = MagicMock()
+    layers_stub.require_bound_gate_sac = MagicMock()
     layers_stub.MoE = MoE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.layers", layers_stub)
 
@@ -359,6 +367,9 @@ def _install_torch_and_layers_stubs(monkeypatch):
         pass
 
     experts_stub.GroupedExpertsDeepEP = GroupedExpertsDeepEP
+    experts_stub.eplb_placement_replay = types.SimpleNamespace(
+        checkpoint_context_fn=MagicMock(side_effect=lambda fn: fn)
+    )
     experts_stub.GroupedExpertsTE = GroupedExpertsTE
     monkeypatch.setitem(sys.modules, "nemo_automodel.components.moe.experts", experts_stub)
 
@@ -401,11 +412,10 @@ def _import_parallelizer_with_stubs(monkeypatch):
             monkeypatch.delattr(parent, attribute, raising=False)
         monkeypatch.delitem(sys.modules, mod, raising=False)
 
-    _install_torch_and_layers_stubs(monkeypatch)
-
     # parallelizer imports the real fsdp_patches; load it before the package below is replaced by a stub whose
     # __path__ is empty, so this file also passes when it runs first (or alone) in a pytest process.
     importlib.import_module("nemo_automodel.components.distributed.fsdp_patches")
+    _install_torch_and_layers_stubs(monkeypatch)
 
     # Stub the distributed package, config normalization, pipelining module, and hf_utils.
     distributed_stub = types.ModuleType("nemo_automodel.components.distributed")
@@ -917,6 +927,28 @@ def test_apply_ac_skips_model_owned_eager_block(monkeypatch, selective):
 
     wrapper_mock.assert_called_once()
     assert model.layers.registered == {"0": wrapped_block}
+
+
+def test_checkpoint_moe_block_requires_pinned_routes_for_eplb(monkeypatch):
+    """Model-owned parallelizers can wrap a block directly without passing through apply_ac."""
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.eplb_replicas = 2
+    block = DummyBlock()
+    monkeypatch.setattr(block, "modules", lambda: iter((block, expert)))
+    with pytest.raises(ValueError, match="eplb_replicas needs the routing pinned"):
+        P.checkpoint_moe_block(block, router_policy=None, uses_hybridep_dispatch=True)
+
+
+def test_apply_ac_requires_pinned_routes_for_eplb(monkeypatch):
+    P = _import_parallelizer_with_stubs(monkeypatch)
+    expert = P.GroupedExpertsDeepEP()
+    expert.eplb_replicas = 2
+    model = DummyModel([DummyBlock(mlp=DummyMoE(experts=expert))])
+    monkeypatch.setattr(P, "ptd_checkpoint_wrapper", MagicMock(side_effect=lambda block, **kw: block))
+    with pytest.raises(ValueError, match="eplb_replicas needs the routing pinned"):
+        P.apply_ac(model, ignore_router=False, hidden_size=7168, num_experts=256)
+    P.apply_ac(model, ignore_router=True, hidden_size=7168, num_experts=256)
 
 
 def test_apply_ac_warns_when_router_is_recomputed(monkeypatch):

@@ -138,6 +138,73 @@ The following advanced settings apply only when `dispatcher: hybridep`:
 
 Leave the numeric tuning settings unset to use HybridEP defaults unless a matched benchmark demonstrates an improvement. A value that improves performance on one GPU architecture or topology might reduce performance on another.
 
+### Balance expert load during training
+
+Expert parallel load balancing (EPLB) lets a busy rank send some of an expert's
+work to other ranks in the same group. The router still selects the logical
+experts and computes their probabilities. The planner uses the current layer's
+assignments to decide which weights to copy and which rows to send to each copy.
+The optimizer updates only the original parameters. Activation recomputation
+reuses the placement and weights from that forward.
+
+Start with an existing BF16 recipe using evenly partitioned, bias-free grouped
+experts and blocking HybridEP dispatch. Set `eplb_replicas` in the existing
+`model.backend` section. In this example each rank can receive up to four
+temporary experts.
+
+```yaml
+model:
+  backend:
+    experts: torch_mm
+    dispatcher: hybridep
+    eplb_replicas: 4
+```
+
+The default is zero, which disables EPLB. Each additional slot needs space for
+both expert projections and the corresponding gradient buffers. Active copies
+also stay live for backward. Start small if memory is tight.
+
+- The default `eplb_planner: ultraep` uses [UltraEP](https://github.com/Dots-Infra/UltraEP).
+  Its built-in adapter requires one NVLink domain with up to 72 ranks, 512 logical
+  experts and 512 replica slots across the group. For a larger expert count,
+  check the limits of `eplb_planner: deepep` against your topology.
+- The default `eplb_transport: deepep` requires [DeepEP](https://github.com/deepseek-ai/DeepEP)
+  with the load-balancing APIs for weight prefetch and gradient return. The
+  tested combination used UltraEP 1.1.0 and DeepEP 2.6. Keep the HybridEP
+  dispatcher bindings available for the example above. The standard
+  `moe` extra alone does not supply this combination.
+- By default the planner runs on every training forward. Set
+  `eplb_trigger: history` to skip planning based on the previous step's
+  per-layer load. The first step runs without replicas. Each selected layer
+  still uses the current batch to plan the transfers.
+- Set `eplb_prewarm_grad_reductions: true` to compile DeepEP gradient return kernels
+  during setup. This increases startup time and can prevent a compilation
+  pause when the number of experts sending weights changes during training.
+
+<Note>
+Changing where an expert runs can change BF16 accumulation order during
+combine and gradient return. Compare training metrics and end-to-end throughput
+on the same inputs with EPLB off and on. Balanced workloads may slow down
+because of the extra transfers.
+</Note>
+
+You can replace either backend independently of the token dispatcher.
+On every rank, register a factory with `register_eplb_planner` or
+`register_eplb_transport` from `nemo_automodel.components.moe.eplb` before
+building `BackendConfig`. Set only the corresponding `eplb_planner` or
+`eplb_transport` name. The other setting keeps its default. The built-in
+DeepEP planner needs DeepEP transport. The built-in UltraEP transport
+needs UltraEP's native placement and `torch_mm` experts.
+
+To use the existing Transformer Engine expert layers, select `experts: te`
+with blocking HybridEP dispatch. DeepEP and registered transports receive
+only the requested owner weights in compact buffers. The original experts use
+`GroupedLinear`. The temporary experts use TE's `general_grouped_gemm` on
+their own rows. Use BF16, disable `te_grouped_tensor` and choose `none` or
+`combine` for `dispatcher_recompute_cache`. With TE experts and DeepEP transport,
+`eplb_prewarm_grad_reductions: true` also compiles the compact weight
+prefetch kernels at setup.
+
 ## Configure NCCL-EP
 
 NCCL-EP is an experimental, opt-in dispatcher for BF16 expert-parallel training

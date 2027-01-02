@@ -201,6 +201,9 @@ class MoEParallelizerConfig:
     wrap_outer_model: bool = True
     mp_policy: MixedPrecisionPolicy | None = None
 
+    # Eager full AC only. Opt in after auditing all routing-sensitive ops outside the standard gate.
+    gate_scoped_router_sac: bool = False
+
     def to_dict(self) -> Dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
 

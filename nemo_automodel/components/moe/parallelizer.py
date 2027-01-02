@@ -55,6 +55,8 @@ from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP, GroupedE
 from nemo_automodel.components.moe.layers import (
     Gate,
     MoE,
+    bind_gate_sac,
+    require_bound_gate_sac,
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.quantized_experts import packed_expert_parameters
@@ -605,6 +607,20 @@ def _replay_hybridep_dispatch_on_recompute(
     return hybridep_dispatch_replay.checkpoint_context_fn(context_fn)
 
 
+def _replay_eplb_placement_on_recompute(
+    block: nn.Module, context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]]
+) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
+    """Bind per-checkpoint placement records for blocks with replicated experts and pinned routing."""
+    if any(
+        isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsTE)) and module.eplb_replicas
+        for module in block.modules()
+    ):
+        from nemo_automodel.components.moe.experts import eplb_placement_replay
+
+        return eplb_placement_replay.checkpoint_context_fn(context_fn)
+    return context_fn
+
+
 def _cache_moe_combine_on_recompute(
     context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]],
 ) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
@@ -678,6 +694,19 @@ def router_save_checkpoint_policy(
     return _custom_policy
 
 
+def _gate_sac_target(block: nn.Module) -> Gate:
+    """Require one direct, standard MoE child and one standard gate per checkpoint region."""
+    child = _moe_child(block)
+    gates = [m for m in block.modules() if isinstance(m, Gate)]
+    moes = [m for m in block.modules() if isinstance(m, MoE)]
+    if child is None or len(moes) != 1 or type(child[1]) is not MoE or len(gates) != 1:
+        raise ValueError("gate_scoped_router_sac requires one direct standard MoE and gate")
+    gate = child[1].gate
+    if type(gate) is not Gate or gates[0] is not gate or gate.use_routing_core:
+        raise ValueError("gate_scoped_router_sac requires the standard Gate routing implementation")
+    return gate
+
+
 def checkpoint_moe_block(
     block: nn.Module,
     *,
@@ -701,6 +730,16 @@ def checkpoint_moe_block(
     Returns:
         The checkpoint-wrapped block.
     """
+    return _checkpoint_moe_block(block, router_policy, None, uses_hybridep_dispatch, uses_moe_recompute_cache)
+
+
+def _checkpoint_moe_block(
+    block: nn.Module,
+    router_policy: Callable[..., CheckpointPolicy] | None,
+    gate: Gate | None,
+    uses_hybridep_dispatch: bool,
+    uses_moe_recompute_cache: bool,
+) -> nn.Module:
     from nemo_automodel.components.distributed.activation_checkpointing import (
         transformer_engine_attention_backend_snapshot_context_fn,
     )
@@ -708,7 +747,19 @@ def checkpoint_moe_block(
     def _with_attention_backend_snapshot(context_fn=None):
         return functools.partial(transformer_engine_attention_backend_snapshot_context_fn, context_fn)
 
+    if gate is not None and router_policy is None:
+        raise ValueError("gate_scoped_router_sac requires a router-saving policy")
+    if gate is not None:
+        gate._gate_sac_enabled = True
     if router_policy is None:
+        if any(
+            isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsTE)) and module.eplb_replicas
+            for module in block.modules()
+        ):
+            raise ValueError(
+                "eplb_replicas needs the routing pinned across recomputation to preserve the replica plan. "
+                "Set distributed.moe.ignore_router_for_ac=true (the default) or use selective checkpointing."
+            )
         block_context_fn = _preserve_gate_load_during_recompute(block, _with_attention_backend_snapshot())
         if uses_moe_recompute_cache:
             block_context_fn = _cache_moe_combine_on_recompute(block_context_fn)
@@ -719,7 +770,12 @@ def checkpoint_moe_block(
         )
 
     def selective_checkpointing_context_fn():
-        return create_selective_checkpoint_contexts(router_policy)
+        if gate is None:
+            return create_selective_checkpoint_contexts(router_policy)
+        if torch.compiler.is_compiling():
+            raise RuntimeError("gate_scoped_router_sac supports eager full activation checkpointing only")
+        forward, recompute = create_selective_checkpoint_contexts(router_policy)
+        return bind_gate_sac(gate, forward, forward=True), bind_gate_sac(gate, recompute, forward=False)
 
     # Only a pinned routing makes replaying a recorded dispatch layout sound; with a recomputed router
     # the recompute may choose a different layout.
@@ -727,6 +783,7 @@ def checkpoint_moe_block(
         block,
         _with_attention_backend_snapshot(selective_checkpointing_context_fn),
     )
+    block_context_fn = _replay_eplb_placement_on_recompute(block, block_context_fn)
     block_context_fn = _replay_deepep_dispatch_on_recompute(block_context_fn)
     if uses_hybridep_dispatch:
         block_context_fn = _replay_hybridep_dispatch_on_recompute(block_context_fn)
@@ -735,11 +792,20 @@ def checkpoint_moe_block(
         # consumer outside the region, so its recompute never re-runs the combine and the cache would
         # only cost the clone.
         block_context_fn = _cache_moe_combine_on_recompute(block_context_fn)
+    model_context_fn = _with_model_checkpoint_context(block, block_context_fn)
+    if gate is not None:
+        if model_context_fn is None:
+            raise ValueError("The model checkpoint context discarded the gate SAC context factory")
+
+        def checked_context_fn():
+            forward, recompute = model_context_fn()
+            return require_bound_gate_sac(gate, forward), require_bound_gate_sac(gate, recompute)
+
     return ptd_checkpoint_wrapper(
         block,
         preserve_rng_state=True,
         determinism_check=_register_moe_checkpoint_determinism_check(),
-        context_fn=_with_model_checkpoint_context(block, block_context_fn),
+        context_fn=checked_context_fn if gate is not None else model_context_fn,
     )
 
 
@@ -773,6 +839,7 @@ def apply_ac(
     selective: bool = False,
     activation_checkpointing_scope: str | list[str] | tuple[str, ...] = "all",
     moe_only: bool = False,
+    gate_scoped_router_sac: bool = False,
 ):
     """Apply activation checkpointing to the model.
 
@@ -813,6 +880,12 @@ def apply_ac(
 
     scopes = normalize_activation_checkpointing_scope(activation_checkpointing_scope)
     checkpoint_decoder = "all" in scopes or "language" in scopes
+    if gate_scoped_router_sac and (not checkpoint_decoder or selective or moe_only or not ignore_router):
+        raise ValueError("gate_scoped_router_sac requires full decoder AC with pinned routing")
+    if gate_scoped_router_sac:
+        # Validate every region before wrapping any block.
+        for _, _, block in iter_transformer_and_mtp_blocks(model):
+            _gate_sac_target(block)
     if moe_only and (selective or not ignore_router):
         raise ValueError(
             "activation_checkpointing='moe' requires ignore_router_for_ac=true and cannot be "
@@ -871,6 +944,7 @@ def apply_ac(
                     logger.info("Skipping activation checkpointing for model-owned eager block %s", layer_id)
                     continue
                 block_context_fn = _preserve_gate_load_during_recompute(block, attention_context_fn)
+                block_context_fn = _replay_eplb_placement_on_recompute(block, block_context_fn)
                 block = ptd_checkpoint_wrapper(
                     block,
                     preserve_rng_state=True,
@@ -966,6 +1040,7 @@ def apply_ac(
                 block,
                 _with_attention_backend_snapshot(selective_checkpointing_context_fn),
             )
+            block_context_fn = _replay_eplb_placement_on_recompute(block, block_context_fn)
             block_context_fn = _replay_deepep_dispatch_on_recompute(block_context_fn)
             if uses_hybridep_dispatch:
                 block_context_fn = _replay_hybridep_dispatch_on_recompute(block_context_fn)
@@ -984,9 +1059,10 @@ def apply_ac(
             )
             block.register_module(child_name, wrapped_moe)
             continue
-        block = checkpoint_moe_block(
+        block = _checkpoint_moe_block(
             block,
             router_policy=_custom_policy if ignore_router else None,
+            gate=_gate_sac_target(block) if gate_scoped_router_sac else None,
             uses_hybridep_dispatch=uses_hybridep_dispatch,
             uses_moe_recompute_cache=uses_moe_recompute_cache,
         )
@@ -1403,6 +1479,7 @@ def parallelize_model(
     ep_shard_axis_names: tuple[str, ...] | None = None,
     activation_checkpointing: bool | str = False,
     ignore_router_for_ac: bool = True,
+    gate_scoped_router_sac: bool = False,
     activation_checkpointing_scope: str | list[str] | tuple[str, ...] = "all",
     reshard_after_forward: bool = False,
     lm_head_precision: str | torch.dtype | None = None,
@@ -1478,10 +1555,13 @@ def parallelize_model(
 
         apply_ep(model, moe_mesh[ep_axis_name], moe_mesh=moe_mesh)
 
+    if gate_scoped_router_sac and not activation_checkpointing:
+        raise ValueError("gate_scoped_router_sac requires full activation checkpointing")
     if activation_checkpointing:
         apply_ac(
             model,
             ignore_router=ignore_router_for_ac,
+            gate_scoped_router_sac=gate_scoped_router_sac,
             selective=_is_selective_ac(activation_checkpointing),
             activation_checkpointing_scope=activation_checkpointing_scope,
             moe_only=_is_moe_only_ac(activation_checkpointing),
