@@ -131,6 +131,34 @@ def test_a_failed_export_leaves_nothing_behind(tmp_path: Path, monkeypatch: pyte
     assert [path.name for path in tmp_path.iterdir()] == ["ckpt"]
 
 
+class _LinearWithExtraState(torch.nn.Linear):
+    """Stands in for a Transformer Engine layer, which adds an ``_extra_state`` entry to the state dict."""
+
+    def get_extra_state(self) -> torch.Tensor:
+        return torch.zeros(1)
+
+    def set_extra_state(self, state: torch.Tensor) -> None:
+        pass
+
+
+def test_export_checks_the_weights_against_a_plain_pytorch_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default backend has Transformer Engine layers when it and CUDA are present, which the checkpoint lacks."""
+    _make_checkpoint(tmp_path / "ckpt")
+
+    def build(config: LafaConfig, backend: BackendConfig | None = None) -> LafaForCausalLM:
+        model = LafaForCausalLM(config, BACKEND if backend is None else backend)
+        if backend is None:
+            model.time_embed.mlp[0].__class__ = _LinearWithExtraState
+        return model
+
+    build.__name__ = LafaForCausalLM.__name__
+    monkeypatch.setattr(lafa_export, "LafaForCausalLM", build)
+
+    assert (export_lafa_checkpoint(tmp_path / "ckpt", tmp_path / "out") / "config.json").is_file()
+
+
 def test_export_writes_ema_at_the_root_and_raw_weights_in_raw(tmp_path: Path) -> None:
     raw, ema = _make_checkpoint(tmp_path / "ckpt")
     out = export_lafa_checkpoint(tmp_path / "ckpt", tmp_path / "out", dtype=torch.float32)

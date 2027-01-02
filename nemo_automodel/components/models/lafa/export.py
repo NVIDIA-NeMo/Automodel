@@ -64,7 +64,7 @@ from safetensors.torch import save_file
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from nemo_automodel.components.models.lafa.config import LafaConfig
-from nemo_automodel.components.models.lafa.convert import TOKENIZER_FILES, load_safetensors_weights
+from nemo_automodel.components.models.lafa.convert import PORTABLE_BACKEND, TOKENIZER_FILES, load_safetensors_weights
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 from nemo_automodel.components.models.lafa.settings import LafaStepSettings, LafaTrainingSettings, trained_flow_settings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
@@ -272,7 +272,8 @@ def export_lafa(
         _check_ema_started(checkpoint_dir, step.ema_start_step)
 
     with torch.device("meta"):
-        meta_model = LafaForCausalLM(config)
+        # The checkpoint holds plain PyTorch tensors, so check it against those layers on every machine.
+        meta_model = LafaForCausalLM(config, PORTABLE_BACKEND)
     raw = load_safetensors_weights(consolidated)
     _check_tensors(raw, {k: tuple(v.shape) for k, v in meta_model.state_dict().items()}, "consolidated weights")
     ema = None

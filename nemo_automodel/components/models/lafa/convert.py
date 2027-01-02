@@ -76,7 +76,7 @@ TOKENIZER_FILES = (
 _FROM_AR_FLOW_DEFAULTS: LafaFlowConfig = {"time_warp_num_bins": 200, "time_warp_start_step": 500}
 # Plain PyTorch modules, whatever hardware is visible. The default backend picks Transformer Engine layers when it and
 # CUDA are present, and those add `_extra_state` entries that a Qwen checkpoint does not have.
-_CONVERSION_BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
+PORTABLE_BACKEND = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch_fp32", rope="torch", rope_fusion=False)
 _EMBEDDING_KEY = "model.embed_tokens.weight"
 _LM_HEAD_KEY = "lm_head.weight"
 
@@ -141,7 +141,7 @@ def convert_qwen_to_lafa(
         )
     config.architectures = [LafaForCausalLM.__name__]
 
-    model = LafaForCausalLM(config, _CONVERSION_BACKEND)
+    model = LafaForCausalLM(config, PORTABLE_BACKEND)
     result = model.load_state_dict({f"backbone.{key}": value for key, value in weights.items()}, strict=False)
     if result.unexpected_keys:
         raise ValueError(f"{source_dir} has weights the Lafa backbone does not: {sorted(result.unexpected_keys)}.")
