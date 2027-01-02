@@ -626,7 +626,8 @@ def maybe_distribute_visual(
     Args:
         visual: The vision tower; must expose ``spatial_merge_size`` and accept
             ``visual(pixel_values, grid_thw=..., return_dict=True)``.
-        pixel_values: ``[total_patch_rows, patch_dim]`` pixel rows for ALL entries,
+        pixel_values: ``[total_patch_rows, patch_dim]`` pixel rows for ALL entries (trailing
+            dimensions may stay unflattened, ``[total_patch_rows, ...]``),
             frame-contiguous in entry order (entry order, then frame order within each
             entry) -- the exact tensor the replicated call would receive.  ``None``
             (no media in the batch) is forwarded to ``visual`` unchanged.
@@ -731,7 +732,7 @@ def maybe_distribute_visual(
         # coalesces with a real frame.
         sms = int(visual.spatial_merge_size)
         d_rows = sms * sms  # == sms_sq; -> 1 merged token
-        pixel_values = torch.cat([pixel_values, pixel_values.new_zeros(n_pad * d_rows, pixel_values.shape[1])], dim=0)
+        pixel_values = torch.cat([pixel_values, pixel_values.new_zeros(n_pad * d_rows, *pixel_values.shape[1:])], dim=0)
         base_entry = len(grid_list)
         for k in range(n_pad):
             f_patches.append(d_rows)
@@ -818,7 +819,7 @@ def maybe_distribute_visual(
             local_pixel = torch.cat(
                 [
                     local_pixel,
-                    local_pixel.new_zeros(numeric_pad_patch_rows, local_pixel.shape[1]),
+                    local_pixel.new_zeros(numeric_pad_patch_rows, *local_pixel.shape[1:]),
                 ],
                 dim=0,
             )

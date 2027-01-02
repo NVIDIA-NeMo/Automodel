@@ -402,7 +402,7 @@ class PackedDataset(torch.utils.data.IterableDataset):
                         while True:
                             sample = next(group_iter)
                             num_tokens = sample["num_tokens"] + 2 * len(sample["sequence_plan"])
-                            if num_tokens < self.max_num_tokens_per_sample:
+                            if num_tokens <= self.max_num_tokens_per_sample:
                                 sequence_status = self.pack_sequence(sample, sequence_status)
                                 batch_data_indexes.append(sample["data_indexes"])
                                 break

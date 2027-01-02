@@ -23,10 +23,12 @@ writes a cache the DSpark reader loads back -- all without CUDA or a process gro
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import yaml
 from torch.utils.data import DataLoader, Dataset
 from transformers import Qwen3Config
 
@@ -158,6 +160,20 @@ def test_build_manifest_schema():
     assert manifest["mask_generation_prompt"] is False
     assert manifest["chat_template_sha256"] == "0" * 64
     assert manifest["chat_template_kwargs"] == {}
+
+
+@pytest.mark.cpu_only
+def test_v4_flash_example_cache_matches_training() -> None:
+    """Precompute and training must select the same SGLang-capturable target layers."""
+    examples = Path(__file__).resolve().parents[4] / "examples/speculative/dspark"
+    precompute = yaml.safe_load((examples / "deepseek_v4_flash_dspark_precompute.yaml").read_text())["recipe_args"]
+    training = yaml.safe_load((examples / "deepseek_v4_flash_dspark.yaml").read_text())["recipe_args"]
+    num_target_layers = 43
+    precompute_layers = tdb.resolve_dspark_target_layer_ids(precompute, num_target_layers)
+    training_layers = tdb.resolve_dspark_target_layer_ids(training, num_target_layers)
+
+    assert precompute_layers == training_layers
+    assert all(0 <= layer_id < num_target_layers - 1 for layer_id in precompute_layers)
 
 
 def test_ensure_output_dir_compatible_absent_manifest_is_noop(tmp_path):

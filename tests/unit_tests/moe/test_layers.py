@@ -2168,6 +2168,28 @@ class TestAuxLossSoftmaxFix:
                 gate.bias.zero_()
         return gate
 
+    def test_topk_first_eval_skips_unused_statistics(self):
+        gate = self._make_gate("cpu")
+        x = torch.randn(12, gate.dim)
+        mask = torch.arange(12) % 3 != 0
+        gate.eval()
+        with patch.object(gate, "_compute_expert_load", wraps=gate._compute_expert_load) as count:
+            weights, ids, aux = gate(x, mask, None)
+            assert aux is None
+            count.assert_not_called()
+            _, _, scores = gate._route_scores(F.linear(x, gate.weight, gate.bias))
+            assert scores is None
+
+            gate._track_load_balance = True
+            tracked_weights, tracked_ids, _ = gate(x, mask, None)
+            assert torch.equal(gate._last_expert_load, torch.bincount(ids[mask].flatten(), minlength=gate.n_experts))
+            assert torch.equal(weights, tracked_weights) and torch.equal(ids, tracked_ids)
+
+        gate.train()
+        train_weights, train_ids, aux = gate(x, mask, None)
+        assert aux is not None and torch.isfinite(aux)
+        assert torch.equal(weights, train_weights) and torch.equal(ids, train_ids)
+
     def test_softmax_topk_first_aux_loss_is_positive(self, device):
         """aux_loss must be non-negative when using softmax with topk-first (GPT-OSS style)."""
         gate = self._make_gate(device, score_func="softmax", softmax_before_topk=False)

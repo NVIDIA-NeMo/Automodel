@@ -1686,6 +1686,7 @@ class TestPerLayerMoEShapes:
 
         recombined = mixin._recombine_lora_expert_keys(lora_state_dict)
 
+        assert mixin._convert_paramwrapper_to_native(recombined) is recombined
         assert recombined["model.layers.1.mlp.experts.lora_down_A"].shape[0] == 3
 
     def test_paramwrapper_lora_load_is_rejected(self):
