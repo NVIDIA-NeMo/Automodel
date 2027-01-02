@@ -158,7 +158,7 @@ def _merge_and_get_hf_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
             module.down_projs.copy_(down)
             del down
         elif isinstance(module, LinearLoRA):
-            module.weight.copy_(module.materialize_effective_weight())
+            module.weight.copy_(module.materialize_merged_weight())
 
     state_dict = {
         key: tensor
