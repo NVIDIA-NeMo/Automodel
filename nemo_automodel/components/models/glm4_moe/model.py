@@ -37,7 +37,7 @@ from nemo_automodel.components.models.glm4_moe.state_dict_adapter import Glm4Moe
 from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding, position_ids_to_freqs_cis
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MLP, MoE
+from nemo_automodel.components.moe.layers import MLP, MoE, update_gate_biases
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -179,7 +179,7 @@ class Glm4MoeModel(nn.Module):
             scaling_factor=rope_scaling.get("factor", 1.0),
             ntk_alpha=rope_scaling.get("beta_slow", 1.0),
             ntk_beta=rope_scaling.get("beta_fast", 32.0),
-            device=torch.device(f"cuda:{torch.cuda.current_device()}"),
+            device=torch.device(f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"),
             partial_rotary_factor=partial_rotary_factor,
         )
 
@@ -246,6 +246,10 @@ class Glm4MoeModel(nn.Module):
 
         h = self.norm(h) if self.norm else h
         return h.unsqueeze(0) if h.dim() == 2 else h  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
+
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        update_gate_biases(self.layers.values())
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -394,6 +398,10 @@ class Glm4MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
         logits = hidden if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
         return CausalLMOutputWithPast(logits=logits, hidden_states=hidden if output_hidden_states else None)
 
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        self.model.update_moe_gate_bias()
+
     @torch.no_grad()
     def initialize_weights(
         self, buffer_device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
@@ -413,11 +421,6 @@ class Glm4MoeForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 )
 
         cast_model_to_dtype(self, dtype)
-        for layer in self.model.layers.values():
-            if isinstance(layer.mlp, MoE):
-                layer.mlp.gate.e_score_correction_bias = torch.zeros(
-                    (self.config.n_routed_experts), dtype=torch.float32
-                ).to(buffer_device)
         with buffer_device:
             # Ensure rotary embedding uses correct device after dtype move
             self.model.rotary_emb.device = buffer_device

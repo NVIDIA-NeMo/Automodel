@@ -35,7 +35,7 @@ from nemo_automodel.components.models.gpt_oss.rope_utils import RotaryEmbedding,
 from nemo_automodel.components.models.minimax_m2.layers import MiniMaxM2Attention
 from nemo_automodel.components.models.minimax_m2.state_dict_adapter import MiniMaxM2StateDictAdapter
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MoE, MoEConfig
+from nemo_automodel.components.moe.layers import MoE, MoEConfig, update_gate_biases
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -252,6 +252,10 @@ class MiniMaxM2Model(nn.Module):
         h = self.norm(h) if self.norm else h
         return h.unsqueeze(0) if h.dim() == 2 else h  # packed (THD) [tokens, hidden] -> [1, tokens, hidden]
 
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        update_gate_biases(self.layers.values())
+
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
         buffer_device = buffer_device or torch.device(
@@ -407,6 +411,10 @@ class MiniMaxM2ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
 
         logits = hidden if self.lm_head is None else self.lm_head(slice_logits_to_keep(hidden, logits_to_keep))
         return CausalLMOutputWithPast(logits=logits, hidden_states=hidden if output_hidden_states else None)
+
+    def update_moe_gate_bias(self) -> None:
+        """Update correction biases only for gates with adaptation enabled."""
+        self.model.update_moe_gate_bias()
 
     @torch.no_grad()
     def initialize_weights(

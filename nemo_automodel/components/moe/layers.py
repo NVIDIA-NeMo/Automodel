@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
+from collections.abc import Iterable
 from functools import partial
 
 import torch
@@ -20,6 +21,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Partial, Replicate
 
+from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
 from nemo_automodel.components.distributed.init_utils import get_world_size_safe
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.moe.config import MoEConfig
@@ -631,8 +633,7 @@ class Gate(nn.Module):
 
     def update_bias(self) -> None:
         """
-        Updates the correction bias used in the gate based on the popularity of experts.
-        This function is a NoOp if the gate is not trained.
+        Update the routing bias using expert loads summed across data replicas.
 
         To avoid routing collapse, and to promote better load balance of experts,
         DeepSeek-V3 uses a correction mechanism to adjust the scores of experts using
@@ -654,15 +655,15 @@ class Gate(nn.Module):
         expert_load = self._cumulative_expert_load
         self._cumulative_expert_load = None
 
-        # Place the expert load on the same device mesh as the score correction
-        # bias parameter, and sum across all ranks.
+        # Without expert parallelism, FSDP shards the router weight but leaves the bias as a local buffer.
+        mesh = None
         if isinstance(self.e_score_correction_bias, DTensor):
-            expert_load = DTensor.from_local(
-                expert_load,
-                device_mesh=self.e_score_correction_bias.device_mesh,
-                placements=[Partial()] * self.e_score_correction_bias.device_mesh.ndim,
-            )
-            expert_load = expert_load.full_tensor()
+            mesh = self.e_score_correction_bias.device_mesh
+        elif isinstance(self.weight, DTensor):
+            mesh = self.weight.device_mesh
+        if mesh is not None:
+            expert_load = DTensor.from_local(expert_load, mesh, [Partial()] * mesh.ndim).full_tensor()
+
         # 2) Compute the bias update by comparing the expert load to the average expert load.
         expert_load = expert_load.float()
         average_expert_load = expert_load.mean()
@@ -1102,6 +1103,21 @@ class MoE(nn.Module):
     def init_weights(self, buffer_device: torch.device, init_std: float = 0.02) -> None:
         init_weights_fn = partial(_init_weights, buffer_device=buffer_device, init_std=init_std)
         self.apply(init_weights_fn)
+
+
+@torch.no_grad()
+def update_gate_biases(blocks: Iterable[nn.Module]) -> None:
+    """Update the correction bias of each adaptive MoE gate in the given blocks.
+
+    Args:
+        blocks: Decoder blocks of one pipeline stage; blocks without a MoE ``mlp`` are skipped.
+    """
+    for block in blocks:
+        # ``activation_checkpointing: moe`` wraps the MoE sub-block itself.
+        moe = unwrap_checkpoint_wrapper(block.mlp)
+        if not isinstance(moe, MoE) or moe.gate.bias_update_factor <= 0:
+            continue
+        moe.gate.update_bias()
 
 
 def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
