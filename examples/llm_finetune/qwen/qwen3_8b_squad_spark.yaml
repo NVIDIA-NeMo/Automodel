@@ -65,6 +65,9 @@ dataset:
 
 packed_sequence:
   packed_sequence_size: 1024
+  # With more than one row per batch, Hugging Face flash attention does not see the document
+  # boundaries of THD batches. The batched format passes them and keeps the same packs.
+  output_format: batched
 
 dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
