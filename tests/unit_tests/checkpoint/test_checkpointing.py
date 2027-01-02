@@ -2284,6 +2284,31 @@ class TestLoadModelCustomModelGuard:
             mock_dcp_load.assert_called_once()
             assert "load_model:" in caplog.text
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("use_adapter", [True, False])
+    def test_full_cpu_maps_keys_once(self, tmp_path: Path, use_adapter: bool) -> None:
+        """A generic HF rename must not run on the native keys returned by an adapter."""
+        checkpointer = self._make_checkpointer()
+        checkpointer.config.dequantize_base_checkpoint = True
+        model = torch.nn.Linear(2, 1, bias=False)
+        model.config = SimpleNamespace(quantization_config={"quant_method": "fp8"})
+        expected = torch.tensor([[2.0, 3.0]])
+        save_file({"model.weight": expected}, tmp_path / "model.safetensors")
+        if use_adapter:
+            model.state_dict_adapter = SimpleNamespace(
+                from_hf=lambda state, device_mesh: {"weight": state["model.weight"]}
+            )
+
+        with patch("torch.distributed.is_initialized", return_value=False), patch.dict(os.environ, {"WORLD_SIZE": "1"}):
+            checkpointer.load_model(
+                model,
+                model_path=str(tmp_path),
+                is_init_step=True,
+                key_mapping={r"^model\.": "", r"^weight$": "nested.weight"},
+            )
+
+        torch.testing.assert_close(model.weight, expected)
+
     def test_mistral3_fp8_checkpoint_loads_and_finishes_bounded_layer_groups(self, tmp_path):
         """The allocating FP8 adapter must not retain every layer's temporary destinations."""
 
