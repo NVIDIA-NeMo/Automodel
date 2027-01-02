@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import json
 import logging
 import math
@@ -20,7 +22,7 @@ import re
 import stat
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -38,6 +40,10 @@ from nemo_automodel.shared.tied_weights import (
 from nemo_automodel.shared.tied_weights import (
     has_local_tied_lm_head as has_local_tied_lm_head,
 )
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+    from transformers.utils.hub import DownloadKwargs
 
 # Values consumed by the checkpoint resolver: scalar download options, proxy maps,
 # and an optional in-memory tensor state dictionary.
@@ -88,7 +94,7 @@ def estimate_tensor_bytes(tensor: torch.Tensor) -> int:
     return int(tensor.numel()) * int(tensor.element_size())
 
 
-def estimate_state_dict_bytes(state_dict: dict[str, torch.Tensor]) -> int | None:
+def estimate_state_dict_bytes(state_dict: Mapping[str, torch.Tensor]) -> int | None:
     """Estimate logical bytes in a state dict without materializing tensors."""
     total = 0
     try:
@@ -288,12 +294,12 @@ def find_pointer_protected_checkpoints(ckpt_root: Path, checkpoints: list[Path])
     return protected
 
 
-def resolve_restore_from_to_checkpoint_dir(checkpoint_dir: str | Path, restore_from: str) -> str | None:
+def resolve_restore_from_to_checkpoint_dir(checkpoint_dir: str | Path, restore_from: str) -> str | Path | None:
     """
     Resolve restore_from to a checkpoint directory.
 
     Returns:
-        - str: resolved checkpoint directory
+        - str | Path: resolved checkpoint directory (a ``Path`` when ``LATEST`` falls back to the step scan)
         - None: if restore_from='LATEST' but no checkpoint found (caller should start fresh)
 
     Raises:
@@ -340,7 +346,9 @@ def resolve_restore_from_to_checkpoint_dir(checkpoint_dir: str | Path, restore_f
     return resolved_checkpoint
 
 
-def format_missing_checkpoint_dir_error(checkpoint_dir: str, restore_from: str, resolved_ckpt_dir: str) -> str:
+def format_missing_checkpoint_dir_error(
+    checkpoint_dir: str | Path, restore_from: str, resolved_ckpt_dir: str | Path
+) -> str:
     """Format a helpful error message for a missing checkpoint directory."""
     error_msg = [
         f"\n{'=' * 80}",
@@ -417,12 +425,12 @@ def find_latest_checkpoint(checkpoint_dir: str | Path, *, direct_only: bool = Fa
     return latest
 
 
-def resolve_trust_remote_code(pretrained_model_name_or_path):
+def resolve_trust_remote_code(pretrained_model_name_or_path: str | None) -> bool:
     """
     Whitelist NVIDIA models to allow remote code execution.
 
     Args:
-        pretrained_model_name_or_path (str): The name or path of the pretrained model.
+        pretrained_model_name_or_path: The name or path of the pretrained model, or None.
 
     Returns:
         bool: True if the model should be loaded with trust_remote_code, False otherwise.
@@ -531,9 +539,74 @@ def materialize_missing_tied_lm_head(
     return False
 
 
+def _optional_str_option(load_kwargs: Mapping[str, _CheckpointLoadValue], key: str) -> str | None:
+    """Read an optional string entry from ``load_kwargs``, rejecting other value types."""
+    value = load_kwargs.get(key)
+    if value is None or isinstance(value, str):
+        return value
+    raise TypeError(f"load_kwargs[{key!r}] must be a str, got {type(value).__name__}")
+
+
+def _optional_bool_option(load_kwargs: Mapping[str, _CheckpointLoadValue], key: str) -> bool | None:
+    """Read an optional boolean entry from ``load_kwargs``, rejecting other value types."""
+    value = load_kwargs.get(key)
+    if value is None or isinstance(value, bool):
+        return value
+    raise TypeError(f"load_kwargs[{key!r}] must be a bool, got {type(value).__name__}")
+
+
+def _proxy_option(load_kwargs: Mapping[str, _CheckpointLoadValue]) -> dict[str, str] | None:
+    """Read the optional proxy mapping from ``load_kwargs``, requiring ``str`` keys and values."""
+    value = load_kwargs.get("proxies")
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise TypeError(f"load_kwargs['proxies'] must be a mapping of str to str, got {type(value).__name__}")
+    proxies: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):
+            raise TypeError("load_kwargs['proxies'] must be a mapping of str to str")
+        proxies[key] = item
+    return proxies
+
+
+def _download_kwargs(load_kwargs: Mapping[str, _CheckpointLoadValue]) -> DownloadKwargs:
+    """Validate the Hugging Face download options in ``load_kwargs`` that the resolver consumes.
+
+    ``None`` entries are omitted so Hugging Face applies its own defaults.
+    """
+    download_kwargs: DownloadKwargs = {}
+    cache_dir = load_kwargs.get("cache_dir")
+    if cache_dir is not None:
+        if not isinstance(cache_dir, (str, os.PathLike)):
+            raise TypeError(f"load_kwargs['cache_dir'] must be a str or os.PathLike, got {type(cache_dir).__name__}")
+        download_kwargs["cache_dir"] = cache_dir
+    force_download = _optional_bool_option(load_kwargs, "force_download")
+    if force_download is not None:
+        download_kwargs["force_download"] = force_download
+    proxies = _proxy_option(load_kwargs)
+    if proxies is not None:
+        download_kwargs["proxies"] = proxies
+    local_files_only = _optional_bool_option(load_kwargs, "local_files_only")
+    if local_files_only is not None:
+        download_kwargs["local_files_only"] = local_files_only
+    token = load_kwargs.get("token")
+    if token is not None:
+        if not isinstance(token, (str, bool)):
+            raise TypeError(f"load_kwargs['token'] must be a str or bool, got {type(token).__name__}")
+        download_kwargs["token"] = token
+    revision = _optional_str_option(load_kwargs, "revision")
+    if revision is not None:
+        download_kwargs["revision"] = revision
+    subfolder = _optional_str_option(load_kwargs, "subfolder")
+    if subfolder is not None:
+        download_kwargs["subfolder"] = subfolder
+    return download_kwargs
+
+
 def _get_checkpoint_tensor_dtypes(
     pretrained_model_name_or_path: str,
-    hf_config: Any,
+    hf_config: PretrainedConfig,
     load_kwargs: Mapping[str, _CheckpointLoadValue] | None = None,
 ) -> dict[str, torch.dtype]:
     """Inspect checkpoint tensors and return their exact dtypes by key.
@@ -541,6 +614,9 @@ def _get_checkpoint_tensor_dtypes(
     This reads checkpoint metadata only by loading tensors on the ``meta``
     device, so it preserves the per-tensor dtype information without
     materializing full checkpoint weights in memory.
+
+    Raises:
+        TypeError: If a forwarded ``load_kwargs`` entry has an unsupported value type.
     """
     load_kwargs = dict(load_kwargs or {})
 
@@ -548,36 +624,25 @@ def _get_checkpoint_tensor_dtypes(
     if isinstance(provided_state_dict, Mapping):
         return {name: tensor.dtype for name, tensor in provided_state_dict.items() if isinstance(tensor, torch.Tensor)}
 
-    if load_kwargs.get("gguf_file") is not None:
+    gguf_file = _optional_str_option(load_kwargs, "gguf_file")
+    if gguf_file is not None:
         return {}
 
     trust_remote_code = load_kwargs.get(
         "trust_remote_code",
         resolve_trust_remote_code(pretrained_model_name_or_path),
     )
-    download_kwargs = {
-        key: load_kwargs[key]
-        for key in (
-            "cache_dir",
-            "force_download",
-            "proxies",
-            "local_files_only",
-            "token",
-            "revision",
-            "subfolder",
-            "commit_hash",
-        )
-        if key in load_kwargs
-    }
+    # Legacy/custom configs may still carry ``transformers_weights``; PretrainedConfig does not declare it.
+    explicit_filename = getattr(hf_config, "transformers_weights", None)
     checkpoint_files, _ = _get_resolved_checkpoint_files(
         pretrained_model_name_or_path=pretrained_model_name_or_path,
-        variant=load_kwargs.get("variant"),
-        gguf_file=load_kwargs.get("gguf_file"),
-        use_safetensors=load_kwargs.get("use_safetensors"),
+        variant=_optional_str_option(load_kwargs, "variant"),
+        gguf_file=gguf_file,
+        use_safetensors=_optional_bool_option(load_kwargs, "use_safetensors"),
         user_agent={"file_type": "model", "framework": "pytorch"},
         is_remote_code=bool(trust_remote_code),
-        transformers_explicit_filename=getattr(hf_config, "transformers_weights", None),
-        download_kwargs=download_kwargs,
+        transformers_explicit_filename=explicit_filename if isinstance(explicit_filename, str) else None,
+        download_kwargs=_download_kwargs(load_kwargs),
     )
     if not checkpoint_files:
         return {}

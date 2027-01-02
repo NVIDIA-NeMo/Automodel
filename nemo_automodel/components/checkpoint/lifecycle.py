@@ -250,7 +250,7 @@ class CheckpointLifecycle:
         self.run_coordinator_step(self._prune_old_checkpoints, description="prune old checkpoints")
         self._barrier()
 
-    def validate_checkpoint_dir_exists(self, ckpt_dir: str, restore_from: str) -> None:
+    def validate_checkpoint_dir_exists(self, ckpt_dir: str | Path, restore_from: str) -> None:
         """Validate a resolved restore directory collectively.
 
         Args:

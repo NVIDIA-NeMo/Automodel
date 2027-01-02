@@ -65,6 +65,7 @@ possibly-missing-attribute = "ignore"
 include = [
     "nemo_automodel/components/attention/**",
     "nemo_automodel/components/_peft/**",
+    "nemo_automodel/components/checkpoint/utils.py",
     "nemo_automodel/components/datasets/audio/collate_fns.py",
     "nemo_automodel/components/speculative/bench_common.py",
     "nemo_automodel/components/speculative/streaming/loader.py",
