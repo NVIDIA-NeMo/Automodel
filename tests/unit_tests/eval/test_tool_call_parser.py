@@ -121,6 +121,169 @@ def test_parse_tagged_malformed_arguments_keep_the_name(text):
     assert (call.name, call.arguments, call.arguments_valid_json) == ("book", {}, False)
 
 
+DSML_ARGUMENTS = (
+    '<｜DSML｜parameter name="city" string="true">New York</｜DSML｜parameter>\n'
+    '<｜DSML｜parameter name="zip" string="true">10001</｜DSML｜parameter>\n'
+    '<｜DSML｜parameter name="nights" string="false">3</｜DSML｜parameter>\n'
+    '<｜DSML｜parameter name="guests" string="false">[{"name": "Ana"}]</｜DSML｜parameter>\n'
+)
+DEEPSEEK_V32_CALLS = (
+    f'<｜DSML｜function_calls>\n<｜DSML｜invoke name="book">\n{DSML_ARGUMENTS}</｜DSML｜invoke>\n'
+    '<｜DSML｜invoke name="now">\n\n</｜DSML｜invoke>\n</｜DSML｜function_calls><｜end▁of▁sentence｜>'
+)
+MINIMAX_M2_CALLS = (
+    '<minimax:tool_call>\n<invoke name="book">\n<parameter name="city">New York</parameter>\n'
+    '<parameter name="zip">10001</parameter>\n<parameter name="nights">3</parameter>\n'
+    '<parameter name="guests">[{"name": "Ana"}]</parameter>\n</invoke>\n<invoke name="now">\n</invoke>\n'
+    "</minimax:tool_call>[e~["
+)
+BOOK_JSON = '{"city": "New York", "zip": "10001", "nights": 3, "guests": [{"name": "Ana"}]}'
+DEEPSEEK_V3_CALLS = (
+    f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>book\n```json\n{BOOK_JSON}\n```<｜tool▁call▁end｜>\n"
+    "<｜tool▁call▁begin｜>function<｜tool▁sep｜>now\n```json\n{}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+)
+DEEPSEEK_V31_CALLS = (
+    f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>book<｜tool▁sep｜>{BOOK_JSON}<｜tool▁call▁end｜>"
+    "<｜tool▁call▁begin｜>now<｜tool▁sep｜>{}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+)
+KIMI_K2_CALLS = (
+    f"<|tool_calls_section_begin|><|tool_call_begin|>functions.book:0<|tool_call_argument_begin|>{BOOK_JSON}<|tool_call_end|>"
+    "<|tool_call_begin|>functions.now:1<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        DEEPSEEK_V32_CALLS,
+        DEEPSEEK_V32_CALLS.replace("function_calls>", "tool_calls>"),
+        DEEPSEEK_V32_CALLS.replace("｜DSML｜", "｜DSML｜ ").replace("function_calls>", "calls>"),
+        MINIMAX_M2_CALLS,
+        DEEPSEEK_V3_CALLS,
+        DEEPSEEK_V31_CALLS,
+        KIMI_K2_CALLS,
+    ],
+    ids=["deepseek_v32", "deepseek_v4", "deepseek_v41", "minimax_m2", "deepseek_v3", "deepseek_v31", "kimi_k2"],
+)
+def test_parse_calls_with_the_name_outside_the_arguments(text):
+    tools = [
+        {"type": "function", "function": {"name": "book", "parameters": {"properties": {"zip": {"type": "string"}}}}}
+    ]
+    calls = parse_tool_calls("I will book it.\n" + text, tools=tools)
+    assert [(call.name, call.arguments, call.arguments_valid_json) for call in calls] == [
+        ("book", {"city": "New York", "zip": "10001", "nights": 3, "guests": [{"name": "Ana"}]}, True),
+        ("now", {}, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="book">\n<｜DSML｜ parameter name="city" string="true">New Yo',
+        '<minimax:tool_call>\n<invoke name="book">\n<parameter name="city">Paris</parameter>\n<parameter name="ni',
+        '<minimax:tool_call>\n<invoke name="book">\n<city>Paris</city>\n</invoke>\n</minimax:tool_call>',
+        '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>book\n```json\n{"city": "New Yo',
+        '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>book<｜tool▁sep｜>{"city": Paris}<｜tool▁call▁end｜>',
+        '<|tool_calls_section_begin|><|tool_call_begin|>functions.book:0<|tool_call_argument_begin|>{"city": "New Yo',
+    ],
+)
+def test_parse_calls_with_the_name_outside_malformed_arguments_keep_the_name(text):
+    [call] = parse_tool_calls(text)
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("book", {}, False)
+
+
+def test_parse_invoke_reads_a_marked_string_verbatim():
+    text = (
+        '<｜DSML｜invoke name="write">\n<｜DSML｜parameter name="content" string="true">\n{"a": 1}\n</｜DSML｜parameter>\n'
+        "</｜DSML｜invoke>"
+    )
+    assert parse_tool_calls(text)[0].arguments == {"content": '\n{"a": 1}\n'}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("null", None), ("3", 3), ("true", True), ('["a"]', ["a"]), ('"a"', "a")]
+)
+def test_parse_invoke_reads_a_value_marked_as_json_without_the_schema(value, expected):
+    schema = {"type": ["string", "null", "integer", "boolean", "array"]}
+    tools = [{"type": "function", "function": {"name": "echo", "parameters": {"properties": {"v": schema}}}}]
+    text = f'<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="v" string="false">{value}</｜DSML｜parameter>\n</｜DSML｜invoke>'
+    [call] = parse_tool_calls(text, tools=tools)
+    assert (call.arguments, call.arguments_valid_json) == ({"v": expected}, True)
+
+
+def test_parse_invoke_flags_a_value_marked_as_json_that_is_not_json():
+    text = '<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="v" string="false">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>'
+    [call] = parse_tool_calls(text)
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("echo", {}, False)
+
+
+INVOKE_QUOTE = '<invoke name="x"></invoke>'
+DSML_QUOTE = '<｜DSML｜invoke name="x"><｜DSML｜parameter name="k" string="true">1</｜DSML｜parameter></｜DSML｜invoke>'
+KIMI_QUOTE = "<|tool_call_begin|>functions.x:0<|tool_call_argument_begin|>{}<|tool_call_end|>"
+DEEPSEEK_QUOTE = "<｜tool▁call▁begin｜>x<｜tool▁sep｜>{}<｜tool▁call▁end｜>"
+
+
+@pytest.mark.parametrize(
+    ("template", "quote"),
+    [
+        ('<invoke name="write">\n<parameter name="text">QUOTE</parameter>\n</invoke>', INVOKE_QUOTE),
+        ('<invoke name="write">\n<parameter name="text">QUOTE</parameter>\n</invoke>', DSML_QUOTE),
+        (
+            '<｜DSML｜invoke name="write">\n<｜DSML｜parameter name="text" string="true">QUOTE</｜DSML｜parameter>\n</｜DSML｜invoke>',
+            '<invoke name="x"><parameter name="k">1</parameter></invoke>',
+        ),
+        (
+            '<|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{"text": "QUOTE"}<|tool_call_end|>',
+            KIMI_QUOTE,
+        ),
+        ('<｜tool▁call▁begin｜>write<｜tool▁sep｜>{"text": "QUOTE"}<｜tool▁call▁end｜>', DEEPSEEK_QUOTE),
+        ('[TOOL_CALLS]write[ARGS]{"text": "QUOTE"}', KIMI_QUOTE),
+        ('[TOOL_CALLS][{"name": "write", "arguments": {"text": "QUOTE"}}]', DEEPSEEK_QUOTE),
+        ('<|python_tag|>{"name": "write", "parameters": {"text": "QUOTE"}}', KIMI_QUOTE),
+        ('{"name": "write", "arguments": {"text": "QUOTE"}}', DEEPSEEK_QUOTE),
+    ],
+)
+def test_parse_calls_ignores_call_syntax_quoted_in_an_argument(template, quote):
+    [call] = parse_tool_calls(template.replace("QUOTE", quote))
+    assert (call.name, call.arguments, call.arguments_valid_json) == ("write", {"text": quote}, True)
+
+
+@pytest.mark.parametrize("quote", [KIMI_QUOTE, DEEPSEEK_QUOTE])
+def test_parse_named_call_ignores_call_syntax_quoted_in_a_list_argument(quote):
+    text = f'<|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>{{"lines": ["{quote}"]}}<|tool_call_end|>'
+    [call] = parse_tool_calls(text)
+    assert (call.name, call.arguments) == ("write", {"lines": [quote]})
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        '[TOOL_CALLS][{"name": "write", "arguments": {"lines": ["a", "QUOTE"]}}]',
+        '[TOOL_CALLS]write[ARGS]{"lines": ["a", "QUOTE"]}</s>',
+        '<|python_tag|>{"name": "write", "parameters": {"lines": ["a", "QUOTE"]}}<|eom_id|>',
+        '{"name": "write", "arguments": {"lines": ["a", "QUOTE"]}}',
+    ],
+)
+@pytest.mark.parametrize("quote", [KIMI_QUOTE, DEEPSEEK_QUOTE])
+def test_parse_json_call_ignores_call_syntax_quoted_in_a_list_argument(template, quote):
+    [call] = parse_tool_calls(template.replace("QUOTE", quote))
+    assert (call.name, call.arguments) == ("write", {"lines": ["a", quote]})
+
+
+@pytest.mark.parametrize("prose", ['Search for `"error": "`. ', 'The key is "id": "', '{"status": "'])
+@pytest.mark.parametrize(
+    "call_text",
+    [
+        '<|tool_call_begin|>functions.search:0<|tool_call_argument_begin|>{"q": "logs"}<|tool_call_end|>',
+        '<｜tool▁call▁begin｜>search<｜tool▁sep｜>{"q": "logs"}<｜tool▁call▁end｜>',
+        '<｜tool▁call▁begin｜>function<｜tool▁sep｜>search\n```json\n{"q": "logs"}\n```<｜tool▁call▁end｜>',
+    ],
+)
+def test_parse_named_call_after_an_unfinished_json_field_in_prose(prose, call_text):
+    [call] = parse_tool_calls(prose + call_text)
+    assert (call.name, call.arguments) == ("search", {"q": "logs"})
+
+
 def test_parse_llama_python_tag():
     text = '<|python_tag|>{"name": "search", "parameters": {"q": "cats"}}<|eom_id|>'
     calls = parse_tool_calls(text)

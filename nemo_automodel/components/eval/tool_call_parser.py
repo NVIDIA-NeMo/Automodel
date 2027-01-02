@@ -20,6 +20,10 @@ Different chat templates wrap tool calls in different syntax:
 * Qwen3-Coder / Qwen3.5 / Nemotron 3:
   ``<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>``
 * GLM-4.5+: ``<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value></tool_call>``
+* MiniMax M2: ``<invoke name="NAME"><parameter name="KEY">VALUE</parameter></invoke>``
+* DeepSeek V3.2+: the same tags with a ``｜DSML｜`` prefix and ``string="true|false"`` on each parameter
+* DeepSeek V3 / V3.1: ``<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>{...}<｜tool▁call▁end｜>``
+* Kimi K2: ``<|tool_call_begin|>functions.NAME:INDEX<|tool_call_argument_begin|>{...}<|tool_call_end|>``
 * Llama 3.1+: ``<|python_tag|>{"name": ..., "parameters": ...}<|eom_id|>``
 * Mistral: ``[TOOL_CALLS][{...}, {...}]``, or one ``[TOOL_CALLS]NAME[ARGS]{...}``
   per call on v11+ tokenizers (Ministral 3, Devstral 2)
@@ -97,6 +101,25 @@ _TAGGED_CALL_FORMATS = (
 )
 # Python spellings that templates write for non-string values with ``value | string``.
 _PYTHON_LITERALS: dict[str, bool | None] = {"True": True, "False": False, "None": None}
+# MiniMax M2 and DeepSeek V3.2+: an ``<invoke>`` with one ``<parameter>`` per argument. DeepSeek prefixes the tag
+# names with ``｜DSML｜`` (V4.1 adds a space) and marks each value as a string or as JSON. A closing tag has the prefix
+# of its opening tag; one with another prefix is part of the value.
+_INVOKE_RE = re.compile(r"<(?P<prefix>｜DSML｜ ?|)invoke name=\"(?P<name>[^\"]+)\">\s*")
+_INVOKE_PARAMETER_RE = re.compile(
+    r"<(?P<prefix>｜DSML｜ ?|)parameter name=\"(?P<key>[^\"]+)\"(?: string=\"(?P<string>true|false)\")?>"
+    r"(?P<value>.*?)</(?P=prefix)parameter>\s*",
+    re.DOTALL,
+)
+# DeepSeek V3 / V3.1 and Kimi K2: the name comes before a JSON object that holds only the arguments. V3 puts the
+# call type before the name and a Markdown fence around the object. Kimi writes the call id, ``functions.NAME:INDEX``.
+# The first alternative consumes a JSON string, so a call quoted in an argument of another format is not a match. It
+# needs JSON punctuation on both sides, so an open quote in the text before a call does not hide the call.
+_NAMED_CALL_RE = re.compile(
+    r"[{:,\[]\s*\"(?:[^\"\\]|\\.)*\"(?=\s*[:,}\]])"
+    r"|<｜tool▁call▁begin｜>(?:function<｜tool▁sep｜>)?(?P<deepseek>[\w\-.]+)(?:<｜tool▁sep｜>|\s*```json)\s*"
+    r"|<\|tool_call_begin\|>\s*(?:functions\.)?(?P<kimi>[\w\-.]+)(?::\d+)?\s*<\|tool_call_argument_begin\|>\s*",
+    re.DOTALL,
+)
 # Llama 3.1+: ``<|python_tag|>{...}<|eom_id|>`` (closing tag optional at EOS).
 # The body is a balanced object: locate the start ``{`` and scan for its match
 # so nested ``{...}`` arguments aren't truncated.
@@ -283,6 +306,54 @@ def _parse_qwen_style(text: str, tools: Sequence[Mapping[str, JsonValue]] | None
     return calls
 
 
+def _parse_invoke_style(text: str, tools: Sequence[Mapping[str, JsonValue]] | None = None) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
+    end = 0
+    for m in _INVOKE_RE.finditer(text):
+        if m.start() < end:  # quoted in an argument of the previous call
+            continue
+        schemas = _parameter_schemas(tools, m["name"])
+        arguments: dict[str, JsonValue] = {}
+        end = m.end()
+        while parameter := _INVOKE_PARAMETER_RE.match(text, end):
+            key, value = parameter["key"], parameter["value"]
+            if parameter["string"] == "true":
+                arguments[key] = value
+            elif parameter["string"] == "false":
+                try:
+                    arguments[key] = json.loads(value)
+                except (ValueError, RecursionError):
+                    break
+            else:
+                arguments[key] = _tagged_value(value, schemas.get(key))
+            end = parameter.end()
+        # Anything else before the closing tag is an argument that is malformed or was cut short.
+        valid = text.startswith(f"</{m['prefix']}invoke>", end)
+        calls.append(
+            ParsedToolCall(
+                name=m["name"],
+                arguments=arguments if valid else {},
+                arguments_valid_json=valid,
+                raw=text[m.start() : end],
+            )
+        )
+    return calls
+
+
+def _parse_named_call_style(text: str) -> list[ParsedToolCall]:
+    calls: list[ParsedToolCall] = []
+    end = 0
+    for m in _NAMED_CALL_RE.finditer(text):
+        name = m["deepseek"] or m["kimi"]
+        if name is None or m.start() < end:  # a JSON string, or quoted in an argument of the previous call
+            continue
+        body = _extract_balanced(text, m.end(), "{", "}")
+        args, valid = _coerce_args(body) if body is not None else ({}, False)
+        end = m.end() + len(body or "")
+        calls.append(ParsedToolCall(name=name, arguments=args, arguments_valid_json=valid, raw=m[0] + (body or "")))
+    return calls
+
+
 def _parse_llama_style(text: str) -> list[ParsedToolCall]:
     calls: list[ParsedToolCall] = []
     for m in _LLAMA_ANCHOR_RE.finditer(text):
@@ -395,6 +466,8 @@ def parse_tool_calls(text: str, tools: Sequence[Mapping[str, JsonValue]] | None 
     return (
         _parse_harmony_style(text)
         or _parse_qwen_style(text, tools)
+        or _parse_invoke_style(text, tools)
+        or _parse_named_call_style(text)
         or _parse_llama_style(text)
         or _parse_mistral_style(text)
         or _parse_generic_json(text)
