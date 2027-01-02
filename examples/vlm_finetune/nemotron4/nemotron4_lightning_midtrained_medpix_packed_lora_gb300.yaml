@@ -1,0 +1,202 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Nemotron Shortcut Lightning (mid-trained) on MedPix-VQA. Rank-16 LoRA adapts projections in the decoder
+# and both multi-token prediction depths. FSDP2 and EP4 span four GB300 GPUs on one node. Each rank holds
+# 128 routed experts per MoE layer. The vision tower, projector and embeddings stay frozen.
+#
+# Each rank processes one 4,096-token pack per step with activation checkpointing. CP, TP and PP are 1.
+#
+# MedPix-VQA is shuffled with seed 1234 before packing. Install OpenCV and review the checkpoint processor
+# code before enabling trust_remote_code. Supervision covers the assistant answer and its end marker.
+#
+# With checkpoint saves disabled, 460 updates trained 28,770,304 adapter parameters. Mean training loss
+# fell from 1.9906 over the first 20 updates to 1.4608 over the last 20. Next-token validation loss on
+# 512 examples fell from 1.5898 to 1.3406.
+# Peak allocation was 96.21 GiB per GPU and peak sampled device use was 110.78 GiB.
+# Excluding the first 10 steps and the step after each validation, the median step took 1.485 s and
+# throughput was 7,669 tokens/s, calculated as the trainer's non-padding token count across all GPUs divided
+# by total time for those steps.
+#
+# Since only 1,171 of 5,503,355 non-padding training queries (0.0213%) had more than 2,048 valid keys, use
+# the Lightning mid-trained 128K recipe to exercise long-context key selection.
+#
+# Set model.pretrained_model_name_or_path in this file to the checkpoint directory.
+#
+# Before any training rank starts, run the Python command once per distinct HF_MODULES_CACHE.
+# Run it once for a shared cache or once on each node with a local cache. Concurrent first imports
+# can read an incomplete processor module and stop training during dataset setup. Use the same
+# checkpoint path and cache for initialization and training.
+#
+#   recipe=examples/vlm_finetune/nemotron4/nemotron4_lightning_midtrained_medpix_packed_lora_gb300.yaml
+#   python - "$recipe" <<'PY'
+#   import sys
+#   import yaml
+#   from transformers import AutoProcessor
+#
+#   with open(sys.argv[1]) as stream:
+#       cfg = yaml.safe_load(stream)
+#   AutoProcessor.from_pretrained(cfg["model"]["pretrained_model_name_or_path"], **cfg["processor"])
+#   PY
+#
+#   automodel examples/vlm_finetune/nemotron4/nemotron4_lightning_midtrained_medpix_packed_lora_gb300.yaml
+
+recipe: FinetuneRecipeForVLM
+seed: 1234
+
+step_scheduler:
+  # 4 ranks, one pack per rank and step.
+  global_batch_size: 4
+  local_batch_size: 1
+  ckpt_every_steps: 500
+  # The loss of 512 held-out rows.
+  val_every_steps: 50
+  gc_every_steps: 100
+  num_epochs: 1
+  max_steps: 460
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: checkpoints/nemotron-shortcut-lightning-midtrained
+  dtype: bfloat16
+  build_vision_tower: true
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # One pack per rank.
+    dispatcher_hybridep_max_tokens_per_rank: 4096
+    compile_hc: false
+    compile_norm: false
+
+freeze_config:
+  freeze_vision_tower: true
+  freeze_language_model: false
+
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  # Adapt decoder and multi-token prediction projections.
+  target_modules: ["model.language_model.*_proj", "mtp.*_proj"]
+  dim: 16
+  alpha: 32
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/nemotron4_lightning_midtrained_medpix_lora
+  model_save_format: safetensors
+  save_consolidated: false
+  # Exchange load plans on the CPU to avoid allocating receive buffers for every rank on the first GPU.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 4
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+processor:
+  trust_remote_code: true
+  # The VLM dataset wrapper converts images to RGB before calling the processor.
+  do_convert_rgb: false
+
+dataset:
+  # Each row contains one image and one question.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: train
+  seed: 1234
+
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  pack_size: 4096
+  collate_max_length: 4096
+  # Leave room for the chat template in the packer's text length estimate.
+  packing_ratio: 0.72
+  balance_media_tokens: false
+  drop_long_samples: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  # Shuffles whole packs.
+  shuffle: true
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: "validation[:512]"
+  seed: 1234
+  pretokenize: true
+  packing:
+    enabled: true
+    packing_format: thd
+    pack_size: 4096
+    collate_max_length: 4096
+    packing_ratio: 0.82
+    balance_media_tokens: false
+    drop_long_samples: true
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: false
+  shuffle: false
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 1.0e-4
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 1
+  nproc_per_node: 4
+  time: "01:00:00"
+  env_vars:
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node

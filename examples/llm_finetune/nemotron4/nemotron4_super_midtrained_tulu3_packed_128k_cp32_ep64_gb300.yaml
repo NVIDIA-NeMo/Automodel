@@ -1,0 +1,175 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Nemotron Shortcut Super (mid-trained) full fine-tuning on Tulu-3 packed into rows of 131,072 tokens,
+# 16 nodes / 64 GB300.
+# CP32 / EP64 / PP1 / TP1, with FSDP over all 64 ranks. The ranks form two context-parallel groups of 32.
+# Each group processes one row per step. Each rank holds 4,096 tokens of that row. Its queries attend to keys
+# and values gathered from the whole row.
+# Within each conversation the indexer keeps up to 2,048 causal keys per query. Activation checkpointing leaves
+# room for FP32 master weights and optimizer moments. The loss includes both multi-token prediction depths.
+# Fused linear cross-entropy projects only the supervised tokens at each depth.
+#
+# The native text recipe uses the checkpoint's tokenizer and chat template without building the vision tower.
+# Tulu-3 is grouped by source. ChatDataset shuffles with seed 1234 before taking 130,000 conversations.
+# It supervises each assistant answer through the turn separator and masks the rest.
+# NEAT packs whole conversations by exact token count and drops conversations longer than a row. The packed
+# dataset cache must be visible to all ranks. Each step takes two shuffled rows in THD format.
+#
+# Measured over 300 steps with 433.7B trainable parameters and a 30-step linear warm-up to a constant 5e-6.
+# Mean training loss was 0.72361 over the first 20 steps and 0.69101 over the last 20. After adjusting for
+# each source's share of supervised tokens, the three successive 100-step means were 0.72437, 0.70142 and
+# 0.69961. The decrease was small compared with batch-to-batch variation from the source mix, and most of it
+# came in the first 100 steps.
+#
+# Excluding the 30 warm-up steps, the median step took 4.664 s and throughput was 52,649 tokens/s,
+# calculated as the trainer's non-padding token count across all GPUs divided by total time for those steps.
+# Peak memory per GPU was 199.8 GiB allocated and 236.3 GiB sampled on the device.
+#
+# The 600 rows held 78,564,060 real tokens, 48,783,890 of them supervised. In the first sparse attention
+# call of each row, 15,389,823 queries in total (19.59% of real positions) dropped valid keys. Every
+# HybridEP dispatch used 4,096 tokens per rank, equal to the configured limit.
+#
+# Set model.pretrained_model_name_or_path in this file to the checkpoint directory.
+#
+#   automodel examples/llm_finetune/nemotron4/nemotron4_super_midtrained_tulu3_packed_128k_cp32_ep64_gb300.yaml
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+
+step_scheduler:
+  # Each of the two context-parallel groups processes one 131,072-token row per step.
+  global_batch_size: 2
+  local_batch_size: 1
+  ckpt_every_steps: 1000
+  val_every_steps: null
+  gc_every_steps: 100
+  num_epochs: 1
+  max_steps: 300
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: checkpoints/nemotron-shortcut-super-midtrained
+  dtype: bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # A rank's 4,096 tokens of its row.
+    dispatcher_hybridep_max_tokens_per_rank: 4096
+    # The stream reads and writes, the activation, the convolution and the gated norm run uncompiled.
+    compile_hc: false
+    compile_norm: false
+
+checkpoint:
+  # A 300-step run; no checkpoint is written.
+  enabled: false
+  checkpoint_dir: checkpoints/nemotron4_super_midtrained_tulu3_128k
+  # The load plans of the ranks are exchanged over a CPU process group: on the GPU backend the first rank keeps
+  # receive buffers for every other rank on its device.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 32
+  pp_size: 1
+  ep_size: 64
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: false
+  moe:
+    reshard_after_forward: false
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  ignore_index: -100
+  # Compiled projection and cross-entropy over the supervised tokens of a rank.
+  impl: torch_compile
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  # Shuffle the source-grouped mixture before taking 130,000 conversations.
+  split: train[:130000]
+  shuffle_seed: 1234
+  seq_length: 131072
+  padding: false
+  truncation: false
+  mask_generation_prompt: true
+  chat_template_kwargs:
+    enable_thinking: false
+
+packed_sequence:
+  # Pack whole conversations and carry their lengths into the model's context-parallel attention.
+  packing_strategy: neat
+  output_format: thd
+  packed_sequence_size: 131072
+  drop_long_samples: true
+  num_proc: 8
+  cache_dir: packed_data/nemotron4_super_midtrained_tulu3_128k
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  batch_size: 1
+  num_workers: 0
+  pin_memory: true
+  drop_last: true
+  # Shuffle the packed rows.
+  shuffle: true
+
+validation_dataset: none
+validation_dataloader: none
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  # The decay rates of the gated delta product are never weight-decayed, whatever weight_decay is set to.
+  param_group_overrides:
+    - pattern: '\.(A_log|dt_bias)$'
+      wd_mult: 0.0
+
+# Param-group multipliers are applied by the scheduler, so a scheduler is required.
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 16
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP64 group within one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "16"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node

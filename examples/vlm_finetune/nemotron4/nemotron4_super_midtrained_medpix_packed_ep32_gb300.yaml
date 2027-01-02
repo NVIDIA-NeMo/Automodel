@@ -1,0 +1,210 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Nemotron Shortcut Super (mid-trained) full fine-tuning on MedPix-VQA, 8 nodes with 32 GB300 GPUs in one
+# NVLink domain.
+# EP32 / CP1 / PP1 / TP1, FSDP over all 32 ranks. Each rank holds 16 routed experts per MoE layer
+# and processes one 2,048-token pack per step.
+# On 32 ranks, both distributed.reshard_after_forward and distributed.moe.reshard_after_forward are true
+# to free gathered weights before backward and leave room for gradients and FP32 optimizer state.
+# Activation checkpointing is enabled.
+# The vision tower stays frozen. The projector trains with the language model and both multi-token
+# prediction depths.
+#
+# MedPix samples are shuffled with seed 1234 before packing. The checkpoint processor uses its own chat
+# template and requires OpenCV (cv2). Only the assistant answer and its end-of-turn token are supervised.
+#
+# In 248 steps on 32 GB300s, mean loss fell from 1.7959 over the first 20 steps to 0.1920 over the last 20.
+# Validation loss fell from 0.9858 to 0.4782. The learning rate reached 5e-6 after 24 warmup steps.
+# Checkpoint saves were disabled for this run. Peak allocated memory was 223.90 GiB per GPU and peak
+# sampled device use was 245.71 GiB.
+# Excluding the first 10 steps and the step after each validation, the median step took 2.175 s and
+# throughput was 22,646 tokens/s, calculated as the trainer's non-padding token count across all GPUs
+# divided by total time for those steps.
+#
+# Since none of the 12,410,955 non-padding training queries (0%) had more than 2,048 valid keys, use the
+# Super mid-trained 128K recipe to exercise long-context key selection.
+#
+# Set model.pretrained_model_name_or_path in this file to the checkpoint directory.
+#
+# Before any training rank starts, run the Python command once per distinct HF_MODULES_CACHE.
+# Run it once for a shared cache or once on each node with a local cache. Concurrent first imports
+# can read an incomplete processor module and stop training during dataset setup. Use the same
+# checkpoint path and cache for initialization and training.
+#
+#   recipe=examples/vlm_finetune/nemotron4/nemotron4_super_midtrained_medpix_packed_ep32_gb300.yaml
+#   python - "$recipe" <<'PY'
+#   import sys
+#   import yaml
+#   from transformers import AutoProcessor
+#
+#   with open(sys.argv[1]) as stream:
+#       cfg = yaml.safe_load(stream)
+#   AutoProcessor.from_pretrained(cfg["model"]["pretrained_model_name_or_path"], **cfg["processor"])
+#   PY
+#
+#   automodel examples/vlm_finetune/nemotron4/nemotron4_super_midtrained_medpix_packed_ep32_gb300.yaml
+
+recipe: FinetuneRecipeForVLM
+seed: 1234
+
+step_scheduler:
+  # 32 ranks, one pack per rank and step.
+  global_batch_size: 32
+  local_batch_size: 1
+  # Save at epoch boundaries and at the last step.
+  ckpt_every_steps: 1000
+  # Evaluate on packs made from 512 held-out samples.
+  val_every_steps: 50
+  gc_every_steps: 100
+  # The 17,355 retained samples fill 5,632 packs, or 176 steps per epoch. Stop partway through the second epoch.
+  num_epochs: 2
+  max_steps: 248
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1234
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: checkpoints/nemotron-shortcut-super-midtrained
+  dtype: bfloat16
+  build_vision_tower: true
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: fa4
+    linear: torch
+    rms_norm: torch_fp32
+    gated_delta_product: cudnn
+    experts: torch_mm
+    dispatcher: hybridep
+    # One pack per rank.
+    dispatcher_hybridep_max_tokens_per_rank: 2048
+    compile_hc: false
+    compile_norm: false
+
+freeze_config:
+  freeze_vision_tower: true
+  freeze_language_model: false
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/nemotron4_super_midtrained_medpix
+  model_save_format: safetensors
+  save_consolidated: false
+  # Exchange load plans over a CPU process group to keep the receive buffers off the first GPU.
+  load_metadata_with_gloo: true
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  pp_size: 1
+  ep_size: 32
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: true
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+processor:
+  # The dataset converts each image to RGB before the checkpoint processor resizes it.
+  trust_remote_code: true
+  do_convert_rgb: false
+
+dataset:
+  # Each sample has one image and one question.
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: train
+  seed: 1234
+
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  pack_size: 2048
+  collate_max_length: 2048
+  # Leave room for chat tokens omitted by the packer's text length estimate.
+  packing_ratio: 0.75
+  balance_media_tokens: false
+  drop_long_samples: true
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  # Shuffles whole packs.
+  shuffle: true
+
+validation_dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.MedPixDatasetConfig
+  path_or_dataset: mmoukouba/MedPix-VQA
+  split: "validation[:512]"
+  seed: 1234
+  pretokenize: true
+  packing:
+    enabled: true
+    packing_format: thd
+    pack_size: 2048
+    collate_max_length: 2048
+    # The 160 validation packs divide evenly across all 32 ranks without repeating samples.
+    packing_ratio: 0.804
+    balance_media_tokens: false
+    # All held-out samples fit after tokenization, including four overestimated by the packer.
+    drop_long_samples: false
+
+validation_dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  pin_memory: true
+  drop_last: false
+  shuffle: false
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  lr: 5.0e-6
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.0
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: float32
+  store_param_remainders: false
+  exp_avg_dtype: float32
+  exp_avg_sq_dtype: float32
+  # The decay rates of the gated delta product are never weight-decayed, whatever weight_decay is set to.
+  param_group_overrides:
+    - pattern: '\.(A_log|dt_bias)$'
+      wd_mult: 0.0
+
+# Param-group multipliers are applied by the scheduler, so a scheduler is required.
+lr_scheduler:
+  lr_decay_style: constant
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb300
+  recipe_owner: HuiyingLi
+  nodes: 8
+  nproc_per_node: 4
+  time: "02:00:00"
+  env_vars:
+    # Keep the EP32 group within one NVLink domain.
+    SBATCH_SEGMENT_SIZE: "8"
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    # Keep each rank on the CPUs of its GPU's NUMA node (torchrun --numa-binding).
+    TORCHRUN_NUMA_BINDING: node
