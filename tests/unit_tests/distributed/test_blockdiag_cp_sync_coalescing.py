@@ -134,7 +134,9 @@ def test_cp_blockdiag_sdpa_verifies_once_per_structural_invariant_in_step(monkey
         for _ in range(8):
             out = bd_runtime.cp_blockdiag_sdpa(q, k, v)
             assert torch.equal(out, q + 1.0)
-        assert len(step_state["_needed_only_verified"]) == 1
+        verified = step_state["_needed_only_verified"]
+        assert isinstance(verified, (dict, set))
+        assert len(verified) == 1
         assert all_reduce_calls == 0
 
         # Changing attention shape (e.g., hybrid layer) records a second invariant.
@@ -142,15 +144,15 @@ def test_cp_blockdiag_sdpa_verifies_once_per_structural_invariant_in_step(monkey
         k2 = torch.randn(1, 4, 4, 16, dtype=torch.float32)
         v2 = torch.randn(1, 4, 4, 16, dtype=torch.float32)
         bd_runtime.cp_blockdiag_sdpa(q2, k2, v2)
-        assert len(step_state["_needed_only_verified"]) == 2
+        assert len(verified) == 2
         # Repeating the new shape reuses its verified entry without growing the set.
         bd_runtime.cp_blockdiag_sdpa(q2, k2, v2)
-        assert len(step_state["_needed_only_verified"]) == 2
+        assert len(verified) == 2
 
         # Replacing varlen_meta triggers a new invariant entry.
         step_state["varlen_meta"] = {"n_real": 4, "s_first": 0, "real_end": 4}
         bd_runtime.cp_blockdiag_sdpa(q, k, v)
-        assert len(step_state["_needed_only_verified"]) == 3
+        assert len(verified) == 3
     finally:
         bd_state._CP_BLOCKDIAG_STATE.reset(token)
 
@@ -169,9 +171,9 @@ def _multirank_blockdiag_sync_worker(rank: int, world_size: int, init_file: str,
     orig_meta_reason = bd_kernels._varlen_metadata_unavailable_reason
     orig_varlen = bd_exchange._cp_blockdiag_varlen
     try:
-        bd_runtime._cp_group_spans_nodes = lambda _group: False
-        bd_kernels._varlen_backend_unavailable_reason = lambda *a, **k: None
-        bd_kernels._varlen_metadata_unavailable_reason = lambda *a, **k: None
+        setattr(bd_runtime, "_cp_group_spans_nodes", lambda _group: False)
+        setattr(bd_kernels, "_varlen_backend_unavailable_reason", lambda *a, **k: None)
+        setattr(bd_kernels, "_varlen_metadata_unavailable_reason", lambda *a, **k: None)
 
         local_len = 8
         full_len = world_size * local_len
@@ -199,14 +201,14 @@ def _multirank_blockdiag_sync_worker(rank: int, world_size: int, init_file: str,
             ar_calls += 1
             return orig_ar(*args, **kwargs)
 
-        dist.all_reduce = counted_ar  # type: ignore[assignment]
+        setattr(dist, "all_reduce", counted_ar)
 
         def fake_varlen(query, key_full, value_full, *args, meta=None, **kwargs):
             if meta is not None and meta.get("n_real", 0) == 0:
                 return torch.zeros_like(query)
             return query + 0.5
 
-        bd_exchange._cp_blockdiag_varlen = fake_varlen  # type: ignore[assignment]
+        setattr(bd_exchange, "_cp_blockdiag_varlen", fake_varlen)
 
         token = bd_state._CP_BLOCKDIAG_STATE.set(step_state)
         try:
@@ -239,18 +241,18 @@ def _multirank_blockdiag_sync_worker(rank: int, world_size: int, init_file: str,
                         return None
                     return torch.zeros_like(query)
 
-                bd_exchange._cp_blockdiag_varlen = failing_varlen  # type: ignore[assignment]
+                setattr(bd_exchange, "_cp_blockdiag_varlen", failing_varlen)
                 with pytest.raises(RuntimeError, match="varlen kernel failed on at least one CP rank"):
                     bd_runtime.cp_blockdiag_sdpa(q, k, v)
                 assert ar_calls == 2
         finally:
             bd_state._CP_BLOCKDIAG_STATE.reset(token)
     finally:
-        dist.all_reduce = orig_ar  # type: ignore[assignment]
-        bd_runtime._cp_group_spans_nodes = orig_spans  # type: ignore[assignment]
-        bd_kernels._varlen_backend_unavailable_reason = orig_backend_reason  # type: ignore[assignment]
-        bd_kernels._varlen_metadata_unavailable_reason = orig_meta_reason  # type: ignore[assignment]
-        bd_exchange._cp_blockdiag_varlen = orig_varlen  # type: ignore[assignment]
+        setattr(dist, "all_reduce", orig_ar)
+        setattr(bd_runtime, "_cp_group_spans_nodes", orig_spans)
+        setattr(bd_kernels, "_varlen_backend_unavailable_reason", orig_backend_reason)
+        setattr(bd_kernels, "_varlen_metadata_unavailable_reason", orig_meta_reason)
+        setattr(bd_exchange, "_cp_blockdiag_varlen", orig_varlen)
         dist.destroy_process_group()
 
 
