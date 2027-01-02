@@ -12,7 +12,7 @@ import re
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -33,6 +33,8 @@ _ATTENTION_LINEAR_RULES = tuple((f"attn.{role}_proj.weight", f"attn.w_{role}", T
 _FUSED = "mlp.moe.experts.gate_and_up_projs"
 _GATE = "mlp.expert_mlp.w_gate"
 _UP = "mlp.expert_mlp.w_up"
+_SHARED_NATIVE = re.compile(r"(layers\.\d+\.)mlp\.moe\.shared_experts\.(gate|up|down)_proj\.weight")
+_SHARED_HF = re.compile(r"(layers\.\d+\.)shared\.(\d+)\.w_(gate|up|down)")
 
 
 def _rename(key: str, rules: tuple[tuple[str, str, bool], ...], *, to_hf: bool) -> tuple[str, bool]:
@@ -40,12 +42,6 @@ def _rename(key: str, rules: tuple[tuple[str, str, bool], ...], *, to_hf: bool) 
         source, target = (native, checkpoint) if to_hf else (checkpoint, native)
         if key.endswith("." + source):
             return key.removesuffix(source) + target, transpose
-
-    pattern = r"(gate|up|down)_proj\.weight" if to_hf else r"w_(gate|up|down)"
-    match = re.fullmatch(r"(layers\.\d+\.shared\.\d+\.)" + pattern, key)
-    if match:
-        prefix, projection = match.groups()
-        return prefix + (f"w_{projection}" if to_hf else f"{projection}_proj.weight"), True
     return key, False
 
 
@@ -81,6 +77,56 @@ def _join_experts(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     return torch.cat((gate, up), dim=-1)
 
 
+def _shared_axis(projection: str) -> int:
+    return 1 if projection == "down" else 0
+
+
+def _shards_axis(tensor: torch.Tensor, axis: int) -> bool:
+    """Whether a tensor of shape [out, in] is a DTensor sharded along ``axis``."""
+    return isinstance(tensor, DTensor) and any(p.is_shard(axis) for p in tensor.placements)
+
+
+def _split_shared(tensor: torch.Tensor, count: int, axis: int) -> list[torch.Tensor]:
+    """Split a merged shared-expert projection into per-expert checkpoint matrices.
+
+    Args:
+        tensor: Tensor of shape [out, in] that concatenates ``count`` experts along ``axis``.
+            A DTensor has that global shape and may be sharded along either axis.
+        count: Number of shared experts.
+        axis: Concatenation axis, 0 for gate and up and 1 for down.
+
+    Returns:
+        One tensor of shape [in, out] per expert. Views alias ``tensor`` unless it is sharded
+        along ``axis``; those alias a copy resharded along the other axis.
+    """
+    if _shards_axis(tensor, axis):
+        # Moving the shards to the other axis keeps each rank's temporary at one shard.
+        tensor = tensor.redistribute(placements=[Shard(1 - axis) if p.is_shard(axis) else p for p in tensor.placements])
+    return [part.T for part in tensor.chunk(count, dim=axis)]
+
+
+@torch.no_grad()
+def _join_shared(parts: list[torch.Tensor], axis: int, destination: torch.Tensor | None) -> torch.Tensor:
+    """Merge per-expert checkpoint matrices into one shared-expert projection.
+
+    Args:
+        parts: One tensor of shape [in, out] per expert, in expert order. DTensors are
+            sharded along the axis that is not concatenated.
+        axis: Concatenation axis of the native [out, in] layout.
+        destination: Native tensor of shape [out, in] that ``parts`` were split from for a
+            DCP load, or None for independently supplied weights.
+
+    Returns:
+        Tensor of shape [out, in]. A given destination is filled in place and returned.
+    """
+    if destination is None:
+        return torch.cat([part.T for part in parts], dim=axis)
+    if _shards_axis(destination, axis):
+        merged = torch.cat([part.T for part in parts], dim=axis)
+        destination.copy_(merged.redistribute(placements=destination.placements))
+    return destination
+
+
 class River1StateDictAdapter(StateDictAdapter):
     """Translate River-1 weights between native modules and the Hugging Face checkpoint.
 
@@ -92,6 +138,9 @@ class River1StateDictAdapter(StateDictAdapter):
 
     def __init__(self, config: River1Config, backend: BackendConfig):
         self._rules = _RULES + _ATTENTION_LINEAR_RULES if config.use_lora_projections else _RULES
+        self._num_shared = config.num_shared_experts
+        # Native shared-expert storage that the next from_hf completes after a DCP load.
+        self._shared_destinations: dict[str, torch.Tensor] = {}
         # Native GroupedExperts and DeepEP return their existing tensors. TE can stack
         # individual GroupedLinear parameters in state_dict(), allocating a separate copy.
         self._supports_low_memory_dcp_load = backend.dispatcher == "torch" or (
@@ -107,7 +156,8 @@ class River1StateDictAdapter(StateDictAdapter):
             **kwargs: Additional options from the checkpoint writer.
 
         Returns:
-            Checkpoint names paired with tensor views. A fused expert matrix produces two views.
+            Checkpoint names paired with tensor views. A fused expert matrix produces two views
+            and a merged shared-expert matrix one per expert.
         """
         if fqn == "model.embed_tokens.weight":
             return [("token_embed", tensor)]
@@ -118,22 +168,39 @@ class River1StateDictAdapter(StateDictAdapter):
             prefix = name.removesuffix(_FUSED)
             gate, up = _split_experts(tensor)
             return [(prefix + _GATE, gate), (prefix + _UP, up)]
+        if shared := _SHARED_NATIVE.fullmatch(name):
+            prefix, projection = shared.groups()
+            parts = _split_shared(tensor, self._num_shared, _shared_axis(projection))
+            return [(f"{prefix}shared.{i}.w_{projection}", part) for i, part in enumerate(parts)]
         name, transpose = _rename(name, self._rules, to_hf=True)
         return [(name, tensor.T if transpose else tensor)]
 
     def to_hf(
-        self, state_dict: dict[str, torch.Tensor], exclude_key_regex: str | None = None, **kwargs
+        self,
+        state_dict: dict[str, torch.Tensor],
+        exclude_key_regex: str | None = None,
+        for_checkpoint_load: bool = False,
+        **kwargs: bool | DeviceMesh | None,
     ) -> dict[str, torch.Tensor]:
         """Expose the checkpoint destinations that DCP can fill in place.
 
         Args:
             state_dict: Native model state containing the storage to read or write.
             exclude_key_regex: Optional pattern matching native names to omit.
+            for_checkpoint_load: Remember the shared-expert storage so that the next
+                ``from_hf`` completes it in place.
             **kwargs: Additional checkpoint conversion options.
 
         Returns:
             HF parameter names mapped to views with their checkpoint shapes and placements.
+            Shared-expert matrices sharded along their concatenation axis are resharded copies.
         """
+        if for_checkpoint_load:
+            self._shared_destinations = {
+                key: tensor
+                for key, tensor in state_dict.items()
+                if _SHARED_NATIVE.fullmatch(key.removeprefix("model."))
+            }
         return {
             hf_key: value
             for key, tensor in state_dict.items()
@@ -153,8 +220,10 @@ class River1StateDictAdapter(StateDictAdapter):
 
         Returns:
             Native weights. Adjacent gate and up views reuse their fused storage, while independently
-            supplied HF expert weights are concatenated in gate/up order.
+            supplied HF expert weights are concatenated in gate/up order. Shared experts are
+            concatenated in expert order, in place after ``to_hf(for_checkpoint_load=True)``.
         """
+        destinations, self._shared_destinations = self._shared_destinations, {}
         result = {}
         for key, tensor in hf_state_dict.items():
             if key == "token_embed":
@@ -167,6 +236,12 @@ class River1StateDictAdapter(StateDictAdapter):
             elif key.endswith("." + _UP):
                 if key.removesuffix(_UP) + _GATE not in hf_state_dict:
                     raise ValueError(f"Missing matching River-1 gate weight for {key}")
+            elif shared := _SHARED_HF.fullmatch(key):
+                prefix, index, projection = shared.groups()
+                if index == "0":
+                    parts = [hf_state_dict[f"{prefix}shared.{i}.w_{projection}"] for i in range(self._num_shared)]
+                    native = f"model.{prefix}mlp.moe.shared_experts.{projection}_proj.weight"
+                    result[native] = _join_shared(parts, _shared_axis(projection), destinations.get(native))
             else:
                 name, transpose = _rename(key, self._rules, to_hf=False)
                 prefix = "model." if name.startswith(("layers.", "embed.", "final.")) else ""

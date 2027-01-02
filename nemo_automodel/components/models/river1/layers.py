@@ -29,9 +29,10 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.sinkhorn import sinkhorn_normalize_tile_kernels, sinkhorn_normalize_torch
 from nemo_automodel.components.models.inkling2.context_parallel import gather_preceding
-from nemo_automodel.components.models.river1.backend import River1BackendConfig
+from nemo_automodel.components.models.river1 import fused
+from nemo_automodel.components.models.river1.backend import River1BackendConfig, is_fused
 from nemo_automodel.components.models.river1.config import River1Config
-from nemo_automodel.components.models.river1.mhc import TilePost, tile_mhc_available, tile_read
+from nemo_automodel.components.models.river1.mhc import TilePost, split_projection, tile_mhc_available, tile_read
 
 
 def river_rms_norm(x: Tensor, eps: float, weight: Tensor | None = None) -> Tensor:
@@ -55,26 +56,30 @@ def river_rms_norm(x: Tensor, eps: float, weight: Tensor | None = None) -> Tenso
 class River1RMSNorm(nn.Module):
     """Apply learned RMS normalization with FP32 reductions and scaling."""
 
-    def __init__(self, dim: int, eps: float):
+    def __init__(self, dim: int, eps: float, fused: bool = False) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
+        self.fused = fused
 
     def reset_parameters(self) -> None:
         nn.init.ones_(self.weight)
 
     def forward(self, x: Tensor) -> Tensor:
         """Normalize the last dimension of an activation [..., H], preserving shape and dtype."""
+        if self.fused:
+            return fused.compiled(fused.rms_norm)(x, self.weight, self.eps)
         return river_rms_norm(x, self.eps, self.weight)
 
 
 class River1NormGate(nn.Module):
     """Compute the feature-wise gate for a normalized activation."""
 
-    def __init__(self, dim: int, rank: int):
+    def __init__(self, dim: int, rank: int, fused: bool = False) -> None:
         super().__init__()
         self.w_down = nn.Parameter(torch.empty(dim, rank))
         self.w_up = nn.Parameter(torch.empty(rank, dim))
+        self.fused = fused
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -87,18 +92,28 @@ class River1NormGate(nn.Module):
         return torch.matmul(hidden, self.w_up.to(y.dtype)).sigmoid()
 
 
+def gated_norm(x: Tensor, norm: River1RMSNorm, gate: River1NormGate | None) -> Tensor:
+    """Normalize [..., H] and apply the optional low-rank gate."""
+    y = norm(x)
+    if gate is None:
+        return y
+    if gate.fused:
+        hidden = fused.compiled(fused.silu)(torch.matmul(y, gate.w_down.to(y.dtype)))
+        return fused.compiled(fused.gate_mul)(y, torch.matmul(hidden, gate.w_up.to(y.dtype)))
+    return y * gate(y)
+
+
 class River1GatedRMSNorm(nn.Module):
     """Normalize embeddings and optionally apply a learned low-rank gate."""
 
-    def __init__(self, dim: int, eps: float, gate_rank: int | None):
+    def __init__(self, dim: int, eps: float, gate_rank: int | None, fused: bool = False) -> None:
         super().__init__()
-        self.norm = River1RMSNorm(dim, eps)
-        self.gated_norm = River1NormGate(dim, gate_rank) if gate_rank is not None else None
+        self.norm = River1RMSNorm(dim, eps, fused)
+        self.gated_norm = River1NormGate(dim, gate_rank, fused) if gate_rank is not None else None
 
     def forward(self, x: Tensor) -> Tensor:
         """Return normalized, optionally gated embeddings with the input shape [..., H]."""
-        normalized = self.norm(x)
-        return normalized if self.gated_norm is None else normalized * self.gated_norm(normalized)
+        return gated_norm(x, self.norm, self.gated_norm)
 
 
 class River1ShortConv(nn.Module):
@@ -114,8 +129,13 @@ class River1ShortConv(nn.Module):
         for lag, weight in enumerate(self.weight):
             nn.init.constant_(weight, float(lag == 0))
 
-    def forward(self, x: Tensor, docs: Tensor) -> Tensor:
-        """Filter local activations [B, L, C] within global contiguous document IDs [B, S]."""
+    def forward(self, x: Tensor, docs: Tensor, layout: fused.BatchLayout | None = None) -> Tensor:
+        """Filter local activations [B, L, C] within global contiguous document IDs [B, S].
+
+        A layout selects the fused kernel for unsharded rows.
+        """
+        if layout is not None:
+            return fused.fast_short_conv(x, tuple(self.weight), docs, layout)
         local_length = x.size(1)
         history = len(self.weight) - 1
         if self.cp_mesh is not None and self.cp_mesh.size() > 1 and history:
@@ -141,11 +161,15 @@ def _softcap(logits: Tensor, cap: float | None) -> Tensor:
     return logits * torch.rsqrt(1 + (logits / cap).square())
 
 
-def _read_streams(x: Tensor, logits: Tensor, config: River1Config, use_tile: bool = False) -> Tensor:
+def _read_streams(
+    x: Tensor, logits: Tensor, config: River1Config, use_tile: bool = False, use_fused: bool = False
+) -> Tensor:
     if config.mhc_pre_simplex:
         weights = logits.softmax(-1)
     else:
         weights = _softcap(logits, config.mhc_pre_softcap).sigmoid() + config.mhc_eps
+    if use_fused:
+        return fused.compiled(fused.mhc_read)(x, weights)
     if use_tile:
         return tile_read(x, weights)
     return (weights.unsqueeze(-1) * x.float()).sum(-2).to(x.dtype)
@@ -157,6 +181,12 @@ def _stream_logits(x: Tensor, projection: Tensor, eps: float) -> Tensor:
     return F.linear(flat, projection.float()) * inverse_rms
 
 
+def _fused_stream_logits(x: Tensor, projection: Tensor, eps: float) -> Tensor:
+    if x.dtype == torch.bfloat16:
+        return split_projection(x, projection, eps)
+    return _stream_logits(x, projection, eps)
+
+
 class River1MHC(nn.Module):
     """Mix residual streams into the sublayer input and distribute its output."""
 
@@ -164,6 +194,7 @@ class River1MHC(nn.Module):
         super().__init__()
         self.config = config
         self.use_tile = isinstance(backend, River1BackendConfig) and backend.mhc == "tile_kernels"
+        self.fused = is_fused(backend) and config.mhc_pre_simplex and config.mhc_post_softcap is not None
         if self.use_tile and not tile_mhc_available():
             raise RuntimeError("River-1 mHC requires TileKernels with pre-mix, Sinkhorn and post kernels")
         n = config.mhc_streams
@@ -202,6 +233,14 @@ class River1MHC(nn.Module):
         config = self.config
         n = config.mhc_streams
         with torch.autocast(device_type=x.device.type, enabled=False):
+            if self.fused:
+                projected = _fused_stream_logits(x, self.projection, config.layer_norm_eps)
+                weights, post, comb = fused.compiled(fused.mhc_gates)(
+                    projected, self.scale, self.pre_bias, self.post_bias, self.residual_bias, config.mhc_post_softcap
+                )
+                normalize = sinkhorn_normalize_tile_kernels if self.use_tile else sinkhorn_normalize_torch
+                comb = normalize(comb, config.mhc_sinkhorn_iters, config.mhc_eps)
+                return fused.compiled(fused.mhc_read)(x, weights), post, comb
             projected = _stream_logits(x, self.projection, config.layer_norm_eps)
             pre, post, comb = projected.split((n, n, n * n), dim=-1)
             read = _read_streams(x, pre * self.scale[0] + self.pre_bias, config, self.use_tile)
@@ -230,13 +269,14 @@ class River1MHC(nn.Module):
 class River1FinalMHC(nn.Module):
     """Learn one readout over the final residual streams."""
 
-    def __init__(self, config: River1Config):
+    def __init__(self, config: River1Config, fused: bool = False) -> None:
         super().__init__()
         self.config = config
         n = config.mhc_streams
         self.projection = nn.Parameter(torch.empty(n, n * config.hidden_size, dtype=torch.float32))
         self.scale = nn.Parameter(torch.empty(1, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(n, dtype=torch.float32))
+        self.fused = fused
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
@@ -247,6 +287,9 @@ class River1FinalMHC(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         """Reduce final streams [B, S, N, H] to hidden activations [B, S, H] in the input dtype."""
         with torch.autocast(device_type=x.device.type, enabled=False):
+            if self.fused:
+                logits = _fused_stream_logits(x, self.projection, self.config.layer_norm_eps)
+                return _read_streams(x, logits * self.scale + self.bias, self.config, use_fused=True)
             logits = _stream_logits(x, self.projection, self.config.layer_norm_eps)
             return _read_streams(x, logits * self.scale + self.bias, self.config)
 
@@ -254,15 +297,16 @@ class River1FinalMHC(nn.Module):
 class River1FinalBlock(nn.Module):
     """Collapse streams, normalize, and optionally gate the readout."""
 
-    def __init__(self, config: River1Config):
+    def __init__(self, config: River1Config, fused: bool = False) -> None:
         super().__init__()
-        self.mhc = River1FinalMHC(config)
-        self.norm = River1RMSNorm(config.hidden_size, config.layer_norm_eps)
+        self.mhc = River1FinalMHC(config, fused)
+        self.norm = River1RMSNorm(config.hidden_size, config.layer_norm_eps, fused)
         self.gated_norm = (
-            River1NormGate(config.hidden_size, config.gated_norm_rank) if "readout" in config.gated_norm_sites else None
+            River1NormGate(config.hidden_size, config.gated_norm_rank, fused)
+            if "readout" in config.gated_norm_sites
+            else None
         )
 
     def forward(self, x: Tensor) -> Tensor:
         """Return normalized readout features [B, S, H] for the final streams [B, S, N, H]."""
-        normalized = self.norm(self.mhc(x))
-        return normalized if self.gated_norm is None else normalized * self.gated_norm(normalized)
+        return gated_norm(self.mhc(x), self.norm, self.gated_norm)
