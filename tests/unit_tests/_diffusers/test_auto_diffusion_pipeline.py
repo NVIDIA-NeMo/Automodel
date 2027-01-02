@@ -1455,6 +1455,271 @@ def test_from_pretrained_classic_checkpoint_ignores_modular_path(tmp_path):
     mock_diffusion_pipeline.from_pretrained.assert_called_once()
 
 
+def _write_two_transformer_checkpoint(model_dir, transformer_cls_name, make_transformer, pipeline_cls_name):
+    """Write a checkpoint whose transformer/ is filled with 1.0 and transformer_full/ with 2.0.
+
+    Both folders share one config, as in Lightricks/LTX-2.5-Diffusers, so only the weights tell them apart.
+    """
+    import json
+
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    for subfolder, marker in (("transformer", 1.0), ("transformer_full", 2.0)):
+        transformer = make_transformer()
+        with torch.no_grad():
+            for param in transformer.parameters():
+                param.fill_(marker)
+        transformer.save_pretrained(model_dir / subfolder)
+    FlowMatchEulerDiscreteScheduler().save_pretrained(model_dir / "scheduler")
+    (model_dir / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": pipeline_cls_name,
+                "transformer": ["diffusers", transformer_cls_name],
+                "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
+            }
+        )
+    )
+
+
+def _tiny_ltx2_transformer():
+    from diffusers import LTX2VideoTransformer3DModel
+
+    return LTX2VideoTransformer3DModel(
+        in_channels=8,
+        out_channels=8,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        cross_attention_dim=16,
+        audio_in_channels=8,
+        audio_out_channels=8,
+        audio_num_attention_heads=2,
+        audio_attention_head_dim=8,
+        audio_cross_attention_dim=16,
+        num_layers=1,
+        caption_channels=16,
+    )
+
+
+def _tiny_wan_transformer():
+    from diffusers import WanTransformer3DModel
+
+    return WanTransformer3DModel(
+        num_attention_heads=2,
+        attention_head_dim=16,
+        in_channels=4,
+        out_channels=4,
+        text_dim=32,
+        freq_dim=16,
+        ffn_dim=32,
+        num_layers=1,
+    )
+
+
+def test_from_pretrained_transformer_subfolder_loads_that_folder(tmp_path):
+    # Real diffusers pipeline assembly, LTX-2.5 layout. The documented download skips transformer/.
+    import shutil
+
+    from diffusers import LTX2Pipeline
+
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+    shutil.rmtree(tmp_path / "transformer")
+    # Components this test does not need.
+    unused = dict.fromkeys(("vae", "audio_vae", "text_encoder", "tokenizer", "connectors", "vocoder"))
+
+    pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        transformer_subfolder="transformer_full",
+        **unused,
+    )
+
+    assert isinstance(pipe, LTX2Pipeline)
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
+def test_from_pretrained_transformer_subfolder_applies_loading_options(tmp_path):
+    # The loading options must reach the subfolder transformer as they reach every other component.
+    from diffusers import LTX2VideoTransformer3DModel
+
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+    unused = dict.fromkeys(("vae", "audio_vae", "text_encoder", "tokenizer", "connectors", "vocoder"))
+
+    options = {
+        "use_safetensors": True,
+        "low_cpu_mem_usage": True,
+        "disable_mmap": True,
+        "use_flashpack": False,
+    }
+
+    with patch.object(
+        LTX2VideoTransformer3DModel, "from_pretrained", wraps=LTX2VideoTransformer3DModel.from_pretrained
+    ) as load:
+        pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            torch_dtype=torch.float32,
+            move_to_device=False,
+            transformer_subfolder="transformer_full",
+            **options,
+            **unused,
+        )
+
+    load.assert_called_once()
+    assert {name: load.call_args.kwargs.get(name) for name in options} == options
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("device_map", "cpu"),
+        ("dtype", torch.float32),
+        ("max_memory", {0: "10GB"}),
+        ("offload_folder", "offload"),
+        ("offload_state_dict", True),
+        ("quantization_config", object()),
+        ("torch_dtype", {"transformer": torch.bfloat16, "default": torch.float32}),
+        ("transformer", torch.nn.Identity()),
+        ("variant", "fp16"),
+    ],
+)
+def test_from_pretrained_transformer_subfolder_rejects_per_component_options(tmp_path, option, value):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "LTX2Pipeline"}')
+
+    with pytest.raises(ValueError, match=rf"does not support the loading options \['{option}'\]"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full", **{option: value}
+        )
+
+
+@pytest.mark.parametrize("option", ["ignore_mismatched_sizes", "use_safetensor"])
+def test_from_pretrained_transformer_subfolder_for_training_rejects_options_it_drops(tmp_path, option):
+    # No pipeline is assembled, so nothing would use the option or warn that it is unknown.
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "LTX2Pipeline"}')
+
+    with pytest.raises(ValueError, match=rf"does not support the loading options \['{option}'\]"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            move_to_device=False,
+            components_to_load=["transformer"],
+            load_for_training=True,
+            transformer_subfolder="transformer_full",
+            **{option: True},
+        )
+
+
+def test_from_pretrained_transformer_subfolder_ignores_weights_at_the_root(tmp_path):
+    # Given a directory and a subfolder with a single weight file, diffusers prefers a weight file in the directory.
+    import shutil
+
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+    shutil.copy(tmp_path / "transformer" / "diffusion_pytorch_model.safetensors", tmp_path)
+
+    pipe = NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        components_to_load=["transformer"],
+        load_for_training=True,
+        transformer_subfolder="transformer_full",
+    )
+
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
+def test_from_pretrained_transformer_subfolder_names_a_missing_folder(tmp_path):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer, "LTX2Pipeline")
+
+    with pytest.raises(ValueError, match="has no 'transformer_ful' folder"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_ful"
+        )
+
+
+def test_from_pretrained_transformer_subfolder_rejects_pipeline_that_drops_it(tmp_path):
+    # WanPipeline declares `transformer` optional, so diffusers loads transformer/ and drops the one passed in.
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_two_transformer_checkpoint(tmp_path, "WanTransformer3DModel", _tiny_wan_transformer, "WanPipeline")
+
+    with pytest.raises(ValueError, match="WanPipeline did not use the transformer loaded from 'transformer_full'"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path),
+            torch_dtype=torch.float32,
+            move_to_device=False,
+            transformer_subfolder="transformer_full",
+            vae=None,
+            text_encoder=None,
+            tokenizer=None,
+        )
+
+
+@pytest.mark.parametrize(
+    ("pipeline_cls_name", "transformer_cls_name", "make_transformer"),
+    [
+        ("LTX2Pipeline", "LTX2VideoTransformer3DModel", _tiny_ltx2_transformer),
+        # Assembling WanPipeline would drop the subfolder transformer; loading it alone does not.
+        ("WanPipeline", "WanTransformer3DModel", _tiny_wan_transformer),
+    ],
+)
+def test_from_pretrained_transformer_subfolder_for_training_loads_only_it(
+    tmp_path, monkeypatch, pipeline_cls_name, transformer_cls_name, make_transformer
+):
+    # The training recipe needs only the denoiser; assembling the pipeline would also load the
+    # text encoder and the other components into host memory on every rank.
+    import nemo_automodel._diffusers.auto_diffusion_pipeline as adp
+
+    _write_two_transformer_checkpoint(tmp_path, transformer_cls_name, make_transformer, pipeline_cls_name)
+
+    class _NoAssembly:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            raise AssertionError("the pipeline was assembled")
+
+    monkeypatch.setattr(adp, "DiffusionPipeline", _NoAssembly)
+
+    pipe = adp.NeMoAutoDiffusionPipeline.from_pretrained(
+        str(tmp_path),
+        torch_dtype=torch.float32,
+        move_to_device=False,
+        components_to_load=["transformer"],
+        load_for_training=True,
+        transformer_subfolder="transformer_full",
+        # Accepted: a loading option the recipe passes, a Hub option, and a component turned off.
+        low_cpu_mem_usage=True,
+        local_files_only=True,
+        vae=None,
+    )
+
+    assert isinstance(pipe, adp.NeMoAutoDiffusionPipeline)
+    assert [name for name, _ in adp._iter_pipeline_modules(pipe)] == ["transformer"]
+    assert all(torch.all(param == 2.0) for param in pipe.transformer.parameters())
+
+
+def test_from_pretrained_transformer_subfolder_requires_model_index(tmp_path):
+    from nemo_automodel._diffusers.auto_diffusion_pipeline import NeMoAutoDiffusionPipeline
+
+    _write_modular_index(tmp_path)
+
+    with pytest.raises(ValueError, match="requires a checkpoint with a model_index.json"):
+        NeMoAutoDiffusionPipeline.from_pretrained(
+            str(tmp_path), move_to_device=False, transformer_subfolder="transformer_full"
+        )
+
+
 def test_load_modular_transformer_missing_entry_raises(tmp_path):
     import json
 

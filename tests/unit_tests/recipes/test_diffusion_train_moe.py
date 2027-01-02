@@ -142,8 +142,19 @@ def test_setup_without_custom_options_or_moe_mesh(monkeypatch):
 
     assert build_pipeline.call_args.kwargs["backend"] is None
     assert build_pipeline.call_args.kwargs["config_overrides"] is None
+    assert build_pipeline.call_args.kwargs["transformer_subfolder"] is None
     assert recipe.moe_mesh is None
     assert checkpointer_build.call_args.kwargs["moe_mesh"] is None
+
+
+def test_setup_passes_transformer_subfolder_to_the_pipeline(monkeypatch):
+    build_pipeline, _ = _patch_setup_until_checkpointer(monkeypatch, diffusion_train.MeshContext())
+
+    recipe = TrainDiffusionRecipe(_moe_recipe_cfg(transformer_subfolder="transformer_full"))
+    with pytest.raises(_StopAfterCheckpointer):
+        recipe.setup()
+
+    assert build_pipeline.call_args.kwargs["transformer_subfolder"] == "transformer_full"
 
 
 # =============================================================================

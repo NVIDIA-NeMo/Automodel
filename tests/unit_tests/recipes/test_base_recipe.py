@@ -858,6 +858,39 @@ def test_load_checkpoint_moves_run_off_another_models_checkpoints(tmp_path, step
     assert torch.equal(relaunch.model.weight, torch.full_like(relaunch.model.weight, 0.5))
 
 
+@pytest.mark.parametrize(
+    ("saved", "requested", "resumes"),
+    [
+        ("transformer_full", "transformer_full", True),
+        ("transformer", "transformer_full", False),
+        ("transformer_full", None, False),
+        (None, "transformer", True),  # the default folder
+    ],
+)
+def test_load_checkpoint_resumes_only_the_same_transformer_subfolder(tmp_path, saved, requested, resumes):
+    """LTX-2.5 keeps two transformers under one model path, so a run on one must not resume the other's checkpoint."""
+
+    def recipe(transformer_subfolder):
+        model = {"pretrained_model_name_or_path": "toy/model", "transformer_subfolder": transformer_subfolder}
+        return _ToyRecipe(tmp_path, cfg_dict={"model": model})
+
+    first = recipe(saved)
+    with torch.no_grad():
+        first.model.weight.fill_(0.25)
+    first.save_checkpoint(epoch=0, step=100, train_loss=0.0)
+
+    second = recipe(requested)
+    initial_weight = second.model.weight.clone()
+    second.load_checkpoint()
+
+    if resumes:
+        assert second.checkpointer.config.checkpoint_dir == str(tmp_path)
+        assert torch.equal(second.model.weight, first.model.weight)
+    else:
+        assert second.checkpointer.config.checkpoint_dir == str(tmp_path / _own_checkpoint_subdir(second.cfg))
+        assert torch.equal(second.model.weight, initial_weight)
+
+
 def test_load_checkpoint_resumes_redirected_run_with_equivalent_numeric_settings(tmp_path):
     first = _ToyRecipe(tmp_path, cfg_dict={"model": {"pretrained_model_name_or_path": "toy/other"}})
     first.save_checkpoint(epoch=0, step=100, train_loss=0.0)

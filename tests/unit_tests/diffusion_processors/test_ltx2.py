@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import warnings
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,7 +26,7 @@ from tools.diffusion.processors._ltx2_audio import (
     LTX2MelSpectrogram,
     melscale_fbanks_slaney,
 )
-from tools.diffusion.processors.ltx2 import LTX2Processor
+from tools.diffusion.processors.ltx2 import LTX2Processor, LTX25Processor, _import_ltx2_classes
 from tools.diffusion.processors.registry import ProcessorRegistry
 
 
@@ -62,6 +64,75 @@ class TestLTX2Properties:
         assert processor.AUDIO_SAMPLE_RATE == 16000
         # 16000 / hop 160 / audio-VAE temporal compression 4
         assert processor.AUDIO_LATENT_FPS == 25.0
+
+
+class TestLTX25Properties:
+    def test_registry_lookup(self):
+        assert type(ProcessorRegistry.get("ltx2.5")) is LTX25Processor
+
+    def test_model_type_shared_with_ltx2(self):
+        # Same dataset/adapter path as LTX-2.3; only the cache label differs.
+        assert LTX25Processor().model_type == "ltx2"
+
+    def test_model_version(self):
+        assert LTX25Processor().model_version == "ltx2.5"
+
+    def test_default_model_name(self):
+        assert LTX25Processor().default_model_name == "Lightricks/LTX-2.5-Diffusers"
+
+    def test_cache_records_ltx25_version(self):
+        text_encodings = {
+            "text_embeddings": torch.randn(1, 4, 8),
+            "audio_text_embeddings": torch.randn(1, 4, 6),
+            "text_mask": torch.ones(1, 4, dtype=torch.long),
+        }
+        metadata = {"audio_latents": torch.randn(1, 8, 126, 16)}
+        cache = LTX25Processor().get_cache_data(torch.randn(1, 128, 16, 8, 8), text_encodings, metadata)
+        assert cache["model_version"] == "ltx2.5"
+        assert cache["model_type"] == "ltx2"
+
+
+def _write_text_encoder_config(model_dir, model_type):
+    (model_dir / "text_encoder").mkdir()
+    (model_dir / "text_encoder" / "config.json").write_text(json.dumps({"model_type": model_type}))
+
+
+class TestTextEncoderCheck:
+    @pytest.mark.parametrize(
+        ("processor_cls", "checkpoint_model_type", "hint"),
+        [
+            (LTX2Processor, "gemma4_unified", "--processor ltx2.5"),
+            (LTX25Processor, "gemma3", "--processor ltx2"),
+        ],
+    )
+    def test_load_models_rejects_other_versions_text_encoder(
+        self, tmp_path, processor_cls, checkpoint_model_type, hint
+    ):
+        _write_text_encoder_config(tmp_path, checkpoint_model_type)
+        with (
+            patch("nemo_automodel._diffusers._hf_cache.resolve_diffusion_model_dir", side_effect=lambda name: name),
+            pytest.raises(ValueError, match=hint),
+        ):
+            processor_cls().load_models(str(tmp_path), "cpu")
+
+    @pytest.mark.parametrize(
+        ("processor_cls", "checkpoint_model_type"),
+        [(LTX2Processor, "gemma3"), (LTX25Processor, "gemma4_unified")],
+    )
+    def test_matching_text_encoder_passes(self, tmp_path, processor_cls, checkpoint_model_type):
+        _write_text_encoder_config(tmp_path, checkpoint_model_type)
+        processor = processor_cls()
+        processor._check_text_encoder(str(tmp_path), processor._text_encoder_class())
+
+
+class TestImportLTX2Classes:
+    def test_connectors_class_is_not_deprecated_alias(self):
+        # diffusers 0.43 keeps a deprecated LTX2TextConnectors alias whose __new__
+        # warns; the class the processor loads must not be that alias.
+        _, _, connectors_cls = _import_ltx2_classes()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            connectors_cls.__new__(connectors_cls)
 
 
 # ---------------------------------------------------------------------------

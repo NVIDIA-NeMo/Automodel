@@ -31,6 +31,7 @@ from nemo_automodel.recipes.diffusion.train import (
     _reject_removed_diffusion_keys,
     _resolve_model_dtypes,
     _validate_precision_configuration,
+    build_diffusion_pipeline,
 )
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[3] / "examples" / "diffusion"
@@ -325,6 +326,25 @@ def test_lr_scheduler_config_rejects_fractional_warmup():
 
 
 @pytest.mark.parametrize(
+    "config",
+    ["finetune/ltx2_5_t2v_flow.yaml", "finetune/ltx2_5_t2v_flow_lora.yaml", "generate/configs/generate_ltx2_5.yaml"],
+)
+def test_ltx2_5_configs_select_the_full_transformer(config):
+    # Without this option the checkpoint's default transformer/, the distilled model, loads with no error.
+    raw = yaml.safe_load((EXAMPLES_DIR / config).read_text())
+
+    assert raw["model"]["transformer_subfolder"] == "transformer_full"
+
+
+@pytest.mark.parametrize("recipe", ["ltx2_5_t2v_flow", "ltx2_5_t2v_flow_lora"])
+def test_ltx2_5_recipes_do_not_checkpoint_every_epoch(recipe):
+    # A full fine-tuning checkpoint is about 212 GiB, and none is deleted.
+    raw = yaml.safe_load((EXAMPLES_DIR / "finetune" / f"{recipe}.yaml").read_text())
+
+    assert raw["step_scheduler"]["save_checkpoint_every_epoch"] is False
+
+
+@pytest.mark.parametrize(
     "yaml_path",
     sorted(EXAMPLES_DIR.glob("finetune/*.yaml")) + sorted(EXAMPLES_DIR.glob("pretrain/*.yaml")),
     ids=lambda p: p.name,
@@ -516,3 +536,20 @@ def test_diffusion_mesh_context_cp_knobs_default_when_cp_disabled():
     assert kwargs["parallelism_sizes"].cp_size == 1
     assert kwargs["cp_ring_degree"] == 1
     assert kwargs["cp_ulysses_degree"] == 1
+
+
+def test_build_diffusion_pipeline_rejects_transformer_subfolder_for_pretraining():
+    with (
+        patch("nemo_automodel.recipes.diffusion.train.MeshContext.build"),
+        patch("nemo_automodel.recipes.diffusion.train.NeMoAutoDiffusionPipeline.from_config") as from_config,
+    ):
+        with pytest.raises(ValueError, match="transformer_subfolder is only supported in finetune mode"):
+            build_diffusion_pipeline(
+                model_id="dummy",
+                finetune_mode=False,
+                device=torch.device("cpu"),
+                dtype=torch.bfloat16,
+                pipeline_spec={"transformer_cls": "WanTransformer3DModel"},
+                transformer_subfolder="transformer_full",
+            )
+    from_config.assert_not_called()
