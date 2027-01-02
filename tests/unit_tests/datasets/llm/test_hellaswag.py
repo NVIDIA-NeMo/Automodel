@@ -18,6 +18,15 @@ from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 
+def test_hellaswag_batch_with_string_and_integer_labels():
+    from nemo_automodel.components.datasets.llm.hellaswag import HellaSwag
+
+    dataset = HellaSwag("ignored", object())
+    batch = {"ctx": ["first", "second"], "endings": [["A", "B"], ["C", "D"]], "label": ["1", 0]}
+    assert dataset.get_context(batch) == ["first", "second"]
+    assert dataset.get_target(batch) == [" B", " C"]
+
+
 def _build_tiny_dataset():
     return Dataset.from_dict(
         {
