@@ -20,6 +20,46 @@ from torch.distributed.tensor import DTensor
 from nemo_automodel.components.distributed.tensor_utils import to_local_if_dtensor
 
 
+def _supports_direct_norm(src: torch.dtype, dst: torch.dtype) -> bool:
+    """Return whether ``torch.linalg.vector_norm`` accepts ``src -> dst`` without narrowing."""
+    if src == dst:
+        return True
+    if not src.is_floating_point or not dst.is_floating_point:
+        return False
+    try:
+        src_info = torch.finfo(src)
+        dst_info = torch.finfo(dst)
+    except (TypeError, ValueError):
+        return False
+    return dst_info.bits >= src_info.bits and dst_info.max >= src_info.max and dst_info.tiny <= src_info.tiny
+
+
+def _compute_grad_norm_terms(
+    local_grads: list[torch.Tensor],
+    norm_type: float,
+    dtype: torch.dtype,
+) -> list[torch.Tensor]:
+    """Compute per-gradient norms, batching compatible shards and casting narrowing shards one at a time."""
+    direct_by_key: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    per_grad_norms: list[torch.Tensor] = []
+    for g in local_grads:
+        if _supports_direct_norm(g.dtype, dtype):
+            direct_by_key.setdefault((g.device, g.dtype), []).append(g)
+        else:
+            per_grad_norms.append(torch.linalg.vector_norm(g.to(dtype=dtype), norm_type, dtype=dtype))
+
+    for dev_grads in direct_by_key.values():
+        if norm_type in (1.0, 2.0) and len(dev_grads) > 1:
+            try:
+                per_grad_norms.extend(torch._foreach_norm(dev_grads, norm_type, dtype=dtype))
+            except RuntimeError:
+                per_grad_norms.extend(torch.linalg.vector_norm(g, norm_type, dtype=dtype) for g in dev_grads)
+        else:
+            per_grad_norms.extend(torch.linalg.vector_norm(g, norm_type, dtype=dtype) for g in dev_grads)
+
+    return per_grad_norms
+
+
 def clip_grad_by_total_norm_(
     parameters: Iterable[torch.Tensor | DTensor] | torch.Tensor | DTensor,
     max_grad_norm: int | float,
@@ -115,23 +155,15 @@ def get_grad_norm(
         total_norm_tensor = (
             torch.stack(maxes).amax().unsqueeze(0) if maxes else torch.zeros(1, dtype=dtype, device=device)
         )
-    elif norm_type == 2.0:
-        grads_by_device: dict[torch.device, list[torch.Tensor]] = {}
-        for g in local_grads:
-            grads_by_device.setdefault(g.device, []).append(g)
-        per_grad_norms: list[torch.Tensor] = []
-        for dev_grads in grads_by_device.values():
-            try:
-                per_grad_norms.extend(torch._foreach_norm(dev_grads, 2.0, dtype=dtype))
-            except RuntimeError:
-                per_grad_norms.extend(torch.linalg.vector_norm(g, 2.0, dtype=dtype) for g in dev_grads)
-        total_norm_tensor = torch.stack(per_grad_norms).square().sum().unsqueeze(0)
     else:
-        if norm_type == 1.0:
-            per_grad_terms = [torch.linalg.vector_norm(g, 1.0, dtype=dtype) for g in local_grads]
+        per_grad_norms = _compute_grad_norm_terms(local_grads, norm_type, dtype)
+        stacked_norms = torch.stack(per_grad_norms)
+        if norm_type == 2.0:
+            total_norm_tensor = stacked_norms.square().sum().unsqueeze(0)
+        elif norm_type == 1.0:
+            total_norm_tensor = stacked_norms.sum().unsqueeze(0)
         else:
-            per_grad_terms = [torch.linalg.vector_norm(g, norm_type, dtype=dtype).pow(norm_type) for g in local_grads]
-        total_norm_tensor = torch.stack(per_grad_terms).sum().unsqueeze(0)
+            total_norm_tensor = stacked_norms.pow(norm_type).sum().unsqueeze(0)
 
     # Reduce across all data-parallel/CP ranks and then all tensor-parallel ranks.
     reduce_op = torch.distributed.ReduceOp.MAX if norm_type == torch.inf else torch.distributed.ReduceOp.SUM

@@ -96,6 +96,61 @@ def test_get_grad_norm_handles_low_precision_and_empty_gradients_cpu(monkeypatch
     assert grad_utils.get_grad_norm([p_empty, p_none], None, None, norm_type=norm_type) == 0.0
 
 
+@pytest.mark.parametrize("norm_type", [1, 2, 3, math.inf])
+def test_get_grad_norm_handles_narrowing_fp64_gradients_default_dtype(monkeypatch, norm_type):
+    """FP64 and mixed-precision gradients with default fp32 accumulation do not raise narrowing errors."""
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **k: None)
+
+    p_f64_a = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+    p_f64_b = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+    p_f64_a.grad = torch.tensor([3.0], dtype=torch.float64)
+    p_f64_b.grad = torch.tensor([4.0], dtype=torch.float64)
+
+    if norm_type == math.inf:
+        expected = 4.0
+    else:
+        expected = (3.0**norm_type + 4.0**norm_type) ** (1.0 / norm_type)
+    got = grad_utils.get_grad_norm([p_f64_a, p_f64_b], None, None, norm_type=norm_type)
+    assert math.isclose(got, expected, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Mixed bf16 + fp32 + fp64 keeps the batched _foreach_norm path for compatible shards
+    # while converting only narrowing fp64 shards one at a time.
+    p_bf16_1 = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    p_bf16_2 = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    p_fp32_1 = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    p_fp32_2 = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    p_bf16_1.grad = torch.full((4,), 0.5, dtype=torch.bfloat16)
+    p_bf16_2.grad = torch.full((4,), 0.5, dtype=torch.bfloat16)
+    p_fp32_1.grad = torch.full((4,), 0.25, dtype=torch.float32)
+    p_fp32_2.grad = torch.full((4,), 0.25, dtype=torch.float32)
+
+    foreach_calls: list[tuple[list[torch.dtype], float]] = []
+    orig_foreach_norm = torch._foreach_norm
+
+    def _spy_foreach_norm(tensors, ord=2, dtype=None):
+        foreach_calls.append(([t.dtype for t in tensors], float(ord)))
+        return orig_foreach_norm(tensors, ord, dtype=dtype)
+
+    monkeypatch.setattr(torch, "_foreach_norm", _spy_foreach_norm)
+    got_mixed = grad_utils.get_grad_norm(
+        [p_bf16_1, p_bf16_2, p_fp32_1, p_fp32_2, p_f64_a, p_f64_b], None, None, norm_type=norm_type
+    )
+
+    if norm_type == math.inf:
+        expected_mixed = 4.0
+    else:
+        expected_mixed = (8 * (0.5**norm_type) + 8 * (0.25**norm_type) + (3.0**norm_type) + (4.0**norm_type)) ** (
+            1.0 / norm_type
+        )
+    assert math.isclose(got_mixed, expected_mixed, rel_tol=1e-5, abs_tol=1e-6)
+    if norm_type in (1, 2):
+        assert set(frozenset(dtypes) for dtypes, _ in foreach_calls) == {
+            frozenset({torch.bfloat16}),
+            frozenset({torch.float32}),
+        }
+        assert all(torch.float64 not in dtypes for dtypes, _ in foreach_calls)
+
+
 def _multirank_grad_utils_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.init_process_group(
         "gloo",
