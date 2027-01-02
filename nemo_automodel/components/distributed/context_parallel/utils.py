@@ -836,8 +836,7 @@ def _shard_thd_chunk_for_te(
     import transformer_engine_torch as tex
 
     cu_seqlens = batch.get("cu_seqlens", None)
-    cu_seqlens_padded = batch.get("cu_seqlens_padded", batch["cu_seqlens"])
-    filtered_cu_seqlens_padded = cu_seqlens_padded[cu_seqlens_padded != seq_lens_padding_value]
+    cu_seqlens_padded = batch.get("cu_seqlens_padded", cu_seqlens)
 
     # Check for required fields - BSHD format is not supported
     if cu_seqlens is None or cu_seqlens_padded is None:
@@ -845,6 +844,7 @@ def _shard_thd_chunk_for_te(
             "BSHD format is not supported. Both 'cu_seqlens' and 'cu_seqlens_padded' must be present in the batch. "
             "Please use packed sequence format with cu_seqlens and cu_seqlens_padded."
         )
+    filtered_cu_seqlens_padded = cu_seqlens_padded[cu_seqlens_padded != seq_lens_padding_value]
 
     cp_size = cp_mesh.size()
 
@@ -856,23 +856,27 @@ def _shard_thd_chunk_for_te(
     local_indices = tex.thd_get_partitioned_indices(
         filtered_cu_seqlens_padded, batch["input_ids"].size(0), cp_size, cp_rank
     )
-    mask_keys = ["input_ids", "labels", "position_ids", "padding_mask"]
-    for key in mask_keys:
-        if key in batch:
-            batch[key] = batch[key].index_select(0, local_indices)
 
-    # Keep model-owned payloads (for example VLM media) by default. Only remove
-    # source metadata that is invalid after the THD CP conversion; the update
-    # below replaces every transformed field with its authoritative local value.
+    # Copy before replacing token-aligned tensors so the caller's batch dict is
+    # not mutated in place. Keep model-owned payloads (for example VLM media) by
+    # default and only strip metadata that is invalid after THD CP conversion.
     output_batch = batch.copy()
     output_batch.pop("attention_mask", None)
+
+    mask_keys = ["input_ids", "labels", "position_ids", "padding_mask"]
+    for key in mask_keys:
+        if key in output_batch:
+            # 3D mRoPE position_ids from process_input_for_thd have shape [n_rope, 1, total_tokens]
+            # (and 2D mRoPE uses [n_rope, total_tokens]), so the token axis is the trailing dim.
+            dim = -1 if key == "position_ids" and output_batch[key].ndim > 1 else 0
+            output_batch[key] = output_batch[key].index_select(dim, local_indices)
 
     max_seqlen = (filtered_cu_seqlens_padded[1:] - filtered_cu_seqlens_padded[:-1]).max().item()
     output_batch.update(
         {
-            "input_ids": batch["input_ids"].to(torch.int64).contiguous(),
-            "labels": batch["labels"].to(torch.int64).contiguous(),
-            "position_ids": batch["position_ids"].to(torch.int64).contiguous(),
+            "input_ids": output_batch["input_ids"].to(torch.int64).contiguous(),
+            "labels": output_batch["labels"].to(torch.int64).contiguous(),
+            "position_ids": output_batch["position_ids"].to(torch.int64).contiguous(),
             # CP attention already includes each document's trailing pad slots.
             # Retain the same physical boundaries without enabling padding dispatch.
             "cu_seqlens": cu_seqlens_padded.to(torch.int32).contiguous(),
@@ -888,8 +892,8 @@ def _shard_thd_chunk_for_te(
     # Already partitioned above with the same local_indices as input_ids. Only
     # fall back to the token-value comparison when the caller supplied no mask;
     # it rejects a pad id that is also content instead of silently masking it.
-    if "padding_mask" in batch:
-        output_batch["padding_mask"] = batch["padding_mask"].bool().contiguous()
+    if "padding_mask" in output_batch:
+        output_batch["padding_mask"] = output_batch["padding_mask"].bool().contiguous()
     else:
         output_batch["padding_mask"] = thd_padding_mask_from_token_ids(
             output_batch["input_ids"], padding_token_id
