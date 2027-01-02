@@ -72,7 +72,8 @@ class SimpleAdapter(ModelAdapter):
             "encoder_hidden_states": text_embeddings,
             # Pass so @apply_lora_scale on WanTransformer3DModel.forward()
             # applies the correct LoRA scale. scale=1.0 = full contribution
-            # during training. At inference, set via attention_kwargs={"scale": s}.
+            # during training. It only reaches PEFT layers. For our LinearLoRA layers,
+            # examples/diffusion/generate/generate.py applies model.lora_scale itself.
             "attention_kwargs": {"scale": 1.0},
         }
 
