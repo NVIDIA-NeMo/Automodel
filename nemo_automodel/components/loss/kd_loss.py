@@ -98,6 +98,40 @@ class _AllReduceForwardPassThroughBackward(torch.autograd.Function):
         return grad_outputs[0], None
 
 
+class _AllReduceSecondSum(torch.autograd.Function):
+    """All-reduce a ``(detached, differentiable)`` pair in one ``SUM`` collective.
+
+    Forward clones both tensors into a single contiguous buffer and runs one
+    ``all_reduce(SUM)`` without mutating either input. Backward all-reduces only
+    ``second``'s incoming gradient over ``group`` and passes ``None`` for ``first``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        first: torch.Tensor,
+        second: torch.Tensor,
+        group: torch.distributed.ProcessGroup,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce ``first`` (detached) and ``second`` in one ``SUM`` collective."""
+        ctx.group = group
+        out_dtype = torch.promote_types(first.dtype, second.dtype)
+        stacked = torch.cat((first.detach().to(out_dtype), second.to(out_dtype)), dim=-1)
+        torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.SUM, group=group)
+        return stacked[:, 0:1], stacked[:, 1:2]
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor | None
+    ) -> tuple[None, torch.Tensor | None, None]:
+        """All-reduce only ``second``'s incoming gradient over ``group``."""
+        _, grad_second = grad_outputs
+        if grad_second is not None:
+            grad_second = grad_second.clone(memory_format=torch.contiguous_format)
+            torch.distributed.all_reduce(grad_second, op=torch.distributed.ReduceOp.SUM, group=ctx.group)
+        return None, grad_second, None
+
+
 def _kl_forward_tp(
     t_logits: torch.Tensor,
     s_logits: torch.Tensor,
@@ -117,21 +151,35 @@ def _kl_forward_tp(
         vocabulary axis is a ``Shard(-1)`` across ``tp_group`` and is reduced
         without gathering the full vocabulary.
     """
-    # --- Stable global softmax for teacher: P ---
+    # --- Stable global maxima in one MAX collective ---
     teacher_max, _ = torch.max(t_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(teacher_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
-    output_teacher = t_logits - teacher_max
-    denom_teacher = torch.sum(torch.exp(output_teacher), dim=-1, keepdim=True)
-    torch.distributed.all_reduce(denom_teacher, op=torch.distributed.ReduceOp.SUM, group=tp_group)
-    teacher_log_prob = output_teacher - torch.log(denom_teacher.clamp(min=1e-12))
-
-    # --- Stable global log-softmax for student: log Q ---
     student_max, _ = torch.max(s_logits, dim=-1, keepdim=True)
     student_max = student_max.detach()
-    torch.distributed.all_reduce(student_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+    if t_logits.dtype == s_logits.dtype:
+        both_max = torch.cat((teacher_max, student_max), dim=-1)
+        torch.distributed.all_reduce(both_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+        teacher_max = both_max[:, 0:1]
+        student_max = both_max[:, 1:2]
+    else:
+        max_dtype = torch.promote_types(t_logits.dtype, s_logits.dtype)
+        both_max = torch.cat((teacher_max.to(max_dtype), student_max.to(max_dtype)), dim=-1)
+        torch.distributed.all_reduce(both_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+        teacher_max = both_max[:, 0:1].to(t_logits.dtype)
+        student_max = both_max[:, 1:2].to(s_logits.dtype)
+
+    output_teacher = t_logits - teacher_max
+    denom_teacher = torch.sum(torch.exp(output_teacher), dim=-1, keepdim=True)
+
+    # --- Stable global softmax denominators in one SUM collective ---
     output_student = s_logits - student_max
     denom_student = torch.sum(torch.exp(output_student), dim=-1, keepdim=True)
-    denom_student = dist_nn_func.all_reduce(denom_student, op=torch.distributed.ReduceOp.SUM, group=tp_group)
+    if denom_teacher.requires_grad:
+        torch.distributed.all_reduce(denom_teacher, op=torch.distributed.ReduceOp.SUM, group=tp_group)
+        denom_student = dist_nn_func.all_reduce(denom_student, op=torch.distributed.ReduceOp.SUM, group=tp_group)
+    else:
+        denom_teacher, denom_student = _AllReduceSecondSum.apply(denom_teacher, denom_student, tp_group)
+
+    teacher_log_prob = output_teacher - torch.log(denom_teacher.clamp(min=1e-12))
     student_log_prob = output_student - torch.log(denom_student.clamp(min=1e-12))
 
     # --- Per-token KL: local vocabulary contribution then global reduce ---
@@ -275,7 +323,8 @@ class KDLoss(nn.Module):
         """
         # Exclude padding / ignored tokens from the loss.
         valid_mask = (labels != self.ignore_index).view(-1)
-        if valid_mask.sum() == 0:
+        num_valid = int(valid_mask.sum())
+        if num_valid == 0:
             # Keep a zero student gradient without reducing the ignored logits.
             if isinstance(student_logits, DTensor):
                 student_logits = student_logits.to_local()
@@ -308,8 +357,16 @@ class KDLoss(nn.Module):
             if isinstance(labels, DTensor):
                 labels = labels.full_tensor()
 
-        t_logits = teacher_logits[valid_mask]
-        s_logits = student_logits[valid_mask]
+        if (
+            num_valid == valid_mask.numel()
+            and teacher_logits.shape[0] == num_valid
+            and student_logits.shape[0] == num_valid
+        ):
+            t_logits = teacher_logits
+            s_logits = student_logits
+        else:
+            t_logits = teacher_logits[valid_mask]
+            s_logits = student_logits[valid_mask]
 
         # Tensor temperatures retain the original gradient-reduction order.
         # Wider logits keep full-token preprocessing to release raw FP64 gathers before chunking.
