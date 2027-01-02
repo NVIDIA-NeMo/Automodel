@@ -318,27 +318,45 @@ def _reload_real_timers_module():
     return importlib.reload(mod)
 
 
-def test_real_timer_base_exit_skips_barrier_on_exception_and_resets_flag(monkeypatch):
-    """Exiting TimerBase via an exception must skip collective barriers and reset _context_barrier."""
+def test_real_timer_base_exit_preserves_barrier_parity_on_exception_and_resets_flag(monkeypatch):
+    """Exiting TimerBase normally or via an exception executes the same stop barrier and resets _context_barrier."""
     mod = _reload_real_timers_module()
     barrier_calls: list[Any] = []
     monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: barrier_calls.append(group))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
-    t = mod.Timer("exc-barrier")
-    with pytest.raises(RuntimeError, match="rank-local failure"):
-        with t.with_barrier(True):
+    timers = mod.Timers(log_level=2, log_option="max")
+    # Normal path records entry + exit barriers (2 calls).
+    with timers("read", log_level=1, barrier=True):
+        assert len(barrier_calls) == 1
+    assert len(barrier_calls) == 2
+
+    # Exception path (e.g., iterator StopIteration on one rank) must also record entry + exit barriers (2 calls).
+    barrier_calls.clear()
+    with pytest.raises(StopIteration):
+        with timers("read", log_level=1, barrier=True):
             assert len(barrier_calls) == 1
-            raise RuntimeError("rank-local failure")
+            raise StopIteration
+    assert len(barrier_calls) == 2
 
-    # __exit__ must NOT invoke barrier when exc_type is not None, and must clear _context_barrier.
-    assert len(barrier_calls) == 1
-    assert t._context_barrier is False
+    read_timer = timers._timers["read"]
+    assert read_timer._context_barrier is False
 
-    # Subsequent context entry without with_barrier must not trigger barrier either.
-    with t:
+    # Subsequent context entry without barrier=True must not trigger barrier.
+    with read_timer:
         pass
-    assert len(barrier_calls) == 1
+    assert len(barrier_calls) == 2
+
+    # _context_barrier still resets to False if stop() itself raises.
+    def _failing_barrier(group=None) -> None:
+        raise RuntimeError("barrier boom")
+
+    read_timer._context_barrier = True
+    read_timer._started = True
+    monkeypatch.setattr(torch.distributed, "barrier", _failing_barrier)
+    with pytest.raises(RuntimeError, match="barrier boom"):
+        read_timer.__exit__(None, None, None)
+    assert read_timer._context_barrier is False
 
 
 def test_real_timer_cpu_safe_and_monotonic_against_ntp_jump(monkeypatch):
@@ -520,6 +538,15 @@ def _two_rank_gloo_worker(rank: int, world_size: int, rdvz_file: str) -> None:
             time.sleep(0.005 if rank == 0 else 0.08)
         with timers("phase_b", log_level=1):
             time.sleep(0.005)
+
+        # Asymmetric StopIteration exit with barrier=True must keep both ranks synchronized.
+        try:
+            with timers("read", log_level=1, barrier=True):
+                if rank == 0:
+                    raise StopIteration
+                time.sleep(0.005)
+        except StopIteration:
+            assert rank == 0
 
         gathered = timers._get_elapsed_time_all_ranks(["phase_a", "phase_b"], reset=False, barrier=True)
         assert gathered.shape == (world_size, 2)

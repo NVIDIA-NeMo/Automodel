@@ -201,3 +201,28 @@ def test_write_benchmark_summary_cleans_up_temp_file_on_replace_and_fsync_failur
 
     assert target.read_text(encoding="utf-8") == original
     assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+
+def test_write_benchmark_summary_uses_short_temp_name_for_long_filename(tmp_path, monkeypatch):
+    replaced: list[tuple[str, str]] = []
+    real_replace = os.replace
+
+    def _spy_replace(src, dst) -> None:
+        replaced.append((str(src), str(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", _spy_replace)
+
+    # Verify temp filename is short and independent of destination filename on all platforms.
+    long_name = "a" * 250 + ".json" if os.name != "nt" else "a" * 100 + ".json"
+    target = tmp_path / long_name
+    target.write_text(json.dumps({"version": 1}) + "\n", encoding="utf-8")
+
+    written = write_benchmark_summary({"version": 2}, target)
+    assert written == target
+    assert json.loads(target.read_text(encoding="utf-8")) == {"version": 2}
+    assert len(replaced) == 1
+    tmp_name = os.path.basename(replaced[0][0])
+    assert len(tmp_name) <= 32
+    assert long_name not in tmp_name
+    assert [p.name for p in tmp_path.iterdir()] == [long_name]

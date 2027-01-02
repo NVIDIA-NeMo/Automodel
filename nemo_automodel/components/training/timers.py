@@ -100,14 +100,9 @@ class TimerBase(ABC):
         exc_val: BaseException | None,
         exc_tb: types.TracebackType | None,
     ) -> None:
-        """Stop the timer when exiting a context using the configured barrier option.
-
-        Skips any collective barrier when exiting due to an exception so a rank-local
-        failure cannot deadlock waiting for peer ranks.
-        """
-        barrier = False if exc_type is not None else self._context_barrier
+        """Stop the timer when exiting a context using the configured barrier option."""
         try:
-            self.stop(barrier=barrier)
+            self.stop(barrier=self._context_barrier)
         finally:
             # Reset context barrier to default even if stop() raises.
             self._context_barrier = False

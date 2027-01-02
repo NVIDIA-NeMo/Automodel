@@ -196,7 +196,7 @@ def write_benchmark_summary(summary: dict[str, Any], path: str | Path) -> Path:
             encoding="utf-8",
             newline="\n",
             dir=target.parent,
-            prefix=f".{target.name}.",
+            prefix=".benchmark_summary.",
             suffix=".tmp",
             delete=False,
         ) as tmp_file:
