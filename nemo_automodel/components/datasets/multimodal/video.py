@@ -154,6 +154,12 @@ def read_frames_folder(video_path, num_frames, sample="rand", fix_start=None, mi
         return []
 
     if "fps" in sample:
+        output_fps = float(sample[3:])
+        if output_fps >= 1.0:
+            if num_frames > 0 and vlen > num_frames:
+                frame_indices = get_frame_indices(num_frames, vlen, sample="middle", fix_start=fix_start)
+                return [frames[i] for i in frame_indices]
+            return frames
         frame_indices = get_frame_indices(vlen, vlen, sample=sample, fix_start=fix_start, max_num_frames=num_frames)
         return [frames[i] for i in frame_indices]
 

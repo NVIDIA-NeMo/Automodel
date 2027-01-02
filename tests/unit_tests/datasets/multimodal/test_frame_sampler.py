@@ -34,6 +34,21 @@ def _make_frame_folder(root: Path, count: int, size: tuple[int, int] = (8, 8)) -
     return f"{root}/"
 
 
+def _make_png_frame_folder(root: Path, count: int, size: tuple[int, int] = (8, 8)) -> str:
+    for idx in range(count):
+        Image.new("RGB", size, color=(idx % 256, (idx // 256) % 256, 0)).save(root / f"frame_{idx}.png")
+    return f"{root}/"
+
+
+def _frame_pixel_ids(frames: list[Image.Image]) -> list[int]:
+    ids: list[int] = []
+    for frame in frames:
+        pixel = frame.getpixel((0, 0))
+        assert isinstance(pixel, tuple)
+        ids.append(int(pixel[0]))
+    return ids
+
+
 class _FakeBatch:
     def __init__(self, array: np.ndarray) -> None:
         self._array = array
@@ -78,21 +93,44 @@ def test_frame_sampler_default_args_short_folder(tmp_path: Path) -> None:
 
 
 def test_frame_sampler_fps_mode_respects_max_num_frames_folder(tmp_path: Path) -> None:
-    folder = _make_frame_folder(tmp_path, count=60)
+    folder = _make_png_frame_folder(tmp_path, count=60)
     frames = FrameSampler(max_num_frames=10, sample="fps1")(folder)
+    ids = _frame_pixel_ids(frames)
     assert len(frames) == 10
+    assert len(set(ids)) == 10
+    assert ids == [2, 8, 14, 20, 26, 32, 38, 44, 50, 56]
 
 
 def test_frame_sampler_fps_mode_unlimited_folder(tmp_path: Path) -> None:
-    folder = _make_frame_folder(tmp_path, count=60)
+    folder = _make_png_frame_folder(tmp_path, count=60)
     frames = FrameSampler(sample="fps1")(folder)
-    assert len(frames) == 59
+    ids = _frame_pixel_ids(frames)
+    assert len(frames) == 60
+    assert ids == list(range(60))
+
+
+def test_frame_sampler_fps1_short_folder_preserves_unique_pixel_ids(tmp_path: Path) -> None:
+    folder = _make_png_frame_folder(tmp_path, count=4)
+    frames_fps1 = FrameSampler(max_num_frames=8, sample="fps1")(folder)
+    assert _frame_pixel_ids(frames_fps1) == [0, 1, 2, 3]
+
+    frames_capped = FrameSampler(max_num_frames=2, sample="fps1")(folder)
+    assert _frame_pixel_ids(frames_capped) == [0, 2]
+
+    frames_fps05 = FrameSampler(max_num_frames=8, sample="fps0.5")(folder)
+    assert _frame_pixel_ids(frames_fps05) == [1, 3]
 
 
 def test_frame_sampler_fps_mode_samples_even_when_vlen_le_max(tmp_path: Path) -> None:
-    folder = _make_frame_folder(tmp_path, count=10)
+    folder = _make_png_frame_folder(tmp_path, count=10)
     frames = FrameSampler(max_num_frames=20, sample="fps0.5")(folder)
-    assert len(frames) == 5
+    assert _frame_pixel_ids(frames) == [1, 3, 5, 7, 9]
+
+    long_dir = tmp_path / "long"
+    long_dir.mkdir(exist_ok=True)
+    long_folder = _make_png_frame_folder(long_dir, count=60)
+    long_frames = FrameSampler(max_num_frames=10, sample="fps0.5")(long_folder)
+    assert _frame_pixel_ids(long_frames) == [1, 3, 5, 7, 9, 11, 13, 15, 17, 19]
 
 
 def test_frame_sampler_max_less_than_min_does_not_crash(tmp_path: Path) -> None:
