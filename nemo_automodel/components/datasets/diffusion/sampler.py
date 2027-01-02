@@ -162,6 +162,23 @@ class SequentialBucketSampler(Sampler[List[int]]):
         # A loader can checkpoint again before the generator runs its first next().
         self._batches_yielded = self._batches_to_skip
 
+    def _rank_indices(self, indices: list[int], generator: torch.Generator) -> list[int]:
+        """Select this rank's stride of the shuffled, cyclically padded bucket."""
+        size = len(indices)
+        order = torch.randperm(size, generator=generator) if self.shuffle_within_bucket else None
+        if order is None:
+            local = indices[self.rank :: self.num_replicas]
+        else:
+            local = [indices[i] for i in order[self.rank :: self.num_replicas].tolist()]
+
+        # Padding fills only the final row of ranks. When the bucket is smaller
+        # than the world, the prefix can wrap more than once.
+        tail = size % self.num_replicas
+        if tail and self.rank >= tail:
+            pos = (self.rank - tail) % size
+            local.append(indices[pos if order is None else order[pos].item()])
+        return local
+
     def __iter__(self) -> Iterator[List[int]]:
         # Deterministic generator - SAME seed across all ranks
         g = torch.Generator()
@@ -183,30 +200,9 @@ class SequentialBucketSampler(Sampler[List[int]]):
         # 2. Iterate Buckets
         for key in current_bucket_keys:
             bucket = self.bucket_groups[key]
-            indices = bucket["indices"].copy()
-            resolution = bucket["resolution"]
-            batch_size = self._get_batch_size(resolution)
+            batch_size = self._get_batch_size(bucket["resolution"])
+            indices = self._rank_indices(bucket["indices"], g)
 
-            # 3. Deterministic Shuffle within bucket (same across all ranks)
-            if self.shuffle_within_bucket:
-                rand_indices = torch.randperm(len(indices), generator=g).tolist()
-                indices = [indices[i] for i in rand_indices]
-
-            # 4. Pad indices to ensure equal distribution across ranks
-            total_size = math.ceil(len(indices) / self.num_replicas) * self.num_replicas
-            padding_size = total_size - len(indices)
-            if padding_size > 0:
-                # Pad by cycling through indices to reach the required size.
-                # Simple slicing (indices[:padding_size]) fails when
-                # padding_size > len(indices), producing fewer elements than
-                # needed and causing uneven per-rank splits.
-                padding = [indices[i % len(indices)] for i in range(padding_size)]
-                indices = indices + padding
-
-            # 5. DDP Splitting: Subsample indices for this rank
-            indices = indices[self.rank :: self.num_replicas]
-
-            # 6. Yield Batches (Lazy Evaluation)
             for i in range(0, len(indices), batch_size):
                 batch = indices[i : i + batch_size]
 
