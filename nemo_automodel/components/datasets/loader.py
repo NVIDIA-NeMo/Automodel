@@ -733,8 +733,9 @@ class ParallelAwareDataloader(StatefulDataLoader):
     """Stateful, data-parallel-aware ``DataLoader``.
 
     Routes a dataset to ``(dp_rank, dp_world_size)``: an ``IterableDataset`` is sharded (and optionally
-    buffer-shuffled); a map-style dataset gets the default distributed (or length-grouped) sampler with
-    ``batch_size`` and ``drop_last`` under PP. Inherits ``StatefulDataLoader`` for per-rank checkpoint resume.
+    buffer-shuffled). A map-style dataset gets the default distributed or length-grouped sampler.
+    When the loader batches samples, it drops incomplete batches if ``drop_last`` is set or pipeline
+    parallelism is enabled. Inherits ``StatefulDataLoader`` for per-rank checkpoint resume.
     """
 
     def __init__(
@@ -787,6 +788,8 @@ class ParallelAwareDataloader(StatefulDataLoader):
                 batch_size=batch_size,
             )
             loader_kwargs["batch_size"] = batch_size
+
+        if batch_sampler is None and batch_size is not None:
             loader_kwargs["drop_last"] = pp_enabled or drop_last
 
         _set_spawn_start_method()

@@ -470,7 +470,25 @@ def test_iterable_shuffle_failure_is_not_silently_ignored():
         )
 
 
-def test_prebatched_iterable_disables_automatic_batching():
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("drop_last", "pp_enabled", "expected"),
+    [(False, False, [[0, 1], [2]]), (True, False, [[0, 1]]), (False, True, [[0, 1]])],
+)
+def test_iterable_drops_incomplete_batch_when_requested_or_pipelined(
+    drop_last: bool, pp_enabled: bool, expected: list[list[int]]
+) -> None:
+    rows = HFDataset.from_dict({"id": [0, 1, 2]}).to_iterable_dataset()
+    config = DataloaderConfig(dataset_config=StaticDatasetConfig(rows), batch_size=2, drop_last=drop_last)
+
+    loader = config.build(dp_rank=0, dp_world_size=1, pp_enabled=pp_enabled)
+
+    assert [batch["id"].tolist() for batch in loader] == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("pp_enabled", [False, True])
+def test_prebatched_iterable_disables_automatic_batching(pp_enabled: bool) -> None:
     class PrebatchedDataset(IterableDataset):
         def __iter__(self):
             yield {"input_ids": torch.ones((2, 4), dtype=torch.long)}
@@ -480,7 +498,7 @@ def test_prebatched_iterable_disables_automatic_batching():
 
     config = DataloaderConfig(dataset_config=StaticDatasetConfig(PrebatchedDataset()), batch_size=None)
 
-    batch = next(iter(config.build(dp_rank=0, dp_world_size=1)))
+    batch = next(iter(config.build(dp_rank=0, dp_world_size=1, pp_enabled=pp_enabled)))
 
     assert batch["input_ids"].shape == (2, 4)
 
