@@ -2719,6 +2719,69 @@ class TestRunTrainOptimStepSetsMoEScale:
         object.__setattr__(recipe, "timestamp", 0.0)
         return recipe
 
+    def test_router_overlap_rejects_iterable_dataset_at_setup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from nemo_automodel.components.moe.layers import Gate
+
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        recipe.model_parts[0] = MagicMock(spec=Gate)
+        recipe.model_parts[0].modules.return_value = [recipe.model_parts[0]]
+        recipe.dataloader = SimpleNamespace(dataset=torch.utils.data.ChainDataset([]), collate_fn=list)
+        with pytest.raises(ValueError, match="map-style dataset"):
+            recipe._setup_router_drift({"router_topk_overlap": True})
+
+    def test_router_drift_over_accumulated_steps(self, monkeypatch):
+        """A probe runs only at initialization and the configured step boundary."""
+        from nemo_automodel.components.moe.config import MoEConfig
+        from nemo_automodel.components.moe.layers import Gate
+
+        recipe = self._make_recipe(monkeypatch, pp_enabled=False)
+        gate = Gate(
+            MoEConfig(
+                n_routed_experts=2,
+                n_shared_experts=0,
+                n_activated_experts=1,
+                n_expert_groups=0,
+                n_limited_groups=0,
+                train_gate=True,
+                gate_bias_update_factor=0.0,
+                aux_loss_coeff=0.0,
+                score_func="softmax",
+                route_scale=1.0,
+                dim=2,
+                inter_dim=4,
+                moe_inter_dim=4,
+                norm_topk_prob=True,
+                dtype=torch.float32,
+            )
+        )
+        with torch.no_grad():
+            gate.weight.copy_(torch.eye(2))
+        recipe.model_parts[0] = gate
+        item = {"input_ids": torch.tensor([[1, 2]]), "labels": torch.tensor([[1, 2]])}
+        recipe.dataloader = SimpleNamespace(dataset=[item], collate_fn=lambda items: items[0])
+        recipe._setup_router_drift(
+            {"router_update_ratio": True, "router_topk_overlap": True, "router_topk_overlap_interval": 2}
+        )
+        modes = []
+
+        def forward(idx, batch, *, loss_buffer, is_train=True, **kwargs):
+            modes.append((is_train, gate.training))
+            gate(torch.eye(2), torch.ones(2, dtype=torch.bool), None)
+            loss_buffer.append(torch.tensor(0.5))
+
+        monkeypatch.setattr(recipe, "_forward_backward_step", forward)
+        recipe.step_scheduler.step = 1
+        first = recipe._run_train_optim_step([item, item])
+        assert first.metrics["moe/router_update_ratio"] == 0
+        assert "moe/router_topk_overlap" not in first.metrics
+        recipe.step_scheduler.step = 2
+        recipe.optimizer[0].step = lambda: gate.weight.detach().neg_()
+        second = recipe._run_train_optim_step([item, item])
+        assert second.metrics["moe/router_update_ratio"] == pytest.approx(2.0)
+        assert second.metrics["moe/router_topk_overlap"] == 0.0
+        assert modes == [(False, False)] + [(True, True)] * 4 + [(False, False)]
+        assert gate.training
+
     @pytest.mark.parametrize("scheduled", [True, False])
     def test_a_looped_models_loop_count_is_drawn_once_per_step(self, monkeypatch, scheduled):
         """A LoopScheduled model's loop count: drawn once per step, passed to every micro-batch, logged."""

@@ -32,8 +32,9 @@ import pathlib
 import time
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
+from nemo_automodel.components.moe.config import MoEMetricsConfig
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.shared.import_utils import safe_import
 
@@ -481,6 +482,12 @@ def _build_partial_cuda_graph_manager(
 # ---------------------------------------------------------------------------
 
 
+class _DriftSettings(TypedDict, total=False):
+    router_update_ratio: bool
+    router_topk_overlap: bool
+    router_topk_overlap_interval: int
+
+
 class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     """Recipe for fine-tuning a model for next-token prediction.
 
@@ -491,6 +498,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # disabled default keeps _forward_backward_step working if setup() is skipped
     # (e.g. unit tests that exercise the step directly). It is read-only.
     magi = MagiState()
+    _router_update_ratio = False
+    _router_reference = None
     # Standard next-token training does not enter a recipe-level autocast context.
     _forward_autocast_dtype: torch.dtype | None = None
     domain_mixture = None
@@ -957,6 +966,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
             for mp in self.model_parts:
                 enable_load_balance_tracking(mp)
+            self._setup_router_drift(moe_metrics_cfg)
 
         self.mfu_calculator = self._setup_mfu(self.model_parts[0], recipe_autocast_dtype=self._forward_autocast_dtype)
 
@@ -1007,6 +1017,63 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         # Log step scheduler details
         self._log_step_scheduler_details(self.step_scheduler)
+
+    def _setup_router_drift(self, cfg: ConfigNode | _DriftSettings) -> None:
+        """Enable optional drift metrics only for native gates with a compatible mesh."""
+        options = MoEMetricsConfig(
+            router_update_ratio=cfg.get("router_update_ratio", False),
+            router_topk_overlap=cfg.get("router_topk_overlap", False),
+            router_topk_overlap_interval=cfg.get("router_topk_overlap_interval", 50),
+        )
+        if not (options.router_update_ratio or options.router_topk_overlap):
+            return
+        from nemo_automodel.components.moe.layers import Gate
+        from nemo_automodel.components.moe.router_drift_metrics import RoutingReference
+
+        if self.pp_enabled or (self.device_mesh is not None and self.device_mesh["tp"].size() > 1):
+            raise ValueError("Router drift metrics require PP=TP=1")
+        self._router_gates = tuple(m for m in self.model_parts[0].modules() if isinstance(m, Gate))
+        if not self._router_gates:
+            raise ValueError("Router drift metrics require native MoE Gate modules")
+        self._router_update_ratio = options.router_update_ratio
+        if options.router_topk_overlap:
+            if (
+                isinstance(self.dataloader.dataset, torch.utils.data.IterableDataset)
+                or not hasattr(self.dataloader.dataset, "__getitem__")
+                or not callable(self.dataloader.collate_fn)
+            ):
+                raise ValueError("Router overlap requires a map-style dataset with a collate function")
+            self._router_interval = options.router_topk_overlap_interval
+            self._router_reference = RoutingReference()
+
+    @torch.no_grad()
+    def _probe_router(self) -> float | None:
+        """Replay one deterministic example without consuming the training iterator."""
+        model = self.model_parts[0]
+        modes = [(module, module.training) for module in model.modules()]
+        previous = getattr(self, "_mtp_accept_metrics", None)
+        with ScopedRNG(seed=1, ranked=False):
+            batch = self.dataloader.collate_fn([self.dataloader.dataset[0]])
+            try:
+                model.eval()
+                self._mtp_accept_metrics = []
+
+                def forward() -> None:
+                    self._forward_backward_step(
+                        0, batch, loss_buffer=[], num_label_tokens=None, num_batches=1, is_train=False
+                    )
+
+                return self._router_reference.measure(
+                    self._router_gates,
+                    batch["input_ids"],
+                    forward,
+                    self._get_dp_process_group(),
+                    device=self.dist_env.device,
+                )
+            finally:
+                self._mtp_accept_metrics = previous
+                for module, training in modes:
+                    module.training = training
 
     def _collect_moe_load_balance(self):
         """Collect MoE load balance metrics with DP all-reduce.
@@ -1633,6 +1700,8 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         """
 
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
+        if self._router_reference is not None and not self._router_reference.routes:
+            self._probe_router()
         # All three counts are needed as Python integers. Reduce and read them in one
         # transfer so the later counts do not add more collectives and device syncs.
         # The second count is the number of tokens in the batch, excluding any tail padding,
@@ -1738,6 +1807,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.checkpointer.maybe_wait_for_staging()
         if osft_projector is not None and not project_before_clip:
             osft_projector.project_gradients()
+        update = None
+        if self._router_update_ratio:
+            from nemo_automodel.components.moe.router_drift_metrics import RouterUpdate
+
+            update = RouterUpdate(self._router_gates, self._get_dp_process_group())
         for opt in self.optimizer:
             opt.step()
             opt.zero_grad()
@@ -1808,6 +1882,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
                 metrics[f"domain_mixture/{name}_label_tokens"] = count
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
+
+        if update is not None:
+            metrics["moe/router_update_ratio"] = update.ratio(device=self.dist_env.device)
+            del update
+        if self._router_reference is not None and self.step_scheduler.step % self._router_interval == 0:
+            metrics["moe/router_topk_overlap"] = self._probe_router()
 
         return MetricsSample(
             step=self.step_scheduler.step,

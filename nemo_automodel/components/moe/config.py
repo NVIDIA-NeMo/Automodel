@@ -128,6 +128,9 @@ class MoEMetricsConfig:
             "detailed" adds per-layer breakdowns.
         detailed_every_steps: How often to log detailed metrics (only used when mode="detailed").
             None means every step.
+        router_update_ratio: Measure relative router parameter changes per optimizer step.
+        router_topk_overlap: Compare fixed-input routes against initial expert selections.
+        router_topk_overlap_interval: Optimizer steps between routing probes.
         top_k_experts: Number of top (highest) and bottom (lowest) utilization experts
             to emit per layer. Reduces wandb key count for models with many experts.
             Set to 0 to disable per-expert utilization logging entirely.
@@ -137,6 +140,13 @@ class MoEMetricsConfig:
     mode: str = "brief"
     detailed_every_steps: int | None = None
     top_k_experts: int = 0
+    router_update_ratio: bool = False
+    router_topk_overlap: bool = False
+    router_topk_overlap_interval: int = 50
+
+    def __post_init__(self) -> None:
+        if self.router_topk_overlap and self.router_topk_overlap_interval < 1:
+            raise ValueError("router_topk_overlap_interval must be positive")
 
 
 @dataclass(kw_only=True, frozen=True)
