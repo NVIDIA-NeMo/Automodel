@@ -15,6 +15,10 @@ import json
 from pathlib import Path
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import WhitespaceSplit
+from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_dataset import (
     ColumnMappedTextInstructionDataset,
@@ -23,6 +27,7 @@ from nemo_automodel.components.datasets.llm.column_mapped_text_instruction_datas
     _load_dataset,
     _check_all_values_equal_length,
     _has_chat_template,
+    instruction_messages,
 )
 
 
@@ -287,6 +292,60 @@ def test_has_chat_template_negative_not_callable():
 
     tok = _TokenizerChatButNoCallable()
     assert _has_chat_template(tok) is False
+
+
+# Like many released templates: a conversation without a system message gets a default one.
+_DEFAULT_SYSTEM_TEMPLATE = (
+    "{% if messages[0]['role'] != 'system' %}{{ 'system default ' }}{% endif %}"
+    "{% for m in messages %}{{ m['role'] + ' ' + m['content'] + ' ' }}{% endfor %}"
+    "{% if add_generation_prompt %}{{ 'assistant ' }}{% endif %}"
+)
+# Like Gemma 2: a system message is an error.
+_NO_SYSTEM_TEMPLATE = (
+    "{% if messages[0]['role'] == 'system' %}{{ raise_exception('System role not supported') }}{% endif %}"
+    + _DEFAULT_SYSTEM_TEMPLATE.replace("system default ", "")
+)
+
+
+def _chat_tokenizer(chat_template: str) -> PreTrainedTokenizerFast:
+    words = ["<unk>", "</s>", "system", "user", "assistant", "default", "context", "question", "answer"]
+    backend = Tokenizer(WordLevel({word: i for i, word in enumerate(words)}, unk_token="<unk>"))
+    backend.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="</s>")
+    tokenizer.chat_template = chat_template
+    return tokenizer
+
+
+@pytest.mark.parametrize("chat_template", [_DEFAULT_SYSTEM_TEMPLATE, _NO_SYSTEM_TEMPLATE])
+@pytest.mark.parametrize(
+    "row, columns",
+    [
+        ({"q": "question", "a": "answer"}, {"question": "q", "answer": "a"}),
+        ({"c": "", "q": "question", "a": "answer"}, {"context": "c", "question": "q", "answer": "a"}),
+        ({"c": None, "q": "question", "a": "answer"}, {"context": "c", "question": "q", "answer": "a"}),
+    ],
+)
+def test_chat_prompt_without_context_matches_inference(tmp_path, chat_template, row, columns):
+    """Without a context, the tokens before the answer are the ones a user-only request gets at inference."""
+    path = tmp_path / "rows.jsonl"
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    tokenizer = _chat_tokenizer(chat_template)
+    dataset = ColumnMappedTextInstructionDataset(str(path), columns, tokenizer, use_hf_chat_template=True)
+
+    prompt = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "question"}], add_generation_prompt=True, return_dict=False
+    )
+    assert dataset[0]["input_ids"] == prompt
+    assert dataset[0]["labels"][-1] == tokenizer.convert_tokens_to_ids("answer")
+
+
+def test_instruction_messages_keep_context_as_system_message():
+    assert instruction_messages({"context": "context", "question": "question", "answer": "answer"}) == [
+        {"role": "system", "content": "context"},
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+    ]
+
 
 def test_check_all_values_equal_length_true():
     sample = {"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]}

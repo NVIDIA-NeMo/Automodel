@@ -156,12 +156,18 @@ def _check_all_values_equal_length(sample: Dict[str, List[int]]) -> bool:
 
 
 def instruction_messages(sample: dict[str, str]) -> list[dict[str, str]]:
-    """Normalize mapped context/question/answer fields into the native chat order."""
-    return [
-        {"role": "system", "content": sample.get("context") or ""},
+    """Normalize mapped context/question/answer fields into the native chat order.
+
+    A missing or empty context adds no system message: templates can reject one, or render an empty one in
+    place of the default system prompt that a request without a system message gets at inference.
+    """
+    messages = [
         {"role": "user", "content": sample.get("question") or ""},
         {"role": "assistant", "content": sample["answer"]},
     ]
+    if context := sample.get("context"):
+        messages.insert(0, {"role": "system", "content": context})
+    return messages
 
 
 def instruction_prompt_completion(sample: dict[str, str]) -> tuple[str, str]:

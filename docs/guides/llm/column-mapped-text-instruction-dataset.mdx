@@ -198,9 +198,11 @@ The dataset supports two formatting paths:
 
 1. **Chat-template path (opt-in)**: if `use_hf_chat_template=True` and the tokenizer exposes a `chat_template` and `apply_chat_template`, the dataset builds messages like:
 
-   `[{"role": "system", "content": <context or "">}, {"role": "user", "content": <question or "">}, {"role": "assistant", "content": <answer>}]`
+   `[{"role": "system", "content": <context>}, {"role": "user", "content": <question or "">}, {"role": "assistant", "content": <answer>}]`
 
    and tokenizes them via `tokenizer.apply_chat_template(..., tokenize=True, return_dict=True)`.
+
+   The system message is left out when `context` is not mapped or is empty in a row, so the chat template applies its own default, as it does at inference.
 
 2. **Plain prompt/completion path (default)**: otherwise the dataset concatenates prompt and answer and tokenizes the result.
 
