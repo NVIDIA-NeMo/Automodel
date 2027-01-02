@@ -55,7 +55,7 @@ def test_normalize_hypersphere_weights_mixed_dtypes_and_masters_cpu():
     master_bf16 = w_bf16.detach().float().clone()
     master_fp16 = w_fp16.detach().float().clone()
     opt = torch.optim.SGD([w_bf16, w_fp16])
-    opt.master_weights = True  # type: ignore[attr-defined]
+    setattr(opt, "master_weights", True)
     opt.state[w_bf16]["master_param"] = master_bf16
     opt.state[w_fp16]["master_param"] = master_fp16
 
@@ -99,7 +99,7 @@ def test_normalize_hypersphere_weights_bf16_remainders_cpu():
     master_fp32 = w0.clone()
 
     opt = torch.optim.SGD([p_rem, p_master])
-    opt.master_weights = True  # type: ignore[attr-defined]
+    setattr(opt, "master_weights", True)
     opt.state[p_rem]["master_param"] = r_rem
     opt.state[p_master]["master_param"] = master_fp32
 
@@ -122,12 +122,12 @@ def test_normalize_hypersphere_weights_empty_and_frozen_noop():
         return orig(*args, **kwargs)
 
     frozen = nn.Parameter(torch.randn(4, 4), requires_grad=False)
-    dist.all_reduce = fail_if_called  # type: ignore[assignment]
+    setattr(dist, "all_reduce", fail_if_called)
     try:
         normalize_hypersphere_weights([])
         normalize_hypersphere_weights([("frozen", frozen, 1)])
     finally:
-        dist.all_reduce = orig  # type: ignore[assignment]
+        setattr(dist, "all_reduce", orig)
     assert calls == 0
 
 
@@ -161,11 +161,11 @@ def _coalesced_dtensor_worker(rank: int, world_size: int, init_file: str) -> Non
                 calls += 1
                 return orig_ar(*args, **kwargs)
 
-            dist.all_reduce = counted_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", counted_ar)
             try:
                 normalize_hypersphere_weights(specs)
             finally:
-                dist.all_reduce = orig_ar  # type: ignore[assignment]
+                setattr(dist, "all_reduce", orig_ar)
 
             # 8 axis=0 weights coalesced into 1 all_reduce instead of 8.
             assert calls == 1, f"expected 1 coalesced all_reduce on 2-rank dp mesh, got {calls}"
@@ -179,22 +179,27 @@ def _coalesced_dtensor_worker(rank: int, world_size: int, init_file: str) -> Non
             full_4 = torch.randn(4, 8, dtype=torch.float32)
             local_part = full_4[:local_rows].clone()
             empty_dt = nn.Parameter(
-                DTensor.from_local(local_part, mesh, [Shard(0)], run_check=False, shape=(4, 8), stride=(8, 1))
+                DTensor.from_local(
+                    local_part,
+                    mesh,
+                    [Shard(0)],
+                    run_check=False,
+                    shape=torch.Size((4, 8)),
+                    stride=torch.Size((8, 1)),
+                )
             )
             solid_dt = nn.Parameter(distribute_tensor(torch.randn(6, 8, dtype=torch.float32), mesh, [Shard(0)]))
             calls = 0
-            dist.all_reduce = counted_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", counted_ar)
             try:
                 normalize_hypersphere_weights([("empty", empty_dt, 0), ("solid", solid_dt, 0)])
             finally:
-                dist.all_reduce = orig_ar  # type: ignore[assignment]
+                setattr(dist, "all_reduce", orig_ar)
             assert calls == 1
             if rank == 0:
-                torch.testing.assert_close(
-                    empty_dt._local_tensor, _reference_normalize(full_4, 0), atol=1e-5, rtol=1e-5
-                )
+                torch.testing.assert_close(empty_dt.to_local(), _reference_normalize(full_4, 0), atol=1e-5, rtol=1e-5)
             else:
-                assert empty_dt._local_tensor.shape == (0, 8)
+                assert empty_dt.to_local().shape == (0, 8)
         else:
             mesh = init_device_mesh("cpu", (2, 2), mesh_dim_names=("dp", "tp"))
             dp_group = mesh.get_group("dp")
@@ -210,18 +215,18 @@ def _coalesced_dtensor_worker(rank: int, world_size: int, init_file: str) -> Non
                 expected_fulls.append(_reference_normalize(full, axis))
 
             orig_ar = dist.all_reduce
-            calls_by_group: dict[object, int] = {}
+            calls_by_group: dict[dist.ProcessGroup | None, int] = {}
 
             def counted_ar(*args, **kwargs):
                 grp = kwargs.get("group", None)
                 calls_by_group[grp] = calls_by_group.get(grp, 0) + 1
                 return orig_ar(*args, **kwargs)
 
-            dist.all_reduce = counted_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", counted_ar)
             try:
                 normalize_hypersphere_weights(specs)
             finally:
-                dist.all_reduce = orig_ar  # type: ignore[assignment]
+                setattr(dist, "all_reduce", orig_ar)
 
             assert calls_by_group == {dp_group: 1, tp_group: 1}, f"unexpected calls: {calls_by_group}"
             for (_, param, _), expected in zip(specs, expected_fulls, strict=True):
@@ -232,7 +237,8 @@ def _coalesced_dtensor_worker(rank: int, world_size: int, init_file: str) -> Non
             w_batch = nn.Parameter(w_single.detach().clone())
             normalize_hypersphere_weight_(w_single, axis=0)
             normalize_hypersphere_weights([("batch", w_batch, 0)])
-            torch.testing.assert_close(w_batch._local_tensor, w_single._local_tensor, atol=0, rtol=0)
+            assert isinstance(w_batch.data, DTensor)
+            torch.testing.assert_close(w_batch.data.to_local(), w_single.to_local(), atol=0, rtol=0)
 
             # Multi-group parameter (same elements split across both dp and tp mesh dims)
             # coalesced alongside single-group parameters still uses 1 all_reduce per mesh dim.
@@ -242,26 +248,34 @@ def _coalesced_dtensor_worker(rank: int, world_size: int, init_file: str) -> Non
             local_multi = torch.randn(6, 4, dtype=torch.float32)
             gathered_parts = [torch.empty_like(local_multi) for _ in range(4)]
             dist.all_gather(gathered_parts, local_multi)
-            global_multi_sq = sum(p.square().sum(dim=0, keepdim=True) for p in gathered_parts)
+            global_multi_sq = torch.stack([p.square().sum(dim=0, keepdim=True) for p in gathered_parts], dim=0).sum(
+                dim=0
+            )
             expected_multi = local_multi / (global_multi_sq.sqrt() + 1e-6)
 
             p_both = nn.Parameter(
                 DTensor.from_local(
-                    local_multi.clone(), mesh, [Shard(0), Shard(1)], run_check=False, shape=(12, 8), stride=(8, 1)
+                    local_multi.clone(),
+                    mesh,
+                    [Shard(0), Shard(1)],
+                    run_check=False,
+                    shape=torch.Size((12, 8)),
+                    stride=torch.Size((8, 1)),
                 )
             )
             orig_rg = hs_mod._reduction_groups
             group_map = {id(p_both): [dp_group, tp_group]}
-            hs_mod._reduction_groups = lambda p, ax: group_map.get(id(p), [])  # type: ignore[assignment]
+            setattr(hs_mod, "_reduction_groups", lambda p, ax: group_map.get(id(p), []))
             calls_by_group.clear()
-            dist.all_reduce = counted_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", counted_ar)
             try:
                 normalize_hypersphere_weights([("both", p_both, 0), ("dp", specs[0][1], 0), ("tp", specs[12][1], 1)])
             finally:
-                dist.all_reduce = orig_ar  # type: ignore[assignment]
-                hs_mod._reduction_groups = orig_rg  # type: ignore[assignment]
+                setattr(dist, "all_reduce", orig_ar)
+                setattr(hs_mod, "_reduction_groups", orig_rg)
             assert calls_by_group == {dp_group: 1, tp_group: 1}, f"unexpected multi-group calls: {calls_by_group}"
-            torch.testing.assert_close(p_both._local_tensor, expected_multi, atol=1e-5, rtol=1e-5)
+            assert isinstance(p_both.data, DTensor)
+            torch.testing.assert_close(p_both.data.to_local(), expected_multi, atol=1e-5, rtol=1e-5)
     finally:
         dist.destroy_process_group()
 
