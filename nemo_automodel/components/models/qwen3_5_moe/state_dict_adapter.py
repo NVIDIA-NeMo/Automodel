@@ -453,6 +453,26 @@ class Qwen3_5MoeStateDictAdapter(StateDictAdapter):
             new_state_dict[new_key] = value
         return new_state_dict
 
+    def map_peft_target_module_to_hf(self, name: str, *, v4_compatible: bool = False) -> str:
+        """Apply the checkpoint renames to a PEFT module name.
+
+        ``to_hf`` saves the shared expert as ``mlp.shared_expert``, so adapter_config.json has to name
+        the same module or PEFT never wraps it and drops its trained weights.
+
+        Args:
+            name: Module path in native layout, e.g. ``model.layers.0.mlp.shared_experts.gate_proj``.
+            v4_compatible: Unused; both export formats use the same module names.
+
+        Returns:
+            The module path in checkpoint layout. Names without a checkpoint rename are unchanged.
+        """
+        del v4_compatible
+        # The mapping matches whole path segments, and a name can end at the shared expert itself.
+        key = f"{name}."
+        for pattern, replacement in self.internal_to_hf_map.items():
+            key = key.replace(pattern, replacement)
+        return key[:-1]
+
     def to_hf(
         self,
         state_dict: dict[str, Any],
