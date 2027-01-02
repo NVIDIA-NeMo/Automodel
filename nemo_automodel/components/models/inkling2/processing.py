@@ -165,6 +165,8 @@ class Inkling2Processor(ProcessorMixin):
 
     attributes = ["tokenizer"]
     tokenizer_class = "PreTrainedTokenizerBase"
+    # Image bodies are real tokens and may never occupy masked padding positions.
+    supports_fake_images = False
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase, chat_template: str | None = None) -> None:
         super().__init__(tokenizer=tokenizer, chat_template=chat_template or _CHAT_TEMPLATE)
@@ -333,26 +335,6 @@ class Inkling2Processor(ProcessorMixin):
         messages = _render_messages(conversation, add_image)
         ids = self.tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False)
         return len(ids), media_tokens
-
-    def inject_fake_image(self, conversation: Sequence[dict[str, Any]], image: Image.Image) -> list[dict[str, Any]]:
-        """Append a fake image after a media-free conversation's last turn.
-
-        Sharded training gives text-only samples a fake image so that every rank runs the
-        vision encoder. Other models hide it with an attention mask, but Inkling2 cannot
-        skip a masked span inside a sequence: positions must continue across it. Its
-        attention and convolution taps only look backward and its experts route each token
-        on its own, though, so an image after the last token changes no earlier logit, and
-        its labels are ignored.
-        Its tokens therefore need no masking, in unpacked or packed batches.
-
-        Args:
-            conversation: Chat messages without images; not mutated.
-            image: The fake image.
-
-        Returns:
-            A new message list ending in a user message that holds only the image.
-        """
-        return [*conversation, {"role": "user", "content": [{"type": "image", "image": image}]}]
 
     def media_token_mismatch(self, input_ids: torch.Tensor, result: Mapping[str, Any]) -> str | None:
         """Describe image-body tokens that the image grids expect but a truncated sample lacks.

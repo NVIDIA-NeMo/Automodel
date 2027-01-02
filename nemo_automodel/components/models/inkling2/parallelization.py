@@ -25,6 +25,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPoli
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+from nemo_automodel.components.distributed.multimodal_fsdp import module_is_fully_frozen
 from nemo_automodel.components.distributed.parallelizer import ModelParallelizer
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 
@@ -147,6 +148,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         from .attention import Inkling2Attention
         from .layers import Inkling2MoE, ShortConvolution
         from .model import Inkling2ForCausalLM
+        from .multimodal import Inkling2ForConditionalGeneration
 
         if not isinstance(model, Inkling2ForCausalLM):
             raise TypeError("Inkling2Parallelizer requires an Inkling2 model or pipeline stage")
@@ -156,15 +158,17 @@ class Inkling2Parallelizer(ModelParallelizer):
         for module in model.modules():
             if isinstance(module, (Inkling2Attention, ShortConvolution, Inkling2MoE)):
                 module.cp_mesh = model.cp_mesh
-        from .vision import Inkling2VisionEncoder
 
-        visual = getattr(model, "visual", None)
-        if isinstance(visual, Inkling2VisionEncoder) and device_mesh is not None:
-            # Trainable vision layers are FSDP units owned by every DP and CP rank, so all
-            # of those ranks must issue the same per-image calls, with or without CP.
+        if (
+            isinstance(model, Inkling2ForConditionalGeneration)
+            and model.embed_tokens is not None
+            and model.visual is not None
+            and device_mesh is not None
+            and strategy.multimodal.frozen_sharding == "per_layer"
+            and module_is_fully_frozen(model.visual)
+        ):
             participants = get_flat_mesh(device_mesh, "dp_cp")
-            trainable = any(p.requires_grad for p in visual.parameters())
-            visual.image_cp_mesh = participants if trainable and participants.size() > 1 else None
+            model.frozen_vision_mesh = participants if participants.size() > 1 else None
 
     def _use_full_layer_activation_checkpointing(self, model: nn.Module) -> bool:
         """Residual histories are explicit immutable inputs to each decoder layer."""

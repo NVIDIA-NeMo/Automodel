@@ -35,10 +35,11 @@ from torch.distributed.tensor import DTensor
 from torch.nn import functional as F
 
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
-from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config
+from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MultimodalDistributedConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
 from nemo_automodel.components.distributed.model_parallelizer import parallelize_model
+from nemo_automodel.components.distributed.multimodal_fsdp import configure_vision_schedule, vision_batches
 from nemo_automodel.components.loss.utils import prepare_lm_weight
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.inkling2.attention import Inkling2Attention
@@ -116,6 +117,8 @@ def worker(case: str, output: Path) -> None:
         reference_backend = copy.deepcopy(backend)
         reference_backend.attn = "eager"
         reference = cls(copy.deepcopy(cfg), backend=reference_backend).to(device)
+        if "frozen" in case:
+            reference.visual.requires_grad_(False)
         initialize_nonuniform_queries(reference)
         if "loop" in case:
             with torch.no_grad():
@@ -151,8 +154,6 @@ def worker(case: str, output: Path) -> None:
         if cpu:
             mesh = init_device_mesh("cpu", (world // cp, cp), mesh_dim_names=("dp", "cp"))
             model.cp_mesh = mesh["cp"]
-            if image:
-                model.visual.image_cp_mesh = mesh[("dp", "cp")]._flatten("dp_cp")
             for module in model.modules():
                 if isinstance(module, (ShortConvolution, Inkling2Attention)):
                     module.cp_mesh = mesh["cp"]
@@ -162,6 +163,7 @@ def worker(case: str, output: Path) -> None:
         else:
             setup = DistributedSetup.build(
                 strategy=FSDP2Config(
+                    multimodal=MultimodalDistributedConfig(frozen_sharding="per_layer" if "layer" in case else "tower"),
                     mp_policy=MixedPrecisionPolicy(
                         param_dtype=torch.bfloat16 if bf16 else torch.float32,
                         reduce_dtype=torch.float32,
@@ -176,6 +178,8 @@ def worker(case: str, output: Path) -> None:
             )
             model = parallelize_model(model, setup.mesh_context)
             mesh = setup.mesh_context.device_mesh
+            if image and cp == 1:
+                assert configure_vision_schedule(model)
         # Reject unsupported layout semantics before any attention collective. Without
         # CP the shared sharder is the identity and the decoder validates inside forward.
         if cp > 1:
@@ -190,6 +194,12 @@ def worker(case: str, output: Path) -> None:
                 with pytest.raises(ValueError, match="Inkling2"):
                     ContextParallelSharder(model, mesh, invalid_batch).shard(invalid_batch)
         lane = mesh["dp"].get_local_rank()
+
+        def reject_pixels(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
+            raise AssertionError("Text-only peers must not run the image backbone")
+
+        if image and lane != 0:
+            model.visual.backbone.register_forward_pre_hook(reject_pixels)
         dp = world // cp
         owners = {canonical_parameter_fqn(n): p for n, p in model.named_parameters() if p.requires_grad}
         wanted = {n: p for n, p in reference.named_parameters() if p.requires_grad}
@@ -265,6 +275,8 @@ def worker(case: str, output: Path) -> None:
                 unpack_row_layout(layout)
                 valid, positions = ~layout["padding_mask"], layout["position_ids"]
                 labels = ids.clone().masked_fill(~valid, -100)
+                if image:
+                    labels.masked_fill_(media["mm_token_type_ids"].bool(), -100)
             count = int((labels != -100).sum())
             assert count > 0
             rows = slice(lane * 2, (lane + 1) * 2)
@@ -279,6 +291,9 @@ def worker(case: str, output: Path) -> None:
             sharder = ContextParallelSharder(model, mesh, kwargs)
             context, batch = sharder.shard(kwargs)
             local_labels = batch.pop("labels")
+            if image and not cpu and cp == 1:
+                # Two images on the first DP peer and none on the second.
+                batch["vision_batch"] = vision_batches([2, 0])[0]
             optimizer.zero_grad(set_to_none=True)
             reference_optimizer.zero_grad(set_to_none=True)
             if compare:
@@ -308,7 +323,11 @@ def worker(case: str, output: Path) -> None:
                     # Independent document forwards: no packed mask or CP transport.
                     pieces = []
                     for begin, end in ((0, boundary - 1), (boundary, length)):
-                        pieces.append(torch.func.functional_call(reference, effective, (ids[:, begin:end],), {}))
+                        # Both images belong to the second document. The first is text only.
+                        doc_media = {}
+                        if image and begin == boundary:
+                            doc_media = {**media, "mm_token_type_ids": media["mm_token_type_ids"][:, begin:end]}
+                        pieces.append(torch.func.functional_call(reference, effective, (ids[:, begin:end],), doc_media))
                     expected = torch.cat((pieces[0], torch.zeros_like(pieces[0][:, :1]), pieces[1]), dim=1)
                 else:
                     expected = torch.func.functional_call(
@@ -321,7 +340,7 @@ def worker(case: str, output: Path) -> None:
                         selections.insert(1, torch.full_like(selections[0][:, :1], -1))
                     expected_routing[name] = torch.cat(selections, dim=1)
             routing["model"].clear()
-            keep = ~batch["padding_mask"] if cp > 1 else batch["attention_mask"].bool()
+            keep = ~batch["padding_mask"] if "padding_mask" in batch else batch["attention_mask"].bool()
             same_routing = torch.ones_like(keep)
             with context():
                 result = model(**batch, output_hidden_states=True)
@@ -374,7 +393,11 @@ def worker(case: str, output: Path) -> None:
                     for queries in (reference.message_queries, reference.message_kv_queries):
                         assert float(queries.weight.grad.norm()) > 0, "a message-query table received no gradient"
             if cpu:
-                for parameter in owners.values():
+                for name, parameter in owners.items():
+                    if image and lane != 0 and name.startswith("visual."):
+                        # The CPU reference manually reproduces FSDP's reduction of unused parameters.
+                        assert parameter.grad is None
+                        parameter.grad = torch.zeros_like(parameter)
                     assert parameter.grad is not None
                     dist.all_reduce(parameter.grad)
                     parameter.grad.div_(world)
@@ -576,8 +599,11 @@ def test_context_parallel_cuda(case: str, tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA GPUs")
-def test_trainable_vision_without_context_parallel_cuda(tmp_path: Path) -> None:
-    """DP-only FSDP peers with two and zero images issue the same per-image vision calls."""
+@pytest.mark.parametrize(
+    "case", ["gpu-image-cp1-ac", "gpu-image-packed-cp1-ac", "gpu-image-cp1-ac-frozen", "gpu-image-cp1-ac-frozen-layer"]
+)
+def test_vision_without_context_parallel_cuda(tmp_path: Path, case: str) -> None:
+    """DP-only peers with two and zero images match the unsharded model's outputs and updates."""
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4]) + os.pathsep + env.get("PYTHONPATH", "")
     env["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
@@ -594,7 +620,7 @@ def test_trainable_vision_without_context_parallel_cuda(tmp_path: Path) -> None:
             "--nproc_per_node=2",
             __file__,
             "--worker",
-            "gpu-image-cp1-ac",
+            case,
             str(tmp_path),
         ],
         env=env,

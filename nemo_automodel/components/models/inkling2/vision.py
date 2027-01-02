@@ -20,10 +20,8 @@ weight names for bounded checkpoint loading.
 """
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from torch.distributed.device_mesh import DeviceMesh
 
 from .config import Inkling2VisionConfig
 
@@ -222,7 +220,6 @@ class Inkling2VisionEncoder(nn.Module):
 
     def __init__(self, config: Inkling2VisionConfig, text_hidden_size: int, *, dtype: torch.dtype) -> None:
         super().__init__()
-        self.image_cp_mesh: DeviceMesh | None = None
         self.config = config
         self.text_hidden_size = text_hidden_size
         self.backbone = Inkling2VisionBackbone(config, dtype=dtype)
@@ -289,14 +286,7 @@ class Inkling2VisionEncoder(nn.Module):
             or sum(h * w for _, h, w in grid) != vision_patches_bthwc.shape[0]
         ):
             raise ValueError("Inkling2 image grids and patch counts disagree")
-        image_count = len(grid)
-        if self.image_cp_mesh is not None:
-            # Per-image backbone calls must agree across all FSDP DP/CP peers.
-            # Dummy features retain zero-valued backward edges to every vision layer.
-            count = torch.tensor(image_count, device=vision_patches_bthwc.device, dtype=torch.long)
-            dist.all_reduce(count, op=dist.ReduceOp.MAX, group=self.image_cp_mesh.get_group())
-            image_count = max(1, int(count))
-        elif not grid:
+        if not grid:
             return self.proj_out.weight.new_empty((0, self.text_hidden_size))
         # Preserve the release's BF16 input renormalization before projection.
         pixels = (
@@ -310,14 +300,7 @@ class Inkling2VisionEncoder(nn.Module):
         pixels = pixels.mean(1).permute(0, 3, 1, 2).contiguous().to(self.proj_out.weight.dtype)
         pooled = []
         images = pixels.split([h * w for _, h, w in grid])
-        for index in range(image_count):
-            real = index < len(grid)
-            if real:
-                _, h, w = grid[index]
-                image = images[index]
-            else:
-                h = w = 1
-                image = pixels.new_zeros((1, 3, m * p, m * p))
+        for image, (_, h, w) in zip(images, grid, strict=True):
             native = image.reshape(h, w, 3, m, p, m, p).permute(0, 3, 1, 5, 4, 6, 2).reshape(h * w * m * m, p * p * 3)
             hidden = self.backbone(native, height=h * m, width=w * m)
             merged = (
@@ -325,5 +308,5 @@ class Inkling2VisionEncoder(nn.Module):
                 .permute(0, 2, 1, 3, 4)
                 .reshape(h * w, m * m * cfg.hidden_size)
             )
-            pooled.append(merged if real else merged[:0])
+            pooled.append(merged)
         return self.proj_out(F.gelu(self.proj_in(torch.cat(pooled))))

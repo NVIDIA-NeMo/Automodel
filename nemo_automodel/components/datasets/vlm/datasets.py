@@ -1564,6 +1564,13 @@ def _media_token_mismatch(input_ids, result, processor) -> str | None:
     return None
 
 
+def _supports_fake_images(processor: ProcessorMixin | None) -> bool:
+    """Respect processors that reject masked image tokens even outside the VLM recipe."""
+    # Transformers has no processor API for this. Keep the existing fallback for
+    # external processors unless they explicitly opt out.
+    return getattr(processor, "supports_fake_images", True) is not False
+
+
 @dataclass
 class PreTokenizedDatasetWrapperConfig:
     """Construction-time configuration for :class:`PreTokenizedDatasetWrapper`."""
@@ -1644,7 +1651,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
         self.truncate = truncate
         self.max_retries = max_retries
         self.post_tokenize_hook = post_tokenize_hook
-        self.inject_fake_images = inject_fake_images
+        self.inject_fake_images = inject_fake_images and _supports_fake_images(processor)
         # Compatibility attributes expected by build_dataloader
         self.preload_media = False
 
@@ -1659,7 +1666,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
         )
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
-            inject_fake_image,
+            inject_fake_image_into_conversation,
             mask_fake_vision_tokens_single,
         )
 
@@ -1677,9 +1684,9 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                 _report_recorded_size_mismatch(idx, conversation)
 
                 # Inject fake image into pure-text samples for FSDP/Zero3.
-                mask_fake = False
-                if self.inject_fake_images and not _conversation_has_media(conversation):
-                    conversation, mask_fake = inject_fake_image(conversation, self.processor)
+                injected_fake = self.inject_fake_images and not _conversation_has_media(conversation)
+                if injected_fake:
+                    conversation = inject_fake_image_into_conversation(conversation)
 
                 # Ensure images are RGB
                 for message in conversation:
@@ -1801,7 +1808,7 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         output[key] = result[key]
 
                 # Mask fake vision tokens so they don't affect attention.
-                if mask_fake:
+                if injected_fake:
                     mask_fake_vision_tokens_single(output, self.processor)
 
                 return output
@@ -1846,7 +1853,7 @@ class RobustDatasetWrapper(torch.utils.data.Dataset):
         rng = _replacement_rng(idx)
         from nemo_automodel.components.datasets.vlm.fake_image import (
             _conversation_has_media,
-            inject_fake_image,
+            inject_fake_image_into_conversation,
         )
 
         for _ in range(self.max_retries):
@@ -1856,11 +1863,13 @@ class RobustDatasetWrapper(torch.utils.data.Dataset):
                     example = _preload_media(example, self.processor)
                     # Inject fake image into pure-text samples for FSDP/Zero3.
                     conversation = example.get("conversation")
-                    if conversation and not _conversation_has_media(conversation):
-                        example["conversation"], mask_fake = inject_fake_image(conversation, self.processor)
-                        # Collators hide the fake image's tokens of samples flagged here.
-                        if mask_fake:
-                            example["_injected_fake"] = True
+                    if (
+                        conversation
+                        and _supports_fake_images(self.processor)
+                        and not _conversation_has_media(conversation)
+                    ):
+                        example["conversation"] = inject_fake_image_into_conversation(conversation)
+                        example["_injected_fake"] = True
                 return example
             except Exception as e:
                 logger.warning(f"Error loading sample {idx}: {e}. Retrying with a different sample.")

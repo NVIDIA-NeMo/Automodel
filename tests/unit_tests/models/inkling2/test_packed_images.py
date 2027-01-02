@@ -27,6 +27,7 @@ from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_t
 from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapper, make_meta_dataset
 from nemo_automodel.components.datasets.vlm.neat_packing_vlm import PackedDatasetWrapper, neat_pack_dataset_vlm
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
+from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch, supports_empty_forward
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.packing import validate_thd_packing_support
 from nemo_automodel.components.models.inkling2 import processing as inkling2_processing
@@ -266,25 +267,24 @@ def _train_logits(model: Inkling2ForConditionalGeneration, batch: dict) -> tuple
         return _logits(model(**filter_forward_kwargs(model, sharded))), labels
 
 
-def test_fake_image_trails_text_only_samples_and_changes_no_trained_logit() -> None:
+def test_text_only_samples_need_no_image_in_mixed_batches() -> None:
     torch.manual_seed(11)
     processor = Inkling2Processor(released_tokenizer())
     text_only = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]
     raw = [{"conversation": text_only}, {"conversation": _conversation(Image.new("RGB", (81, 41), (200, 30, 30)))}]
     model = _tiny_multimodal_model()
-    plain = PreTokenizedDatasetWrapper(raw, processor, inject_fake_images=False, max_retries=1)[0]
-    supervised = plain["labels"][1:] != -100
-    with torch.no_grad():
-        expected = _logits(model(plain["input_ids"][None, :-1]))[0][supervised]
-
-    wrapper = PreTokenizedDatasetWrapper(raw, processor, max_retries=1)
+    # This is the capability checked by FinetuneRecipeForVLM for both training and validation.
+    assert supports_empty_forward(model.visual)
+    wrapper = PreTokenizedDatasetWrapper(
+        raw, processor, inject_fake_images=not supports_empty_forward(model.visual), max_retries=1
+    )
     sample = wrapper[0]
-    body = sample["mm_token_type_ids"][0].bool()
-    # Every rank runs the vision encoder: the 56x56 fake image is 2x2 patches after the last turn, unmasked.
-    assert int(body.sum()) == 4 and sample["pixel_values"].shape[0] == 4
-    assert torch.equal(sample["input_ids"][: plain["input_ids"].shape[0]], plain["input_ids"])
-    assert bool(sample["attention_mask"][0].all())
-    assert bool((sample["labels"][plain["input_ids"].shape[0] :] == -100).all())
+    assert "pixel_values" not in sample and not sample["mm_token_type_ids"].any()
+    plain_ids = _render(processor, text_only)["input_ids"]
+    assert torch.equal(sample["input_ids"], plain_ids[0])
+    supervised = sample["labels"][1:] != -100
+    with torch.no_grad():
+        expected = _logits(model(plain_ids[:, :-1], vision_batch=VisionBatch(False, False, False)))[0][supervised]
 
     unpacked = pad_collate_fn([wrapper[0], wrapper[1]], processor=processor)
     logits, labels = _train_logits(model, unpacked)
@@ -292,28 +292,67 @@ def test_fake_image_trails_text_only_samples_and_changes_no_trained_logit() -> N
 
     pad_id = processor.tokenizer.pad_token_id
     pack = PackedDatasetWrapper(wrapper, bins=[[0, 1]], pack_size=4096, padding_idx=pad_id)[0]
-    logits, labels = _train_logits(model, packed_sequence_thd_vlm_collater([pack], padding_idx=pad_id))
-    length = sample["input_ids"].shape[0] - 1
-    first = labels[0, :length] != -100
-    torch.testing.assert_close(logits[0, :length][first], expected, rtol=1e-5, atol=1e-5)
+    batch = packed_sequence_thd_vlm_collater([pack], padding_idx=pad_id)
+    assert batch["image_grid_thw"].tolist() == [[1, 2, 3]]
+    logits, labels = _train_logits(model, batch)
+    length = plain_ids.shape[1] - 1
+    torch.testing.assert_close(logits[0, :length][labels[0, :length] != -100], expected, rtol=1e-5, atol=1e-5)
 
 
-def test_packer_counts_the_fake_image() -> None:
+def test_standalone_wrappers_keep_text_only_packs_free_of_images() -> None:
     processor = Inkling2Processor(released_tokenizer())
-    text_only = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]
-    raw = [{"conversation": text_only} for _ in range(3)]
-    inner = PreTokenizedDatasetWrapper(raw, processor, max_retries=1)
-    shifted = inner[0]["input_ids"].shape[0] - 1
-    # Each text-only sample carries its fake image, so two of them fill the pack exactly. Counted without
-    # the fake image, all three would be planned into one pack and one would be dropped when it is built.
+    text = [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]
+    raw = [{"conversation": text} for _ in range(3)]
+    wrapper = PreTokenizedDatasetWrapper(raw, processor, max_retries=1)
+    assert "pixel_values" not in wrapper[0]
+    length = _render(processor, text)["input_ids"].shape[1] - 1
     packed = neat_pack_dataset_vlm(
-        inner,
-        pack_size=2 * shifted,
+        wrapper,
+        pack_size=3 * length,
         padding_idx=processor.tokenizer.pad_token_id,
         drop_long_samples=True,
         ds_raw=raw,
         processor=processor,
         balance_media_tokens=False,
     )
-    assert sorted(len(bin_) for bin_ in packed.bins) == [1, 2]
-    assert sorted(packed[index]["input_ids"].shape[0] for index in range(2)) == [shifted, 2 * shifted]
+    assert len(packed.bins) == 1
+    assert packed[0]["input_ids"].numel() == 3 * length
+    preloaded = vlm_datasets.RobustDatasetWrapper(raw)
+    preloaded.preload_media = True
+    preloaded.processor = processor
+    assert preloaded[0]["conversation"] == text
+    assert "_injected_fake" not in preloaded[0]
+
+
+def test_thd_text_after_image_has_no_image_dependency() -> None:
+    torch.manual_seed(17)
+    processor = Inkling2Processor(released_tokenizer())
+    raw = [
+        {"conversation": _conversation(Image.new("RGB", (81, 41), (200, 30, 30)))},
+        {"conversation": [{"role": "user", "content": "hello there"}, {"role": "assistant", "content": "hello"}]},
+    ]
+    wrapper = PreTokenizedDatasetWrapper(raw, processor, inject_fake_images=False, max_retries=1)
+    pad_id = processor.tokenizer.pad_token_id
+    start = wrapper[0]["input_ids"].numel() - 1
+    pack = PackedDatasetWrapper(wrapper, bins=[[0, 1]], pack_size=4096, padding_idx=pad_id)[0]
+    batch = packed_sequence_thd_vlm_collater([pack], padding_idx=pad_id)
+    model = _tiny_multimodal_model().train()
+    _, batch = ContextParallelSharder(model, None, batch).shard(batch)
+    labels = batch.pop("labels")[:, start:]
+    pixels = batch["pixel_values"].requires_grad_()
+    embeddings = []
+    handle = model.embed_tokens.register_forward_hook(lambda _module, _args, output: embeddings.append(output))
+    try:
+        logits = _logits(model(**filter_forward_kwargs(model, batch)))[:, start:]
+    finally:
+        handle.remove()
+    loss = torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten())
+    text_grad, image_grad = torch.autograd.grad(loss, (embeddings[0], pixels))
+    assert torch.isfinite(loss) and text_grad[:, start:].count_nonzero() > 0
+    assert text_grad[:, :start].count_nonzero() == 0
+    assert image_grad.count_nonzero() == 0
+    with torch.no_grad():
+        batch["pixel_values"] = -pixels
+        batch["input_ids"][:, 0] += 1
+        changed = _logits(model(**filter_forward_kwargs(model, batch)))[:, start:]
+    torch.testing.assert_close(changed, logits, rtol=0, atol=0)

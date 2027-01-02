@@ -69,6 +69,7 @@ __all__ = [
     "is_empty_forward_bound_to_fsdp",
     "supports_empty_forward",
     "apply_vision",
+    "prepare_vision_slot",
     "merge_vision_features",
     "VisionBatch",
     "configure_vision_schedule",
@@ -408,7 +409,31 @@ def skip_vision(visual: nn.Module, embeddings: torch.Tensor) -> torch.Tensor:
     return embeddings.view_as(embeddings)
 
 
-def _empty_slot(visual: nn.Module, embeddings: torch.Tensor, required: bool) -> torch.Tensor:
+def prepare_vision_slot(
+    visual: nn.Module,
+    embeddings: torch.Tensor,
+    pixel_values: torch.Tensor | None,
+    *,
+    vision_batch: VisionBatch | None,
+    is_video: bool = False,
+) -> torch.Tensor | None:
+    """Prepare one FSDP call for either a native or a Transformers vision encoder.
+
+    Args:
+        visual: Registered vision tower.
+        embeddings: Local text embeddings [batch, sequence, hidden].
+        pixel_values: Local patches with the patch count on axis zero, or None.
+        vision_batch: Cross-replica plan for this microbatch, when available.
+        is_video: Select the video slot of a shared image/video tower.
+
+    Returns:
+        None when the caller must encode its pixels. Otherwise the original
+        embeddings with any required empty forward attached for backward.
+    """
+    need_image, need_video = _prepare_vision_batch(visual, vision_batch)
+    if pixel_values is not None and pixel_values.numel():
+        return None
+    required = need_video if is_video else need_image
     if required:
         return skip_vision(visual, embeddings)
     if (
@@ -490,10 +515,10 @@ def apply_vision(
     from nemo_automodel.components.distributed.context_parallel.utils import cp_dispatcher_suspended
     from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
 
-    need_image, need_video = _prepare_vision_batch(visual, vision_batch)
-    required = need_video if is_video else need_image
-    if pixel_values is None or not pixel_values.numel():
-        return _empty_slot(visual, embeddings, required)
+    empty = prepare_vision_slot(visual, embeddings, pixel_values, vision_batch=vision_batch, is_video=is_video)
+    if empty is not None:
+        return empty
+    assert pixel_values is not None
     if grid_thw is None or feature_index is None:
         raise ValueError("Vision patches require a grid and placeholder positions")
     with cp_dispatcher_suspended(cp_mesh):
