@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+from typing import Protocol
+
 import torch
 import torch.distributed.nn.functional as dist_nn_func
 import torch.nn as nn
@@ -98,6 +100,12 @@ class _AllReduceForwardPassThroughBackward(torch.autograd.Function):
         return grad_outputs[0], None
 
 
+class _ReduceGroupCtx(Protocol):
+    """Autograd context carrying the TP process group for ``_AllReduceSecondSum``."""
+
+    group: torch.distributed.ProcessGroup | None
+
+
 class _AllReduceSecondSum(torch.autograd.Function):
     """All-reduce a ``(detached, differentiable)`` pair in one ``SUM`` collective.
 
@@ -108,10 +116,10 @@ class _AllReduceSecondSum(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx: torch.autograd.function.FunctionCtx,
+        ctx: _ReduceGroupCtx,
         first: torch.Tensor,
         second: torch.Tensor,
-        group: torch.distributed.ProcessGroup,
+        group: torch.distributed.ProcessGroup | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Reduce ``first`` (detached) and ``second`` in one ``SUM`` collective."""
         ctx.group = group
@@ -121,9 +129,7 @@ class _AllReduceSecondSum(torch.autograd.Function):
         return stacked[:, 0:1], stacked[:, 1:2]
 
     @staticmethod
-    def backward(
-        ctx: torch.autograd.function.FunctionCtx, *grad_outputs: torch.Tensor | None
-    ) -> tuple[None, torch.Tensor | None, None]:
+    def backward(ctx: _ReduceGroupCtx, *grad_outputs: torch.Tensor | None) -> tuple[None, torch.Tensor | None, None]:
         """All-reduce only ``second``'s incoming gradient over ``group``."""
         _, grad_second = grad_outputs
         if grad_second is not None:

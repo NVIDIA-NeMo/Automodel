@@ -58,6 +58,7 @@ def test_kd_loss_all_valid_fast_path_matches_masked_and_preserves_gradients():
     s_masked = s_logits.clone().requires_grad_(True)
     loss_masked = KDLoss(temperature=2.0)(s_masked, t_logits, labels_with_one_ignored)
     loss_masked.backward()
+    assert s_masked.grad is not None
     assert s_masked.grad[0, 0].abs().max().item() == 0.0
     assert s_masked.grad[0, 1].abs().max().item() > 0.0
 
@@ -105,11 +106,12 @@ def _tp_fusion_worker(rank: int, world_size: int, init_file: str) -> None:
             fwd_calls += 1
             return orig_ar(*args, **kwargs)
 
-        dist.all_reduce = counted_ar  # type: ignore[assignment]
+        assert dist.group.WORLD is not None
+        setattr(dist, "all_reduce", counted_ar)
         try:
             actual = _kl_forward_tp(t_local, s_loc, dist.group.WORLD)
         finally:
-            dist.all_reduce = orig_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", orig_ar)
         assert fwd_calls == 3, f"expected 3 fused forward all_reduces, got {fwd_calls}"
 
         def counted_bwd_ar(*args, **kwargs):
@@ -117,11 +119,11 @@ def _tp_fusion_worker(rank: int, world_size: int, init_file: str) -> None:
             bwd_calls += 1
             return orig_ar(*args, **kwargs)
 
-        dist.all_reduce = counted_bwd_ar  # type: ignore[assignment]
+        setattr(dist, "all_reduce", counted_bwd_ar)
         try:
             actual.sum().backward()
         finally:
-            dist.all_reduce = orig_ar  # type: ignore[assignment]
+            setattr(dist, "all_reduce", orig_ar)
         assert bwd_calls == 1, f"expected 1 backward all_reduce, got {bwd_calls}"
 
         s_ref = s_full.detach().clone().requires_grad_(True)
