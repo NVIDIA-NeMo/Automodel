@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import torch
 
@@ -399,8 +399,9 @@ def vlm_microbatch_kwargs(
     """Map media columns to first-stage kwargs, retaining empty microbatches.
 
     Args:
-        chunks: Per-field media slices and optional cross-replica vision plans
-            in PP schedule order.
+        chunks: Columns in PP schedule order. Only ``vision_batch`` contains
+            cross-replica plans. Other entries are tensors or lists of tensors.
+            Empty slices and ``None`` represent absent local media.
 
     Returns:
         One mapping per microbatch, or None if there are no columns.
@@ -413,7 +414,7 @@ def vlm_microbatch_kwargs(
             key: value
             for key, value in zip(chunks, row, strict=True)
             # Skip empty local media but keep the plan even on text-only ranks.
-            if value is not None and (not isinstance(value, (torch.Tensor, list)) or len(value) > 0)
+            if value is not None and (key == "vision_batch" or len(cast(_Media, value)) > 0)
         }
         for row in zip(*chunks.values(), strict=True)
     ]

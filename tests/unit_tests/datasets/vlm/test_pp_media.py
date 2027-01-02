@@ -297,6 +297,19 @@ def test_mixed_media_rows_preserve_empty_slots_and_original_grid_names():
     assert rows[2]["video_grid_thw"].tolist() == [[3, 2, 2]]
 
 
+def test_only_vision_batch_carries_plans_even_when_all_slots_are_empty():
+    from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
+
+    plans = vision_batches([0, 0, 0, 0, 0, 0], pipeline=True)
+    rows = vlm_microbatch_kwargs({"vision_batch": plans, "pixel_values": [None, [], torch.empty(0, 4)]})
+    for row, plan in zip(rows, plans, strict=True):
+        assert set(row) == {"vision_batch"}
+        assert row["vision_batch"] is plan
+
+    with pytest.raises(TypeError):
+        vlm_microbatch_kwargs({"pixel_values": plans})
+
+
 def test_no_columns_and_misaligned_columns():
     assert vlm_microbatch_kwargs({}) is None
     with pytest.raises(ValueError):
