@@ -80,7 +80,7 @@ def test_get_grad_norm_handles_low_precision_and_empty_gradients_cpu(monkeypatch
     p_empty.grad = torch.empty(0, 4, dtype=grad_dtype)
     p_none.grad = None
 
-    got = grad_utils.get_grad_norm([p1, p2, p_empty, p_none], None, None, norm_type=norm_type)  # type: ignore[arg-type]
+    got = grad_utils.get_grad_norm([p1, p2, p_empty, p_none], None, None, norm_type=norm_type)
 
     g1_f, g2_f = g1.float(), g2.float()
     if norm_type == math.inf:
@@ -92,8 +92,8 @@ def test_get_grad_norm_handles_low_precision_and_empty_gradients_cpu(monkeypatch
     assert math.isclose(got, expected, rel_tol=1e-5, abs_tol=1e-6)
 
     # Empty parameter list and all-empty gradients cleanly return 0.0.
-    assert grad_utils.get_grad_norm([], None, None, norm_type=norm_type) == 0.0  # type: ignore[arg-type]
-    assert grad_utils.get_grad_norm([p_empty, p_none], None, None, norm_type=norm_type) == 0.0  # type: ignore[arg-type]
+    assert grad_utils.get_grad_norm([], None, None, norm_type=norm_type) == 0.0
+    assert grad_utils.get_grad_norm([p_empty, p_none], None, None, norm_type=norm_type) == 0.0
 
 
 def _multirank_grad_utils_worker(rank: int, world_size: int, init_file: str) -> None:

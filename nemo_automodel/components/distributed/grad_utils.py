@@ -72,8 +72,8 @@ def clip_grad_by_total_norm_(
 
 def get_grad_norm(
     parameters: Iterable[torch.Tensor | DTensor] | torch.Tensor | DTensor,
-    dp_cp_group: torch.distributed.ProcessGroup,
-    tp_group: torch.distributed.ProcessGroup,
+    dp_cp_group: torch.distributed.ProcessGroup | None,
+    tp_group: torch.distributed.ProcessGroup | None,
     norm_type: int | float = 2,
     dtype: torch.dtype = torch.float32,
 ) -> float:
@@ -85,8 +85,8 @@ def get_grad_norm(
         parameters (Iterable[torch.Tensor | DTensor] | torch.Tensor | DTensor):
             An iterable of Tensors or DTensors, or a single Tensor or DTensor
             that will have gradient norm calculated.
-        dp_cp_group (torch.distributed.ProcessGroup): Process group for data and context parallel communication.
-        tp_group (torch.distributed.ProcessGroup): Process group for tensor parallel communication.
+        dp_cp_group (torch.distributed.ProcessGroup | None): Process group for data and context parallel communication.
+        tp_group (torch.distributed.ProcessGroup | None): Process group for tensor parallel communication.
         norm_type (int | float): Type of the used p-norm. Can be ``'inf'`` for
             infinity norm.
         dtype (torch.dtype, optional): Accumulation dtype for norm reductions. Defaults to torch.float32.
