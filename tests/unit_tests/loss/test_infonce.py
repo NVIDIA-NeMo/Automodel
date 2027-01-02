@@ -667,3 +667,92 @@ def test_infonce_distill_module_forward():
 def test_infonce_distill_module_rejects_nonpositive_temperature():
     with pytest.raises(ValueError, match="temperature must be > 0"):
         InfoNCEDistillLoss(temperature=-1.0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("direction", ["q2d", "symmetric"])
+@pytest.mark.parametrize("all_padding", [False, True])
+@pytest.mark.parametrize("learnable_temperature", [False, True])
+def test_infonce_zero_padding_gradient_parity(
+    dtype: torch.dtype,
+    direction: str,
+    all_padding: bool,
+    learnable_temperature: bool,
+) -> None:
+    """Masked zero padding must preserve loss and gradients."""
+    queries = torch.tensor([[1.0, 0.0], [0.0, 1.0]], dtype=dtype)
+    documents = torch.tensor([[0.8, 0.6], [0.6, 0.8]], dtype=dtype)
+    real_negatives = torch.tensor([[[0.0, 1.0]], [[1.0, 0.0]]], dtype=dtype)
+
+    criterion = InfoNCELoss(
+        temperature=0.5,
+        learnable_temperature=learnable_temperature,
+        direction=direction,
+        normalize=True,
+        use_in_batch_negatives=True,
+        cross_device_negatives=False,
+    )
+
+    q_ref = queries.clone().requires_grad_()
+    d_ref = documents.clone().requires_grad_()
+    n_ref = None if all_padding else real_negatives.clone().requires_grad_()
+
+    loss_ref = criterion(q_ref, d_ref, hard_negatives=n_ref)
+    loss_ref.backward()
+
+    assert _grads_finite(q_ref, d_ref)
+    if n_ref is not None:
+        assert _grads_finite(n_ref)
+
+    tau_ref_grad = None
+    if learnable_temperature:
+        assert criterion.log_inv_tau is not None
+        assert _grads_finite(criterion.log_inv_tau)
+        tau_ref_grad = criterion.log_inv_tau.grad.clone()
+
+    criterion.zero_grad(set_to_none=True)
+
+    q = queries.clone().requires_grad_()
+    d = documents.clone().requires_grad_()
+
+    if all_padding:
+        n = torch.zeros(2, 2, 2, dtype=dtype).requires_grad_()
+        mask = torch.zeros(2, 2, dtype=torch.long)
+    else:
+        n = torch.cat(
+            [real_negatives, torch.zeros_like(real_negatives)],
+            dim=1,
+        ).requires_grad_()
+        mask = torch.tensor([[1, 0], [1, 0]])
+
+    loss = criterion(q, d, hard_negatives=n, hard_negatives_mask=mask)
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert _grads_finite(q, d, n)
+    torch.testing.assert_close(loss, loss_ref)
+    torch.testing.assert_close(q.grad, q_ref.grad)
+    torch.testing.assert_close(d.grad, d_ref.grad)
+
+    if all_padding:
+        torch.testing.assert_close(n.grad, torch.zeros_like(n.grad), atol=0, rtol=0)
+    else:
+        torch.testing.assert_close(n.grad[:, :1], n_ref.grad)
+        torch.testing.assert_close(
+            n.grad[:, 1:],
+            torch.zeros_like(n.grad[:, 1:]),
+            atol=0,
+            rtol=0,
+        )
+
+    if learnable_temperature:
+        assert criterion.log_inv_tau is not None
+        assert _grads_finite(criterion.log_inv_tau)
+        tolerance = torch.finfo(dtype).eps
+        torch.testing.assert_close(
+            criterion.log_inv_tau.grad,
+            tau_ref_grad,
+            atol=tolerance,
+            rtol=2 * tolerance,
+        )
