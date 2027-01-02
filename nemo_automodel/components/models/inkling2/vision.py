@@ -14,16 +14,33 @@
 
 """Native Inkling2 image encoder with independent per-image SDPA attention.
 
+All images of a pack go through each layer together; only the attention inside each image is separate.
+
 The tensor contracts follow the released Inkling-2-Small checkpoint configuration.
 This implementation uses ordinary Torch modules and SDPA, preserving the released
 weight names for bounded checkpoint loading.
 """
 
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 from torch import nn
+from transformers.modeling_outputs import BaseModelOutputWithPooling
 
 from .config import Inkling2VisionConfig
+
+# Images per attention call. Fused attention kernels index batch * heads with 16 bits.
+MAX_IMAGES_PER_ATTENTION = 2048
+
+
+class ImageBatch(NamedTuple):
+    """Consecutive images with the same number of rows in a concatenated tensor."""
+
+    images: int
+    length: int
 
 
 class Inkling2VisionEmbeddings(nn.Module):
@@ -38,31 +55,71 @@ class Inkling2VisionEmbeddings(nn.Module):
         self.class_embedding = nn.Parameter(torch.empty(width, dtype=dtype))
         self.cls_position_embedding = nn.Parameter(torch.empty(width, dtype=dtype))
 
-    def forward(self, pixels: torch.Tensor, *, height: int, width: int) -> torch.Tensor:
-        """Embed one image's native patches and add interpolated positions.
+    def _interpolate(self, height: int, width: int) -> torch.Tensor:
+        """Return the learned positions of one image size.
 
         Args:
-            pixels: Tensor of shape [height * width, native_patch_size ** 2 * 3]. Rows follow
-                the native patch grid in row-major order; each row flattens patch height,
-                patch width and RGB channels, in that order. Its device and dtype must match
-                the patch projection.
             height: Native patch rows of the image.
             width: Native patch columns of the image.
 
         Returns:
-            New [1 + height * width, hidden] tokens in the projection dtype, with the class
-            token first; the input is unchanged.
+            New [height, width, hidden] tensor in the position table's dtype.
         """
         grid = self.position_embedding.reshape(self.grid_size, self.grid_size, -1)
         axes = []
         for size in (height, width):
-            centers = (torch.arange(size, device=pixels.device, dtype=torch.float32) + 0.5) * self.grid_size / size
-            samples = torch.arange(self.grid_size, device=pixels.device, dtype=torch.float32) + 0.5
+            centers = (torch.arange(size, device=grid.device, dtype=torch.float32) + 0.5) * self.grid_size / size
+            samples = torch.arange(self.grid_size, device=grid.device, dtype=torch.float32) + 0.5
             weights = (1 - (centers[:, None] - samples).abs()).clamp_min(0)
             axes.append(weights / weights.sum(-1, keepdim=True))
-        positions = torch.einsum("hi,wj,ijd->hwd", axes[0], axes[1], grid.float()).flatten(0, 1).to(grid.dtype)
-        hidden = self.patch_embedding(pixels) + positions
-        return torch.cat(((self.class_embedding + self.cls_position_embedding)[None], hidden))
+        return torch.einsum("hi,wj,ijd->hwd", axes[0], axes[1], grid.float()).to(grid.dtype)
+
+    def forward(
+        self,
+        pixels: torch.Tensor,
+        grids: Sequence[tuple[int, int]],
+        coordinates: Mapping[tuple[int, int], torch.Tensor],
+        batches: Sequence[ImageBatch],
+    ) -> torch.Tensor:
+        """Embed native patches, add their positions and put a class token before every image.
+
+        Args:
+            pixels: Tensor of shape [patches, native_patch_size ** 2 * 3], image after image.
+                Each row flattens patch height, patch width and RGB channels, in that order.
+                Its device and dtype must match the patch projection.
+            grids: Native (height, width) of every image, in order.
+            coordinates: For every grid, the integer [height * width, 2] (y, x) places of its patches.
+            batches: The images in order, grouped by equal patch count.
+
+        Returns:
+            New [images + patches, hidden] tokens in the projection dtype, each image's class
+            token first; the inputs are unchanged.
+        """
+        tables = {}
+        for height, width in dict.fromkeys(grids):
+            y, x = coordinates[height, width].unbind(-1)
+            tables[height, width] = self._interpolate(height, width)[y, x]
+        hidden = self.patch_embedding(pixels) + torch.cat([tables[grid] for grid in grids])
+        cls = self.class_embedding + self.cls_position_embedding
+        tokens = []
+        for (images, length), patches in zip(batches, hidden.split([images * length for images, length in batches])):
+            tokens.append(torch.cat((cls.expand(images, 1, -1), patches.reshape(images, length, -1)), 1).flatten(0, 1))
+        return torch.cat(tokens)
+
+
+def rotary_tables(positions: torch.Tensor, head_dim: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the cosine and sine tables of 2D rotary positions, horizontal frequencies first.
+
+    Args:
+        positions: Integer [tokens, 2] (y, x) coordinates; class tokens use zero.
+        head_dim: Attention head width, a multiple of four.
+
+    Returns:
+        FP32 cosines and sines, each [tokens, 1, head_dim / 2].
+    """
+    frequency = 10000 ** (-torch.arange(0, head_dim, 4, device=positions.device, dtype=torch.float32) / head_dim)
+    angles = torch.cat((positions[:, 1, None] * frequency, positions[:, 0, None] * frequency), -1)
+    return angles.cos()[:, None], angles.sin()[:, None]
 
 
 class Inkling2VisionAttention(nn.Module):
@@ -77,42 +134,39 @@ class Inkling2VisionAttention(nn.Module):
         self.v_proj = nn.Linear(config.hidden_size, config.hidden_size, dtype=dtype)
         self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, dtype=dtype)
 
-    def forward(self, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Attend over one image, including CLS; never mix different images.
+    def forward(
+        self, hidden: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], batches: Sequence[ImageBatch]
+    ) -> torch.Tensor:
+        """Attend within each image, class token included; never mix different images.
+
+        The projections run once for all images. Images of equal length share an attention call.
 
         Args:
-            hidden: Compute-dtype [tokens, hidden] features.
-            positions: Integer [tokens, 2] (y, x) coordinates; CLS uses zero.
+            hidden: Compute-dtype [tokens, hidden] features, image after image.
+            rotary: FP32 cosine and sine tables, each [tokens, 1, head_dim / 2].
+            batches: Images in order, grouped by equal token count.
 
         Returns:
             Projected features with the same shape and dtype as hidden.
         """
         shape = (hidden.shape[0], self.num_heads, self.head_dim)
         q, k, v = (projection(hidden).reshape(shape) for projection in (self.q_proj, self.k_proj, self.v_proj))
-        frequency = 10000 ** (
-            -torch.arange(0, self.head_dim, 4, device=hidden.device, dtype=torch.float32) / self.head_dim
-        )
-        angles = torch.cat((positions[:, 1, None] * frequency, positions[:, 0, None] * frequency), -1)
-        cos, sin = angles.cos()[:, None], angles.sin()[:, None]
+        cos, sin = rotary
         rotated = []
         for value in (q, k):
             even, odd = value.float().reshape(*shape[:-1], -1, 2).unbind(-1)
             rotated.append(
                 torch.stack((even * cos - odd * sin, even * sin + odd * cos), -1).flatten(-2).to(value.dtype)
             )
-        attended = (
-            F.scaled_dot_product_attention(
-                rotated[0].transpose(0, 1)[None],
-                rotated[1].transpose(0, 1)[None],
-                v.transpose(0, 1)[None],
-                dropout_p=0.0,
-                is_causal=False,
+        sizes = [images * length for images, length in batches]
+        attended = []
+        for (images, length), *parts in zip(batches, rotated[0].split(sizes), rotated[1].split(sizes), v.split(sizes)):
+            query, key, value = (
+                part.reshape(images, length, self.num_heads, self.head_dim).transpose(1, 2) for part in parts
             )
-            .squeeze(0)
-            .transpose(0, 1)
-            .reshape(hidden.shape)
-        )
-        return self.out_proj(attended)
+            output = F.scaled_dot_product_attention(query, key, value, dropout_p=0.0, is_causal=False)
+            attended.append(output.transpose(1, 2).reshape(images * length, -1))
+        return self.out_proj(torch.cat(attended))
 
 
 class Inkling2VisionMLP(nn.Module):
@@ -167,17 +221,20 @@ class Inkling2VisionLayer(nn.Module):
         self.ls_1 = Inkling2VisionLayerScale(config.hidden_size, dtype=dtype)
         self.ls_2 = Inkling2VisionLayerScale(config.hidden_size, dtype=dtype)
 
-    def forward(self, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """Apply one pre-LayerNorm attention and feed-forward block.
+    def forward(
+        self, hidden: torch.Tensor, rotary: tuple[torch.Tensor, torch.Tensor], batches: Sequence[ImageBatch]
+    ) -> torch.Tensor:
+        """Apply one pre-LayerNorm attention and feed-forward block to all images at once.
 
         Args:
-            hidden: [tokens, hidden] features of one image, class token first.
-            positions: Integer [tokens, 2] (y, x) patch coordinates; the class token uses zero.
+            hidden: [tokens, hidden] features, image after image, each class token first.
+            rotary: FP32 cosine and sine tables, each [tokens, 1, head_dim / 2].
+            batches: Images in order, grouped by equal token count.
 
         Returns:
             New [tokens, hidden] features; the inputs are unchanged.
         """
-        hidden = hidden + self.ls_1(self.self_attn(self.ln_1(hidden), positions))
+        hidden = hidden + self.ls_1(self.self_attn(self.ln_1(hidden), rotary, batches))
         return hidden + self.ls_2(self.mlp(self.ln_2(hidden)))
 
 
@@ -186,30 +243,64 @@ class Inkling2VisionBackbone(nn.Module):
 
     def __init__(self, config: Inkling2VisionConfig, *, dtype: torch.dtype) -> None:
         super().__init__()
+        self.merge_size = config.adapter_merge_size
+        self.head_dim = config.hidden_size // config.num_attention_heads
         self.embeddings = Inkling2VisionEmbeddings(config, dtype=dtype)
         self.ln_pre = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, dtype=dtype)
         self.layers = nn.ModuleList([Inkling2VisionLayer(config, dtype=dtype) for _ in range(config.num_hidden_layers)])
 
-    def forward(self, pixels: torch.Tensor, *, height: int, width: int) -> torch.Tensor:
-        """Encode one image's native patches.
+    def forward(self, pixels: torch.Tensor, grids: Sequence[tuple[int, int]]) -> torch.Tensor:
+        """Encode independent images, running every layer once for all of them.
 
         Args:
-            pixels: [height * width, native_patch_size ** 2 * 3] rows in native row-major
-                patch order, as consumed by the embeddings.
-            height: Native patch rows of the image.
-            width: Native patch columns of the image.
+            pixels: [merged patches * merge ** 2, native_patch_size ** 2 * 3] native patches,
+                image after image. An image's merged patches are in row-major order, and so are
+                the native patches inside each merged patch.
+            grids: Merged (rows, columns) of every image; at least one image.
 
         Returns:
-            New [height * width, hidden] features in the same row-major patch order, without
-            the class token; the input is unchanged.
+            New [merged patches * merge ** 2, hidden] features in the same order, without the
+            class tokens; the inputs are unchanged.
         """
-        indices = torch.arange(height * width, device=pixels.device)
-        spatial = torch.stack((indices // width + 1, indices % width + 1), -1)
-        positions = torch.cat((spatial.new_zeros((1, 2)), spatial))
-        hidden = self.ln_pre(self.embeddings(pixels, height=height, width=width))
+        merge = self.merge_size
+        grids = [(rows * merge, columns * merge) for rows, columns in grids]
+        lengths = [height * width for height, width in grids]
+        # Attention can batch images of equal length, so bring them together.
+        order = sorted(range(len(grids)), key=lambda index: lengths[index])
+        in_order = order == list(range(len(grids)))
+        if not in_order:
+            pieces = pixels.split(lengths)
+            pixels = torch.cat([pieces[index] for index in order])
+        batches = [
+            ImageBatch(min(images - start, MAX_IMAGES_PER_ATTENTION), length)
+            for length, images in sorted(Counter(lengths).items())
+            for start in range(0, images, MAX_IMAGES_PER_ATTENTION)
+        ]
+        coordinates = {}
+        for height, width in dict.fromkeys(grids):
+            places = torch.cartesian_prod(*(torch.arange(size, device=pixels.device) for size in (height, width)))
+            places = places.reshape(height // merge, merge, width // merge, merge, 2)
+            coordinates[height, width] = places.transpose(1, 2).reshape(-1, 2)
+        ordered = [grids[index] for index in order]
+        hidden = self.embeddings(pixels, ordered, coordinates, batches)
+        # Rotary coordinates start at 1; class tokens use 0.
+        rotary = rotary_tables(
+            torch.cat([F.pad(coordinates[grid] + 1, (0, 0, 1, 0)) for grid in ordered]), self.head_dim
+        )
+        batches = [ImageBatch(images, length + 1) for images, length in batches]
+        hidden = self.ln_pre(hidden)
         for layer in self.layers:
-            hidden = layer(hidden, positions)
-        return hidden[1:]
+            hidden = layer(hidden, rotary, batches)
+        parts = hidden.split([images * length for images, length in batches])
+        hidden = torch.cat(
+            [part.reshape(images, length, -1)[:, 1:].flatten(0, 1) for part, (images, length) in zip(parts, batches)]
+        )
+        if in_order:
+            return hidden
+        restored: list[torch.Tensor | None] = [None] * len(order)
+        for index, piece in zip(order, hidden.split([lengths[index] for index in order])):
+            restored[index] = piece
+        return torch.cat(restored)
 
 
 class Inkling2VisionEncoder(nn.Module):
@@ -217,6 +308,13 @@ class Inkling2VisionEncoder(nn.Module):
 
     _clip_mean: torch.Tensor
     _clip_std: torch.Tensor
+
+    # The shared frame sharder counts input rows per output token. Each row here is
+    # already one merged patch, and the projector returns one feature for it.
+    spatial_merge_size: int = 1
+    # The shared vision entry point casts pixels to this dtype. Patches stay BF16 for the
+    # release's renormalization whatever dtype the weights compute in.
+    dtype: torch.dtype = torch.bfloat16
 
     def __init__(self, config: Inkling2VisionConfig, text_hidden_size: int, *, dtype: torch.dtype) -> None:
         super().__init__()
@@ -254,17 +352,23 @@ class Inkling2VisionEncoder(nn.Module):
         self._clip_mean.copy_(self._clip_mean.new_tensor((0.48145466, 0.4578275, 0.40821073)))
         self._clip_std.copy_(self._clip_std.new_tensor((0.26862954, 0.26130258, 0.27577711)))
 
-    def forward(self, vision_patches_bthwc: torch.Tensor, vision_grid_thw: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, vision_patches_bthwc: torch.Tensor, grid_thw: torch.Tensor, *, return_dict: bool = False
+    ) -> torch.Tensor | BaseModelOutputWithPooling:
         """Project independent images into text embeddings.
 
         Args:
             vision_patches_bthwc: BF16 normalized patches [patches, temporal, side, side, 3],
                 where side = native_patch_size * adapter_merge_size. Input is unchanged.
-            vision_grid_thw: Integer [images, 3] grid metadata (1, rows, columns).
-                Grids and patches follow the same image order; metadata may be on CPU or GPU.
+            grid_thw: Integer [images, 3] grid metadata (count, rows, columns), where count is
+                the number of consecutive images of that size: 1 for data, more only for the frame
+                sharder's padding. Grids and patches follow the same image order; metadata may be
+                on CPU or GPU.
+            return_dict: Return the pooler-output contract used by frame sharding.
 
         Returns:
-            Compute-dtype [patches, text_hidden] features, in row-major merged-patch order.
+            Compute-dtype [patches, text_hidden] features, in row-major merged-patch order, or a
+            ModelOutput containing that tensor as pooler_output.
         """
         cfg = self.config
         m, p = cfg.adapter_merge_size, cfg.native_patch_size
@@ -274,20 +378,18 @@ class Inkling2VisionEncoder(nn.Module):
             or tuple(vision_patches_bthwc.shape[1:]) != (cfg.temporal_patch_size, m * p, m * p, 3)
         ):
             raise ValueError("Inkling2 patches must be BF16 [patches, temporal, side, side, 3]")
-        if (
-            vision_grid_thw.ndim != 2
-            or vision_grid_thw.shape[1] != 3
-            or vision_grid_thw.dtype not in (torch.int32, torch.int64)
-        ):
+        if grid_thw.ndim != 2 or grid_thw.shape[1] != 3 or grid_thw.dtype not in (torch.int32, torch.int64):
             raise ValueError("Inkling2 image grids must be integer [images, 3]")
-        grid = vision_grid_thw.tolist()
+        rows = grid_thw.tolist()
         if (
-            any(t != 1 or h <= 0 or w <= 0 for t, h, w in grid)
-            or sum(h * w for _, h, w in grid) != vision_patches_bthwc.shape[0]
+            any(t <= 0 or h <= 0 or w <= 0 for t, h, w in rows)
+            or sum(t * h * w for t, h, w in rows) != vision_patches_bthwc.shape[0]
         ):
             raise ValueError("Inkling2 image grids and patch counts disagree")
-        if not grid:
-            return self.proj_out.weight.new_empty((0, self.text_hidden_size))
+        grids = [(h, w) for t, h, w in rows for _ in range(t)]
+        if not grids:
+            features = self.proj_out.weight.new_empty((0, self.text_hidden_size))
+            return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features
         # Preserve the release's BF16 input renormalization before projection.
         pixels = (
             2
@@ -298,15 +400,8 @@ class Inkling2VisionEncoder(nn.Module):
             - 1
         )
         pixels = pixels.mean(1).permute(0, 3, 1, 2).contiguous().to(self.proj_out.weight.dtype)
-        pooled = []
-        images = pixels.split([h * w for _, h, w in grid])
-        for image, (_, h, w) in zip(images, grid, strict=True):
-            native = image.reshape(h, w, 3, m, p, m, p).permute(0, 3, 1, 5, 4, 6, 2).reshape(h * w * m * m, p * p * 3)
-            hidden = self.backbone(native, height=h * m, width=w * m)
-            merged = (
-                hidden.reshape(h, m, w, m, cfg.hidden_size)
-                .permute(0, 2, 1, 3, 4)
-                .reshape(h * w, m * m * cfg.hidden_size)
-            )
-            pooled.append(merged)
-        return self.proj_out(F.gelu(self.proj_in(torch.cat(pooled))))
+        # One row per native patch, the m * m patches of a merged patch next to each other.
+        native = pixels.reshape(-1, 3, m, p, m, p).permute(0, 2, 4, 3, 5, 1).reshape(-1, p * p * 3)
+        merged = self.backbone(native, grids).reshape(-1, m * m * cfg.hidden_size)
+        features = self.proj_out(F.gelu(self.proj_in(merged)))
+        return BaseModelOutputWithPooling(pooler_output=features) if return_dict else features

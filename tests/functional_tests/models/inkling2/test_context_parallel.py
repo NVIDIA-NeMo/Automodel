@@ -37,6 +37,11 @@ from torch.nn import functional as F
 from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 from nemo_automodel.components.distributed.config import DistributedSetup, FSDP2Config, MultimodalDistributedConfig
 from nemo_automodel.components.distributed.context_parallel import ContextParallelSharder
+from nemo_automodel.components.distributed.cp_vision_frame_shard import (
+    CpVisionFrameShardingConfig,
+    reset_cp_vision_group,
+    set_cp_vision_group,
+)
 from nemo_automodel.components.distributed.mesh import ParallelismSizes
 from nemo_automodel.components.distributed.model_parallelizer import parallelize_model
 from nemo_automodel.components.distributed.multimodal_fsdp import configure_vision_schedule, vision_batches
@@ -178,7 +183,7 @@ def worker(case: str, output: Path) -> None:
             )
             model = parallelize_model(model, setup.mesh_context)
             mesh = setup.mesh_context.device_mesh
-            if image and cp == 1:
+            if image:
                 assert configure_vision_schedule(model)
         # Reject unsupported layout semantics before any attention collective. Without
         # CP the shared sharder is the identity and the decoder validates inside forward.
@@ -193,13 +198,15 @@ def worker(case: str, output: Path) -> None:
                 invalid_batch = {"input_ids": ids_probe, "labels": ids_probe, **invalid}
                 with pytest.raises(ValueError, match="Inkling2"):
                     ContextParallelSharder(model, mesh, invalid_batch).shard(invalid_batch)
+        # As the VLM recipe does: publish the CP group, so that its peers divide the images.
+        split_images = "split" in case
+        frame_sharding = CpVisionFrameShardingConfig(
+            enabled=split_images, min_tokens=0, min_frames=0, min_local_patch_rows=0
+        )
+        images_encoded: list[int] = []
+        if image:
+            model.visual.backbone.register_forward_pre_hook(lambda module, args: images_encoded.append(len(args[1])))
         lane = mesh["dp"].get_local_rank()
-
-        def reject_pixels(module: torch.nn.Module, args: tuple[torch.Tensor, ...]) -> None:
-            raise AssertionError("Text-only peers must not run the image backbone")
-
-        if image and lane != 0:
-            model.visual.backbone.register_forward_pre_hook(reject_pixels)
         dp = world // cp
         owners = {canonical_parameter_fqn(n): p for n, p in model.named_parameters() if p.requires_grad}
         wanted = {n: p for n, p in reference.named_parameters() if p.requires_grad}
@@ -288,12 +295,12 @@ def worker(case: str, output: Path) -> None:
             if image:
                 kwargs.update(media if lane == 0 else dict(mm_token_type_ids=media["mm_token_type_ids"][rows]))
                 kwargs["mm_token_type_ids"] = media["mm_token_type_ids"][rows]
+            if image and not cpu:
+                # Two images on the first DP peer and none on any other.
+                kwargs["vision_batch"] = vision_batches([2, 0])[0]
             sharder = ContextParallelSharder(model, mesh, kwargs)
             context, batch = sharder.shard(kwargs)
             local_labels = batch.pop("labels")
-            if image and not cpu and cp == 1:
-                # Two images on the first DP peer and none on the second.
-                batch["vision_batch"] = vision_batches([2, 0])[0]
             optimizer.zero_grad(set_to_none=True)
             reference_optimizer.zero_grad(set_to_none=True)
             if compare:
@@ -342,8 +349,18 @@ def worker(case: str, output: Path) -> None:
             routing["model"].clear()
             keep = ~batch["padding_mask"] if "padding_mask" in batch else batch["attention_mask"].bool()
             same_routing = torch.ones_like(keep)
+            images_encoded.clear()
+            token = set_cp_vision_group(mesh["cp"].get_group() if cp > 1 else None, config=frame_sharding)
             with context():
-                result = model(**batch, output_hidden_states=True)
+                try:
+                    result = model(**batch, output_hidden_states=True)
+                finally:
+                    reset_cp_vision_group(token)
+                if image:
+                    # One encoder call, for one of the two images when they are divided over the CP
+                    # group. A peer without an image does not run the encoder.
+                    wanted_calls = [] if lane != 0 else [1 if split_images else 2]
+                    assert images_encoded == wanted_calls, (case, images_encoded)
                 # Read the selections before backward: activation checkpointing recomputes the gates.
                 local_routing = {
                     name: calls[-1].view(*result.hidden_states.shape[:2], -1)
@@ -524,7 +541,9 @@ def worker(case: str, output: Path) -> None:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("case", ["cpu-ac", "cpu-lora", "cpu-image", "cpu-image-dp", "cpu-loop-ac"])
+@pytest.mark.parametrize(
+    "case", ["cpu-ac", "cpu-lora", "cpu-image", "cpu-image-dp", "cpu-image-split", "cpu-image-dp-split", "cpu-loop-ac"]
+)
 def test_context_parallel_cpu(case: str, tmp_path: Path) -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[4]) + os.pathsep + env.get("PYTHONPATH", "")
@@ -538,7 +557,7 @@ def test_context_parallel_cpu(case: str, tmp_path: Path) -> None:
             "torch.distributed.run",
             "--master_addr=127.0.0.1",
             f"--master_port={port}",
-            f"--nproc_per_node={4 if case.endswith('-dp') else 2}",
+            f"--nproc_per_node={4 if '-dp' in case else 2}",
             __file__,
             "--worker",
             case,
@@ -563,6 +582,8 @@ def test_context_parallel_cpu(case: str, tmp_path: Path) -> None:
         "gpu-bf16-ep2-ac",
         "gpu-lora-ac",
         "gpu-image-bf16-ac",
+        "gpu-image-split-ac",
+        "gpu-image-split-bf16-ac",
         "gpu-packed-bf16-ep2-ac",
         "gpu-packed-cp4-ac",
         "gpu-loop-ep2-ac",

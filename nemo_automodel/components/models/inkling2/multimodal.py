@@ -19,17 +19,10 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
-import torch.distributed as dist
 from torch import nn
-from torch.distributed.device_mesh import DeviceMesh
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
-from nemo_automodel.components.distributed.multimodal_fsdp import (
-    VisionBatch,
-    prepare_vision_slot,
-    register_vision_tower,
-    skip_vision,
-)
+from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch, apply_vision, register_vision_tower
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -44,7 +37,6 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
     """Insert unnormalized image features after the text embedding normalization."""
 
     config_class = Inkling2Config
-    frozen_vision_mesh: DeviceMesh | None = None
 
     # Shared VLM pipeline staging installs one image chunk per microbatch and
     # clears these references after the schedule completes.
@@ -55,12 +47,13 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
     # The registry owns this class-valued hook; the image subclass narrows its flags.
     @dataclass(frozen=True)
     class ModelCapabilities(Inkling2ForCausalLM.ModelCapabilities):  # ty: ignore[invalid-attribute-override]
-        """Image training uses FSDP2, EP, PP and unpacked CP; TP remains unsupported."""
+        """Image training uses FSDP2, EP, PP and CP; TP remains unsupported."""
 
         supports_tp: bool = False
         supports_cp: bool = True
         supports_pp: bool = True
         supports_ep: bool = True
+        supports_cp_vision_frame_sharding: bool = True
 
     def __init__(
         self,
@@ -261,10 +254,15 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             mask = mm_token_type_ids.bool()
             if attention_mask is not None and torch.any(mask & ~attention_mask.bool()):
                 raise ValueError("Inkling2 image features cannot occupy padding positions")
+            if torch.any(vision_grid_thw[:, 0] != 1):
+                raise ValueError("Inkling2 image grids must describe single images")
             if torch.any(input_ids[mask] != 200005):
                 raise ValueError("Inkling2 image-body positions must contain token ID 200005")
             if not vision_patches_bthwc.numel() and (vision_grid_thw.numel() or mask.any()):
                 raise ValueError("Inkling2 image metadata requires image patches")
+            if vision_patches_bthwc.dtype != torch.bfloat16:
+                # apply_vision would otherwise cast other dtypes silently.
+                raise ValueError("Inkling2 patches must be BF16 [patches, temporal, side, side, 3]")
         elif vision_grid_thw is not None or (mm_token_type_ids is not None and torch.any(mm_token_type_ids != 0)):
             raise ValueError("Inkling2 image metadata requires image patches")
 
@@ -273,23 +271,18 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         with torch.autocast(device_type=input_ids.device.type, enabled=False):
             # Every peer enters the embedding unit before vision, including text-only peers.
             text = self.embed_for_vision(input_ids) if inputs_embeds is None else inputs_embeds
-            if self.frozen_vision_mesh is None:
-                embedded = prepare_vision_slot(self.visual, text, vision_patches_bthwc, vision_batch=vision_batch)
-            else:
-                # Inkling calls each separately sharded frozen block once per image.
-                # Match missing calls with empty FSDP hooks, without encoding dummy pixels.
-                local = 0 if vision_grid_thw is None else vision_grid_thw.shape[0]
-                count = torch.tensor(local, device=input_ids.device)
-                dist.all_reduce(count, op=dist.ReduceOp.MAX, group=self.frozen_vision_mesh.get_group())
-                for _ in range(int(count) - local):
-                    text = skip_vision(self.visual, text)
-                embedded = None if vision_patches_bthwc is not None and vision_patches_bthwc.numel() else text
-            if embedded is None:
-                assert vision_patches_bthwc is not None and vision_grid_thw is not None and mask is not None
-                features = self.visual(vision_patches_bthwc, vision_grid_thw)
-                if mask.sum().item() != features.shape[0]:
-                    raise ValueError("Inkling2 image-body tokens and projected patch counts disagree")
-                embedded = text.masked_scatter(mask.unsqueeze(-1), features)
+            # The release embeds text through embed_norm, then replaces image body positions
+            # with the projector output without another norm. Under CP every peer holds all
+            # images of the pack; frame sharding, when enabled, encodes each image on one peer.
+            embedded = apply_vision(
+                self.visual,
+                text,
+                vision_patches_bthwc,
+                vision_grid_thw,
+                mask,
+                vision_batch=vision_batch,
+                cp_mesh=self.cp_mesh,
+            )
         return super().forward(
             input_ids,
             inputs_embeds=embedded,
