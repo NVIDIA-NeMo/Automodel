@@ -16,8 +16,9 @@ import hashlib
 import json
 import logging
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, Generic, List, Literal, NotRequired, TypedDict, TypeVar, Union
 
 from datasets import Dataset, concatenate_datasets
 
@@ -295,7 +296,27 @@ def _retrieval_transform_func(examples, num_neg_docs, corpus_dict, use_dataset_i
     return result
 
 
-def flatten_bi_encoder_to_cross_encoder(data: dict) -> dict:
+_ImageT = TypeVar("_ImageT")
+
+
+class _GroupedRetrievalBatch(TypedDict, Generic[_ImageT]):
+    question: Sequence[str]
+    doc_text: Sequence[Sequence[str | None]]
+    doc_image: Sequence[Sequence[_ImageT]]
+    reasoning: NotRequired[Sequence[str | None]]
+    global_query: NotRequired[Sequence[str | None]]
+
+
+class _FlatRetrievalBatch(TypedDict, Generic[_ImageT]):
+    question: list[str]
+    doc_text: list[str | None]
+    doc_image: list[_ImageT]
+    num_labels: list[int]
+    reasoning: NotRequired[list[str | None]]
+    global_query: NotRequired[list[str | None]]
+
+
+def flatten_bi_encoder_to_cross_encoder(data: _GroupedRetrievalBatch[_ImageT]) -> _FlatRetrievalBatch[_ImageT]:
     """Flatten grouped bi-encoder output into cross-encoder format.
 
     Takes bi-encoder-style data (queries with grouped doc lists) and flattens it
@@ -456,7 +477,9 @@ def make_retrieval_dataset(
     return dataset
 
 
-def _flatten_context_columns(data: dict, context_columns: tuple[str, ...]) -> dict:
+def _flatten_context_columns(
+    data: _GroupedRetrievalBatch[_ImageT], context_columns: tuple[Literal["reasoning", "global_query"], ...]
+) -> _FlatRetrievalBatch[_ImageT]:
     """Flatten a bi-encoder batch and repeat the extra per-query columns per document.
 
     ``flatten_bi_encoder_to_cross_encoder`` returns a fixed set of keys, so any column

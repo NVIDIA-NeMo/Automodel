@@ -1756,6 +1756,19 @@ def test_flatten_bi_encoder_to_cross_encoder_asymmetric():
     assert result["num_labels"] == [1, 1, 1]  # num_labels = len(questions) = 1
 
 
+def test_flatten_bi_encoder_to_cross_encoder_uneven_groups():
+    image = DummyImage()
+    result = flatten_bi_encoder_to_cross_encoder(
+        {"question": ["A", "B"], "doc_text": [["a"], ["b", "c"]], "doc_image": [[""], [image, ""]]}
+    )
+    assert result == {
+        "question": ["A", "B", "B"],
+        "doc_text": ["a", "b", "c"],
+        "doc_image": ["", image, ""],
+        "num_labels": [2, 2, 2],
+    }
+
+
 def test_flatten_bi_encoder_to_cross_encoder_single_doc():
     data = {
         "question": ["Q1"],
