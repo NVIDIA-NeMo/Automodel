@@ -180,7 +180,7 @@ class River1StateDictAdapter(StateDictAdapter):
         state_dict: dict[str, torch.Tensor],
         exclude_key_regex: str | None = None,
         for_checkpoint_load: bool = False,
-        **kwargs,
+        **kwargs: bool | DeviceMesh | None,
     ) -> dict[str, torch.Tensor]:
         """Expose the checkpoint destinations that DCP can fill in place.
 

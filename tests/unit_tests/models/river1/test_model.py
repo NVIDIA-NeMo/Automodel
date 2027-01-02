@@ -181,7 +181,7 @@ def test_independent_expert_tensors_import_in_gate_up_order():
     torch.testing.assert_close(result["model.layers.3.mlp.moe.experts.gate_and_up_projs"], torch.cat((gate, up), -1))
 
 
-def test_shared_experts_merge_in_checkpoint_order():
+def test_shared_experts_merge_in_checkpoint_order() -> None:
     adapter = River1StateDictAdapter(River1Config(), BackendConfig())
     first, second = torch.arange(15.0).reshape(3, 5), torch.arange(15.0, 30).reshape(3, 5)
     for role, merged in (("gate", torch.cat((first.T, second.T), 0)), ("down", torch.cat((first.T, second.T), 1))):

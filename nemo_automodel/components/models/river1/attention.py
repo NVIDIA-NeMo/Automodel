@@ -171,6 +171,18 @@ def _ssmax(positions: torch.Tensor, docs: torch.Tensor, clipped: bool) -> torch.
     return base.pow(0.1)[:, :, None, None]
 
 
+def _eager_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """FP32 attention of [B, Lq, Hq, D] over [B, Lk, Hkv, D] under a [B, 1, Lq, Lk] mask."""
+    group = q.size(2) // k.size(2)
+    # The released reference rounds only after the probability/value product.
+    query = q.float().transpose(1, 2)
+    key = k.float().repeat_interleave(group, dim=2).transpose(1, 2)
+    value = v.float().repeat_interleave(group, dim=2).transpose(1, 2)
+    scores = (query @ key.transpose(-1, -2)) * (q.size(-1) ** -0.5)
+    probs = scores.masked_fill(~mask, -torch.inf).softmax(dim=-1)
+    return (probs @ value).transpose(1, 2).to(q.dtype)
+
+
 @torch.no_grad()
 def batch_layout(positions: torch.Tensor, docs: torch.Tensor, config: River1Config) -> fused.BatchLayout:
     """Build the metadata that every layer of the fused path reads for unsharded rows [B, L]."""
@@ -348,14 +360,7 @@ class River1Attention(nn.Module):
         if self.te_attention is not None or (self.use_varlen and q.is_cuda):
             y = _varlen_attention(q, k, v, positions, docs, start, window, self.te_attention)
         elif self.eager:
-            mask = _visible(positions, docs, window, queries)
-            # The released reference rounds only after the probability/value product.
-            query = q.float().transpose(1, 2)
-            key = k.float().repeat_interleave(group, dim=2).transpose(1, 2)
-            value = v.float().repeat_interleave(group, dim=2).transpose(1, 2)
-            scores = (query @ key.transpose(-1, -2)) * (self.head_dim**-0.5)
-            probs = scores.masked_fill(~mask, -torch.inf).softmax(dim=-1)
-            y = (probs @ value).transpose(1, 2).to(q.dtype)
+            y = _eager_attention(q, k, v, _visible(positions, docs, window, queries))
         else:
             y = F.scaled_dot_product_attention(
                 q.transpose(1, 2),
@@ -393,7 +398,8 @@ class River1Attention(nn.Module):
         if self.rotary_dim:
             q, k = fused.compiled(fused.qk_rope)(q, k, layout.cosine, layout.sine, c.qk_norm_eps, c.qk_mult)
         else:
-            q, k = fused.compiled(fused.qk_scale)(q, k, layout.scale, c.qk_norm_eps, c.qk_mult)
+            scale = layout.scale if self.is_global else 1.0
+            q, k = fused.compiled(fused.qk_scale)(q, k, scale, c.qk_norm_eps, c.qk_mult)
         window = None if self.is_global else c.sliding_window
         if self.dense_attention is not None and layout.segments is None:
             y = self.dense_attention(q, k, v).view_as(q)
@@ -410,6 +416,8 @@ class River1Attention(nn.Module):
             ).view_as(q)
         elif self.use_varlen and q.is_cuda:
             y = _varlen_attention(q, k, v, positions, docs, 0, window)
+        elif self.eager:
+            y = _eager_attention(q, k, v, _visible(positions, docs, window))
         else:
             y = F.scaled_dot_product_attention(
                 q.transpose(1, 2),

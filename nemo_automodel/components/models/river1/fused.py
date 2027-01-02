@@ -55,10 +55,15 @@ def compiled(core: Callable[_P, _R]) -> Callable[_P, _R]:
 
     def call(*args: _P.args, **kwargs: _P.kwargs) -> _R:
         # The autograd thread has its own thread count, which guards compiled variants.
-        if torch.get_num_threads() != threads:
+        caller_threads = torch.get_num_threads()
+        if caller_threads != threads:
             torch.set_num_threads(threads)
-        with _disable_current_modes():
-            return graph(*args, **kwargs)
+        try:
+            with _disable_current_modes():
+                return graph(*args, **kwargs)
+        finally:
+            if caller_threads != threads:
+                torch.set_num_threads(caller_threads)
 
     return call
 
@@ -145,8 +150,8 @@ def qk_rope(q: Tensor, k: Tensor, cosine: Tensor, sine: Tensor, eps: float, mult
     )
 
 
-def qk_scale(q: Tensor, k: Tensor, scale: Tensor, eps: float, mult: float) -> tuple[Tensor, Tensor]:
-    """Normalize [B, L, heads, D] and scale the queries by [B, L, 1, 1]."""
+def qk_scale(q: Tensor, k: Tensor, scale: Tensor | float, eps: float, mult: float) -> tuple[Tensor, Tensor]:
+    """Normalize [B, L, heads, D] and scale the queries by a scalar or [B, L, 1, 1]."""
     return (_head_norm(q, eps) * mult * scale).to(q.dtype), _head_norm(k, eps).to(k.dtype)
 
 

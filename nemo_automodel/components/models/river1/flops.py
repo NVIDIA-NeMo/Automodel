@@ -52,7 +52,8 @@ def model_flops(config: River1Config, *, gbs: int = 1, seq_len: int | None = Non
     if config.engram_config:
         engram = config.engram_config
         width = (engram["max_ngram"] - 1) * engram["heads"] * engram["dim"]
-        per_token += len(config.engram_layers) * width * (streams + 1) * hidden
+        built = sum(layer in config.engram_layers for layer in range(config.num_hidden_layers))
+        per_token += built * width * (streams + 1) * hidden
 
     attention = 0
     for layer in range(config.num_hidden_layers):

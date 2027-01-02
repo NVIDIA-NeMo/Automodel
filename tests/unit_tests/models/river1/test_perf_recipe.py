@@ -62,6 +62,14 @@ def test_model_flops_matches_an_independent_count(length: int) -> None:
     assert model_flops(config, gbs=2, seq_len=length) == 12 * (length * per_token + attention)
 
 
+@pytest.mark.parametrize(("depth", "tables"), [(1, 0), (4, 1), (62, 2)])
+def test_model_flops_counts_only_built_engram_layers(depth: int, tables: int) -> None:
+    with_engram = model_flops(River1Config(num_hidden_layers=depth), seq_len=8)
+    without = model_flops(River1Config(num_hidden_layers=depth, engram_config=None), seq_len=8)
+    # 3 n-gram orders x 8 heads x 160 channels projected to 5 x 8192.
+    assert with_engram - without == tables * 6 * 8 * 3840 * 5 * 8192
+
+
 def test_model_flops_rejects_empty_steps() -> None:
     with pytest.raises(ValueError, match="positive"):
         model_flops(River1Config(), seq_len=0)

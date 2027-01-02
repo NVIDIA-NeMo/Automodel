@@ -56,7 +56,7 @@ def river_rms_norm(x: Tensor, eps: float, weight: Tensor | None = None) -> Tenso
 class River1RMSNorm(nn.Module):
     """Apply learned RMS normalization with FP32 reductions and scaling."""
 
-    def __init__(self, dim: int, eps: float, fused: bool = False):
+    def __init__(self, dim: int, eps: float, fused: bool = False) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.ones(dim))
         self.eps = eps
@@ -75,7 +75,7 @@ class River1RMSNorm(nn.Module):
 class River1NormGate(nn.Module):
     """Compute the feature-wise gate for a normalized activation."""
 
-    def __init__(self, dim: int, rank: int, fused: bool = False):
+    def __init__(self, dim: int, rank: int, fused: bool = False) -> None:
         super().__init__()
         self.w_down = nn.Parameter(torch.empty(dim, rank))
         self.w_up = nn.Parameter(torch.empty(rank, dim))
@@ -106,7 +106,7 @@ def gated_norm(x: Tensor, norm: River1RMSNorm, gate: River1NormGate | None) -> T
 class River1GatedRMSNorm(nn.Module):
     """Normalize embeddings and optionally apply a learned low-rank gate."""
 
-    def __init__(self, dim: int, eps: float, gate_rank: int | None, fused: bool = False):
+    def __init__(self, dim: int, eps: float, gate_rank: int | None, fused: bool = False) -> None:
         super().__init__()
         self.norm = River1RMSNorm(dim, eps, fused)
         self.gated_norm = River1NormGate(dim, gate_rank, fused) if gate_rank is not None else None
@@ -269,7 +269,7 @@ class River1MHC(nn.Module):
 class River1FinalMHC(nn.Module):
     """Learn one readout over the final residual streams."""
 
-    def __init__(self, config: River1Config, fused: bool = False):
+    def __init__(self, config: River1Config, fused: bool = False) -> None:
         super().__init__()
         self.config = config
         n = config.mhc_streams
@@ -297,7 +297,7 @@ class River1FinalMHC(nn.Module):
 class River1FinalBlock(nn.Module):
     """Collapse streams, normalize, and optionally gate the readout."""
 
-    def __init__(self, config: River1Config, fused: bool = False):
+    def __init__(self, config: River1Config, fused: bool = False) -> None:
         super().__init__()
         self.mhc = River1FinalMHC(config, fused)
         self.norm = River1RMSNorm(config.hidden_size, config.layer_norm_eps, fused)

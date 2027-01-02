@@ -233,7 +233,9 @@ def _round_trip_stage(rank: int, root: str, config: River1Config) -> None:
         dist.destroy_process_group()
 
 
-def test_shared_experts_load_and_save_across_uneven_shards_and_stages(tmp_path: Path, tiny_config: River1Config):
+def test_shared_experts_load_and_save_across_uneven_shards_and_stages(
+    tmp_path: Path, tiny_config: River1Config
+) -> None:
     torch.manual_seed(7)
     tiny_config.engram_config = None
     tiny_config.dtype = torch.float32

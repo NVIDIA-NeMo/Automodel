@@ -3,14 +3,17 @@
 
 """Parity of River-1's fused training path with the eager layers."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import Tensor
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 from torch.distributed.device_mesh import init_device_mesh
@@ -125,6 +128,43 @@ def test_fused_model_matches_eager_on_packed_rows(tiny_config: River1Config, eng
     _assert_parity(eager, fast, ids, 1e-4, docs)
 
 
+def _attention(config: River1Config, layer_idx: int, attn: str = "sdpa") -> River1Attention:
+    torch.manual_seed(5)
+    layer = River1Attention(config, layer_idx, replace(_BACKEND, attn=attn, fused=True)).float()
+    for parameter in layer.parameters(recurse=False):
+        torch.nn.init.normal_(parameter, std=0.3)
+    return layer
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("eager_chains")
+@pytest.mark.parametrize("layer_idx", [0, 1], ids=["local", "global"])
+def test_query_scale_applies_to_global_layers_only(layer_idx: int, tiny_config: River1Config) -> None:
+    tiny_config.rotary_dim, tiny_config.global_ssmax_clipped = 0, False
+    layer = _attention(tiny_config, layer_idx)
+    positions, docs = torch.arange(64)[None], torch.zeros(1, 64, dtype=torch.long)
+    x = torch.randn(1, 64, tiny_config.hidden_size, requires_grad=True)
+    results = []
+    for tiny_config.global_ssmax in (True, False):
+        out = layer(x, positions, docs, batch_layout(positions, docs, tiny_config))
+        results.append((out, torch.autograd.grad(out.square().sum(), x)[0]))
+    for scaled, plain in zip(*results):
+        assert torch.equal(scaled, plain) == (layer_idx == 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("eager_chains")
+@pytest.mark.parametrize(("attn", "calls"), [("eager", 0), ("sdpa", 1)])
+def test_fused_attention_keeps_the_eager_backend(attn: str, calls: int, tiny_config: River1Config) -> None:
+    layer = _attention(tiny_config, 0, attn)
+    positions, docs = torch.arange(8)[None], torch.zeros(1, 8, dtype=torch.long)
+    x = torch.randn(1, 8, tiny_config.hidden_size)
+    with patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
+        out = layer(x, positions, docs, batch_layout(positions, docs, tiny_config))
+    assert sdpa.call_count == calls
+    assert _relative_error(out, layer(x, positions, docs)) < 1e-4
+
+
 @_CUDA
 @pytest.mark.usefixtures("eager_chains")
 @pytest.mark.parametrize("layer_idx", [0, 1], ids=["local", "global"])
@@ -217,16 +257,35 @@ def test_batch_layout_offsets_and_stride_check(tiny_config: River1Config) -> Non
 
 
 @pytest.mark.cpu_only
-@pytest.mark.usefixtures("eager_chains")
-def test_compiled_chain_adopts_the_callers_thread_count() -> None:
-    chain = fused.compiled(fused.silu)
+def test_compiled_chain_reuses_its_graph_and_restores_threads(monkeypatch: pytest.MonkeyPatch) -> None:
+    graphs: list[torch.fx.GraphModule] = []
+
+    def record(graph: torch.fx.GraphModule, _: list[Tensor]) -> Callable[[Tensor], Tensor]:
+        graphs.append(graph)
+        return graph.forward
+
+    torch._dynamo.reset()
+    monkeypatch.setattr(torch, "compile", partial(torch.compile, backend=record))
+    fused.compiled.cache_clear()
     threads = torch.get_num_threads()
-    torch.set_num_threads(threads + 1)
+    x = torch.ones(2, requires_grad=True)
+
+    def recompute() -> int:
+        torch.set_num_threads(threads + 1)
+        chain(x)
+        with pytest.raises(TypeError):
+            chain()
+        return torch.get_num_threads()
+
     try:
-        chain(torch.ones(2))
-        assert torch.get_num_threads() == threads
+        chain = fused.compiled(fused.silu)
+        chain(x)
+        with ThreadPoolExecutor(1) as worker:
+            assert worker.submit(recompute).result() == threads + 1
+        assert len(graphs) == 1
     finally:
-        torch.set_num_threads(threads)
+        fused.compiled.cache_clear()
+        torch._dynamo.reset()
 
 
 @pytest.mark.cpu_only
