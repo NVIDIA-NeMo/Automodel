@@ -18,8 +18,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from nemo_automodel.components.datasets.llm import megatron_dataset
 from nemo_automodel.components.datasets.llm.formatting_utils import _get_right_trailing_pad_mask
-from nemo_automodel.components.datasets.llm.megatron_dataset import get_list_of_files, try_load_blend_from_json
+from nemo_automodel.components.datasets.llm.megatron_dataset import (
+    MegatronPretrainingConfig,
+    get_list_of_files,
+    try_load_blend_from_json,
+)
+from nemo_automodel.components.datasets.loader import DatasetBuildSchedule
 
 
 class TestGetRightTrailingPadMask:
@@ -182,3 +188,35 @@ def test_two_source_split_uses_supported_blend_config(monkeypatch, split_index, 
     result = builder._build_blended_dataset_splits()
     assert result[split_index] == "blended"
     assert captured == {"weights": [0.8, 0.2], "size": 10, "datasets": sources}
+
+
+@pytest.mark.parametrize("val_check_interval,expected_samples", [(200, 8), (None, 8), (50, 16)])
+def test_validation_split_has_a_batch_when_training_is_shorter_than_one_interval(
+    monkeypatch, val_check_interval, expected_samples
+):
+    """A run shorter than one validation interval still validates at its last step.
+
+    Regression: ``max_steps // val_check_interval`` was 0 for such a run (an unset interval counts as 1000),
+    so the validation split had no samples and the Megatron sampler raised ``no sample to consume: 0``.
+    """
+    requested = {}
+
+    class RecordingBuilder:
+        def __init__(self, sizes, is_built_on_rank, config, enabled_splits):
+            requested["sizes"] = sizes
+
+        def build(self):
+            return None, "validation split", None
+
+    monkeypatch.setattr(megatron_dataset, "compile_helper", lambda: None)
+    monkeypatch.setattr(megatron_dataset, "validate_dataset_asset_accessibility", lambda *args, **kwargs: None)
+    monkeypatch.setattr(megatron_dataset, "BlendedMegatronDatasetBuilder", RecordingBuilder)
+    config = MegatronPretrainingConfig(paths=["/missing/text_document"], seq_length=16, splits_to_build="validation")
+    schedule = DatasetBuildSchedule(
+        local_batch_size=2, global_batch_size=8, max_steps=100, val_check_interval=val_check_interval
+    )
+
+    assert config.build(tokenizer=SimpleNamespace(name_or_path="fixture"), training_schedule=schedule) == (
+        "validation split"
+    )
+    assert requested["sizes"][1] == expected_samples

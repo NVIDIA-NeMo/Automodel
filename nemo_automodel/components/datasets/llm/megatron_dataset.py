@@ -330,8 +330,9 @@ class MegatronPretraining:
         elif train_iters is None or train_iters == -1:
             num_val_samples = None
         else:
+            # A run shorter than one interval still validates at its last step.
             num_val_samples = (
-                int(train_iters // self.trainer_val_check_interval)
+                max(int(train_iters // self.trainer_val_check_interval), 1)
                 * self.trainer_limit_val_batches
                 * self.global_batch_size
             )
