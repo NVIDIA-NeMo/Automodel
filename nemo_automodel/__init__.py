@@ -63,7 +63,7 @@ _LAZY_ATTRS: dict[str, tuple[str, str]] = {
     "query_capabilities": ("nemo_automodel._transformers.model_capabilities", "query_capabilities"),
     "register_architecture": ("nemo_automodel._transformers.registry", "register_architecture"),
     "export_merged_peft_checkpoint": (
-        "nemo_automodel._transformers.peft_export",
+        "nemo_automodel._transformers.infrastructure",
         "export_merged_peft_checkpoint",
     ),
 }

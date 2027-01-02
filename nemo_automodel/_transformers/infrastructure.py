@@ -29,6 +29,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import is_dataclass, replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Union
 
 import torch
@@ -39,7 +40,7 @@ from nemo_automodel._transformers.v4_patches.kv_sharing import (
     should_install_kv_sharing_holder,
 )
 from nemo_automodel._transformers.v4_patches.rotary import fix_rotary_embeddings, should_fix_rotary_embeddings
-from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules, merge_lora_state_dict
 from nemo_automodel.components._peft.osft import (
     OSFT_KEY_MARKER,
     OSFTConfig,
@@ -53,6 +54,7 @@ from nemo_automodel.components.checkpoint.checkpointing import (
     CheckpointingConfig,
     _maybe_adapt_state_dict_to_hf,
 )
+from nemo_automodel.components.checkpoint.peft_export import export_peft_checkpoint
 from nemo_automodel.components.checkpoint.stateful_wrappers import validate_peft_trainable_modules
 from nemo_automodel.components.distributed.config import (
     DDPConfig,
@@ -1119,3 +1121,48 @@ def apply_model_infrastructure(
     if synchronized_tp_replicas:
         logger.info("Synchronized %d replicated tensors across TP ranks", synchronized_tp_replicas)
     return model
+
+
+def export_merged_peft_checkpoint(
+    model: torch.nn.Module,
+    *,
+    adapter_path: str | Path,
+    output_dir: str | Path,
+    max_shard_size: int | str = "5GB",
+) -> Path:
+    """Restore and merge an AutoModel PEFT checkpoint into sharded HF weights.
+
+    The caller constructs ``model`` from the original base checkpoint with the
+    same :class:`PeftConfig` used for training. This operation restores the
+    adapter with AutoModel's checkpoint loader, which routes PEFT-v5 grouped
+    expert tensors through the model-family state-dict adapter before loading.
+    It then folds supported ``LinearLoRA`` and ``GroupedExpertsLoRA`` updates
+    into their base weights and uses the same adapter to emit canonical Hugging
+    Face tensor names and expert layouts.
+
+    Args:
+        model: Complete, unsharded AutoModel PEFT model. Its tensors may use any
+            model-native layout but must not be DTensors. The operation folds
+            the restored adapter into this model's base weights in place.
+        adapter_path: AutoModel PEFT model directory containing
+            ``adapter_model.safetensors`` and ``automodel_peft_config.json``.
+        output_dir: Directory in which to write ``config.json`` and canonical
+            Hugging Face safetensor shards.
+        max_shard_size: Maximum shard size in bytes or a Hugging Face size string
+            such as ``"5GB"``.
+
+    Returns:
+        Path to ``output_dir``.
+
+    Raises:
+        FileNotFoundError: If the adapter weights do not exist.
+        ValueError: If the model is sharded or contains no supported LoRA modules.
+        RuntimeError: If the model contains unsupported LoRA tensors.
+    """
+    return export_peft_checkpoint(
+        model,
+        adapter_path=adapter_path,
+        output_dir=output_dir,
+        merge_state_dict=merge_lora_state_dict,
+        max_shard_size=max_shard_size,
+    )

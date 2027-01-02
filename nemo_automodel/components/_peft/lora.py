@@ -46,7 +46,7 @@ from nemo_automodel.components._peft.module_matcher import ModuleMatcher
 from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.moe.layers import GroupedExperts, GroupedExpertsDeepEP, GroupedExpertsTE
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
-from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider
+from nemo_automodel.components.moe.quantized_experts import PackedParameterProvider, packed_expert_parameters
 from nemo_automodel.shared.import_utils import safe_import, safe_import_te
 from nemo_automodel.shared.tp_linear import tp_linear_forward
 from nemo_automodel.shared.utils import dtype_from_str
@@ -1093,3 +1093,73 @@ def apply_memory_efficient_lora(
     if x.dim() == 3:
         out = out.reshape(*x.shape[:-1], -1)
     return out
+
+
+def _require_no_packed_expert_storage(model: nn.Module, what: str) -> None:
+    """Refuse exports that would need the floating-point expert weights of packed-expert modules.
+
+    The mxfp4 / nvfp4 storage replaces ``gate_and_up_projs`` / ``down_projs`` with packed codes and
+    scales; folding adapters into them or writing them as HF weights is not implemented.
+
+    Raises:
+        ValueError: If any module keeps its experts in a packed format.
+    """
+    if packed_expert_parameters(model):
+        raise ValueError(
+            f"{what} is not supported for packed-expert storage (PeftConfig.expert_weight_format mxfp4 / nvfp4). "
+            "Save the PEFT adapter instead (checkpoint.save_consolidated: false) and merge it into a "
+            "floating-point base offline."
+        )
+
+
+def _is_lora_state_key(key: str) -> bool:
+    """Return whether a state-dict key belongs to an AutoModel LoRA adapter."""
+    return any(part.startswith("lora_") for part in key.split("."))
+
+
+@torch.no_grad()
+def merge_lora_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Fold LoRA into an unsharded model in place and return its native state without adapter keys."""
+    _require_no_packed_expert_storage(model, "Merged PEFT export")
+    state_dict = dict(model.state_dict())
+    dtensor_keys = [key for key, tensor in state_dict.items() if isinstance(tensor, DTensor)]
+    if dtensor_keys:
+        raise ValueError(
+            "Merged PEFT export requires a complete, unsharded model; found DTensor weights "
+            f"(examples={dtensor_keys[:5]})"
+        )
+
+    lora_modules = []
+    supported_prefixes = []
+    for name, module in model.named_modules():
+        if isinstance(module, (GroupedExpertsLoRA, LinearLoRA)):
+            lora_modules.append(module)
+            supported_prefixes.append(f"{name}." if name else "")
+    unsupported_lora_keys = [
+        key
+        for key in state_dict
+        if _is_lora_state_key(key) and not any(key.startswith(prefix) for prefix in supported_prefixes)
+    ]
+    if unsupported_lora_keys:
+        raise RuntimeError(
+            "The model contains LoRA tensors that the merged exporter does not support "
+            f"(examples={unsupported_lora_keys[:5]})"
+        )
+    if not lora_modules:
+        raise ValueError("The model contains no supported AutoModel LoRA modules to merge")
+
+    for module in lora_modules:
+        if isinstance(module, GroupedExpertsLoRA):
+            gate_and_up, down = module.materialize_effective_weights()
+            module.gate_and_up_projs.copy_(gate_and_up)
+            del gate_and_up
+            module.down_projs.copy_(down)
+            del down
+        elif isinstance(module, LinearLoRA):
+            module.weight.copy_(module.materialize_effective_weight())
+
+    return {
+        key: tensor
+        for key, tensor in state_dict.items()
+        if not _is_lora_state_key(key) and not key.endswith("_extra_state")
+    }
