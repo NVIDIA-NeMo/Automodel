@@ -30,9 +30,10 @@ import inspect
 import logging
 import pathlib
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.shared.import_utils import safe_import
@@ -137,6 +138,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Model input batches carry tensors, nested containers, and packing/format metadata.
+_BatchValue: TypeAlias = (
+    torch.Tensor
+    | str
+    | int
+    | float
+    | bool
+    | None
+    | Mapping[str, "_BatchValue"]
+    | list["_BatchValue"]
+    | tuple["_BatchValue", ...]
+)
 
 
 # ---------------------------
@@ -1267,16 +1281,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # ------------------ helpers ------------------
     def _forward_backward_step(
         self,
-        idx,
-        batch,
+        idx: int,
+        batch: Mapping[str, _BatchValue],
         *,
-        loss_buffer,
-        num_label_tokens,
-        num_batches,
+        loss_buffer: list[torch.Tensor],
+        num_label_tokens: int | None,
+        num_batches: int,
         is_train: bool = True,
         num_loops: int | None = None,
         domain_mixture: DomainMixture | None = None,
-    ):
+    ) -> None:
         """Run one local batch and accumulate its loss and optional gradients.
 
         Args:
