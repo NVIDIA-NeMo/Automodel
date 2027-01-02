@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn.functional as F
@@ -20,6 +20,7 @@ from torch import nn
 from transformers.models.qwen3_next.configuration_qwen3_next import Qwen3NextConfig
 from transformers.models.qwen3_next.modeling_qwen3_next import (
     Qwen3NextGatedDeltaNet,
+    Qwen3NextRMSNormGated,
     torch_chunk_gated_delta_rule,
     torch_recurrent_gated_delta_rule,
 )
@@ -36,6 +37,81 @@ from nemo_automodel.components.models.common import (
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
+
+RMSNormBackend = Literal["torch", "torch_fp32", "te", "quack"]
+
+
+def _rms_norm_fp32_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Qwen3Next RMSNorm with fp32 math (default; matches HF numerics exactly).
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
+        weight: RMSNorm gain of shape ``[dim]`` (applied gemma-style as ``1 + w``).
+        eps: Variance epsilon.
+
+    Returns:
+        Normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
+    """
+    out = x.float()
+    out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + eps)
+    return (out * (1.0 + weight.float())).type_as(x)
+
+
+def _rms_norm_native_core(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Qwen3Next RMSNorm computed via PyTorch ``F.rms_norm`` (``BackendConfig.rms_norm == "torch"``).
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
+        weight: RMSNorm gain of shape ``[dim]`` (applied gemma-style as ``1 + w``).
+        eps: Variance epsilon.
+
+    Returns:
+        Normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
+    """
+    out = F.rms_norm(x, (x.shape[-1],), eps=eps)
+    # ``type_as`` anchors the output to the activation dtype: the weight can be
+    # fp32 (unit tests, fp32 master weights) and must not promote the output.
+    return (out * (1.0 + weight)).type_as(x)
+
+
+def _gated_norm_fp32_core(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Gated output norm with fp32 math (default; matches HF numerics exactly).
+
+    Mirrors HF ``Qwen3NextRMSNormGated.forward``: RMSNorm in fp32, weight
+    applied in the input dtype, silu gate in fp32.
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
+        gate: Gating tensor of shape ``[..., dim]`` matching ``x``.
+        weight: Norm gain of shape ``[dim]``.
+        eps: Variance epsilon.
+
+    Returns:
+        Gated normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
+    """
+    input_dtype = x.dtype
+    out = x.to(torch.float32)
+    out = out * torch.rsqrt(out.pow(2).mean(-1, keepdim=True) + eps)
+    out = weight * out.to(input_dtype)
+    return (out * F.silu(gate.to(torch.float32))).to(input_dtype)
+
+
+def _gated_norm_native_core(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Gated output norm computed via PyTorch ``F.rms_norm``.
+
+    Args:
+        x: Input tensor of shape ``[..., dim]``, with arbitrary leading dimensions.
+        gate: Gating tensor of shape ``[..., dim]`` matching ``x``.
+        weight: Norm gain of shape ``[dim]``.
+        eps: Variance epsilon.
+
+    Returns:
+        Gated normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
+    """
+    out = F.rms_norm(x, (x.shape[-1],), eps=eps)
+    # ``type_as`` anchors the output to the activation dtype; see
+    # :func:`_rms_norm_native_core`.
+    return (weight * out * F.silu(gate)).type_as(x)
 
 
 class _SSMGateParam:
@@ -81,6 +157,41 @@ def _install_ssm_gate(mod: nn.Module, fp32_dtype: torch.dtype = torch.float32) -
     return gate
 
 
+class Qwen3NextBackendRMSNormGated(Qwen3NextRMSNormGated):
+    """Gated output norm routed through backend-configured eager cores.
+
+    Same parameters and state-dict layout as HF ``Qwen3NextRMSNormGated``
+    (a single ``weight`` gain); ``BackendConfig.rms_norm`` selects ``F.rms_norm``
+    vs the fp32 reference chain.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        eps: float = 1e-6,
+        *,
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
+        super().__init__(hidden_size, eps=eps)
+        self._native = rms_norm == "torch"
+        self._core = _gated_norm_native_core if self._native else _gated_norm_fp32_core
+
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Normalize ``hidden_states`` along the last axis and multiply by ``silu(gate)``.
+
+        Args:
+            hidden_states: Input tensor of shape ``[..., dim]``, with arbitrary
+                leading dimensions.
+            gate: Gating tensor of shape ``[..., dim]`` matching
+                ``hidden_states``.
+
+        Returns:
+            Gated normalized tensor of shape ``[..., dim]`` in
+            ``hidden_states``'s dtype.
+        """
+        return self._core(hidden_states, gate, self.weight, self.variance_epsilon)
+
+
 class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
     """Qwen3-Next GatedDeltaNet that computes the decay gate via an fp32 holder.
 
@@ -101,10 +212,24 @@ class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
     A_log = _SSMGateParam("A_log")
     dt_bias = _SSMGateParam("dt_bias")
 
-    def __init__(self, config: Qwen3NextConfig, layer_idx: int):
+    def __init__(
+        self,
+        config: Qwen3NextConfig,
+        layer_idx: int,
+        *,
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
         super().__init__(config, layer_idx)
         _install_ssm_gate(self)
         self._bind_kernels()
+        # Route the gated output norm through the backend-configured core.
+        # Reuse the HF-constructed parameter object and attribute name ("weight"),
+        # so state-dict keys are unchanged.
+        hf_norm = self.norm
+        self.norm = Qwen3NextBackendRMSNormGated(
+            hf_norm.weight.shape[0], eps=hf_norm.variance_epsilon, rms_norm=rms_norm
+        )
+        self.norm.weight = hf_norm.weight
 
     def _bind_kernels(self) -> None:
         """Restore the kernel callables HF dropped as instance attributes in 5.15.
@@ -255,20 +380,30 @@ class Qwen3NextFp32GatedDeltaNet(Qwen3NextGatedDeltaNet):
 
 
 class Qwen3NextRMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(
+        self,
+        dim: int,
+        eps: float = 1e-6,
+        *,
+        rms_norm: RMSNormBackend = "torch_fp32",
+    ) -> None:
         super().__init__()
         self.eps = eps
         self.weight = nn.Parameter(torch.zeros(dim))
+        self._native = rms_norm == "torch"
+        self._core = _rms_norm_native_core if self._native else _rms_norm_fp32_core
 
-    def _norm(self, x):
-        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize the last axis and scale by ``1 + weight``.
 
-    def forward(self, x):
-        output = self._norm(x.float())
-        # Llama does x.to(float16) * w whilst Qwen3Next is (x * w).to(float16)
-        # See https://github.com/huggingface/transformers/pull/29402
-        output = output * (1.0 + self.weight.float())
-        return output.type_as(x)
+        Args:
+            x: Input tensor of shape ``[..., dim]``, with arbitrary leading
+                dimensions.
+
+        Returns:
+            Normalized tensor of shape ``[..., dim]`` in ``x``'s dtype.
+        """
+        return self._core(x, self.weight, self.eps)
 
     def extra_repr(self):
         return f"{tuple(self.weight.shape)}, eps={self.eps}"
@@ -308,8 +443,16 @@ class Qwen3NextAttention(nn.Module):
             backend.linear, self.num_heads * self.head_dim, config.hidden_size, False, dtype=dtype
         )
 
-        self.q_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = Qwen3NextRMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.q_norm = Qwen3NextRMSNorm(
+            self.head_dim,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+        )
+        self.k_norm = Qwen3NextRMSNorm(
+            self.head_dim,
+            eps=config.rms_norm_eps,
+            rms_norm=backend.rms_norm,
+        )
 
         # Attention implementation
         self.scaling = self.head_dim**-0.5

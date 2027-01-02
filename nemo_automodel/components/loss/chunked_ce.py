@@ -115,13 +115,17 @@ def _differentiate_chunks(
 
     Returns:
         Gradients in input order, or None for each frozen input. The hidden gradient matches hidden's shape and
-        dtype. The [vocab, hidden_size] weight gradient uses FP64 for FP64 weights and FP32 otherwise. The caller
-        casts it back to the weight dtype. Only loss_sum is mutated.
+        dtype. The [vocab, hidden_size] weight gradient uses the weight dtype for single-chunk recomputation.
+        Precomputed gradients and multi-chunk accumulations use FP64 for FP64 weights and FP32 otherwise.
+        Only loss_sum is mutated.
     """
     grad_hidden = torch.empty_like(hidden) if hidden.requires_grad else None
-    # Accumulate across chunks in fp32, avoiding repeated bf16 rounding.
+    single_chunk = hidden.shape[0] <= chunk_len
     accum_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
-    grad_weight = torch.zeros_like(weight, dtype=accum_dtype) if weight.requires_grad else None
+    if single_chunk and loss_sum is None:
+        # Recomputed gradients already include the upstream scale.
+        accum_dtype = weight.dtype
+    grad_weight: torch.Tensor | None = None
     with torch.enable_grad():
         local_weight = weight.detach().requires_grad_(weight.requires_grad)
         for start in range(0, hidden.shape[0], chunk_len):
@@ -134,9 +138,15 @@ def _differentiate_chunks(
             grads = torch.autograd.grad(loss, inputs, grad_out[start:end])
             if grad_hidden is not None:
                 grad_hidden[start:end] = grads[0]
-            if grad_weight is not None:
-                grad_weight.add_(grads[-1])
+            if weight.requires_grad:
+                if grad_weight is None:
+                    # Only multi-chunk accumulation writes in place. Its first gradient may have zero strides.
+                    grad_weight = grads[-1].to(accum_dtype, copy=not single_chunk)
+                else:
+                    grad_weight.add_(grads[-1])
             del loss, grads
+    if weight.requires_grad and grad_weight is None:
+        grad_weight = torch.zeros_like(weight, dtype=accum_dtype)
     return grad_hidden, grad_weight
 
 

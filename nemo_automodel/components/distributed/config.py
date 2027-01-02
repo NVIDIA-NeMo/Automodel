@@ -316,12 +316,11 @@ class FSDP2Config:
             Skips whole-model compile so that checkpoint loading does not produce
             ``_orig_mod`` key-prefix mismatches.
         enable_fsdp2_prefetch (bool): Enable explicit forward/backward prefetch chains
-            between FSDP2 sharded layers.  Default ``True``.
+            between FSDP2 sharded layers. Default ``False`` leaves scheduling to PyTorch.
         fsdp2_backward_prefetch_depth (int): Number of FSDP units to prefetch during
-            backward pass.  ``2`` hides AllGather behind compute; ``1`` reduces peak
-            memory at a small throughput cost.  Default ``2``.
+            backward when explicit prefetch is enabled. Zero keeps native scheduling. Default ``2``.
         fsdp2_forward_prefetch_depth (int): Number of FSDP units to prefetch during
-            forward pass.  Default ``1``.
+            forward when explicit prefetch is enabled. Zero keeps native scheduling. Default ``1``.
         multimodal: Policies for resolved multimodal modules that use the text
             model's distributed axes.
     """

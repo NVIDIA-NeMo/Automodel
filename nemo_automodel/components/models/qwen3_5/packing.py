@@ -40,18 +40,27 @@ class GatedDeltaPackedMetadata:
     Args:
         document_ids: Indexed document mask of shape [batch, sequence] on the
             compute device, with zero denoting padding.
-        indices: Flattened valid-token indices of shape [tokens] on the compute
-            device.
-        cu_seqlens: Cumulative document lengths of shape [documents + 1] on the
+        indices: Flattened valid-token indices of shape [tokens] in int64 on the
             compute device.
+        cu_seqlens: Cumulative document lengths of shape [documents + 1] on the
+            compute device (int64 for FLA chunk planning).
         cu_seqlens_cpu: CPU mirror of ``cu_seqlens`` with shape [documents + 1]
             for FLA host-side chunk planning.
+        cu_seqlens_int32: Cumulative document lengths of shape [documents + 1]
+            in int32 on the compute device for varlen attention kernels.
+        conv_seq_idx: Per-token segment IDs of shape [1, tokens] (when padded)
+            or [batch, sequence] (when dense) in int32 on the compute device
+            for ``causal_conv1d_fn``.
+        has_padding: Whether any token in ``[batch, sequence]`` is padded.
     """
 
     document_ids: torch.Tensor
     indices: torch.Tensor
     cu_seqlens: torch.Tensor
     cu_seqlens_cpu: torch.Tensor
+    cu_seqlens_int32: torch.Tensor
+    conv_seq_idx: torch.Tensor
+    has_padding: bool
 
 
 def prepare_gated_delta_packed_metadata(
@@ -123,9 +132,77 @@ def prepare_gated_delta_packed_metadata(
         if document_ids.device.type == "cpu" and compute_device.type == "cuda":
             document_ids = document_ids.pin_memory()
         document_ids = document_ids.to(device=compute_device, non_blocking=True)
+    target_device = document_ids.device
+    indices_dev = packed_token_indices.to(device=target_device, dtype=torch.long, non_blocking=True)
+    cu_seqlens_dev = cu_seqlens.to(device=target_device, non_blocking=True)
+    cu_seqlens_int32 = cu_seqlens_dev.to(torch.int32)
+    batch_size, seq_len = document_ids.shape
+    has_padding = indices_dev.numel() != batch_size * seq_len
+    if has_padding:
+        lengths = cu_seqlens_dev[1:] - cu_seqlens_dev[:-1]
+        conv_seq_idx = torch.repeat_interleave(
+            torch.arange(lengths.numel(), device=target_device, dtype=torch.int32),
+            lengths,
+            output_size=indices_dev.numel(),
+        ).unsqueeze(0)
+    else:
+        conv_seq_idx = document_ids.to(torch.int32).contiguous()
     return GatedDeltaPackedMetadata(
         document_ids=document_ids,
-        indices=packed_token_indices.to(device=document_ids.device, non_blocking=True),
-        cu_seqlens=cu_seqlens.to(device=document_ids.device, non_blocking=True),
+        indices=indices_dev,
+        cu_seqlens=cu_seqlens_dev,
         cu_seqlens_cpu=cu_seqlens_cpu,
+        cu_seqlens_int32=cu_seqlens_int32,
+        conv_seq_idx=conv_seq_idx,
+        has_padding=has_padding,
     )
+
+
+def resolve_te_packed_metadata(
+    packed_gdn_metadata: GatedDeltaPackedMetadata | None,
+    *,
+    packed_token_indices: torch.Tensor | None,
+    cu_seqlens: torch.Tensor | None,
+    batch_size: int,
+    sequence_length: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return int64 ``indices`` and int32 ``cu_seqlens`` on ``device`` for TE packed attention.
+
+    Args:
+        packed_gdn_metadata: Optional precomputed packed metadata owned by the
+            model forward pass.
+        packed_token_indices: Optional token indices of shape ``[batch, sequence]``
+            or ``[tokens]`` when ``packed_gdn_metadata`` is absent.
+        cu_seqlens: Optional cumulative sequence lengths of shape
+            ``[batch, max_documents + 1]`` or ``[documents + 1]``.
+        batch_size: Padded batch dimension of the hidden states.
+        sequence_length: Padded sequence dimension of the hidden states.
+        device: Target compute device for the returned tensors.
+
+    Returns:
+        Tuple ``(indices, cu_seqlens_int32)`` where ``indices`` has shape
+        ``[tokens]`` with dtype ``torch.long`` on ``device`` and
+        ``cu_seqlens_int32`` has shape ``[documents + 1]`` with dtype
+        ``torch.int32`` on ``device``.
+    """
+    if packed_gdn_metadata is not None:
+        indices = packed_gdn_metadata.indices
+        cu_seqlens_int32 = packed_gdn_metadata.cu_seqlens_int32
+    else:
+        if packed_token_indices is None or not isinstance(cu_seqlens, torch.Tensor):
+            raise ValueError("Packed Qwen3.5 TE attention requires cu_seqlens alongside packed_token_indices.")
+        if packed_token_indices.ndim != 1 or cu_seqlens.ndim != 1:
+            indices, cu_seqlens_int32 = flatten_packed_sequence_metadata(
+                packed_token_indices,
+                cu_seqlens,
+                batch_size=batch_size,
+                sequence_length=sequence_length,
+            )
+        else:
+            indices, cu_seqlens_int32 = packed_token_indices, cu_seqlens
+    if indices.dtype != torch.long or indices.device != device:
+        indices = indices.to(device=device, dtype=torch.long)
+    if cu_seqlens_int32.dtype != torch.int32 or cu_seqlens_int32.device != device:
+        cu_seqlens_int32 = cu_seqlens_int32.to(device=device, dtype=torch.int32)
+    return indices, cu_seqlens_int32

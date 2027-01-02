@@ -29,10 +29,11 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not 
 
 # Mock for Qwen3NextGatedDeltaNet to avoid torch.get_current_dtype() issue
 class MockQwen3NextGatedDeltaNet(torch.nn.Module):
-    def __init__(self, config, layer_idx):
+    def __init__(self, config, layer_idx, *, rms_norm="torch_fp32"):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
+        self.rms_norm = rms_norm
         self.dt_bias = torch.nn.Parameter(torch.ones(config.hidden_size))
         self.A_log = torch.nn.Parameter(torch.zeros(config.hidden_size))
         self.in_proj_qkvz = torch.nn.Linear(config.hidden_size, config.hidden_size * 4, bias=False)
