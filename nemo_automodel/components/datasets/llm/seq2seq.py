@@ -34,6 +34,7 @@ that ``utils.default_collater`` pads each field with the right value
 """
 
 import logging
+from functools import partial
 
 from datasets import load_dataset
 
@@ -186,16 +187,16 @@ def make_seq2seq_dataset(
     if decoder_start_token_id is None:
         decoder_start_token_id = pad_token_id
 
-    fmt_fn = lambda x: _format_seq2seq_example(  # noqa: E731
-        x,
-        tokenizer,
-        source_template,
-        source_key,
-        target_key,
-        decoder_start_token_id,
-        pad_token_id,
-        seq_length,
-        truncation,
+    fmt_fn = partial(
+        _format_seq2seq_example,
+        tokenizer=tokenizer,
+        source_template=source_template,
+        source_key=source_key,
+        target_key=target_key,
+        decoder_start_token_id=decoder_start_token_id,
+        pad_token_id=pad_token_id,
+        seq_length=seq_length,
+        truncation=truncation,
     )
 
     return LazyMappedDataset(dataset, fmt_fn)

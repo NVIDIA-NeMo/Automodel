@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
 from datasets import load_dataset
@@ -148,20 +149,26 @@ def make_squad_dataset(
     pad_token_id = _add_pad_token(tokenizer) or eos_token_id
 
     if chat_template is None:
-        fmt_fn = lambda x: _formatting_prompts_func(
-            x, tokenizer, eos_token_id, pad_token_id, seq_length, padding, truncation
+        fmt_fn = partial(
+            _formatting_prompts_func,
+            tokenizer=tokenizer,
+            eos_token_id=eos_token_id,
+            pad_token_id=pad_token_id,
+            seq_length=seq_length,
+            padding=padding,
+            truncation=truncation,
         )
     else:
-        fmt_fn = lambda x: _formatting_prompts_func_with_chat_template(
-            x,
-            tokenizer,
-            eos_token_id,
-            pad_token_id,
-            seq_length,
-            padding,
-            truncation,
+        fmt_fn = partial(
+            _formatting_prompts_func_with_chat_template,
+            tokenizer=tokenizer,
+            eos_token_id=eos_token_id,
+            pad_token_id=pad_token_id,
+            seq_length=seq_length,
+            padding=padding,
+            truncation=truncation,
             mask_generation_prompt=mask_generation_prompt,
-        )  # noqa: E731
+        )
 
     # map the dataset
     return LazyMappedDataset(dataset, fmt_fn)

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
+
 import pytest
 from datasets import Dataset
 from tokenizers import Tokenizer, models, pre_tokenizers
@@ -334,3 +336,12 @@ def test_chat_template_path_handles_unanswerable_example(monkeypatch):
     assert supervised == [tok.eos_token_id]
     # The answerable row in the same dataset is unaffected.
     assert any(label != -100 for label in ds[1]["labels"])
+
+
+@pytest.mark.parametrize("with_chat_template", [False, True])
+def test_make_squad_dataset_pickle_roundtrip(with_chat_template):
+    tok = DummyTokenizer(with_chat_template=with_chat_template)
+    ds = make_squad_dataset(tok)
+    restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
+    assert len(restored) == len(ds)
+    assert restored[0] == ds[0]

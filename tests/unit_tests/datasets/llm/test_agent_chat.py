@@ -14,6 +14,7 @@
 import dataclasses
 import json
 import logging
+import pickle
 
 import pytest
 
@@ -1223,3 +1224,86 @@ def test_reasoning_content_helper_treats_empty_as_absent():
     assert agent_chat._reasoning_content({"reasoning_content": ""}) is None
     assert agent_chat._reasoning_content({}) is None
     assert agent_chat._reasoning_content({"reasoning_content": "x"}) == "x"
+
+
+class _PicklableChatTokenizer:
+    """Minimal picklable chat tokenizer stub."""
+
+    eos_token_id = 2
+    pad_token_id = 1
+    eos_token = "</s>"
+    pad_token = "<pad>"
+    chat_template = "{{ messages }}{% generation %}"
+
+    def apply_chat_template(
+        self,
+        messages,
+        tools=None,
+        tokenize=True,
+        return_dict=True,
+        return_assistant_tokens_mask=False,
+        padding=False,
+        truncation=False,
+        max_length=None,
+        **kwargs,
+    ):
+        ids = []
+        masks = []
+        for idx, msg in enumerate(messages):
+            is_assistant = msg.get("role") == "assistant"
+            tokens = [10 + idx] + [100 + ord(ch) for ch in str(msg.get("content", ""))]
+            for call in msg.get("tool_calls", ()):
+                tokens.extend(200 + ord(ch) for ch in str(call["function"]["name"]))
+            ids.extend(tokens)
+            masks.extend([1 if is_assistant else 0] * len(tokens))
+        ids.append(self.eos_token_id)
+        masks.append(1)
+        result = {"input_ids": ids, "attention_mask": [1] * len(ids)}
+        if return_assistant_tokens_mask:
+            result["assistant_masks"] = masks
+        return result if return_dict else ids
+
+
+def test_make_agent_chat_dataset_pickle_roundtrip(monkeypatch):
+    rows = [
+        {
+            "id": 0,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        }
+    ]
+    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: rows)
+    ds = agent_chat.make_agent_chat_dataset(tokenizer=_PicklableChatTokenizer(), dataset_name="dummy/agent")
+    restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
+    assert len(restored) == len(ds)
+    assert restored[0] == ds[0]
+
+
+@pytest.mark.parametrize("mask_generation_prompt", [False, True])
+def test_make_agent_chat_dataset_forwards_mask_generation_prompt(monkeypatch, mask_generation_prompt):
+    rows = [
+        {
+            "id": 0,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+            ],
+        }
+    ]
+    captured = {}
+
+    def fake_format_chat_template(**kwargs):
+        captured.update(kwargs)
+        return {"input_ids": [1], "labels": [1]}
+
+    monkeypatch.setattr(agent_chat, "load_dataset", lambda *args, **kwargs: rows)
+    monkeypatch.setattr(agent_chat, "format_chat_template", fake_format_chat_template)
+    ds = agent_chat.make_agent_chat_dataset(
+        tokenizer=_PicklableChatTokenizer(),
+        dataset_name="dummy/agent",
+        mask_generation_prompt=mask_generation_prompt,
+    )
+    ds[0]
+    assert captured["mask_generation_prompt"] is mask_generation_prompt

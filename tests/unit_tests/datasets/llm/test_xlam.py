@@ -12,6 +12,7 @@
 # limitations under the License.
 
 import json
+import pickle
 
 from nemo_automodel.components.datasets.llm import xlam
 
@@ -250,3 +251,57 @@ def test_make_xlam_dataset_respects_limit_and_maps(monkeypatch):
     assert dataset_calls == {"name": "dummy", "split": "train[:2]"}
     assert list(result) == [{"formatted": 0}, {"formatted": 1}]
     assert fmt_calls[0]["pad"] == 13 and fmt_calls[0]["eos"] == tok.eos_token_id
+
+
+class _PicklableChatTokenizer:
+    """Minimal picklable chat tokenizer stub."""
+
+    eos_token_id = 2
+    pad_token_id = 1
+    eos_token = "</s>"
+    pad_token = "<pad>"
+    chat_template = "{{ messages }}{% generation %}"
+
+    def apply_chat_template(
+        self,
+        messages,
+        tools=None,
+        tokenize=True,
+        return_dict=True,
+        return_assistant_tokens_mask=False,
+        padding=False,
+        truncation=False,
+        max_length=None,
+        **kwargs,
+    ):
+        ids = []
+        masks = []
+        for idx, msg in enumerate(messages):
+            is_assistant = msg.get("role") == "assistant"
+            tokens = [10 + idx] + [100 + ord(ch) for ch in str(msg.get("content", ""))]
+            for call in msg.get("tool_calls", ()):
+                tokens.extend(200 + ord(ch) for ch in str(call["function"]["name"]))
+            ids.extend(tokens)
+            masks.extend([1 if is_assistant else 0] * len(tokens))
+        ids.append(self.eos_token_id)
+        masks.append(1)
+        result = {"input_ids": ids, "attention_mask": [1] * len(ids)}
+        if return_assistant_tokens_mask:
+            result["assistant_masks"] = masks
+        return result if return_dict else ids
+
+
+def test_make_xlam_dataset_pickle_roundtrip(monkeypatch):
+    rows = [
+        {
+            "id": 0,
+            "query": "hi",
+            "tools": '[{"name":"calc","parameters":{"x":{"type":"int"}}}]',
+            "answers": '[{"name":"calc","arguments":"{\\"x\\":1}"}]',
+        }
+    ]
+    monkeypatch.setattr(xlam, "load_dataset", lambda *args, **kwargs: rows)
+    ds = xlam.make_xlam_dataset(tokenizer=_PicklableChatTokenizer())
+    restored = pickle.loads(pickle.dumps(ds))  # noqa: S301
+    assert len(restored) == len(ds)
+    assert restored[0] == ds[0]
