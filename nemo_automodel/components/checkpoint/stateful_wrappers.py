@@ -1176,8 +1176,8 @@ class OptimizerState:
             optimizer: Optimizer or per-model-part optimizers whose internal
                 buffers (e.g., momentum, Adam moments, step counters) need to be
                 saved and restored.
-            scheduler (Optional[Any], optional): Learning-rate scheduler to track
-                alongside the optimizer. Pass ``None`` if no scheduler is used.
+            scheduler (Optional[Any], optional): One learning-rate scheduler or a list or tuple of
+                schedulers. Pass ``None`` if no scheduler is used.
             is_peft (bool): Whether the model uses PEFT adapters (e.g. LoRA/QLoRA).
             cpu_offload: Whether DCP should move sharded tensors to CPU before saving.
             has_expert_parallelism: Whether the distributed topology uses expert
@@ -1189,7 +1189,7 @@ class OptimizerState:
         """
         self.model = [model] if isinstance(model, torch.nn.Module) else model
         self.optimizer = [optimizer] if isinstance(optimizer, torch.optim.Optimizer) else optimizer
-        self.scheduler = [scheduler] if isinstance(scheduler, torch.optim.lr_scheduler.LRScheduler) else scheduler
+        self.scheduler = scheduler if scheduler is None or isinstance(scheduler, (list, tuple)) else [scheduler]
         self.is_peft = is_peft
         self.cpu_offload = cpu_offload
         self.optimizer_part_ids = optimizer_part_ids
