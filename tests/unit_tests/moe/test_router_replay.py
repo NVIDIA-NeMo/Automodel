@@ -14,6 +14,8 @@
 
 """Unit tests for Rollout Routing Replay (R3)."""
 
+from contextlib import nullcontext
+
 import pytest
 import torch
 
@@ -165,14 +167,16 @@ def test_disabled_path_is_noop(score_func):
     assert torch.equal(i_off, i_on)
 
 
-def test_record_mode_does_not_change_output():
+@pytest.mark.parametrize("grad_enabled", [True, False])
+def test_record_mode_does_not_change_output(grad_enabled: bool) -> None:
     torch.manual_seed(0)
     x = torch.randn(6, 16)
     gate = make_gate()
 
     w_plain, i_plain, _ = run(gate, x)
-    with RouterReplay.record():
+    with torch.set_grad_enabled(grad_enabled), RouterReplay.record():
         w_rec, i_rec, _ = run(gate, x)
+    assert torch.equal(RouterReplay.collect()[0], i_rec)
 
     torch.testing.assert_close(w_plain, w_rec)
     assert torch.equal(i_plain, i_rec)
@@ -209,6 +213,67 @@ def test_record_replay_roundtrip(score_func):
     # Replayed selection matches the rollout, not the training input's natural pick.
     assert torch.equal(i_replay, i_rollout)
     assert not torch.equal(i_replay, i_train_free)
+
+
+@pytest.mark.cpu_only
+def test_replay_uses_custom_selector_scores_and_recorded_ids() -> None:
+    """A selector can consume metadata even when replay replaces its choices."""
+
+    class MetadataGate(Gate):
+        def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            scores = self.pending_scores.pop()
+            return scores, torch.tensor([[0, 1]])
+
+    gate = MetadataGate(make_config("sigmoid"))
+    scores = torch.arange(8, dtype=torch.float32).unsqueeze(0)
+    gate.pending_scores = [scores]
+    target = torch.tensor([[5, 2]])
+    with RouterReplay.replay([target]):
+        weights, ids, _ = run(gate, torch.randn(1, 16))
+    assert not gate.pending_scores
+    assert torch.equal(ids, target)
+    assert torch.equal(weights, torch.tensor([[5.0, 2.0]]))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("score_func", SCORE_FUNCS)
+def test_replay_skips_expert_selection(score_func: str) -> None:
+    """Replaying existing choices still computes live scores, without ranking them."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class NoTopK(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            assert func != torch.ops.aten.topk.default, "replay recomputed top-k"
+            return func(*args, **(kwargs or {}))
+
+    gate = make_gate(score_func, n_expert_groups=2, n_limited_groups=1)
+    target = torch.tensor([[1, 4], [3, 6]], dtype=torch.int16)
+    with RouterReplay.replay([target]), NoTopK():
+        weights, ids, _ = run(gate, torch.randn(2, 16))
+    assert ids.dtype == torch.long
+    assert torch.equal(ids, target)
+    assert torch.isfinite(weights).all()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("softmax_before_topk", [True, False])
+@pytest.mark.parametrize("replay_on_backward", [True, False])
+def test_replay_during_checkpoint_recompute(softmax_before_topk: bool, replay_on_backward: bool) -> None:
+    """A recorded forward can recompute with replay or with ordinary selection."""
+    from torch.utils.checkpoint import checkpoint
+
+    torch.manual_seed(2)
+    gate = make_gate("softmax", softmax_before_topk=softmax_before_topk)
+    x = torch.randn(4, 16, requires_grad=True)
+    grad = torch.randn(4, 2)
+    weights, _, _ = run(gate, x)
+    expected = torch.autograd.grad(weights, (x, gate.weight), grad)
+    with RouterReplay.record():
+        recorded, _, _ = checkpoint(run, gate, x, use_reentrant=False)
+    with RouterReplay.replay(RouterReplay.collect()) if replay_on_backward else nullcontext():
+        actual = torch.autograd.grad(recorded, (x, gate.weight), grad)
+    torch.testing.assert_close(recorded, weights, rtol=0, atol=0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_layer_run_several_times_keeps_one_selection_per_visit():

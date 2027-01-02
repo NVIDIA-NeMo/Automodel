@@ -125,25 +125,41 @@ class RouterReplay:
             self._recorded_visits[self.visit] = recorded
             return indices
         if self.mode == RouterReplayMode.REPLAY:
-            if self.target_indices is None:
-                raise RuntimeError(
-                    "RouterReplay is in REPLAY mode but no target indices were set for this layer. "
-                    "Call RouterReplay.replay(indices) / set_replay_indices(...) with one tensor per MoE layer."
-                )
-            target = self.target_indices
-            if target.dim() == indices.dim() + 1:
-                target = target[self.visit]
-            if target.shape != indices.shape:
-                raise ValueError(
-                    f"Replay indices shape {tuple(target.shape)} does not match the current "
-                    f"selection shape {tuple(indices.shape)}; replay must run on the same tokens and topk."
-                )
-            # Rollouts can store compact IDs. Restore the gate's index type once
-            # for gathering scores, counting expert loads and dispatching tokens.
-            if target.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
-                raise TypeError(f"Replay indices must be integers, got {target.dtype}")
-            return target.to(indices)
+            return self.target_for(indices.shape, indices.device, indices.dtype)
         return indices
+
+    def target_for(self, shape: torch.Size, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Read the current visit without requiring a native selection first.
+
+        Args:
+            shape: Expected [tokens, topk] selection shape.
+            device: Device of the live scores.
+            dtype: Index dtype used by the gate.
+
+        Returns:
+            Integer expert IDs of shape [tokens, topk] for this visit.
+            Treat them as read-only. Matching device and dtype can return the
+            original target or a view of this visit. Conversion may allocate
+            new storage. In-place changes can corrupt subsequent replays.
+        """
+        if self.target_indices is None:
+            raise RuntimeError(
+                "RouterReplay is in REPLAY mode but no target indices were set for this layer. "
+                "Call RouterReplay.replay(indices) / set_replay_indices(...) with one tensor per MoE layer."
+            )
+        target = self.target_indices
+        if target.dim() == len(shape) + 1:
+            target = target[self.visit]
+        if target.shape != shape:
+            raise ValueError(
+                f"Replay indices shape {tuple(target.shape)} does not match the current "
+                f"selection shape {tuple(shape)}; replay must run on the same tokens and topk."
+            )
+        # Rollouts can store compact IDs. Restore the gate's index type once
+        # for gathering scores, counting expert loads and dispatching tokens.
+        if target.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            raise TypeError(f"Replay indices must be integers, got {target.dtype}")
+        return target.to(device=device, dtype=dtype)
 
     # -- per-instance state -------------------------------------------------
 
@@ -201,12 +217,13 @@ class RouterReplay:
         """
         collected: List[torch.Tensor] = []
         for layer_idx, inst in enumerate(RouterReplay._registry):
-            if inst.recorded_indices is None:
+            recorded = inst.recorded_indices
+            if recorded is None:
                 raise RuntimeError(
                     f"RouterReplay instance for layer {layer_idx} has no recorded selection; "
                     "run a forward pass inside `with RouterReplay.record():` before collecting."
                 )
-            collected.append(inst.recorded_indices)
+            collected.append(recorded)
         return collected
 
     @staticmethod
