@@ -21,6 +21,7 @@ import torch
 from torch import nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from nemo_automodel.components.distributed.cp_vision_frame_shard import maybe_distribute_visual
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 
@@ -51,6 +52,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
         supports_cp: bool = True
         supports_pp: bool = True
         supports_ep: bool = True
+        supports_cp_vision_frame_sharding: bool = True
 
     def __init__(
         self,
@@ -229,12 +231,16 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             mask = mm_token_type_ids.bool()
             if attention_mask is not None and torch.any(mask & ~attention_mask.bool()):
                 raise ValueError("Inkling2 image features cannot occupy padding positions")
+            if torch.any(vision_grid_thw[:, 0] != 1):
+                raise ValueError("Inkling2 image grids must describe single images")
             if torch.any(input_ids[mask] != 200005):
                 raise ValueError("Inkling2 image-body positions must contain token ID 200005")
             with torch.autocast(device_type=input_ids.device.type, enabled=False):
                 if self.visual is None:
                     raise ValueError("Only the first Inkling2 pipeline stage owns the vision encoder")
-                features = self.visual(vision_patches_bthwc, vision_grid_thw)
+                # Under CP every peer holds all images of the pack; frame sharding, when
+                # enabled, encodes each image on one peer and returns the same features.
+                features = maybe_distribute_visual(self.visual, vision_patches_bthwc, vision_grid_thw).pooler_output
                 if mask.sum().item() != features.shape[0]:
                     raise ValueError("Inkling2 image-body tokens and projected patch counts disagree")
                 assert self.embed_tokens is not None
@@ -247,7 +253,7 @@ class Inkling2ForConditionalGeneration(Inkling2ForCausalLM):
             raise ValueError("Inkling2 image metadata requires image patches")
         if vision_patches_bthwc is None and self.visual is not None and self.visual.image_cp_mesh is not None:
             # Trainable vision is sharded per layer. Even a text-only DP peer
-            # joins the same image calls, with empty features contributing zero.
+            # joins the encoder call, with empty features contributing zero.
             cfg = self.visual.config
             side = cfg.adapter_merge_size * cfg.native_patch_size
             patches = torch.empty(

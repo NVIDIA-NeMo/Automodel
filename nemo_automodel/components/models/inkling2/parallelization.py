@@ -161,7 +161,7 @@ class Inkling2Parallelizer(ModelParallelizer):
         visual = getattr(model, "visual", None)
         if isinstance(visual, Inkling2VisionEncoder) and device_mesh is not None:
             # Trainable vision layers are FSDP units owned by every DP and CP rank, so all
-            # of those ranks must issue the same per-image calls, with or without CP.
+            # of those ranks must call the encoder, with or without images of their own.
             participants = get_flat_mesh(device_mesh, "dp_cp")
             trainable = any(p.requires_grad for p in visual.parameters())
             visual.image_cp_mesh = participants if trainable and participants.size() > 1 else None
