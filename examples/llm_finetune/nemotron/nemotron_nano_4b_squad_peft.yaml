@@ -56,6 +56,7 @@ checkpoint:
   checkpoint_dir: checkpoints/
   model_save_format: safetensors
   save_consolidated: true
+  v4_compatible: true
 
 peft:
   _target_: nemo_automodel.components._peft.lora.PeftConfig
@@ -85,6 +86,7 @@ dataset:
     trust_remote_code: true
   dataset_name: rajpurkar/squad
   split: train
+  limit_dataset_samples: 500
 
 packed_sequence:
   packed_sequence_size: 0
@@ -98,7 +100,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -129,6 +131,3 @@ ci:
     tokenizer_name: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
     # Pair the remote-code HF receiver with the legacy adapter export.
     trust_remote_code: true
-    checkpoint.v4_compatible: true
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500

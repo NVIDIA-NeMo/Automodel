@@ -123,7 +123,7 @@ def test_generate_deepseek_v4_pretrain_nightly_job():
     job = pipeline["deepseek_v4_flash_pretrain"]
     assert job["extends"] == ".llm_pretrain_test"
     assert job["stage"] == "pretrain"
-    assert job["variables"]["CONFIG_PATH"] == ("examples/llm_pretrain/deepseek_v4/deepseek_v4_flash_pretrain.yaml")
+    assert job["variables"]["CONFIG_PATH"] == "examples/llm_pretrain/deepseek_v4/deepseek_v4_flash_pretrain.yaml"
     assert job["variables"]["REQUIRE_FINITE_METRICS"] == "true"
     assert job["variables"]["TEST_NODE_COUNT"] == 2
 
@@ -145,8 +145,8 @@ def test_generate_gpt_oss_120b_release_job_uses_ep64():
     variables = jobs[""]["variables"]
     world_size = variables["TEST_NODE_COUNT"] * 8
     assert variables["TEST_NODE_COUNT"] == 8
-    assert variables["LOCAL_BATCH_SIZE"] == 1
-    assert variables["LOCAL_BATCH_SIZE"] == recipe["step_scheduler"]["local_batch_size"]
+    assert "LOCAL_BATCH_SIZE" not in variables
+    assert recipe["step_scheduler"]["local_batch_size"] == 1
     assert recipe["distributed"]["ep_size"] == world_size
     assert recipe["distributed"]["activation_checkpointing"] is False
 
@@ -184,7 +184,7 @@ def test_generate_gpt_oss_120b_benchmark_job_uses_ep64_without_activation_checkp
     variables = jobs[""]["variables"]
     world_size = variables["TEST_NODE_COUNT"] * 8
     assert variables["TEST_NODE_COUNT"] == 8
-    assert variables["EP_SIZE"] == world_size
+    assert "EP_SIZE" not in variables
     assert recipe["distributed"]["ep_size"] == world_size
     assert recipe["distributed"]["activation_checkpointing"] is False
 

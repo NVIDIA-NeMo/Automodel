@@ -1,0 +1,309 @@
+alias: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  dataset: &data {split: train}  # error: cannot override `split`
+  dataloader: &loader {shuffle: false}
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release: *data
+
+checkpoint_control_leak: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    checkpoint_robustness: &controls
+      tokenizer_name: org/model
+      step_scheduler.max_steps: 5
+    release:  # error: cannot override `tokenizer_name`
+      <<: *controls
+      step_scheduler.max_steps: 2
+
+checkpoint_enabled: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      checkpoint.enabled: false  # error: cannot override `checkpoint.enabled`
+
+ci_dataloader: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    dataloader: 1  # error: cannot override `dataloader`
+
+ci_dataset: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    dataset: 1  # error: cannot override `dataset`
+
+ci_dataset_split: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    dataset.split: 1  # error: cannot override `dataset.split`
+
+ci_ep_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    ep_size: 1  # error: cannot override `ep_size`
+
+ci_global_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    global_batch_size: 1  # error: cannot override `global_batch_size`
+
+ci_local_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    local_batch_size: 1  # error: cannot override `local_batch_size`
+
+ci_packed_sequence: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    packed_sequence: 1  # error: cannot override `packed_sequence`
+
+ci_step_scheduler_global_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    step_scheduler.global_batch_size: 1  # error: cannot override `step_scheduler.global_batch_size`
+
+ci_unknown_phase: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    unknown_phase: 1  # error: cannot override `unknown_phase`
+
+dataloader: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataloader: {shuffle: true}  # error: cannot override `dataloader`
+
+dataloader_shuffle: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataloader.shuffle: true  # error: cannot override `dataloader.shuffle`
+
+dataset: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataset: {split: validation}  # error: cannot override `dataset`
+
+dataset_limit_dataset_samples: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataset.limit_dataset_samples: null  # error: cannot override `dataset.limit_dataset_samples`
+
+dataset_path_or_dataset_id: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataset.path_or_dataset_id: org/other  # error: cannot override `dataset.path_or_dataset_id`
+
+dataset_split: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      dataset.split: validation  # error: cannot override `dataset.split`
+
+distributed_ep_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      distributed.ep_size: 4  # error: cannot override `distributed.ep_size`
+
+merge: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  dataset: &data {split: train}
+  dataloader: &loader {shuffle: false}
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:  # error: cannot override `split`
+      <<: *data
+      step_scheduler.max_steps: 2
+
+merge_sequence: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  dataset: &data {split: train}
+  dataloader: &loader {shuffle: false}
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:  # error: cannot override `split`  # error: cannot override `shuffle`
+      <<: [*data, *loader]
+      step_scheduler.max_steps: 2
+
+model_config_num_hidden_layers: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      model.config.num_hidden_layers: 1  # error: cannot override `model.config.num_hidden_layers`
+
+nested_max_steps: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler: {max_steps: 2}  # error: cannot override `step_scheduler`
+
+non_mapping: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release: [step_scheduler.max_steps]  # error: must be a mapping
+
+optimizer_lr: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      optimizer.lr: 0.001  # error: cannot override `optimizer.lr`
+
+packed_sequence: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      packed_sequence: {prepacked: false, packed_sequence_size: 1024}  # error: cannot override `packed_sequence`
+
+packed_sequence_max_packs: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      packed_sequence.max_packs: 1  # error: cannot override `packed_sequence.max_packs`
+
+packed_sequence_prepacked: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      packed_sequence.prepacked: false  # error: cannot override `packed_sequence.prepacked`
+
+skipped_schedule: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: skipped
+    cluster_tag: h100
+    nightly:
+      step_scheduler.max_steps: 5
+      step_scheduler.global_batch_size: 8  # error: cannot override `step_scheduler.global_batch_size`
+      dataset.split: train[:100]  # error: cannot override `dataset.split`
+    checkpoint_robustness:
+      tokenizer_name: org/model
+      packed_sequence.prepacked: false  # error: cannot override `packed_sequence.prepacked`
+
+step_scheduler: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler: {global_batch_size: 16, local_batch_size: 2}  # error: cannot override `step_scheduler`
+
+step_scheduler_global_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler.global_batch_size: 8  # error: cannot override `step_scheduler.global_batch_size`
+
+step_scheduler_local_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler.local_batch_size: 1  # error: cannot override `step_scheduler.local_batch_size`
+
+step_scheduler_max_steps_extra: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler.max_steps.extra: 1  # error: cannot override `step_scheduler.max_steps.extra`
+
+step_scheduler_num_epochs: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      step_scheduler.num_epochs: 1  # error: cannot override `step_scheduler.num_epochs`
+
+validation_dataloader: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      validation_dataloader: {batch_size: 4}  # error: cannot override `validation_dataloader`
+
+validation_dataloader_batch_size: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      validation_dataloader.batch_size: 1  # error: cannot override `validation_dataloader.batch_size`
+
+validation_dataset: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      validation_dataset: {split: test}  # error: cannot override `validation_dataset`
+
+validation_dataset_split: |
+  recipe: TrainFinetuneRecipeForNextTokenPrediction
+  ci:
+    nemo_ci_schedule: nightly,release
+    cluster_tag: h100
+    release:
+      validation_dataset.split: test  # error: cannot override `validation_dataset.split`

@@ -16,6 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tools.lint_example_yamls import lint_yaml_text
 
@@ -39,6 +40,45 @@ def test_linter_accepts_valid_example_recipe():
     )
 
     assert errors == []
+
+
+_CI_SAMPLES = Path(__file__).parent / "fixtures" / "ci_overrides"
+
+
+def _ci_cases():
+    for category in ("allowed", "blocked"):
+        samples = yaml.safe_load((_CI_SAMPLES / category / "cases.yaml").read_text(encoding="utf-8"))
+        assert samples, f"No {category} CI samples found"
+        for stem, text in samples.items():
+            sample = Path(category) / f"{stem}.yaml"
+            name = f"{category}/{stem}"
+            # Reuse single-scope recipes across phases without duplicating YAML files.
+            yield pytest.param(sample, text, id=name)
+            if "\n  release:" in text:
+                for phase in ("nightly", "convergence", "performance", "checkpoint_robustness"):
+                    if f"\n  {phase}:" not in text:
+                        case = text.replace("\n  release:", f"\n  {phase}:")
+                        yield pytest.param(sample, case, id=f"{name}-{phase}")
+
+
+@pytest.mark.parametrize(("sample", "text"), _ci_cases())
+def test_ci_override_sample(sample: Path, text: str) -> None:
+    path = Path("examples/llm_finetune") / sample.name
+    errors = lint_yaml_text(text, path, Path.cwd())
+    if sample.parent.name == "allowed":
+        assert errors == []
+        return
+
+    # Each marker identifies the expected diagnostic on that source line.
+    expected = [
+        (number, message.strip())
+        for number, line in enumerate(text.splitlines(), 1)
+        for message in line.split("# error:")[1:]
+    ]
+    assert expected, f"Missing error marker in {sample}"
+    assert len(errors) == len(expected), errors
+    for number, message in expected:
+        assert any(e.path == path and e.line == number and message in e.message for e in errors), errors
 
 
 def test_linter_requires_recipe_target():

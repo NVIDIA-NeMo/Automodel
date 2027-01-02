@@ -22,7 +22,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 seed: 1234
 
 step_scheduler:
-  global_batch_size: 128
+  global_batch_size: 32
   local_batch_size: 1
   ckpt_every_steps: 500
   val_every_steps: 500
@@ -101,6 +101,7 @@ dataset:
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: deepseek-ai/DeepSeek-V4-Flash
+  limit_dataset_samples: 500
 
 packed_sequence:
   packed_sequence_size: 0
@@ -119,6 +120,7 @@ validation_dataset:
   tokenizer:
     _target_: transformers.AutoTokenizer.from_pretrained
     pretrained_model_name_or_path: deepseek-ai/DeepSeek-V4-Flash
+  limit_dataset_samples: 500
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -145,8 +147,6 @@ ci:
   time: "01:30:00"
   nodes: 4
   checkpoint_robustness:
-    step_scheduler.global_batch_size: 32
-    step_scheduler.local_batch_size: 1
     tokenizer_name: deepseek-ai/DeepSeek-V4-Flash
     trust_remote_code: true
     hf_device_map_auto: true
@@ -161,5 +161,3 @@ ci:
     # Step 6 reached a 0.013566 loss gap vs 0.010862 allowed, with exact restored
     # model/buffer/optimizer state on all 32 ranks. Use relaxed for this numerical drift.
     resume_tolerance_profile: relaxed
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500

@@ -76,6 +76,14 @@ Deprecated recipes and recipes outside these test folders must use `skipped`. To
 out of the nightly and release runs only, set `skipped` rather than adding an `override_recipes.yml` exemption:
 exemptions also apply to performance runs from `ci.perf_testing`. The `ci.nightly` and `ci.release`
 mappings only override recipe settings when the recipe runs in that scope; they do not select it.
+The YAML linter allows only these dotted recipe overrides in every CI scope
+(`nightly`, `release`, `convergence`, `performance`, and `checkpoint_robustness`):
+`step_scheduler.max_steps`, `step_scheduler.ckpt_every_steps`, `step_scheduler.val_every_steps`,
+and `lr_scheduler.lr_warmup_steps`. Declare batch sizes, datasets, packing, and dataloaders
+at the top level so CI runs the workload described by the recipe. Top-level `ci`
+keys are restricted to scheduling, resources, and test metadata; `ci.local_batch_size`
+and `ci.ep_size` are unsupported. Checkpoint harness controls listed in
+`config_templates/ci_config.yaml` remain valid under `ci.checkpoint_robustness`.
 
 Newly added recipes that CI runs (a `ci.nemo_ci_schedule` other than `skipped`, a performance benchmark, or a
 convergence list entry) must also declare `recipe_owner`, `time`, and `nodes` (enforced by
@@ -90,7 +98,6 @@ ci:
   nodes: 2                        # Required for new recipes. SLURM node count (omitted -> defaults to 1)
   node_multiplier: true           # Optional. Dynamic node scaling
   max_steps: 50                   # Optional. Override max training steps for CI
-  local_batch_size: 2             # Optional. Override batch size for CI
   nproc_per_node: 1               # Optional. GPUs per node, overrides cluster default (CI var: CONFIG_NPROC_PER_NODE)
   env_vars:                       # Optional. Environment variables forwarded to the job
     REQUIRE_FINITE_METRICS: "true" # Fail when no step metrics are logged or loss/grad_norm is non-finite

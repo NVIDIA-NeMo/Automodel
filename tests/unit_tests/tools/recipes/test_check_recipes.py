@@ -57,6 +57,7 @@ def checkout(tmp_path: Path) -> Path:
         "tools/recipes/check_recipes.py",
         "tools/lint_example_yamls.py",
         "tests/__init__.py",
+        "tests/ci_tests/scripts/config_templates/ci_config.yaml",
         "tests/ci_tests/utils/validate_recipe_lists.py",
         "tests/ci_tests/utils/validate_generate_ci.py",
         "tests/ci_tests/utils/validate_new_recipe_ci.py",

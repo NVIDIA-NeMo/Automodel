@@ -25,8 +25,8 @@ seed: 42
 temperature: 0.02
 
 step_scheduler:
-  global_batch_size: 128
-  local_batch_size: 4
+  global_batch_size: 8
+  local_batch_size: 1
   ckpt_every_steps: 500
   val_every_steps: 500
   num_epochs: 1
@@ -137,7 +137,7 @@ lr_scheduler:
   lr_decay_style: linear
 
 checkpoint:
-  enabled: true
+  enabled: false
   checkpoint_dir: ./output/ministral3_3b_encoder/checkpoints
   model_save_format: safetensors
   save_consolidated: true
@@ -166,8 +166,5 @@ ci:
   nproc_per_node: 2
   nightly:
     step_scheduler.max_steps: 10
-    step_scheduler.global_batch_size: 8
-    step_scheduler.local_batch_size: 1
     step_scheduler.val_every_steps: 100
     lr_scheduler.lr_warmup_steps: 2
-    checkpoint.enabled: false

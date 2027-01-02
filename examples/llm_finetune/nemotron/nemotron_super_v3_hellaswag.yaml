@@ -23,7 +23,7 @@ recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
   num_epochs: 1
-  global_batch_size: 512  #PR4637: 32
+  global_batch_size: 64  #PR4637: 32
   local_batch_size: 2  #PR4637: 1
   ckpt_every_steps: 100
   val_every_steps: 100  # will run every x number of gradient steps
@@ -92,7 +92,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset  #PR4637: nemo_automodel.components.datasets.llm.hellaswag.HellaSwag
   dataset_name: rajpurkar/squad  #PR4637: path_or_dataset: rowan/hellaswag
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
 
   padding: false
 validation_dataloader:
@@ -132,9 +132,6 @@ ci:
     trust_remote_code: true
     tokenizer_name: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
     hf_device_map_auto: true
-    step_scheduler.global_batch_size: 64
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
   perf_testing:
     fake_balanced_gate: true
     schedule: nightly

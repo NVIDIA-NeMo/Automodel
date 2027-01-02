@@ -18,7 +18,7 @@ set -euo pipefail
 #   CONFIG_PATH, TEST_LEVEL, NPROC_PER_NODE, TEST_NODE_COUNT,
 #   MASTER_ADDR, MASTER_PORT, SLURM_JOB_ID, PIPELINE_DIR, TEST_NAME
 # Optional:
-#   MAX_STEPS, LOCAL_BATCH_SIZE, CONFIG_NPROC_PER_NODE
+#   MAX_STEPS, CONFIG_NPROC_PER_NODE
 
 DATA_DIR="$PIPELINE_DIR/$TEST_NAME/data"
 CKPT_DIR="$PIPELINE_DIR/$TEST_NAME/checkpoint"
@@ -115,13 +115,6 @@ CONFIG="--config /opt/Automodel/${CONFIG_PATH} \
     --dataloader.group_by_length false \
     ${CKPT_ARGS} \
     ${DATASET_ARGS}"
-
-# Optional per-config local batch size override (recipe ci.local_batch_size).
-# NOTE: global_batch_size stays at the recipe value; LOCAL_BATCH_SIZE must divide
-# global_batch_size / dp_size or StepScheduler raises.
-if [[ -n "${LOCAL_BATCH_SIZE:-}" ]]; then
-    CONFIG="${CONFIG} --step_scheduler.local_batch_size ${LOCAL_BATCH_SIZE}"
-fi
 
 CMD="torchrun --nproc-per-node=${NPROC_PER_NODE} \
               --nnodes=${TEST_NODE_COUNT} \

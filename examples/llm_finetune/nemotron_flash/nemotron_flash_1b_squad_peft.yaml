@@ -92,7 +92,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 500
   padding: false
 
 validation_dataloader:
@@ -124,7 +124,6 @@ ci:
     # Nemotron Flash's hybrid Mamba/DeltaNet layers do not have a native TP
     # plan. Keep checkpoint reload and exact resume-state gates on the recipe's
     # supported TP=1 topology instead of introducing row-parallel BF16 drift.
-    distributed.tp_size: 1
     # Full and PEFT runs restore exact pre-update state but show 0.25-0.47%
     # first-forward hybrid-kernel drift. Keep logit parity standard and widen
     # only the shared-trajectory loss envelope.
@@ -132,8 +131,6 @@ ci:
     tokenizer_name: nvidia/Nemotron-Flash-1B
     trust_remote_code: true
     check_fused_qkv_keys: true
-    dataset.limit_dataset_samples: 500
-    validation_dataset.limit_dataset_samples: 500
 
 # Uncomment and configure for W&B logging
 # wandb:

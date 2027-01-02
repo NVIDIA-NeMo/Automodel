@@ -28,7 +28,7 @@
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
 step_scheduler:
-  global_batch_size: 64
+  global_batch_size: 1
   local_batch_size: 1
   ckpt_every_steps: 200
   val_every_steps: 100  # will run every x number of gradient steps
@@ -92,7 +92,7 @@ validation_dataset:
   _target_: nemo_automodel.components.datasets.llm.squad.make_squad_dataset
   dataset_name: rajpurkar/squad
   split: validation
-  limit_dataset_samples: 64
+  limit_dataset_samples: 4
 
 validation_dataloader:
   _target_: torchdata.stateful_dataloader.StatefulDataLoader
@@ -120,13 +120,12 @@ wandb:
 ci:
   nemo_ci_schedule: release
   recipe_owner: akoumpa
+  nodes: 1
   time: "00:30:00"
   nproc_per_node: 1
   cluster_tag: gb10
   # Exercise FP8 checkpoint loading and LoRA training on unified memory.
   release:
     step_scheduler.max_steps: 5
-    step_scheduler.global_batch_size: 1
     step_scheduler.ckpt_every_steps: 5
     step_scheduler.val_every_steps: 5
-    validation_dataset.limit_dataset_samples: 4

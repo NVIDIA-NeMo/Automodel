@@ -114,6 +114,5 @@ ci:
   cluster_tag: h100
   time: "00:30:00"
   nodes: 8
-  ep_size: 64
   env_vars:
     PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"

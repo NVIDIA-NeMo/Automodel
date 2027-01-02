@@ -12,16 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Full pretrained GLM-5.2 100-step FineWeb run on 16x4 GB200 GPUs.
-# Point dataset.file_pattern at NanoGPT-format FineWeb shards before launching.
+# Four-layer random-initialized GLM-5.2 run with synthetic 1K-token batches.
+# For FineWeb training, configure the dataset and full pretrained model explicitly.
 #
-# Per-node command for a 16-node launcher, MoK MXFP8 (default):
+# Single-node command on four GB200 GPUs, MoK MXFP8 (default):
 #   automodel examples/llm_pretrain/glm/glm_5.2_mok_mxfp8_fineweb_8k.yaml --nproc-per-node 4
 #
 # Matched HybridEP BF16 baseline:
 #   automodel examples/llm_pretrain/glm/glm_5.2_mok_mxfp8_fineweb_8k.yaml --nproc-per-node 4 \
 #     --model.backend.dispatcher=hybridep --model.backend.mok.precision=bf16 \
-#     --wandb.name=glm-5.2-hep-bf16-fineweb-8k
+#     --wandb.name=glm-5.2-hep-bf16-synthetic-1k
 
 recipe: TrainFinetuneRecipeForNextTokenPrediction
 
@@ -29,7 +29,7 @@ seed: 1234
 
 step_scheduler:
   gc_every_steps: 10
-  global_batch_size: 64
+  global_batch_size: 4
   local_batch_size: 1
   ckpt_every_steps: 1000
   val_every_steps: 1000
@@ -41,9 +41,9 @@ distributed:
   tp_size: 1
   cp_size: 1
   pp_size: 1
-  ep_size: 64
+  ep_size: 4
   sequence_parallel: false
-  activation_checkpointing: true
+  activation_checkpointing: false
   moe:
     ignore_router_for_ac: true
     reshard_after_forward: true
@@ -60,8 +60,9 @@ model:
     pretrained_model_name_or_path: zai-org/GLM-5.2
     name_or_path: zai-org/GLM-5.2
     use_cache: false
+    num_hidden_layers: 4
   trust_remote_code: false
-  load_base_model: true
+  load_base_model: false
   backend:
     _target_: nemo_automodel.components.models.common.BackendConfig
     attn: cudnn
@@ -73,7 +74,7 @@ model:
     dispatcher_num_sms: 20
     gate_precision: float32
     fake_balanced_gate: false
-    enable_hf_state_dict_adapter: true
+    enable_hf_state_dict_adapter: false
     enable_fsdp_optimizations: true
     mok:
       precision: mxfp8
@@ -93,17 +94,16 @@ loss_fn:
   fp32_upcast: true
 
 dataset:
-  _target_: nemo_automodel.components.datasets.llm.nanogpt_dataset.NanogptDataset
-  file_pattern: /path/to/fineweb_train_*.bin  # REPLACE THIS
-  seq_len: 8192
-  shuffle_files: false
-  align_to_bos: false
+  _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset
+  seq_len: 1024
+  vocab_size: 1024
+  num_samples: 16
+  batch_size: 1
 
 dataloader:
-  _target_: torchdata.stateful_dataloader.StatefulDataLoader
-  shuffle: false
-  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+  _target_: torch.utils.data.DataLoader
   num_workers: 0
+  batch_size: null
 
 optimizer:
   _target_: torch.optim.AdamW
@@ -127,8 +127,8 @@ wandb:
   enable: false
   entity: ${oc.env:WANDB_ENTITY,Nemo-automodel}
   project: ${oc.env:WANDB_PROJECT,mok}
-  name: glm-5.2-mok-mxfp8-fineweb-8k
-  group: mxfp8-core-convergence100-glm52-fineweb-8k
+  name: glm-5.2-mok-mxfp8-synthetic-1k
+  group: mxfp8-core-glm52-synthetic-1k
   mode: online
   dir: training_logs/wandb
 
@@ -141,22 +141,4 @@ ci:
   env_vars:
     REQUIRE_FINITE_METRICS: "true"
   nightly:
-    step_scheduler.global_batch_size: 4
-    step_scheduler.local_batch_size: 1
     step_scheduler.max_steps: 4
-    model.load_base_model: false
-    model.config.num_hidden_layers: 4
-    model.backend.enable_hf_state_dict_adapter: false
-    distributed.activation_checkpointing: false
-    distributed.ep_size: 4
-    checkpoint.enabled: false
-    dataset:
-      _target_: nemo_automodel.components.datasets.llm.mock_iterable_dataset.MockIterableDataset
-      vocab_size: 1024
-      seq_len: 1024
-      num_samples: 16
-      batch_size: 1
-    dataloader:
-      _target_: torch.utils.data.DataLoader
-      batch_size: null
-      num_workers: 0
