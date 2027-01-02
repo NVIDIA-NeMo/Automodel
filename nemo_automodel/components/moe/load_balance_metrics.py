@@ -127,7 +127,9 @@ def collect_expert_loads(
     data-parallel group so the metrics reflect global token routing rather
     than a single rank's view.  This is important when DP > 1 or EP > 1
     because each rank only routes its local shard of tokens through the
-    (replicated) gate.
+    (replicated) gate. Gates on the same device with the same count dtype
+    share one reduction per model part. All ranks must visit the same tracked
+    gates in the same order.
 
     Args:
         model: The model (or model part) to collect from.
@@ -138,21 +140,38 @@ def collect_expert_loads(
         Dictionary mapping the Gate's qualified module name to its
         :class:`ExpertLoadRecord`. Gates that have not stored a load since
         tracking was enabled are omitted.
+
+        With ``dp_group=None``, each record's ``expert_load`` is the gate's
+        original local count tensor. With a process group, gates in the same
+        model part with the same device and count dtype receive disjoint
+        ``expert_load`` views into a new buffer. The views are independent of
+        the local counts. Keeping any one view alive retains the entire buffer.
     """
     from nemo_automodel.components.moe.layers import Gate
 
     loads: dict[str, ExpertLoadRecord] = {}
     for name, module in model.named_modules():
         if isinstance(module, Gate) and module._last_expert_load is not None:
-            expert_load = module._last_expert_load
-            if dp_group is not None:
-                expert_load = expert_load.clone()
-                torch.distributed.all_reduce(expert_load, group=dp_group)
             loads[name] = {
-                "expert_load": expert_load,
+                "expert_load": module._last_expert_load,
                 "aux_loss": module._last_aux_loss,
                 "n_experts": module.n_experts,
             }
+
+    if dp_group is not None:
+        buckets: dict[tuple[torch.device, torch.dtype], list[ExpertLoadRecord]] = {}
+        for record in loads.values():
+            counts = record["expert_load"]
+            buckets.setdefault((counts.device, counts.dtype), []).append(record)
+
+        for records in buckets.values():
+            # Concatenation keeps local counts intact and supports different expert widths.
+            tensors = [record["expert_load"] for record in records]
+            packed = torch.cat(tensors)
+            torch.distributed.all_reduce(packed, group=dp_group)
+            widths = [tensor.numel() for tensor in tensors]
+            for record, reduced in zip(records, packed.split(widths), strict=True):
+                record["expert_load"] = reduced
     return loads
 
 
