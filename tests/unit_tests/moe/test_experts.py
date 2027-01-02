@@ -4038,6 +4038,62 @@ class TestGroupedExpertsConvergenceFixes:
         output = experts(x, token_mask, weights, indices)
         assert output.dtype == torch.bfloat16
 
+    @pytest.mark.parametrize("route_after_down", [False, True])
+    @pytest.mark.parametrize("grouped", [False, True])
+    @pytest.mark.parametrize("top_k", [2, 4])
+    def test_no_grad_accumulation_keeps_sensitive_routes_fp32(
+        self, config, monkeypatch, route_after_down, grouped, top_k
+    ):
+        config.n_activated_experts = top_k
+        config.apply_router_weight_after_down = route_after_down
+        experts = self._init_experts(config)
+        x = torch.ones(4, config.dim, dtype=torch.bfloat16)
+        mask = torch.ones(4, dtype=torch.bool)
+        weights = torch.full((4, top_k), 1.0 / top_k, dtype=x.dtype)
+        indices = (torch.arange(4)[:, None] + torch.arange(top_k)) % 4
+        captured = []
+        name = "_forward_grouped_mm" if grouped else "_forward_loop"
+        target = getattr(experts, name)
+        if grouped:
+            experts.use_torch_mm = True
+
+            def fake_grouped(hidden, *args, **kwargs):
+                return hidden
+
+            monkeypatch.setattr("nemo_automodel.components.moe.experts._torch_mm_experts_fwd", fake_grouped)
+
+        def capture(*args, **kwargs):
+            output = target(*args, **kwargs)
+            captured.append(output.dtype)
+            return output
+
+        monkeypatch.setattr(experts, name, capture)
+        experts(x, mask, weights, indices)
+        with torch.no_grad():
+            output = experts(x, mask, weights, indices)
+
+        assert output.dtype == x.dtype
+        assert captured == [torch.float32, torch.float32 if route_after_down or top_k > 2 else x.dtype]
+
+    @pytest.mark.parametrize("mixed_precision", ["router_weights", "autocast"])
+    def test_no_grad_loop_keeps_fp32_for_promoted_expert_outputs(self, config, mixed_precision):
+        config.expert_bias = mixed_precision == "router_weights"
+        experts = self._init_experts(config)
+        if config.expert_bias:
+            with torch.no_grad():
+                experts.down_proj_bias.normal_(0, 0.02)
+        x = torch.randn(8, config.dim, dtype=torch.bfloat16)
+        mask = torch.ones(8, dtype=torch.bool)
+        indices = (torch.arange(8)[:, None] + torch.arange(2)) % config.n_routed_experts
+        weights = torch.rand(8, 2, dtype=torch.float32 if config.expert_bias else x.dtype)
+
+        with torch.autocast("cpu", dtype=torch.float16, enabled=mixed_precision == "autocast"):
+            expected = experts(x, mask, weights, indices).detach()
+            with torch.no_grad():
+                actual = experts(x, mask, weights, indices)
+
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
     # --- Test 3: Loop path matches grouped_mm (restructured to use WeightedSwiGLUFunction) ---
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for torch._grouped_mm")
