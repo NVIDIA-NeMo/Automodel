@@ -1,0 +1,136 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fine-tune the released lafa-0.5B. It starts from the released weights at the top of the repository, which are the
+# authors' weight EMA. To start from their training weights instead, download the repository and point
+# pretrained_model_name_or_path at its local `raw` folder; `model.subfolder` is refused.
+#
+# First prepare the data, once (it writes ./dolci_sft):
+#
+#   python examples/dllm_sft/prep_dolci.py
+#
+# Then train:
+#
+#   python -m torch.distributed.run --nproc-per-node=8 \
+#       examples/dllm_sft/finetune.py -c examples/dllm_sft/lafa_0.5b_finetune.yaml
+#
+# Then export the checkpoint and generate from the export:
+#
+#   python -m nemo_automodel.recipes.dllm.export_lafa \
+#       --checkpoint checkpoints/lafa-0.5b-finetune/LATEST --output lafa-0.5b-finetune-export
+#   python examples/dllm_generate/generate.py -c examples/dllm_generate/configs/generate_lafa.yaml \
+#       --checkpoint lafa-0.5b-finetune-export
+
+recipe: LafaSFTRecipe
+
+step_scheduler:
+  global_batch_size: 8
+  local_batch_size: 1
+  ckpt_every_steps: 500
+  num_epochs: 1
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 30
+
+seed: 42
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: lafa-hf/lafa-0.5B
+  torch_dtype: float32  # fp32 stored weights, bfloat16 compute through distributed.mp_policy
+  attn_implementation: sdpa
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/lafa-0.5b-finetune
+  model_save_format: safetensors
+  save_consolidated: every  # the export and generation read model/consolidated
+
+distributed:
+  strategy: fsdp2
+  dp_size: null
+  tp_size: 1
+  cp_size: 1  # Lafa does not support context parallelism
+  pp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: true
+  # On a GPU without bf16 (a T4), set param_dtype to float32 and delete the autocast_dtype line.
+  mp_policy:
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    output_dtype: float32
+  autocast_dtype: bfloat16  # output_dtype hands each layer fp32 inputs; autocast still computes in bf16
+
+# Every Lafa setting is written out. A training key left out takes the model's flow_config value; the two EMA keys
+# come from here alone, and without them no EMA is kept.
+dllm:
+  mode: lafa
+  pad_seq_len_divisible: 4  # the model's block size (bd_size)
+  flow_ce_weight: 1.0
+  flow_ce_enable: true
+  ar_loss: true
+  ar_loss_weight: 1.0
+  denoise_mse_weight: 1.0
+  sc_drop_rate: 0.5
+  time_warp_start_step: 0  # the released time warper is used from the first step
+  warp_uniform_est: true
+  warp_est_every: 100
+  warp_est_samples: 4
+  embed_norm_project: true
+  ema_decay: 0.999
+  ema_start_step: 0
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.AdamW
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  lr: 1.0e-5
+  weight_decay: 0.0
+  # The time embedding, adaLN and self-conditioning layers train at 5x the rate, as in the original fine-tune.
+  param_group_overrides:
+    - pattern: '^(adaln_layers|time_embed|sc_lin_a|sc_lin_b)\.'
+      lr_mult: 5.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+# Keep this section: without lr_warmup_steps NeMo warms up over 10% of the run, and without a scheduler a
+# learning-rate multiplier is refused.
+lr_scheduler:
+  lr_decay_style: constant
+  lr_warmup_steps: 0
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: dolci_sft  # generate with examples/dllm_sft/prep_dolci.py
+  split: train
+  shuffle_seed: 42
+  seq_length: 512
+  truncation: true
+  unshifted: true
+  mask_generation_prompt: true  # the assistant header is prompt, not answer
+  tokenizer:
+    pretrained_model_name_or_path: lafa-hf/lafa-0.5B
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: h100

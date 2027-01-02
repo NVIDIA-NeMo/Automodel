@@ -1,0 +1,90 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# Smoke config for Lafa training (dllm.mode: lafa) on the tiny model that lafa_smoke_inputs.py writes.
+#
+# fp32 end to end, so it also runs on a T4. It turns on everything a step does: the warper's estimation forwards,
+# the embedding row rescaling, the 5x learning-rate group and the EMA from step 2. The point is to prove the wiring on
+# two GPUs, not to converge.
+#
+# Launched by L2_DLLM_Lafa_Smoke.sh, which passes the input and checkpoint paths.
+
+recipe: LafaSFTRecipe
+
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 1
+  max_steps: 6
+  num_epochs: 2
+  ckpt_every_steps: 3
+  val_every_steps: 1000
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 5
+
+seed: 42
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: set-by-the-script
+  torch_dtype: float32
+  attn_implementation: sdpa
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: set-by-the-script
+  model_save_format: safetensors
+  save_consolidated: every
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  activation_checkpointing: true
+  mp_policy:
+    param_dtype: float32
+    reduce_dtype: float32
+    output_dtype: float32
+
+dllm:
+  mode: lafa
+  pad_seq_len_divisible: 4
+  time_warp_start_step: 2
+  warp_uniform_est: true
+  warp_est_every: 2
+  warp_est_samples: 2
+  embed_norm_project: true
+  ema_decay: 0.9
+  ema_start_step: 2
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1.0e-3
+  weight_decay: 0.0
+  param_group_overrides:
+    - pattern: '^(adaln_layers|time_embed|sc_lin_a|sc_lin_b)\.'
+      lr_mult: 5.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+lr_scheduler:
+  lr_decay_style: constant
+  lr_warmup_steps: 0
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: set-by-the-script
+  seq_length: 64
+  truncation: true
+  unshifted: true
+  mask_generation_prompt: true
+  tokenizer:
+    pretrained_model_name_or_path: set-by-the-script
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn: nemo_automodel.components.datasets.utils.default_collater

@@ -184,6 +184,7 @@ PROVIDER_ORGS = {
     "inceptionai": "inceptionai",
     "inclusionai": "inclusionAI",
     "internlm": "internlm",
+    "lafa-hf": "lafa-hf",
     "lgai-exaone": "LGAI-EXAONE",
     "lightricks": "Lightricks",
     "liquidai": "LiquidAI",

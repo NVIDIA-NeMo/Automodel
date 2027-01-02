@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.recipes.dllm.train_ft import DiffusionGemmaSFTRecipe, DiffusionLMSFTRecipe
+from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
 
 
 def main(default_config_path="examples/dllm_sft/llada_sft.yaml") -> None:
@@ -35,11 +36,13 @@ def main(default_config_path="examples/dllm_sft/llada_sft.yaml") -> None:
 
     Selects the recipe class from the config's ``recipe`` field
     (``DiffusionGemmaSFTRecipe`` for ``diffusion_gemma`` block diffusion,
-    otherwise the default :class:`DiffusionLMSFTRecipe`).
+    ``LafaSFTRecipe`` for Lafa, otherwise the default
+    :class:`DiffusionLMSFTRecipe`).
     """
     cfg = parse_args_and_load_config(default_config_path)
     recipe_name = cfg.get("recipe", "DiffusionLMSFTRecipe")
-    recipe_cls = DiffusionGemmaSFTRecipe if recipe_name == "DiffusionGemmaSFTRecipe" else DiffusionLMSFTRecipe
+    recipes = {"DiffusionGemmaSFTRecipe": DiffusionGemmaSFTRecipe, "LafaSFTRecipe": LafaSFTRecipe}
+    recipe_cls = recipes.get(recipe_name, DiffusionLMSFTRecipe)
     recipe = recipe_cls(cfg)
     recipe.setup()
     recipe.run_train_validation_loop()

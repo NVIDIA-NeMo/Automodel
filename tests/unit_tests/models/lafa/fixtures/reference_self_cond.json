@@ -1,0 +1,107 @@
+{
+  "source": "large-flow-lms src/lafa/flow_model.py FlowModelWrapper.forward (training) with the self-conditioning pass of _apply_training_self_condition",
+  "ref_baseline_commit": "40885e933dd2798e4589e57a8cf1883839c76f0f",
+  "lafa_head_commit": "626df66413376e6eed66715bb2deb16152c7a2c8",
+  "transformers_version": "5.3.0",
+  "torch_version": "2.10.0",
+  "numpy_version": "2.5.5",
+  "python_version": "3.12.7",
+  "base_weights": "reference.npz state.* with state.sc_lin_a.weight and state.sc_lin_b.weight replaced by the arrays in this file",
+  "base_reference_sha256": "89ca8e5347ffad9302aa355da6560012d078438abc4308ec11f8f433da5f9173",
+  "seeds": {
+    "self_cond": 45,
+    "forward": 143
+  },
+  "sc_noise_std": 0.05,
+  "sc_mode": "residual",
+  "sc_drop_rate": 0.5,
+  "global_step": 1,
+  "coin_rule": "torch.rand(1, generator=torch.Generator('cpu').manual_seed(0x5C0FF + global_step)) > sc_drop_rate (FlowModelWrapper._use_self_cond_this_step)",
+  "self_cond_effect_max_abs": 0.236384779214859,
+  "loss_total": 11.05681324005127,
+  "archive_sha256": "0dd301b9eba52d33ad6eee35996e579814088d3c50e0c758f471ff03b45cd660",
+  "arrays": {
+    "global_step": {
+      "shape": [],
+      "dtype": "int64"
+    },
+    "input_ids": {
+      "shape": [
+        2,
+        16
+      ],
+      "dtype": "int64"
+    },
+    "labels": {
+      "shape": [
+        2,
+        16
+      ],
+      "dtype": "int64"
+    },
+    "t": {
+      "shape": [
+        8
+      ],
+      "dtype": "float32"
+    },
+    "noise": {
+      "shape": [
+        2,
+        16,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.sc_lin_a.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "state.sc_lin_b.weight": {
+      "shape": [
+        64,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "bootstrap_logits": {
+      "shape": [
+        2,
+        32,
+        256
+      ],
+      "dtype": "float32"
+    },
+    "self_cond_noisy_embeds": {
+      "shape": [
+        2,
+        16,
+        64
+      ],
+      "dtype": "float32"
+    },
+    "logits": {
+      "shape": [
+        2,
+        32,
+        256
+      ],
+      "dtype": "float32"
+    },
+    "loss_flow_ce": {
+      "shape": [],
+      "dtype": "float32"
+    },
+    "loss_ar": {
+      "shape": [],
+      "dtype": "float32"
+    },
+    "loss_denoise_mse": {
+      "shape": [],
+      "dtype": "float32"
+    }
+  }
+}

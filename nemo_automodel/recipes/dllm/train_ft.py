@@ -63,7 +63,7 @@ from nemo_automodel.components.training.utils import (
     scale_grads_and_clip_grad_norm,
 )
 from nemo_automodel.components.utils.model_utils import filter_forward_kwargs
-from nemo_automodel.recipes.dllm.strategy import BlockDiffusionStrategy, get_dllm_strategy
+from nemo_automodel.recipes.dllm.strategy import BlockDiffusionStrategy, DLLMStrategy, get_dllm_strategy
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 logger = logging.getLogger(__name__)
@@ -177,7 +177,7 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             raise ValueError("Config must contain a 'dllm' section for DiffusionLMSFTRecipe")
 
         self.dllm_mode = dllm_cfg.get("mode", "mdlm")
-        self.dllm_strategy = get_dllm_strategy(self.dllm_mode)
+        self.dllm_strategy = self._create_strategy()
         if self.dllm_strategy.normalization_mode not in ("supervised", "noise"):
             raise ValueError(
                 f"Invalid normalization_mode {self.dllm_strategy.normalization_mode!r} "
@@ -239,6 +239,13 @@ class DiffusionLMSFTRecipe(TrainFinetuneRecipeForNextTokenPrediction):
             )
         self.mask_token_id = int(self.mask_token_id)
         self.load_checkpoint(self._deferred_restore_from)
+
+    def _create_strategy(self) -> DLLMStrategy:
+        """Return the strategy of ``dllm.mode``; ``setup`` calls this once the model is built.
+
+        A recipe whose strategy needs an object the recipe owns overrides this to pass it.
+        """
+        return get_dllm_strategy(self.dllm_mode)
 
     def load_checkpoint(self, restore_from: str | None = None) -> None:
         """Resume once the strategy is set up, since ``setup_extra`` may add trainable modules to the model.
