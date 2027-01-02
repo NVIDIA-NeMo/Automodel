@@ -310,6 +310,21 @@ def test_eligible_weight_compiles_once_by_default_on_cuda(monkeypatch: pytest.Mo
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
+def test_one_graph_across_grad_and_autocast_modes_on_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
+    inputs = _packed_like_a_checkpoint(rows=8, k=K, device=torch.device("cuda"))
+    expected = dequantize_nvfp4(*inputs, torch.bfloat16)
+    calls = _track_compiled(monkeypatch)
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    for grad in (False, True):
+        for autocast in (False, True):
+            with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16, enabled=autocast):
+                out = dequantize_nvfp4(*inputs, torch.bfloat16)
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    assert calls == [8] * 4
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs + 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the compiled path is for CUDA tensors")
 @pytest.mark.parametrize("target", ["torch.compile", "torch._inductor.compile_fx.compile_fx"])
 def test_compilation_failure_warns_once_and_uses_the_loop_on_cuda(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, target: str

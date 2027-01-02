@@ -145,7 +145,9 @@ def nvfp4_compile(kernel: _DequantRows[torch.Tensor]) -> _DequantRows[torch.Tens
         if dispatch is None:
             return None
         try:
-            return dispatch(codes, scales, row_scales, e4m3_table, shifts, dtype)
+            # Dynamo guards on grad mode and autocast before entering the kernel.
+            with torch.no_grad(), torch.autocast(codes.device.type, enabled=False):
+                return dispatch(codes, scales, row_scales, e4m3_table, shifts, dtype)
         except FailOnRecompileLimitHit:
             reason = "Dynamo recompile limit reached"
         except BackendCompilerFailed as exc:
