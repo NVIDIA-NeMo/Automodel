@@ -50,6 +50,7 @@ requires_grouped_mm = pytest.mark.skipif(
     not _grouped_mm_available(), reason="torch._grouped_mm needs CUDA or a torch with its CPU kernel"
 )
 
+import nemo_automodel.components.moe.experts as experts_module
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
@@ -4037,6 +4038,35 @@ class TestGroupedExpertsConvergenceFixes:
 
         output = experts(x, token_mask, weights, indices)
         assert output.dtype == torch.bfloat16
+
+    @pytest.mark.parametrize("route_after_down", [False, True])
+    @pytest.mark.parametrize("expert_bias", [False, True])
+    @pytest.mark.parametrize("chunk_size", [1, 2])
+    def test_loop_path_expert_chunking_matches_unchunked(
+        self, config, device, monkeypatch, expert_bias, chunk_size, route_after_down
+    ):
+        torch.manual_seed(31)
+        config.dtype = torch.float32
+        config.expert_bias = expert_bias
+        config.apply_router_weight_after_down = route_after_down
+        experts = self._init_experts(config, device=device)
+        if expert_bias:
+            with torch.no_grad():
+                experts.gate_up_proj_bias.normal_(0, 0.01)
+                experts.down_proj_bias.normal_(0, 0.01)
+
+        x = torch.randn(7, config.dim, device=device)
+        weights = torch.rand(7, 2, device=device)
+        indices = torch.tensor([[0, 0], [0, 1], [0, 0], [0, 2], [0, 0], [0, 3], [0, 0]], device=device)
+        mask = torch.tensor([True, True, True, False, True, True, True], device=device)
+
+        with torch.no_grad():
+            monkeypatch.setattr(experts_module, "_MOE_LOOP_EXPERT_CHUNK_TOKENS", 10_000)
+            unchunked = experts(x, mask, weights, indices)
+            monkeypatch.setattr(experts_module, "_MOE_LOOP_EXPERT_CHUNK_TOKENS", chunk_size)
+            chunked = experts(x, mask, weights, indices)
+
+        torch.testing.assert_close(chunked, unchunked, rtol=1e-5, atol=1e-5)
 
     # --- Test 3: Loop path matches grouped_mm (restructured to use WeightedSwiGLUFunction) ---
 
