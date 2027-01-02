@@ -22,6 +22,7 @@ CPU CI runner. CUDA kernel parity lives in ``tests/functional_tests/kernel_parit
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import get_type_hints
 
 import pytest
 import torch
@@ -29,6 +30,7 @@ import torch.nn as nn
 
 import nemo_automodel.components.distributed.context_parallel.magi as mu
 from nemo_automodel.components.distributed.context_parallel.magi import AttnMaskSpec, MagiState, setup_magi
+from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
 
 
 class _FakeCfg:
@@ -58,7 +60,7 @@ class _FakeMesh:
 
     def __getitem__(self, name):
         assert name == "cp"
-        return SimpleNamespace(get_group=lambda: self._group)
+        return SimpleNamespace(get_group=lambda: self._group, size=self._group.size)
 
 
 class _FakeAttention(nn.Module):
@@ -69,6 +71,20 @@ class _LM(nn.Module):
     def __init__(self):
         super().__init__()
         self.self_attn = _FakeAttention()
+        self.config = SimpleNamespace(_attn_implementation="magi", num_attention_heads=2, head_dim=4)
+
+    def forward(self, q: torch.Tensor) -> torch.Tensor:
+        """Run the registered HF attention.
+
+        Args:
+            q: Query, key and value of shape [batch, heads, sequence, head_dim].
+
+        Returns:
+            Output of shape [batch, sequence, heads * head_dim].
+        """
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        return ALL_ATTENTION_FUNCTIONS["magi"](self.self_attn, q, q, q, scaling=0.5)[0]
 
 
 class _VLM(nn.Module):
@@ -140,13 +156,17 @@ class TestMagiState:
     def test_hf_dispatch(self, enabled, custom, expected):
         assert MagiState(enabled=enabled, custom=custom).hf_dispatch is expected
 
-    def test_prepare_llm_batch_hf_prefix_tree_raises(self):
-        # HF magi backend cannot receive the out-of-band prefix-tree mask spec, so
-        # the recipe must fail loudly rather than silently drop it.
-        st = MagiState(enabled=True, custom=False, cp_group=None, cp_size=1)
+    def test_prepare_llm_batch_hf_prefix_tree_rejects_cp_gt_one(self) -> None:
+        st = MagiState(enabled=True, cp_group=_FakeGroup(2), cp_size=2)
+        batch = {"input_ids": torch.zeros(1, 3, dtype=torch.long), "prefix_tree": ([1, 1, 1], [[0, 1], [0, 2]])}
+        with pytest.raises(NotImplementedError, match="cp_size==1"):
+            st.make_cp_batch(None, batch, model=_LM())
+
+    def test_prepare_llm_batch_hf_prefix_tree_requires_matching_sequence(self) -> None:
+        st = MagiState(enabled=True, cp_group=_FakeGroup(1))
         batch = {"input_ids": torch.zeros(1, 4, dtype=torch.long), "prefix_tree": ([1, 1, 1], [[0, 1], [0, 2]])}
-        with pytest.raises(NotImplementedError, match="prefix-tree attention mask is only supported"):
-            st.prepare_llm_batch(model=None, batch=batch, device_mesh=None, is_thd=False, pad_id=0, num_chunks=1)
+        with pytest.raises(ValueError, match="input_ids"):
+            st.make_cp_batch(None, batch, model=_LM())
 
     def test_prepare_llm_batch_custom_prefix_tree_ok(self):
         # Custom backend (cp=1, no THD packing) accepts the prefix-tree mask: it
@@ -216,7 +236,7 @@ class TestGetCpGroup:
         assert mu.get_cp_group(_FakeMesh(("dp", "tp"))) is None
 
     def test_mesh_with_cp_dim(self):
-        grp = object()
+        grp = _FakeGroup(1)
         assert mu.get_cp_group(_FakeMesh(("dp", "cp"), grp)) is grp
 
 
@@ -346,3 +366,161 @@ class TestActiveStateAccessors:
 
     def test_is_magi_available_returns_bool(self):
         assert isinstance(mu.is_magi_available(), bool)
+
+
+class TestAttnSpecOnModule:
+    def test_stamp_type_hints(self) -> None:
+        hints = get_type_hints(mu._set_attn_spec_on_attention)
+        assert hints["model"] is nn.Module
+        assert hints["spec"] == AttnMaskSpec | None
+
+    def test_stamps_only_attention_modules(self) -> None:
+        model = _VLM()
+        model.visual = _FakeAttention()
+        spec = AttnMaskSpec.causal(8)
+        mu._set_attn_spec_on_attention(model, spec)
+        assert model.language_model.self_attn._magi_attn_spec.spec is spec
+        assert not hasattr(model.visual, "_magi_attn_spec")
+
+    def test_none_clears_and_does_not_arm(self) -> None:
+        model = _LM()
+        mu._set_attn_spec_on_attention(model, None)
+        assert model.self_attn._magi_attn_spec is None
+
+    def test_guard_raises_when_armed_spec_not_consumed(self) -> None:
+        model = _LM()
+        mu._set_attn_spec_on_attention(model, AttnMaskSpec.causal(8))
+        with pytest.raises(RuntimeError, match="no magi attention consumed it"):
+            mu._set_attn_spec_on_attention(model, AttnMaskSpec.causal(8))
+
+    @pytest.mark.parametrize("custom", [False, True])
+    def test_bypassed_mask_fails_on_first_forward(self, custom: bool) -> None:
+        model = nn.Identity()
+        st = MagiState(enabled=True, custom=custom, cp_group=_FakeGroup(1))
+        batch = {"input_ids": torch.arange(3)[None], "prefix_tree": ([1, 1, 1], [[0, 1], [0, 2]])}
+        try:
+            st.make_cp_batch(None, batch, model=model)
+            with pytest.raises(RuntimeError, match="no magi attention consumed it"):
+                model(batch["input_ids"])
+        finally:
+            mu.set_active_attn_spec(None)
+
+
+class TestHFForwardKeySelection:
+    """The registered "magi" HF forward picks its dist key from module state.
+
+    magi_attention is stubbed so register_magi_attention() and the forward run on
+    CPU; the key builders are spied to assert which branch is taken.
+    """
+
+    def _register_with_stub(self, monkeypatch):
+        import sys
+        import types
+
+        api = types.ModuleType("magi_attention.api")
+        picked = []
+        api.calc_attn = lambda q, k, v, key, **kw: (picked.append(key) or q,)
+        api.get_most_recent_key = lambda cp_group: "RECENT_KEY"
+        api.magi_attn_varlen_key = lambda **kwargs: "RECENT_KEY"
+        api.get_position_ids = lambda key: torch.arange(3)
+        api.dispatch = lambda tensor, **kwargs: tensor
+        utils = types.ModuleType("magi_attention.api.functools")
+        utils.compute_pad_size = lambda *args, **kwargs: 0
+        monkeypatch.setitem(sys.modules, "magi_attention.api.functools", utils)
+        monkeypatch.setitem(sys.modules, "magi_attention", types.ModuleType("magi_attention"))
+        monkeypatch.setitem(sys.modules, "magi_attention.api", api)
+        monkeypatch.setattr(mu, "_MAGI_REGISTERED", False)
+        monkeypatch.setattr(mu, "_FLEX_KEY_CACHE", {})
+        monkeypatch.setattr(mu, "_MAGI_SELF_KEY_LEN", {})
+        monkeypatch.setattr(mu, "build_flex_key", lambda spec, **kwargs: spec)
+        monkeypatch.setattr(mu, "_build_self_key", lambda *args, **kwargs: "SELF_KEY")
+
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS, AttentionInterface
+
+        monkeypatch.setattr(AttentionInterface, "_global_mapping", AttentionInterface._global_mapping.copy())
+        mu.register_magi_attention()
+        return ALL_ATTENTION_FUNCTIONS["magi"], picked
+
+    def test_module_spec_selects_flex_key_and_marks_consumed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _, picked = self._register_with_stub(monkeypatch)
+        group = _FakeGroup(1)
+        mesh = _FakeMesh(("cp",), group)
+        model = _LM()
+        q = torch.randn(1, 2, 3, 4)
+        positions = torch.tensor([[0, 1, 1]])
+        inputs = {
+            "input_ids": torch.arange(3)[None],
+            "labels": torch.tensor([[-100, 2, -100]]),
+            "position_ids": positions,
+        }
+        batch = dict(inputs, prefix_tree=([1, 1, 1], [[0, 1], [0, 2]]))
+        sharder = ContextParallelSharder(model, mesh, batch)
+        _, prepared = sharder.shard(batch)
+        assert prepared.keys() == inputs.keys()
+        for name, tensor in inputs.items():
+            torch.testing.assert_close(prepared[name], tensor)
+        assert sharder.shard_layout is None
+        assert model.self_attn.cp_group is group
+        assert model(q).shape == (1, 3, 8)
+        assert picked == [AttnMaskSpec.prefix_tree([1, 1, 1], [[0, 1], [0, 2]])[0]]
+
+        # Same length, new layout, then plain causal dispatch.
+        other = dict(inputs, prefix_tree=([1, 2], [[0, 1]]))
+        ContextParallelSharder(model, mesh, other).shard(other)
+        model(q)
+        assert picked[-1] == AttnMaskSpec.prefix_tree([1, 2], [[0, 1]])[0]
+        _, plain = ContextParallelSharder(model, mesh, inputs).shard(inputs)
+        torch.testing.assert_close(plain["position_ids"], torch.arange(3)[None])
+        model(q)
+        assert picked[-1] == "RECENT_KEY"
+
+    def test_guard_is_model_local(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._register_with_stub(monkeypatch)
+        model, other = _LM(), _LM()
+        spec = AttnMaskSpec.causal(3)
+        mu._set_attn_spec_on_attention(model, spec)
+        mu._set_attn_spec_on_attention(other, spec)
+        other.self_attn.cp_group = _FakeGroup(1)
+        other(torch.randn(1, 2, 3, 4))
+        mu._set_attn_spec_on_attention(other, None)
+        with pytest.raises(RuntimeError, match="no magi attention consumed it"):
+            mu._set_attn_spec_on_attention(model, None)
+
+    def test_factory_cannot_consume_another_models_spec(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._register_with_stub(monkeypatch)
+        monkeypatch.setattr(mu, "_ACTIVE_CP_GROUP", _FakeGroup(1))
+        model = _LM()
+        mu._set_attn_spec_on_attention(model, AttnMaskSpec.causal(3))
+        q = torch.randn(3, 2, 4)
+        mu.make_magi_attn_func()(q, q, q, cu_seqlens=torch.tensor([0, 1, 3]))
+        with pytest.raises(RuntimeError, match="no magi attention consumed it"):
+            mu._set_attn_spec_on_attention(model, None)
+
+    def test_same_length_self_key_after_flex(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _, picked = self._register_with_stub(monkeypatch)
+        model = _LM()
+        mu.magi_prepare_vlm(model, {"input_ids": torch.arange(3)[None]}, _FakeGroup(1))
+        q = torch.randn(1, 2, 3, 4)
+        spec = AttnMaskSpec.varlen([1, 2])
+        for mask in (None, spec, None):
+            mu._set_attn_spec_on_attention(model, mask)
+            model(q)
+        assert picked == ["SELF_KEY", spec, "SELF_KEY"]
+
+    def test_stamped_spec_cannot_use_a_local_shard(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._register_with_stub(monkeypatch)
+        model = _LM()
+        model.self_attn.cp_group = _FakeGroup(2)
+        mu._set_attn_spec_on_attention(model, AttnMaskSpec.causal(6))
+        with pytest.raises(NotImplementedError, match="cp_size==1"):
+            model(torch.randn(1, 2, 3, 4))
+        mu._set_attn_spec_on_attention(model, None)
+        model(torch.randn(1, 2, 3, 4))
+
+    def test_no_spec_falls_back_to_dispatched_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fwd, picked = self._register_with_stub(monkeypatch)
+        module = nn.Module()
+        module.cp_group = _FakeGroup(2)
+        q = torch.randn(1, 2, 3, 4)
+        fwd(module, q, q, q, scaling=0.5)
+        assert picked == ["RECENT_KEY"]
