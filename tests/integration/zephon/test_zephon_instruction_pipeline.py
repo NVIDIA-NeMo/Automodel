@@ -25,6 +25,7 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, processors, trainers
 from transformers import PreTrainedTokenizerFast
 
+from nemo_automodel.components.datasets.llm.formatting_utils import format_prompt_completion
 from nemo_automodel.components.datasets.loader import DataloaderConfig, DatasetBuildSchedule
 from nemo_automodel.components.datasets.zephon.config import (
     ZephonInstructionDatasetConfig,
@@ -85,10 +86,9 @@ def test_chat_tokens_masks_and_positions_stay_numpy_through_packing(config, toke
         dp_rank=0,
         dp_world_size=1,
     )
-    suffix = [1] if apply_template else []
-    tokens = [2, 3, 4, 5, *suffix, 6, 7, *suffix]
-    mask = [0, 0, 1, 1, *suffix, 0, 1, *suffix]
-    positions = [*range(4 + len(suffix)), *range(2 + len(suffix))]
+    tokens = [2, 3, 4, 5, 1, 6, 7, 1]
+    mask = [0, 0, 1, 1, 1, 0, 1, 1]
+    positions = [0, 1, 2, 3, 4, 0, 1, 2]
     pipeline.pack_flat(max_length=len(tokens), algorithm="wrap").batch(1).options(runner="threads", mtp_mode=False)
     with closing(pipeline):
         with closing(iter(pipeline)) as batches:
@@ -260,7 +260,8 @@ def test_prompt_worker_and_pretokenized_tokens_have_identical_delivery_and_repla
     pretokenized_path.mkdir()
     (pretokenized_path / "tokens.jsonl").write_text(
         "".join(
-            json.dumps({"tokens": [i + 2, i + 3, i + 4, i + 5], "loss_mask": [0, 0, 1, 1]}) + "\n" for i in range(10)
+            json.dumps({"tokens": [i + 2, i + 3, i + 4, i + 5, 1], "loss_mask": [0, 0, 1, 1, 1]}) + "\n"
+            for i in range(10)
         )
     )
     pretokenized_config = replace(
@@ -322,6 +323,50 @@ def test_plain_sft_preserves_special_tokens_without_duplicates(
         assert list(loader) == []
 
 
+@pytest.mark.parametrize(
+    "post_processor,max_length,answer_end",
+    [
+        ("$A", None, [5, 1]),
+        ("[BOS] $A", None, [5, 1]),
+        ("[BOS] $A [EOS]", None, [5, 1]),
+        ("[BOS] $A", 6, [5, 1]),
+        ("[BOS] $A", 4, [4]),
+    ],
+)
+def test_plain_sft_matches_native_prompt_completion(
+    config: DataloaderConfig,
+    tokenizer: PreTrainedTokenizerFast,
+    post_processor: str,
+    max_length: int | None,
+    answer_end: list[int],
+) -> None:
+    """Both backends supervise EOS after a complete answer and never after a truncated one."""
+    tokenizer.add_special_tokens({"bos_token": "[BOS]"})
+    tokenizer.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single=post_processor,
+        special_tokens=[("[BOS]", tokenizer.bos_token_id), ("[EOS]", tokenizer.eos_token_id)],
+    )
+    native = format_prompt_completion(
+        tokenizer,
+        "w0 w1 ",
+        "w2 w3",
+        eos_token_id=tokenizer.eos_token_id,
+        pad_token_id=tokenizer.pad_token_id,
+        seq_length=max_length,
+        truncation=max_length is not None,
+    )
+    assert native["labels"][-len(answer_end) :] == answer_end
+    config = _instruction_config(config, [{"q": "w0 w1", "a": "w2 w3"}], max_length=max_length)
+    with closing(
+        config.build(tokenizer=tokenizer, dp_rank=0, dp_world_size=1, training_schedule=_training_schedule(config))
+    ) as loader:
+        batch = next(loader)
+        length = len(native["input_ids"])
+        assert batch["input_ids"][0, :length].tolist() == native["input_ids"]
+        assert batch["labels"][0, :length].tolist() == native["labels"]
+        assert batch["labels"][0, length:].eq(-100).all()
+
+
 def test_plain_sft_supervises_answer_token_merged_with_prompt_whitespace(config):
     backend = Tokenizer(models.BPE(unk_token="[UNK]"))
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -341,8 +386,8 @@ def test_plain_sft_supervises_answer_token_merged_with_prompt_whitespace(config)
     ) as loader:
         batch = next(loader)
         assert batch["input_ids"][0, 0].item() == full[0]
-        assert batch["labels"][0, 0].item() == full[1]
-        assert batch["labels"][0, 1:].eq(-100).all()
+        assert batch["labels"][0, :2].tolist() == [full[1], tokenizer.eos_token_id]
+        assert batch["labels"][0, 2:].eq(-100).all()
 
 
 def test_instruction_mixture_uses_builtin_token_calibration(config, tokenizer, tmp_path):
@@ -359,6 +404,7 @@ def test_instruction_mixture_uses_builtin_token_calibration(config, tokenizer, t
         batch_size=1,
         dataset_config=ZephonInstructionDatasetConfig(
             column_mapping={"question": "q", "answer": "a"},
+            special_tokens="none",
             zephon=replace(
                 config.dataset_config.zephon,
                 sources=tuple(sources),
@@ -409,5 +455,5 @@ def test_instruction_tokenization_without_packing_keeps_answer_supervision(
     ) as loader:
         batch = next(loader)
         assert batch["input_ids"].tolist() == [[2, 3, 4, 5, 1, 1, 1]] * 2
-        assert batch["labels"].tolist() == [[-100, 4, 5, -100, -100, -100, -100]] * 2
-        assert batch["_packed_seq_ids"].tolist() == [[1, 1, 1, 1, 0, 0, 0]] * 2
+        assert batch["labels"].tolist() == [[-100, 4, 5, 1, -100, -100, -100]] * 2
+        assert batch["_packed_seq_ids"].tolist() == [[1, 1, 1, 1, 1, 0, 0]] * 2

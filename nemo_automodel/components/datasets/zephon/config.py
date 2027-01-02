@@ -861,7 +861,8 @@ class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
     ``special_tokens`` selects conversation-level BOS/EOS insertion, tokenizer
     postprocessing, or the plain-chat per-assistant EOS policy. Its
     default preserves the native formatting policy: templates own their
-    special tokens; plain prompt/completion uses tokenizer postprocessing.
+    special tokens; plain prompt/completion uses tokenizer postprocessing and
+    ends the answer with EOS when the tokenizer adds none.
     Explicit ``bos``, ``eos`` and ``bos_eos`` use the same resolved tokenizer
     IDs as raw text unless overridden by ``bos_token_id`` or ``eos_token_id``.
     Overrides must exist in the vocabulary and require the corresponding
@@ -875,7 +876,8 @@ class ZephonInstructionDatasetConfig(ZephonLanguageDatasetConfig):
     answer_only_loss_mask: bool = True
     use_hf_chat_template: bool = False
     # None is an AutoModel choice: a chat template owns its special tokens;
-    # plain instructions use tokenizer_default. Explicit policies take priority.
+    # plain instructions use tokenizer_default and end the mapped answer with EOS.
+    # Explicit policies take priority.
     special_tokens: ChatSpecialTokens | None = None
     bos_token_id: int | None = None
     eos_token_id: int | None = None

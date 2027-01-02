@@ -311,7 +311,7 @@ def prepare_instructions(
     token choices instead of receiving an unused ID override.
     """
     from nemo_automodel.components.datasets.llm.formatting_utils import resolve_chat_template_string
-    from nemo_automodel.components.datasets.zephon.llm import normalize_instruction_chat
+    from nemo_automodel.components.datasets.zephon.llm import missing_eos_token, normalize_instruction_chat
 
     options = config.zephon
     if config.use_hf_chat_template and not tokenizer.chat_template:
@@ -330,11 +330,13 @@ def prepare_instructions(
     eos_token_id = config.eos_token_id if config.eos_token_id is not None else ids.eos
     pipeline = create_source_pipeline(options, seed=seed, dp_rank=dp_rank, dp_world_size=dp_world_size)
     if config.column_mapping is not None:
+        native_default = config.special_tokens is None and not config.use_hf_chat_template
         pipeline.map_transform(
             partial(
                 normalize_instruction_chat,
                 column_mapping=config.column_mapping,
                 use_hf_chat_template=config.use_hf_chat_template,
+                eos_token=missing_eos_token(tokenizer) if native_default else None,
             ),
             parallelism=options.workers.map_parallelism,
         )
