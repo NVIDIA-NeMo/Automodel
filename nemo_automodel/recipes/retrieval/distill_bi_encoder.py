@@ -747,6 +747,11 @@ class EmbeddingDistillRecipe(TrainBiEncoderRecipe):
         student_dir = legacy_ckpt / "student"
         _export_hf_student_checkpoint(source_student_dir, student_dir)
         _mirror_hf_metadata(src_model_dir, student_dir, overwrite=True)
+        student = getattr(model, "student", None)
+        if student is not None:
+            # The projection wrapper has no config, and the source config does not record the attention and pooling
+            # modes the student was trained with.
+            student.get_hf_export_config().save_pretrained(student_dir)
         if projection is not None:
             shutil.copy2(epoch_ckpt / "projection.pt", student_dir / "projection.pt")
 
