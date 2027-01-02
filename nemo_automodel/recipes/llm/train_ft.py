@@ -58,7 +58,9 @@ from nemo_automodel._transformers.infrastructure import (
     instantiate_infrastructure,
 )
 from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
+from nemo_automodel.components._peft.lora import LinearLoRA, lora_token_gate
 from nemo_automodel.components._peft.osft import OSFTConfig, OSFTProjector
+from nemo_automodel.components.attention.gated_mtp_mask import create_gated_mtp_block_mask, create_gated_mtp_sdpa_mask
 from nemo_automodel.components.checkpoint.utils import unwrap_ddp_model
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
@@ -103,9 +105,11 @@ from nemo_automodel.components.models.common.packing import (
     validate_thd_packing_support,
 )
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
+from nemo_automodel.components.speculative.gated_mtp import GatedMTPLayout
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
 from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
 from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
+from nemo_automodel.components.training.embedding_row_repair import randomize_embedding_rows
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -494,6 +498,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # Standard next-token training does not enter a recipe-level autocast context.
     _forward_autocast_dtype: torch.dtype | None = None
     domain_mixture = None
+    gated_mtp: GatedMTPLayout | None = None
     # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
     _benchmark_summary: BenchmarkSummary | None = None
     # OSFT: set in setup() when the config has an ``osft:`` section.
@@ -709,6 +714,10 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self.peft_config = None
         if self.cfg.get("peft", None) is not None:
             self.peft_config = self.cfg.peft.instantiate()
+            if self.cfg.gated_mtp is not None:
+                self.peft_config = replace(
+                    self.peft_config, alora_invocation_tokens=list(self.cfg.gated_mtp.mask_token_ids)
+                )
         self.osft_config = self._build_osft_config()
 
         # Checkpoint config (model-derived fields are filled in by RecipeConfig)
@@ -759,6 +768,27 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             if isinstance(model, AutoPipeline):
                 raise ValueError("embedding_row_repair is not currently supported with pipeline parallelism")
             self.embedding_row_repair_report = embedding_row_repair.apply(model)
+        if self.cfg.gated_mtp is not None:
+            # Matches arXiv:2507.11851's mask-token design ("generated as random vectors and
+            # added to the embedding table"): the reserved ids reused as mask tokens are not
+            # damaged (embedding_row_repair wouldn't touch them), just duplicated copies of one
+            # placeholder vector in the base checkpoint, so every depth needs its own random row.
+            randomize_embedding_rows(model, list(self.cfg.gated_mtp.mask_token_ids), seed=self.cfg.get("seed", 42))
+            # The ce_lcm objective and the experimental soft-MTP objective train the
+            # sampler. The existing hard-MTP baseline has no sampler and retains DP support.
+            if self.cfg.gated_mtp.objective == "ce_lcm" or self.cfg.mtp.distillation_mode == "soft":
+                # Attached here, after `build_model()` has already applied FSDP2 sharding (for
+                # NeMoAutoModel targets, infra runs inside `from_pretrained`/`from_config`): it's a
+                # new submodule (not a structural replacement like a wrapped embedding would be), so
+                # it needs to exist before optimizer.build() collects trainable parameters below, and
+                # multi-GPU FSDP2 sharding of a late-attached module is unsupported, hence the guard.
+                if self.dist_env.world_size > 1:
+                    raise NotImplementedError("gated_mtp's sampler does not support multi-GPU yet (world_size > 1).")
+                with ScopedRNG(seed=self.cfg.get("seed", 42), ranked=False):
+                    parameter = next(model.parameters())
+                    model.gated_mtp_sampler = self.cfg.gated_mtp.build_sampler(
+                        hidden_size=model.config.hidden_size, device=parameter.device, dtype=parameter.dtype
+                    )
         optimizer = self.cfg.optimizer.build(model, device_mesh=self.device_mesh, is_peft=self.peft_config is not None)
         allow_megatron_fsdp_sharding = getattr(self.cfg.optimizer, "supports_megatron_fsdp_sharding", True)
         self.optimizer = shard_optimizers_for_megatron_fsdp(
@@ -803,6 +833,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         if self.pp_enabled:
             self._configure_pipeline_loss_fn()
+
+        self.gated_mtp = None
+        if self.cfg.gated_mtp is not None:
+            self.gated_mtp = self.cfg.gated_mtp.build()
+            is_neat_packed = (
+                isinstance(dataloader_config.packing, NeatPackingConfig) and dataloader_config.output_format != "thd"
+            )
+            self._validate_gated_mtp(is_packed=dataloader_config.is_packed, is_neat_packed=is_neat_packed)
 
         # Optional setup-time prewarms (cuBLAS workspaces, Triton autotune
         # caches, NCCL communicators) while the allocator pool is still small,
@@ -1260,6 +1298,132 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         self._partial_cuda_graph_capture_pending = False
 
     # ------------------ helpers ------------------
+    def _validate_gated_mtp(self, *, is_packed: bool, is_neat_packed: bool = False) -> None:
+        """Reject setups that gated-LoRA MTP does not support.
+
+        The base model must stay frozen with a plain LoRA adapter (else the next-token distribution changes and the
+        drafts are no longer lossless), the attention backend must honor the gated-MTP mask, and the layout needs
+        either unpacked or NEAT-packed batch-major sequences without context, tensor, or pipeline parallelism.
+
+        Args:
+            is_packed: Whether the dataloader packs sequences.
+            is_neat_packed: Whether packing uses batch-major NEAT packing (document IDs + reset positions).
+        """
+        model = self.model_parts[0]
+        if self.peft_config is None or self.peft_config.use_dora:
+            raise ValueError("gated_mtp trains a token-gated LoRA adapter; add a `peft:` LoRA config without DoRA.")
+        if model.supports.mtp_enabled:
+            raise ValueError("gated_mtp cannot be combined with the model's native MTP layers; disable them.")
+        if self.pp_enabled or self.mesh_context.cp_size > 1 or self.mesh_context.tp_size > 1:
+            raise NotImplementedError("gated_mtp does not support pipeline, context, or tensor parallelism yet.")
+        if is_packed and not is_neat_packed:
+            raise NotImplementedError(
+                "gated_mtp only supports batch-major NEAT packing: set packing_strategy: neat and leave "
+                "output_format unset, not thd."
+            )
+        if self.gated_mtp.objective == "ce_lcm":
+            if self.cfg.mtp.distillation_mode != "hard":
+                raise ValueError("gated_mtp.objective='ce_lcm' uses CE and LCM; remove mtp.distillation_mode='soft'.")
+            if not isinstance(self.loss_fn, MaskedCrossEntropy):
+                raise ValueError("gated_mtp.objective='ce_lcm' currently requires MaskedCrossEntropy.")
+            if self.domain_mixture is not None:
+                raise NotImplementedError("gated_mtp.objective='ce_lcm' does not support domain-mixture loss weights.")
+        config = getattr(model, "config", None)
+        if getattr(config, "_attn_implementation", None) not in ("sdpa", "eager", "flex_attention"):
+            raise ValueError("gated_mtp needs attn_implementation 'sdpa', 'eager', or 'flex_attention'.")
+        vocab_size = getattr(config, "vocab_size", None)
+        if vocab_size is not None and not all(0 <= i < vocab_size for i in self.gated_mtp.mask_token_ids):
+            raise ValueError(f"gated_mtp.mask_token_ids must lie in the model vocabulary of size {vocab_size}.")
+        has_sliding_window = any(getattr(m, "sliding_window", None) for m in model.modules()) or bool(
+            getattr(config, "sliding_window", None)
+        )
+        if has_sliding_window:
+            raise NotImplementedError(
+                "gated_mtp does not support models with sliding-window attention layers yet: the gated-MTP mask "
+                "is full causal, so a layer that is supplied an explicit mask stops applying its own window. This "
+                "includes a model-config-owned window (e.g. Mistral), not only a per-layer one (e.g. Qwen3)."
+            )
+        lm_head = _get_lm_head_module(model)
+        if isinstance(lm_head, LinearLoRA):
+            raise NotImplementedError(
+                "gated_mtp does not support a LoRA-adapted lm_head: the MTP loss projects each depth's hidden "
+                "states through lm_head separately, which does not match the token gate's expanded shape."
+            )
+
+    def _gated_mtp_attention_mask(
+        self,
+        model: nn.Module,
+        valid_mask: torch.Tensor,
+        *,
+        doc_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor | torch.nn.attention.flex_attention.BlockMask:
+        """Build the gated-MTP attention mask for the model's attention backend.
+
+        Args:
+            model: The model the mask is passed to.
+            valid_mask: Padding-validity mask over the clean copy, Tensor of shape [batch, sequence].
+            doc_ids: Optional NEAT-packed document IDs over the clean copy, Tensor of shape [batch, sequence].
+
+        Returns:
+            A FlexAttention ``BlockMask`` for ``flex_attention``, else a dense additive Tensor of shape
+            [batch, 1, sequence * (1 + depths), sequence * (1 + depths)] in the dtype attention runs in.
+        """
+        num_depths = self.gated_mtp.num_depths
+        if model.config._attn_implementation == "flex_attention":
+            return create_gated_mtp_block_mask(num_depths, valid_mask, doc_ids=doc_ids)
+        # Build the additive mask in the dtype attention runs in (autocast, else the FSDP2 mixed-precision param
+        # dtype, else the weights' dtype, e.g. bf16 weights under DDP): SDPA does not cast the mask for us.
+        mp_policy = getattr(self.distributed_config, "mp_policy", None)
+        mask_dtype = (
+            getattr(self.distributed_config, "autocast_dtype", None)
+            or getattr(mp_policy, "param_dtype", None)
+            or model.get_input_embeddings().weight.dtype
+        )
+        return create_gated_mtp_sdpa_mask(num_depths, valid_mask, dtype=mask_dtype, doc_ids=doc_ids)
+
+    def _gated_mtp_sampler_logits(
+        self, model: nn.Module, out, mtp_per_depth_h: list[torch.Tensor]
+    ) -> list[torch.Tensor] | None:
+        """Project each gated-MTP depth's hidden state through the sampler, if attached.
+
+        Sequential chaining, matching arXiv:2507.11851 Sec. 2.3 / Fig. 3 (box-2) exactly:
+        "the sampler generates y_{n+1+k} conditioned on both z_{n+k+1} and the previously
+        sampled token y_{n+k}". Depth 1 has no preceding sampler step, so its "previous
+        token" is the ordinary NTP prediction from the frozen base model's own unembedding
+        (box-2's left-most "Unembedding + Argmax"); every later depth chains off the
+        PRECEDING depth's own just-computed argmax, not an independent reference. Because
+        each depth's hidden state is already anchor-aligned (``mtp_per_depth_h[d][:, t]`` is
+        anchor ``t``'s own depth-``d`` mask token), this needs no cross-position shifting.
+
+        Shared by the soft-MTP training loss and the eval acceptance metric so both
+        score the same sampler-refined logits the model would actually produce.
+
+        Args:
+            model: The wrapped model; supplies the shared ``lm_head``, input embeddings,
+                and (if present) ``gated_mtp_sampler``.
+            out: The clean-copy forward output; ``out.logits`` seeds depth 1's "previous
+                token" with the frozen base model's own greedy NTP prediction.
+            mtp_per_depth_h: Per-depth hidden-state tensors of shape ``[batch, sequence, hidden]``.
+
+        Returns:
+            Per-depth logit tensors if a sampler is attached, else ``None``.
+        """
+        sampler = getattr(model, "gated_mtp_sampler", None)
+        if sampler is None:
+            return None
+        lm_head = _get_lm_head_module(model)
+        if lm_head is None:
+            raise ValueError("lm_head module not found in model")
+        embed = model.get_input_embeddings()
+        prev_ids = out.logits.argmax(dim=-1).detach()
+        head_logits = []
+        for h in mtp_per_depth_h:
+            prev_emb = embed(prev_ids)
+            logits = lm_head(sampler(h, prev_emb))
+            head_logits.append(logits)
+            prev_ids = logits.argmax(dim=-1).detach()
+        return head_logits
+
     def _forward_backward_step(
         self,
         idx,
@@ -1269,6 +1433,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_label_tokens,
         num_batches,
         is_train: bool = True,
+        num_samples: int | None = None,
         num_loops: int | None = None,
     ):
         """Run one local batch and accumulate its loss and optional gradients.
@@ -1286,6 +1451,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             num_label_tokens: Global supervised-token count for loss normalization.
             num_batches: Number of microbatches in the accumulation window.
             is_train: Whether to backpropagate the combined main and MTP loss.
+            num_samples: Sample count across the accumulation window (packed documents
+                count individually), for the ``ce_lcm`` objective's per-sample mean.
+                Defaults to equal-sized microbatches.
             num_loops: The step's recurrent loop count for a looped LM (:meth:`_draw_num_loops`), passed to the
                 forward; ``None`` passes none.
         """
@@ -1430,7 +1598,25 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 if is_train
                 else nullcontext()
             )
-            with train_ctx(), sync_ctx, te_ctx:
+            gated_mtp_ctx = nullcontext()
+            clean_input_ids = None
+            if self.gated_mtp is not None:
+                # Append the mask tokens and gate the LoRA adapter on for them only. The gate stays installed
+                # through backward so that activation-checkpoint recomputation sees it too.
+                if mtp_seq_idx is not None:
+                    # NEAT packing provides 2D document IDs (0 = padding); derive validity from them directly.
+                    valid_mask = mtp_seq_idx != 0
+                else:
+                    valid_mask = batch.get("attention_mask")
+                    if valid_mask is None:
+                        valid_mask = torch.ones_like(batch["input_ids"])
+                clean_input_ids = batch["input_ids"]
+                gated_mtp_inputs = self.gated_mtp.prepare_inputs(clean_input_ids, batch.get("position_ids"))
+                batch["input_ids"] = gated_mtp_inputs.input_ids
+                batch["position_ids"] = gated_mtp_inputs.position_ids
+                batch["attention_mask"] = self._gated_mtp_attention_mask(model, valid_mask, doc_ids=mtp_seq_idx)
+                gated_mtp_ctx = lora_token_gate(model, gated_mtp_inputs.lora_gate)
+            with train_ctx(), sync_ctx, te_ctx, gated_mtp_ctx:
                 batch = filter_forward_kwargs(model, batch)
                 if num_loops is not None:  # only looped LMs (LoopScheduled) take num_loops
                     batch["num_loops"] = num_loops
@@ -1441,8 +1627,37 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         raise ValueError(
                             f"{type(self.loss_fn).__name__} requires the model to output hidden states. Set `model.output_hidden_states=True` in the config."
                         )
+                elif self.gated_mtp is not None:
+                    out = model(**batch, output_hidden_states=True)
                 else:
                     out = model(**batch)
+                if self.gated_mtp is not None:
+                    # Split into the clean copy (the base model) and the MTP depths (the mask tokens).
+                    out = self.gated_mtp.split_output(getattr(out, "logits", None), get_final_hidden_states(out))
+                    if is_train and self.gated_mtp.objective == "ce_lcm":
+                        lm_head = _get_lm_head_module(model)
+                        if lm_head is None:
+                            raise ValueError("lm_head module not found in model")
+                        sampler_logits = self._gated_mtp_sampler_logits(model, out, out.mtp_per_depth_h)
+                        if sampler_logits is None:
+                            raise ValueError("gated_mtp.objective='ce_lcm' requires a gated_mtp_sampler")
+                        clean_sampler_logits = lm_head(
+                            model.gated_mtp_sampler(out.hidden_states, model.get_input_embeddings()(clean_input_ids))
+                        )
+                        per_row_loss = self.gated_mtp.paper_loss(
+                            out,
+                            sampler_logits=[clean_sampler_logits, *sampler_logits],
+                            lm_head=lm_head,
+                            labels=labels,
+                            ignore_index=ignore_index,
+                            doc_ids=mtp_seq_idx,
+                        )
+                        if num_samples is None:
+                            num_samples = self.gated_mtp.count_samples(labels, mtp_seq_idx) * num_batches
+                        local_loss = per_row_loss.sum() / num_samples
+                        loss_buffer.append(local_loss.detach())
+                        local_loss.backward()
+                        return
 
                 # Gather the LM head once and share it across the main loss and
                 # all MTP depths (linear CE path) to avoid redundant
@@ -1475,12 +1690,11 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                     # Experimental soft-MTP KL-recovery (apply_mtp_kl_recovery): must run BEFORE
                     # the main loss below, on the SAME representation (hidden states for the
                     # LinearCrossEntropy path, logits otherwise) that calculate_loss consumes.
-                    # Packed/THD sequences are out of scope: the main loss's own ignore_index
-                    # gradient masking only zeroes the correction at tail padding, not at
-                    # cross-document packing boundaries (see apply_mtp_kl_recovery's docstring).
-                    if mtp_per_depth_targets is not None or mtp_seq_idx is not None or mtp_is_packed:
+                    # Batch-major NEAT packing is supported via seq_idx=mtp_seq_idx; flat THD
+                    # packing and context-parallel MTP targets are still rejected.
+                    if mtp_per_depth_targets is not None or (mtp_is_packed and mtp_seq_idx is None):
                         raise NotImplementedError(
-                            "mtp.distillation_mode='soft' does not yet support packed/THD sequences "
+                            "mtp.distillation_mode='soft' does not yet support THD packed sequences "
                             "or context-parallel MTP targets"
                         )
                     soft_scaling_factor = (
@@ -1492,18 +1706,34 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         if mtp_per_depth_logits is not None:
                             raise ValueError(f"MTP logits are incompatible with {type(self.loss_fn).__name__}")
                         hidden_states_for_loss = apply_mtp_kl_recovery(
-                            hidden_states_for_loss, mtp_per_depth_h, scaling_factor=soft_scaling_factor
+                            hidden_states_for_loss,
+                            mtp_per_depth_h,
+                            scaling_factor=soft_scaling_factor,
+                            seq_idx=mtp_seq_idx,
                         )
                     else:
                         if mtp_per_depth_logits is not None:
                             head_logits = mtp_per_depth_logits
                         else:
-                            lm_head = _get_lm_head_module(model)
-                            if lm_head is None:
-                                raise ValueError("lm_head module not found in model")
-                            head_logits = [lm_head(h) for h in mtp_per_depth_h]
+                            sampler_logits = self._gated_mtp_sampler_logits(model, out, mtp_per_depth_h)
+                            if self.gated_mtp is not None and sampler_logits is not None:
+                                head_logits = sampler_logits
+                                # calculate_mtp_loss (below) recomputes its own hard-CE logits from
+                                # mtp_per_depth_h when given raw hidden states; the straight-through
+                                # cancellation this KL-recovery trick depends on requires that term to
+                                # use these SAME sampler-refined logits, not the un-sampled ones.
+                                mtp_per_depth_logits = head_logits
+                                mtp_per_depth_h = None
+                            else:
+                                lm_head = _get_lm_head_module(model)
+                                if lm_head is None:
+                                    raise ValueError("lm_head module not found in model")
+                                head_logits = [lm_head(h) for h in mtp_per_depth_h]
                         logits_for_loss = apply_mtp_kl_recovery(
-                            logits_for_loss, head_logits, scaling_factor=soft_scaling_factor
+                            logits_for_loss,
+                            head_logits,
+                            scaling_factor=soft_scaling_factor,
+                            seq_idx=mtp_seq_idx,
                         )
                         del head_logits
                 if not is_train and (mtp_per_depth_h is not None or mtp_per_depth_logits is not None):
@@ -1516,16 +1746,24 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                         and verifier_logits.dim() >= 2
                         and verifier_logits.shape[-2] == labels.shape[-1]
                     ):
+                        eval_per_depth_h, eval_per_depth_logits = mtp_per_depth_h, mtp_per_depth_logits
+                        if eval_per_depth_logits is None and eval_per_depth_h is not None:
+                            sampler_logits = self._gated_mtp_sampler_logits(model, out, eval_per_depth_h)
+                            if self.gated_mtp is not None and sampler_logits is not None:
+                                eval_per_depth_logits, eval_per_depth_h = sampler_logits, None
                         self._mtp_accept_metrics.append(
                             compute_mtp_prefix_hits(
                                 model,
-                                mtp_per_depth_h=mtp_per_depth_h,
-                                mtp_per_depth_logits=mtp_per_depth_logits,
+                                mtp_per_depth_h=eval_per_depth_h,
+                                mtp_per_depth_logits=eval_per_depth_logits,
                                 verifier_logits=verifier_logits,
                                 labels=labels,
                                 ignore_index=ignore_index,
                                 seq_idx=mtp_seq_idx,
                                 cu_seqlens=mtp_cu_seqlens,
+                                anchor_mask=(labels != ignore_index) & (labels != -100)
+                                if self.gated_mtp is not None and self.gated_mtp.objective == "ce_lcm"
+                                else None,
                             )
                         )
                     # Drop the alias explicitly: unlike `out`, it isn't in the del
@@ -1689,6 +1927,12 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         prepare_for_grad_accumulation(self.model_parts, pp_enabled=self.pp_enabled)
 
+        paper_step_kwargs = {}
+        if self.gated_mtp is not None and self.gated_mtp.objective == "ce_lcm":
+            paper_step_kwargs["num_samples"] = sum(
+                self.gated_mtp.count_samples(batch["labels"], batch.get("_packed_seq_ids")) for batch in batches
+            )
+
         for i, batch in enumerate(batches):
             if i == num_batches - 1:
                 prepare_for_final_backward(self.model_parts, pp_enabled=self.pp_enabled)
@@ -1700,6 +1944,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 num_label_tokens=num_label_tokens,
                 num_batches=num_batches,
                 num_loops=num_loops,
+                **paper_step_kwargs,
             )
 
             if i == 0:

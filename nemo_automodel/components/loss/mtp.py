@@ -51,10 +51,11 @@ def apply_mtp_kl_recovery(
     head_reprs: Sequence[torch.Tensor],
     *,
     scaling_factor: float,
+    seq_idx: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route each MTP depth's forward-KL(main-head's own distribution ‖ depth's own distribution)
-    gradient into the main loss's backward, at zero extra softmax cost (experimental; non-packed
-    sequences only — see the packed-sequence guard at this function's call site).
+    gradient into the main loss's backward, at zero extra softmax cost (experimental;
+    batch-major packed sequences need ``seq_idx`` — flat THD packing is rejected at the call site).
 
     Mechanism (straight-through estimator): for depth ``k`` (0-indexed, offset ``depth = k + 1``),
     add ``coeff * (head_reprs[k].detach() - head_reprs[k])`` into ``main_repr`` at the aligned
@@ -86,6 +87,9 @@ def apply_mtp_kl_recovery(
             ``scaling_factor / len(head_reprs)`` -- matches the existing hard-path MTP loss's own
             ``scaling_factor / D`` weighting (see :func:`calculate_mtp_loss`), which is what makes
             the gradient cancellation above exact rather than approximate.
+        seq_idx: Optional packed document IDs of shape ``[..., sequence]`` (e.g. NEAT packing's
+            ``_packed_seq_ids``). When provided, cross-document shifts where
+            ``seq_idx[..., :valid_len] != seq_idx[..., depth:]`` contribute zero correction.
 
     Returns:
         A new tensor (``main_repr`` is not modified in place), numerically identical to
@@ -101,7 +105,11 @@ def apply_mtp_kl_recovery(
         if valid_len <= 0:
             continue
         aligned_head = head_repr[..., :valid_len, :]
-        correction[..., depth:, :] = correction[..., depth:, :] + coeff * (aligned_head.detach() - aligned_head)
+        delta = coeff * (aligned_head.detach() - aligned_head)
+        if seq_idx is not None:
+            same_doc = seq_idx[..., :valid_len] == seq_idx[..., depth:]
+            delta = delta * same_doc.unsqueeze(-1).to(delta.dtype)
+        correction[..., depth:, :] = correction[..., depth:, :] + delta
     return main_repr + correction
 
 
