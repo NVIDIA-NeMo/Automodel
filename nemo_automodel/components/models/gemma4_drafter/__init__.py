@@ -22,12 +22,16 @@ from nemo_automodel.components.models.gemma4_drafter.composite import (
     Gemma4JointOutput,
     Gemma4WithDrafter,
 )
-from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterForCausalLM
+from nemo_automodel.components.models.gemma4_drafter.model import (
+    Gemma4DrafterForCausalLM,
+    Gemma4DrafterServingBackend,
+)
 
 ModelClass = Gemma4DrafterForCausalLM
 
 __all__ = [
     "Gemma4DrafterForCausalLM",
+    "Gemma4DrafterServingBackend",
     "Gemma4JointOutput",
     "Gemma4WithDrafter",
 ]
