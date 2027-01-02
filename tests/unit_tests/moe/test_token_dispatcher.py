@@ -594,6 +594,29 @@ class TestIndicesToMultihot:
         assert multihot_probs[1, 1] == pytest.approx(0.7)
         assert multihot_probs[1, 5] == pytest.approx(0.3)
 
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+    def test_dense_routing_preserves_low_precision_gradients(
+        self, hybrid_ep_manager: _HybridEPManager, dtype: torch.dtype
+    ) -> None:
+        """Masked slots must not overwrite expert zero or absorb its gradient."""
+        indices = torch.tensor([[0, -1], [-1, 3], [-1, -1]], dtype=torch.int32)
+        probs = torch.tensor([[0.5, 0.25], [0.75, 0.0], [0.5, 0.5]], dtype=dtype, requires_grad=True)
+        processor = _HybridEPMetadataProcessor(num_experts=8, permute_fusion=False)
+        routing, dense = processor(indices, probs)
+
+        expected_routes = torch.zeros((3, 8), dtype=torch.bool)
+        expected_routes[0, 0] = expected_routes[1, 3] = True
+        expected_probs = torch.zeros((3, 8), dtype=torch.float32)
+        expected_probs[0, 0] = 0.5
+        torch.testing.assert_close(routing, expected_routes)
+        torch.testing.assert_close(dense, expected_probs)
+        (dense * torch.arange(1, 9)).sum().backward()
+        torch.testing.assert_close(probs.grad, torch.tensor([[1, 0], [0, 4], [0, 0]], dtype=dtype))
+
+        hybrid_ep_manager.setup_metadata_from_indices(indices, probs.detach())
+        torch.testing.assert_close(hybrid_ep_manager.routing_map, expected_routes)
+        torch.testing.assert_close(hybrid_ep_manager.token_probs, expected_probs)
+
     def test_scoped_processor_matches_existing_probabilities(self, hybrid_ep_manager):
         indices = torch.tensor([[0, 3], [1, -1]])
         probs = torch.tensor([[0.6, 0.4], [0.7, 0.0]])
