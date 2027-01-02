@@ -61,7 +61,7 @@ logger = logging.getLogger(__name__)
 import cv2
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from tqdm import tqdm
 
 from nemo_automodel.components.datasets.diffusion.multi_tier_bucketing import MultiTierBucketCalculator, resize_to_cover
@@ -199,7 +199,8 @@ def _process_image(args: Tuple) -> Dict | None:
     image_path, output_dir, verify, caption = args
 
     try:
-        image = Image.open(image_path).convert("RGB")
+        # Cameras store photos sideways and record the rotation in the EXIF orientation tag.
+        image = ImageOps.exif_transpose(Image.open(image_path)).convert("RGB")
         orig_width, orig_height = image.size
 
         bucket = _worker_calculator.get_bucket_for_image(orig_width, orig_height)

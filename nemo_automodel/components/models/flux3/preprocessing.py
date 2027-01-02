@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 PIL_AVAILABLE, PIL = safe_import("PIL")
+_, ImageOps = safe_import("PIL.ImageOps")
 
 _JSONValue: TypeAlias = str | int | float | bool | None | Sequence["_JSONValue"] | Mapping[str, "_JSONValue"]
 
@@ -399,7 +400,7 @@ def _resize_image(image: Image, max_pixels: int, resolution_preset: str | None) 
     """Resize an image for VAE encoding with 16-aligned dimensions.
 
     Args:
-        image: PIL image (any mode; converted to RGB).
+        image: PIL image (any mode; rotated upright by its EXIF orientation and converted to RGB).
         max_pixels: Maximum pixel area when no preset is selected.
         resolution_preset: Optional fixed square preset key.
 
@@ -408,7 +409,7 @@ def _resize_image(image: Image, max_pixels: int, resolution_preset: str | None) 
         exact center-cropped square; otherwise the aspect ratio is preserved
         under the ``max_pixels`` area budget.
     """
-    image = image.convert("RGB")
+    image = ImageOps.exif_transpose(image).convert("RGB")
     if resolution_preset is not None:
         target_h, target_w = _RESOLUTION_PRESETS[resolution_preset]
         scale = max(target_h / image.height, target_w / image.width)
