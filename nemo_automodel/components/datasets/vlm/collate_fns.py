@@ -2615,16 +2615,32 @@ def _truncate_token_axis(batch: Dict[str, torch.Tensor], max_length: int) -> Non
     the previous denylist only spared ``pixel_values`` and clipped
     ``image_position_ids`` alongside the text.
 
+    Left padding of a row is dropped before any of its tokens.
+
     Args:
         batch: Collated batch. Token-aligned entries have shape
             ``[batch, sequence]``; media entries keep their own axis 1 and are
-            left untouched.
+            left untouched. ``attention_mask`` is nonzero for tokens, so the
+            leading zeros of a row are its left padding.
         max_length: Maximum number of text tokens to keep.
 
     Raises:
         ValueError: If truncating would drop multimodal placeholder tokens, which
             would leave more image features than positions to scatter them into.
     """
+    # Move left padding behind the text, as far as columns get cut. Cutting the end alone would
+    # remove the end of the answer and keep the padding.
+    attention_mask = batch.get("attention_mask")
+    if isinstance(attention_mask, torch.Tensor) and attention_mask.size(1) > max_length:
+        seq_len = attention_mask.size(1)
+        left_padding = (attention_mask.cumsum(dim=1) == 0).sum(dim=1, keepdim=True)
+        shift = left_padding.clamp(max=seq_len - max_length)
+        order = (torch.arange(seq_len, device=shift.device) + shift) % seq_len
+        for key in _TOKEN_AXIS_KEYS:
+            value = batch.get(key)
+            if isinstance(value, torch.Tensor) and value.shape == attention_mask.shape:
+                batch[key] = value.gather(1, order)
+
     media_marker = batch.get("mm_token_type_ids")
     if isinstance(media_marker, torch.Tensor) and media_marker.dim() >= 2 and media_marker.size(1) > max_length:
         if bool((media_marker[:, max_length:] != 0).any()):

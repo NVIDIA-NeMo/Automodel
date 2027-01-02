@@ -69,6 +69,29 @@ def test_truncating_into_image_tokens_raises():
         _truncate_token_axis(batch, max_length=50)
 
 
+def test_left_padding_goes_before_image_tokens():
+    """Image tokens at the end of a left-padded row stay when the padding is long enough."""
+    batch = _batch(seq=100, patches=64, media_span=slice(60, 90))
+    batch["attention_mask"][:, :55] = 0
+
+    _truncate_token_axis(batch, max_length=50)
+
+    assert batch["input_ids"].tolist() == [list(range(50, 100))]
+    assert torch.equal(batch["labels"], batch["input_ids"])
+    assert batch["attention_mask"].sum() == 45
+    assert batch["mm_token_type_ids"].sum() == 30
+
+
+def test_right_padded_row_keeps_its_first_tokens():
+    """Right padding is not taken for left padding."""
+    batch = _batch(seq=100, patches=64)
+    batch["attention_mask"][:, 45:] = 0
+
+    _truncate_token_axis(batch, max_length=50)
+
+    assert batch["input_ids"].tolist() == [list(range(50))]
+
+
 def test_no_truncation_when_already_short():
     """A batch shorter than max_length is left untouched."""
     batch = _batch(seq=32, patches=64, media_span=slice(0, 4))
