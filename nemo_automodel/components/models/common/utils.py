@@ -31,7 +31,12 @@ from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 
-from nemo_automodel.components.moe.config import DEFAULT_EPLB_MIN_ROUTES_PER_RANK, NcclEpConfig
+from nemo_automodel.components.moe.config import (
+    DEFAULT_EPLB_MIN_ROUTES_PER_RANK,
+    DEFAULT_EPLB_PLANNER,
+    DEFAULT_EPLB_TRANSPORT,
+    NcclEpConfig,
+)
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from nemo_automodel.shared.utils import dtype_from_str
@@ -721,7 +726,7 @@ class BackendConfig:
         eplb_replicas: Temporary expert slots per EP rank for dynamic training load balancing.
             Zero disables planning, transfers and placement state. CUDA training requires BF16, bias-free
             torch_mm experts with blocking flex dispatch or TE GroupedLinear experts with HybridEP
-            and DeepEP transport. Each planned visit uses its current routes.
+            and a transport that accepts compact owner weights. Each plan uses the current routes.
         eplb_trigger: "always" (default) plans every training forward using its current routes,
             including the first visit. "history" selects visits using the previous step's load,
             with a cold first step. Both modes reuse the visit's decision during activation recomputation.
@@ -730,11 +735,11 @@ class BackendConfig:
             planners can register additional names. Set eplb_replicas above zero to enable planning.
         eplb_prewarm_grad_reductions: Prewarm DeepEP gradient-reduction width specializations at
             pool setup using a small view of its communication storage. TE experts also prewarm
-            compact two-projection weight prefetch. Defaults to False.
+            compact two-projection weight prefetch. Other transports skip this DeepEP warmup.
         eplb_transport: Registered weight and gradient transport name. The default "deepep" uses DeepEP 2.6.
             External transports can register additional names. UltraEP transport requires
-            its own planner and a single NVLink domain. With HybridEP dispatch this route needs the HybridEP
-            bindings for token communication and UltraEP for load balancing.
+            its own planner, torch_mm experts and a single NVLink domain. This route uses the HybridEP
+            bindings for token communication when the dispatcher is HybridEP.
         eplb_min_routes_per_rank: Only plan visits whose previous EP-wide mean number of
             valid token-expert assignments per rank strictly exceeds this value. Zero removes
             the traffic floor, leaving the imbalance check and replica limit in effect.
@@ -874,8 +879,8 @@ class BackendConfig:
     dispatcher_num_sms: int = 20
     eplb_replicas: int = 0
     eplb_trigger: Literal["history", "always"] = "always"
-    eplb_planner: str = "ultraep"
-    eplb_transport: str = "deepep"
+    eplb_planner: str = DEFAULT_EPLB_PLANNER
+    eplb_transport: str = DEFAULT_EPLB_TRANSPORT
     eplb_prewarm_grad_reductions: bool = False
     eplb_min_routes_per_rank: int = DEFAULT_EPLB_MIN_ROUTES_PER_RANK
     eplb_min_excess: int = 0
@@ -1122,12 +1127,12 @@ class BackendConfig:
             and self.experts == "te"
             and (
                 self.dispatcher != "hybridep"
-                or self.eplb_transport != "deepep"
+                or self.eplb_transport == "ultraep"
                 or self.te_grouped_tensor
                 or te_quantization is not None
             )
         ):
-            raise ValueError("TE EPLB requires BF16 GroupedLinear, HybridEP dispatch and DeepEP transport")
+            raise ValueError("TE EPLB requires BF16 GroupedLinear, HybridEP dispatch and a compact-weight transport")
         if self.eplb_replicas and (
             self.experts not in ("torch_mm", "te")
             or self.dispatcher not in ("hybridep", "deepep", "uccl_ep", "nccl_ep")

@@ -81,7 +81,9 @@ def _layer(group: dist.ProcessGroup) -> GroupedExpertsDeepEP:
     )
     layer = GroupedExpertsDeepEP(config, backend=backend, dispatcher_backend="hybridep")
     # Only the GPU transport is substituted. Visit accounting and the per-group step hook are real.
-    layer.balancer = lb.VisitBalancer(group, 2, 1, (4, 8), (4, 4), compact_idle=True, alignment=1)
+    layer.balancer = lb.VisitBalancer(
+        group, 2, 1, (4, 8), (4, 4), compact_idle=True, alignment=1, planner=backend.eplb_planner, use_history=True
+    )
     register_step_hook(layer, _update_eplb_layers)
     return layer
 

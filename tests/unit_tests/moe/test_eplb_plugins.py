@@ -15,6 +15,7 @@
 """Exercise registered planners and transports together on CPU."""
 
 from math import prod
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -22,7 +23,9 @@ import torch
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe import eplb
+from nemo_automodel.components.moe import eplb_deepep as lb
 from nemo_automodel.components.moe.eplb_deepep import VisitBalancer, finalize_eplb
+from nemo_automodel.components.moe.eplb_te import prefetch_selected
 
 pytestmark = pytest.mark.cpu_only
 
@@ -90,10 +93,11 @@ def test_plugin_names_and_shared_replica_setting(plugins):
                 register(name, factory)
 
 
-def test_dynamic_routes_owned_snapshots_transport_and_teardown(plugins, monkeypatch):
-    _, make_transport, planners, transports = plugins
-    eplb.register_eplb_transport("other", make_transport)
+@pytest.fixture
+def cpu_group(monkeypatch):
+    """Keep CPU planning, placement, weight packing and gradient staging on the real path."""
     monkeypatch.setattr(torch.cuda, "Event", Mock())
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
     empty = torch.empty
 
     def cpu_empty(*args, **kwargs):
@@ -103,6 +107,17 @@ def test_dynamic_routes_owned_snapshots_transport_and_teardown(plugins, monkeypa
     monkeypatch.setattr(torch, "empty", cpu_empty)
     group = Mock()
     group.size.return_value, group.rank.return_value = 2, 0
+
+    try:
+        yield group
+    finally:
+        finalize_eplb()
+
+
+def test_dynamic_routes_owned_snapshots_transport_and_teardown(plugins, cpu_group):
+    _, make_transport, planners, transports = plugins
+    eplb.register_eplb_transport("other", make_transport)
+    group = cpu_group
 
     def layer(transport):
         return VisitBalancer(
@@ -201,3 +216,114 @@ def test_cleanup_after_one_planner_error(monkeypatch):
         pool.buffer.destroy.assert_called_once()
     native.manager.destroy.assert_called_once()
     assert not lb._pools and not lb._plugin_pools and not lb._ultra_pools
+
+
+@pytest.mark.parametrize("experts", ["te", "torch_mm"])
+def test_only_transport_override_uses_default_planner(plugins, cpu_group, monkeypatch, experts):
+    """A transport receives owner-bank indices, including compact TE rows, without DeepEP."""
+    make_planner, _, _, transports = plugins
+    config = BackendConfig(
+        experts=experts,
+        dispatcher="hybridep",
+        eplb_replicas=1,
+        eplb_transport="dummy",
+        eplb_prewarm_grad_reductions=True,
+    )
+    assert config.eplb_planner == "ultraep"
+    solver = make_planner(cpu_group, 2, 1)
+    solver.grid[1, 0] = 1  # peer requests our second expert
+    monkeypatch.setattr(lb, "_UltraEPPlanner", Mock(return_value=solver))
+    monkeypatch.setattr(lb, "ReplicaPool", Mock(side_effect=AssertionError("unexpected DeepEP allocation")))
+    layer = VisitBalancer(
+        cpu_group,
+        2,
+        1,
+        (2, 4),
+        (2, 2),
+        compact_idle=True,
+        alignment=1,
+        transport=config.eplb_transport,
+        prewarm_grad_reductions=config.eplb_prewarm_grad_reductions,
+    )
+    ids, placement = layer.route(torch.tensor([[3], [0], [1]]), torch.tensor([True, True, False]))
+    assert ids.tolist() == [[2], [0], [-1]]
+    layer.observe(2, torch.tensor([1, 0, 1]), placement, 3)
+    assert placement.touched == (1,) and placement.width == 1
+    owners = tuple(torch.arange(2 * prod(shape), dtype=torch.bfloat16).view(2, *shape) for shape in ((2, 4), (2, 2)))
+    if experts == "te":
+        linears = [SimpleNamespace(weight1=bank[1]) for bank in owners]
+        prefetch_selected(placement, *linears).ticket.wait()
+    else:
+        placement.prefetch(*owners).wait()
+    (transport,) = transports
+    banks, mapping = transport.prefetch_weights.call_args.args
+    assert mapping.tolist() == ([[1], [0]] if experts == "te" else [[3], [1]])
+    for bank, original in zip(banks, owners, strict=True):
+        torch.testing.assert_close(bank, original[1:] if experts == "te" else original)
+    transport.prefetch_weights.return_value.wait.assert_called_once()
+
+    def return_gradient(staging, scratch, mapping):
+        assert mapping.tolist() == [[1], [0]]
+        assert torch.all(staging == 2)
+        scratch[0].add_(3)
+        return done
+
+    done = Mock()
+    transport.reduce_grads.side_effect = return_gradient
+    for projection, bank in enumerate(owners):
+        grad, ticket = placement.reduce_selected(
+            [torch.ones_like(bank[1])], bank[1].shape, torch.full_like(bank[:1], 2), projection
+        )
+        ticket.wait()
+        assert torch.all(grad == 4)
+    assert done.wait.call_count == 2
+
+
+def test_only_planner_override_with_transport_only_deepep(plugins, cpu_group, monkeypatch):
+    """A transport-only DeepEP build works until its own solver is requested."""
+
+    class Buffer:
+        num_nvlink_ranks = 2
+        lb_prefetch_weights = Mock()
+        lb_reduce_grads = Mock()
+        destroy = Mock()
+
+        def __init__(self, group, **kwargs):
+            assert group is cpu_group
+
+    module = SimpleNamespace(
+        EPBuffer=Buffer,
+        topk_idx_t=torch.int32,
+        BufferAllocator=lambda: SimpleNamespace(allocate=lambda shape, dtype: torch.empty(shape, dtype=dtype)),
+        get_num_allocation_alignment=lambda: 128,
+    )
+    monkeypatch.setattr(lb, "safe_import", lambda name: (True, module))
+    monkeypatch.setattr(lb, "safe_import_from", lambda name, attr: (True, vars(module)[attr]))
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda: SimpleNamespace(shared_memory_per_block_optin=65536)
+    )
+    barrier = Mock()
+    monkeypatch.setattr(lb.dist, "barrier", barrier)
+    cfg = BackendConfig(experts="te", dispatcher="hybridep", eplb_replicas=1, eplb_planner="dummy")
+    assert cfg.eplb_transport == "deepep"
+    args = (cpu_group, 2, 1, (2, 4), (2, 2))
+    options = dict(compact_idle=True, alignment=1)
+    layer = VisitBalancer(*args, **options, planner=cfg.eplb_planner)
+    ids, placement = layer.route(torch.tensor([[3], [0], [1]]), torch.tensor([True, True, False]))
+    assert ids.tolist() == [[2], [0], [-1]] and placement.mapping.tolist() == [[3], [-1]]
+    # Selecting a different planner on a cached transport must still validate that planner.
+    with pytest.raises(ImportError, match="lb_get_redundancy_mapping"):
+        VisitBalancer(*args, **options, planner="deepep")
+    barrier.assert_called_once()
+
+
+def test_transport_staging_on_wrong_device_is_closed(plugins, cpu_group, monkeypatch):
+    """A matching pair of staging buffers on another device must fail before the first visit."""
+    _, _, _, transports = plugins
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "meta")
+    with pytest.raises(ValueError, match="staging"):
+        VisitBalancer(
+            cpu_group, 2, 1, (2, 4), (2, 2), compact_idle=True, alignment=1, planner="dummy", transport="dummy"
+        )
+    transports[0].close.assert_called_once()

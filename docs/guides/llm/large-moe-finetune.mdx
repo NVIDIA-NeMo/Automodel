@@ -177,7 +177,7 @@ also stay live for backward. Start small if memory is tight.
   `eplb_trigger: history` to skip planning based on the previous step's
   per-layer load. The first step runs without replicas. Each selected layer
   still uses the current batch to plan the transfers.
-- Set `eplb_prewarm_grad_reductions: true` to compile gradient return kernels
+- Set `eplb_prewarm_grad_reductions: true` to compile DeepEP gradient return kernels
   during setup. This increases startup time and can prevent a compilation
   pause when the number of experts sending weights changes during training.
 
@@ -188,11 +188,20 @@ on the same inputs with EPLB off and on. Balanced workloads may slow down
 because of the extra transfers.
 </Note>
 
+You can replace either backend independently of the token dispatcher.
+On every rank, register a factory with `register_eplb_planner` or
+`register_eplb_transport` from `nemo_automodel.components.moe.eplb` before
+building `BackendConfig`. Set only the corresponding `eplb_planner` or
+`eplb_transport` name. The other setting keeps its default. The built-in
+DeepEP planner needs DeepEP transport. The built-in UltraEP transport
+needs UltraEP's native placement and `torch_mm` experts.
+
 To use the existing Transformer Engine expert layers, select `experts: te`
-with blocking HybridEP dispatch and DeepEP transport. The original experts use
+with blocking HybridEP dispatch. DeepEP and registered transports receive
+only the requested owner weights in compact buffers. The original experts use
 `GroupedLinear`. The temporary experts use TE's `general_grouped_gemm` on
 their own rows. Use BF16, disable `te_grouped_tensor` and choose `none` or
-`combine` for `dispatcher_recompute_cache`. With TE experts,
+`combine` for `dispatcher_recompute_cache`. With TE experts and DeepEP transport,
 `eplb_prewarm_grad_reductions: true` also compiles the compact weight
 prefetch kernels at setup.
 

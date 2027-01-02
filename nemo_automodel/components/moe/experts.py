@@ -29,8 +29,14 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.moe import swiglu_triton
-from nemo_automodel.components.moe.config import DEFAULT_EPLB_MIN_ROUTES_PER_RANK, MoEConfig, NcclEpConfig
-from nemo_automodel.components.moe.eplb_deepep import DeepEPEventGuard, Placement, ReplicaPool, VisitBalancer
+from nemo_automodel.components.moe.config import (
+    DEFAULT_EPLB_MIN_ROUTES_PER_RANK,
+    DEFAULT_EPLB_PLANNER,
+    DEFAULT_EPLB_TRANSPORT,
+    MoEConfig,
+    NcclEpConfig,
+)
+from nemo_automodel.components.moe.eplb_deepep import EPLBEventGuard, Placement, VisitBalancer
 from nemo_automodel.components.moe.megatron.fused_a2a import hybridep_combine_output_cached
 from nemo_automodel.components.moe.megatron.moe_utils import (
     weighted_bias_geglu_impl,
@@ -1586,9 +1592,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         self.config = config
         self.eplb_replicas = backend.eplb_replicas if backend is not None else 0
         self.eplb_prewarm_grad_reductions = backend.eplb_prewarm_grad_reductions if backend is not None else False
-        self.eplb_use_history = backend is None or backend.eplb_trigger == "history"
-        self.eplb_transport = backend.eplb_transport if backend is not None else "deepep"
-        self.eplb_planner = backend.eplb_planner if backend is not None else "deepep"
+        self.eplb_use_history = backend is not None and backend.eplb_trigger == "history"
+        self.eplb_transport = backend.eplb_transport if backend is not None else DEFAULT_EPLB_TRANSPORT
+        self.eplb_planner = backend.eplb_planner if backend is not None else DEFAULT_EPLB_PLANNER
         self.eplb_min_routes_per_rank = (
             backend.eplb_min_routes_per_rank if backend is not None else DEFAULT_EPLB_MIN_ROUTES_PER_RANK
         )
@@ -1967,7 +1973,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             router_weight_already_applied = False
             skip_replica_down = transfer is not None and defer_down_proj and hybridep_combine_output_cached()
         except BaseException:
-            if isinstance(pending, DeepEPEventGuard):
+            if isinstance(pending, EPLBEventGuard):
                 pending.wait_on_error()
             raise
         if transfer is not None:
@@ -2246,9 +2252,9 @@ class GroupedExpertsTE(nn.Module):
         self.config = config
         self.eplb_replicas = backend.eplb_replicas if backend is not None else 0
         self.eplb_prewarm_grad_reductions = backend.eplb_prewarm_grad_reductions if backend is not None else False
-        self.eplb_use_history = backend is None or backend.eplb_trigger == "history"
-        self.eplb_transport = backend.eplb_transport if backend is not None else "deepep"
-        self.eplb_planner = backend.eplb_planner if backend is not None else "deepep"
+        self.eplb_use_history = backend is not None and backend.eplb_trigger == "history"
+        self.eplb_transport = backend.eplb_transport if backend is not None else DEFAULT_EPLB_TRANSPORT
+        self.eplb_planner = backend.eplb_planner if backend is not None else DEFAULT_EPLB_PLANNER
         self.eplb_min_routes_per_rank = (
             backend.eplb_min_routes_per_rank if backend is not None else DEFAULT_EPLB_MIN_ROUTES_PER_RANK
         )
@@ -2638,11 +2644,10 @@ class GroupedExpertsTE(nn.Module):
                 min_routes_per_rank=self.eplb_min_routes_per_rank,
                 min_excess=self.eplb_min_excess,
                 compact_idle=False,
+                compact_weights=True,
                 alignment=4,
                 equal_token_counts=self.dispatcher_equal_token_counts,
             )
-            if self.eplb_prewarm_grad_reductions and isinstance(self.balancer.pool, ReplicaPool):
-                self.balancer.pool.warmup_compact_prefetch(self.num_local_experts)
             if self.eplb_use_history:
                 register_step_hook(self, _update_eplb_layers)
             physical = self.balancer.stride

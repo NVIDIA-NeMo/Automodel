@@ -22,6 +22,10 @@ import torch
 
 from nemo_automodel.shared.utils import dtype_from_str
 
+# Keep the recipe and direct balancer construction on the same pair of backends.
+DEFAULT_EPLB_PLANNER = "ultraep"
+DEFAULT_EPLB_TRANSPORT = "deepep"
+
 # Count valid token-expert assignments, before any replicas are placed.
 DEFAULT_EPLB_MIN_ROUTES_PER_RANK = 16_384
 

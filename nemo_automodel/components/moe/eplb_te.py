@@ -9,7 +9,7 @@ from torch.autograd.function import FunctionCtx
 from torch.distributed.tensor import DTensor
 from torch.utils._python_dispatch import _disable_current_modes
 
-from nemo_automodel.components.moe.eplb_deepep import DeepEPEventGuard, Placement
+from nemo_automodel.components.moe.eplb_deepep import EPLBEventGuard, Placement
 from nemo_automodel.shared.import_utils import safe_import_from
 
 _has_grouped_gemm, _gemm = safe_import_from("transformer_engine.pytorch.cpp_extensions.gemm", "general_grouped_gemm")
@@ -35,8 +35,8 @@ class Transfer:
     def __init__(self, placement: Placement, packed: tuple[torch.Tensor, ...]) -> None:
         self.packed = packed
         ticket = placement.prefetch(packed[0], packed[1], compact=True)
-        if not isinstance(ticket, DeepEPEventGuard):
-            raise RuntimeError("Compact TE expert prefetch requires DeepEP")
+        if not isinstance(ticket, EPLBEventGuard):
+            raise RuntimeError("Expected a pending compact expert weight transfer")
         self.ticket = ticket
 
 

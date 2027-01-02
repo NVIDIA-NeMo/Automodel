@@ -71,7 +71,13 @@ class EPLBTransport(Protocol):
     index_dtype: torch.dtype
 
     def prefetch_weights(self, owners: WeightPair, mapping: torch.Tensor) -> EPLBEvent:
-        """Fill weights at assigned replica slots using the planner's global expert map."""
+        """Fill self.weights using the two supplied owner banks.
+
+        For each nonnegative mapping[r, slot], divmod by owners[0].size(0)
+        gives the source rank and row in both banks. Skip -1 entries.
+        Torch supplies all local experts. TE packs only requested experts,
+        so the bank width and row numbers may change on every visit.
+        """
         ...
 
     def reduce_grads(self, staging: torch.Tensor, scratch: torch.Tensor, mapping: torch.Tensor) -> EPLBEvent:
@@ -79,6 +85,8 @@ class EPLBTransport(Protocol):
 
         mapping[r, slot] is -1 or owner_rank * scratch.size(0) + compact_row.
         scratch is pre-seeded with the local gradients of touched experts.
+        Add every mapped slot, including repeated destinations. All ranks
+        participate even when their own slots are empty.
         """
         ...
 

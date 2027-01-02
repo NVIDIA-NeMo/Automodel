@@ -31,7 +31,11 @@ from torch.autograd.function import FunctionCtx
 from torch.utils._python_dispatch import _disable_current_modes
 
 from nemo_automodel.components.moe import eplb
-from nemo_automodel.components.moe.config import DEFAULT_EPLB_MIN_ROUTES_PER_RANK
+from nemo_automodel.components.moe.config import (
+    DEFAULT_EPLB_MIN_ROUTES_PER_RANK,
+    DEFAULT_EPLB_PLANNER,
+    DEFAULT_EPLB_TRANSPORT,
+)
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 
 if TYPE_CHECKING:
@@ -43,8 +47,8 @@ if TYPE_CHECKING:
     from nemo_automodel.components.moe.eplb_transfer import GradReturn, WeightPointers
 
 
-class DeepEPEventGuard:
-    """Order an outstanding DeepEP LB launch before unwinding its compute stream."""
+class EPLBEventGuard:
+    """Order an outstanding replica transfer before unwinding its compute stream."""
 
     def __init__(self, tensor: torch.Tensor) -> None:
         self.stream = torch.cuda.current_stream(tensor.device) if tensor.is_cuda else None
@@ -152,7 +156,7 @@ def compact_indices(
 
 
 class _UltraEPPlanner:
-    """Share the solver across serialized visits. DeepEP owns all model-sized buffers."""
+    """Share only the solver across serialized visits. The transport owns replica buffers."""
 
     def __init__(self, group: dist.ProcessGroup, local: int, slots: int) -> None:
         # UltraEP 1.1, csrc/kernels/placement.cu. Quota solver workspace per domain.
@@ -169,7 +173,7 @@ class _UltraEPPlanner:
         )
         if self.manager.nvl_domain_size != group.size() or self.manager.rank != group.rank():
             self.manager.destroy()
-            raise ValueError("UltraEP and DeepEP must share the same single NVLink domain and EP rank order")
+            raise ValueError("UltraEP and the transport must share the same single NVLink domain and EP rank order")
         self.scratch = self.manager.empty_placement()
         self.local = local
         self.slots = slots
@@ -246,6 +250,7 @@ class _PluginPool:
             self.weights, self.grads = backend.weights, backend.grads
             if self.index_dtype not in (torch.int32, torch.int64):
                 raise ValueError("EPLB transport index_dtype must be int32 or int64")
+            device = torch.device(torch.cuda.current_device())
             for shape, weight, grad in zip((up, down), self.weights, self.grads, strict=True):
                 if (
                     weight.shape != (slots, *shape)
@@ -255,7 +260,7 @@ class _PluginPool:
                     or grad.dtype != torch.float32
                     or not grad.is_contiguous()
                     or grad.device != weight.device
-                    or weight.device != self.weights[0].device
+                    or weight.device != device
                 ):
                     raise ValueError("Invalid EPLB transport staging tensors")
             self.buffer = _PluginBuffer(backend)
@@ -299,7 +304,7 @@ class ReplicaPool:
     def __init__(self, group: dist.ProcessGroup, slots: int, up: tuple[int, int], down: tuple[int, int]) -> None:
         available, deep_ep = safe_import("deep_ep")
         supported, buffer_type = safe_import_from("deep_ep", "EPBuffer")
-        required = {"lb_get_redundancy_mapping", "lb_prefetch_weights", "lb_reduce_grads"}
+        required = {"lb_prefetch_weights", "lb_reduce_grads"}
         if not available or not supported or not required.issubset(vars(buffer_type)):
             raise ImportError("DeepEP EPLB transport requires DeepEP 2.6 with EPBuffer and BufferAllocator")
         self.planners: dict[tuple[str, int], eplb.EPLBPlanner] = {}
@@ -324,6 +329,13 @@ class ReplicaPool:
         self.rank = group.rank() % self.domain
         self.host = torch.empty((self.domain, slots), dtype=torch.int32, device="cpu", pin_memory=True)
         self.ready = torch.cuda.Event()
+
+    @staticmethod
+    def require_planner() -> None:
+        """Check the optional DeepEP solver only when it was selected, even on a pool cache hit."""
+        supported, buffer_type = safe_import_from("deep_ep", "EPBuffer")
+        if not supported or "lb_get_redundancy_mapping" not in vars(buffer_type):
+            raise ImportError("eplb_planner='deepep' requires EPBuffer.lb_get_redundancy_mapping")
 
     def warmup_compact_prefetch(self, local: int) -> None:
         """Compile the two-projection prefetch for compact TE source widths once per shared pool."""
@@ -471,7 +483,7 @@ class Placement:
         weight_grad: torch.Tensor,
         replica_grad: torch.Tensor | None,
         projection: int,
-    ) -> tuple[torch.Tensor, DeepEPEventGuard]:
+    ) -> tuple[torch.Tensor, EPLBEventGuard]:
         """Start a projection's return before computing the input gradient.
 
         The shared staging tensors must not retain the autograd graph of a
@@ -487,7 +499,7 @@ class Placement:
         shape: torch.Size,
         replica_grad: torch.Tensor | None,
         projection: int,
-    ) -> tuple[torch.Tensor, DeepEPEventGuard]:
+    ) -> tuple[torch.Tensor, EPLBEventGuard]:
         """Accumulate remote contributions into the selected local gradients in compact order."""
         if self.reduction is None or len(sources) != len(self.touched):
             raise RuntimeError("Missing EPLB reduction layout")
@@ -506,22 +518,22 @@ class Placement:
             sources.extend(replica_grad.unbind())
         if destinations:
             torch._foreach_copy_(destinations, sources)
-        done = DeepEPEventGuard(staging)
+        done = EPLBEventGuard(staging)
         done.event = self.pool.buffer.lb_reduce_grads(staging, scratch, self.reduction)
         return rows, done
 
     def prefetch(
         self, up: torch.Tensor, down: torch.Tensor, *, compact: bool = False
-    ) -> EventOverlap | DeepEPEventGuard | None:
+    ) -> EventOverlap | EPLBEventGuard | None:
         """Start the two-weight transfer once per forward visit."""
         if self.copies is not None:
             return None
         if up.dtype != torch.bfloat16 or down.dtype != torch.bfloat16:
-            raise ValueError("DeepEP expert replication requires BF16 computation")
+            raise ValueError("Expert replication requires BF16 computation")
         with _disable_current_modes(), torch.no_grad():
             if self.native_plan is not None:
                 return self.pool.transfer.prefetch(self.native_plan, up, down, self.weight_pointers)
-            pending = DeepEPEventGuard(up)
+            pending = EPLBEventGuard(up)
             mapping = self.reduction if compact else self.mapping
             if mapping is None:
                 raise RuntimeError("Compact prefetch requires a resolved gradient map")
@@ -537,7 +549,7 @@ class Placement:
         counts: torch.Tensor,
         activate: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
         skip_down: bool,
-        pending: EventOverlap | DeepEPEventGuard | None,
+        pending: EventOverlap | EPLBEventGuard | None,
     ) -> torch.Tensor:
         """Overlap the two-weight prefetch with the owner gate/up GEMM.
 
@@ -563,7 +575,7 @@ class Placement:
                 up, down = _BothWeights.apply(up, down, pair)
             y = _Projection.apply(x, up, owner, replica, self, 0, pending, False, pair)
         except BaseException:
-            if isinstance(pending, DeepEPEventGuard):
+            if isinstance(pending, EPLBEventGuard):
                 pending.wait_on_error()
             raise
         hidden = activate(y, probs)
@@ -577,7 +589,7 @@ def _projection_rows(
     placement: Placement,
     replica_offsets: torch.Tensor | None,
     projection: int,
-    pending: EventOverlap | DeepEPEventGuard | None = None,
+    pending: EventOverlap | EPLBEventGuard | None = None,
     skip: bool = False,
     *,
     transpose: bool = False,
@@ -678,7 +690,7 @@ class _Projection(torch.autograd.Function):
         replica: torch.Tensor | None,
         placement: Placement,
         projection: int,
-        pending: EventOverlap | DeepEPEventGuard | None,
+        pending: EventOverlap | EPLBEventGuard | None,
         skip: bool,
         pair: _Pair | None,
     ) -> torch.Tensor:
@@ -764,10 +776,11 @@ class VisitBalancer:
         compact_idle: bool,
         alignment: int,
         equal_token_counts: bool = False,
-        planner: str = "deepep",
-        transport: str = "deepep",
-        use_history: bool = True,
+        planner: str = DEFAULT_EPLB_PLANNER,
+        transport: str = DEFAULT_EPLB_TRANSPORT,
+        use_history: bool = False,
         prewarm_grad_reductions: bool = False,
+        compact_weights: bool = False,
         min_routes_per_rank: int = DEFAULT_EPLB_MIN_ROUTES_PER_RANK,
         min_excess: int = 0,
     ) -> None:
@@ -783,6 +796,8 @@ class VisitBalancer:
             raise ValueError("UltraEP requires at most 72 ranks, 512 experts and 512 slots per NVLink domain")
         if slots > local:
             raise ValueError("eplb_replicas must not exceed the owner count per rank")
+        if planner == "deepep":
+            ReplicaPool.require_planner()
         key = (group, slots, up, down)
         self.weight_pointers: WeightPointers | None = None
         self.planner: eplb.EPLBPlanner | None = None
@@ -795,19 +810,19 @@ class VisitBalancer:
             self.pool = _ultra_pools[key, local]
             self.weight_pointers = WeightPointers()
         else:
+            deep_pool = None
             if transport == "deepep":
                 if key not in _pools:
                     _pools[key] = ReplicaPool(*key)
-                self.pool = _pools[key]
+                deep_pool = _pools[key]
+                self.pool = deep_pool
             else:
-                if prewarm_grad_reductions:
-                    raise ValueError("Gradient prewarm is specific to DeepEP transport")
                 if (transport, key) not in _plugin_pools:
                     _plugin_pools[transport, key] = _PluginPool(transport, *key)
                 self.pool = _plugin_pools[transport, key]
             if planner != "deepep":
                 if self.pool.domain != group.size():
-                    raise ValueError("UltraEP planning requires a single NVLink domain")
+                    raise ValueError(f"Planner {planner!r} requires a single NVLink domain with DeepEP transport")
                 plan_key = (planner, local)
                 if plan_key not in self.pool.planners:
                     self.pool.planners[plan_key] = (
@@ -816,8 +831,10 @@ class VisitBalancer:
                         else _PluginPlanner(planner, group, local, slots)
                     )
                 self.planner = self.pool.planners[plan_key]
-            if prewarm_grad_reductions:
-                self.pool.warmup_grad_reductions(local)
+            if deep_pool is not None and prewarm_grad_reductions:
+                deep_pool.warmup_grad_reductions(local)
+                if compact_weights:
+                    deep_pool.warmup_compact_prefetch(local)
         self.use_history = use_history
         self.min_routes_per_rank = min_routes_per_rank
         self.min_excess = min_excess

@@ -422,7 +422,18 @@ def _short_visits_worker(rank, rendezvous):
             ),
         ):
             fixed, ragged = [
-                lb.VisitBalancer(group, 1, 1, (1, 1), (1, 1), compact_idle=True, alignment=1, equal_token_counts=equal)
+                lb.VisitBalancer(
+                    group,
+                    1,
+                    1,
+                    (1, 1),
+                    (1, 1),
+                    compact_idle=True,
+                    alignment=1,
+                    equal_token_counts=equal,
+                    planner="deepep",
+                    use_history=True,
+                )
                 for equal in (True, False)
             ]
 
@@ -499,7 +510,7 @@ def test_planner_rejects_histogram_larger_than_device_shared_memory(monkeypatch:
     gpu = SimpleNamespace(shared_memory_per_block_optin=232448)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda: gpu)
     with pytest.raises(ValueError, match="262144 bytes of shared memory"):
-        VisitBalancer(group, 256, 4, (2, 4), (2, 2), compact_idle=True, alignment=4)
+        VisitBalancer(group, 256, 4, (2, 4), (2, 2), compact_idle=True, alignment=4, planner="deepep")
 
 
 @pytest.mark.cpu_only
@@ -552,8 +563,11 @@ def test_ultraep_planner_shared_scratch_private_routes(monkeypatch: pytest.Monke
     monkeypatch.setattr(lb, "safe_import_from", optional)
 
     def layer(planner):
-        return lb.VisitBalancer(group, 2, 1, (2, 4), (2, 2), planner=planner, compact_idle=True, alignment=4)
+        return lb.VisitBalancer(
+            group, 2, 1, (2, 4), (2, 2), planner=planner, compact_idle=True, alignment=4, use_history=True
+        )
 
+    monkeypatch.setattr(lb.ReplicaPool, "require_planner", Mock())
     layer("deepep")
     optional.assert_not_called()
     first, second = layer("ultraep"), layer("ultraep")
@@ -955,10 +969,11 @@ def test_grad_prewarm_only_on_opted_in_deepep_pool(monkeypatch):
     )
     args = (group, 4, 2, (8, 16), (8, 8))
     options = dict(compact_idle=True, alignment=1)
-    lb.VisitBalancer(*args, **options)
+    lb.VisitBalancer(*args, **options, planner="deepep")
     pool.warmup_grad_reductions.assert_not_called()
-    lb.VisitBalancer(*args, **options, prewarm_grad_reductions=True)
+    lb.VisitBalancer(*args, **options, planner="deepep", prewarm_grad_reductions=True, compact_weights=True)
     make_pool.assert_called_once()
+    pool.warmup_compact_prefetch.assert_called_once_with(4)
     pool.warmup_grad_reductions.assert_called_once_with(4)
     lb.VisitBalancer(*args, **options, transport="ultraep", planner="ultraep", prewarm_grad_reductions=True)
     pool.warmup_grad_reductions.assert_called_once_with(4)
@@ -1103,7 +1118,7 @@ def test_reduction_orders_dx_failure(monkeypatch):
 def test_error_wait_restores_launch_stream(monkeypatch):
     from contextlib import contextmanager
 
-    from nemo_automodel.components.moe.eplb_deepep import DeepEPEventGuard
+    from nemo_automodel.components.moe.eplb_deepep import EPLBEventGuard
 
     streams = [17]
     waits = []
@@ -1118,7 +1133,7 @@ def test_error_wait_restores_launch_stream(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: streams[-1])
     monkeypatch.setattr(torch.cuda, "stream", use)
-    ticket = DeepEPEventGuard(SimpleNamespace(is_cuda=True, device="cuda:0"))
+    ticket = EPLBEventGuard(SimpleNamespace(is_cuda=True, device="cuda:0"))
     ticket.event = SimpleNamespace(wait=lambda: waits.append(streams[-1]))
     with use(23):
         ticket.wait_on_error()

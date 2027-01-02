@@ -4431,6 +4431,8 @@ def _local_visit_balancer(local: int, slots: int = 1, equal_rows: bool = False) 
         compact_idle=True,
         alignment=1,
         equal_token_counts=equal_rows,
+        planner="deepep",
+        use_history=True,
     )
 
 
