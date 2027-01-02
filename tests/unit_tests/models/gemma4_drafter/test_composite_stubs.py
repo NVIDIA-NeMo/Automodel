@@ -219,6 +219,7 @@ class _StubDrafter(nn.Module):
             self.config = types.SimpleNamespace()  # no backbone_hidden_size attr
 
         self.calls: list[dict] = []
+        self.serving_backend: str = "hf"
 
     def get_input_embeddings(self):
         return self.embed_tokens
@@ -308,6 +309,29 @@ class TestInit:
         d = _StubDrafter(hidden=4, backbone_hidden=8, with_backbone_attr=False)
         # No assert when the drafter config has no ``backbone_hidden_size``.
         Gemma4WithDrafter(b, d)
+
+    def test_serving_backend_validation_and_propagation(self):
+        from typing import cast
+
+        from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterServingBackend
+
+        d = _StubDrafter()
+        comp = Gemma4WithDrafter(_StubBase(), d, serving_backend="vllm")
+        assert comp.serving_backend == "vllm"
+        assert d.serving_backend == "vllm"
+
+        preconfigured = _StubDrafter()
+        preconfigured.serving_backend = "vllm"
+        preserved = Gemma4WithDrafter(_StubBase(), preconfigured)
+        assert preserved.serving_backend == "vllm"
+        preserved.serving_backend = "hf"
+        assert preconfigured.serving_backend == "hf"
+
+        bad_backend = cast(Gemma4DrafterServingBackend, "trtllm")
+        with pytest.raises(ValueError, match="serving_backend"):
+            Gemma4WithDrafter(_StubBase(), _StubDrafter(), serving_backend=bad_backend)
+        with pytest.raises(ValueError, match="serving_backend"):
+            preserved.serving_backend = bad_backend
 
 
 # ---------------------------------------------------------------------------
@@ -436,6 +460,26 @@ class TestForwardK2:
             expected_embed = b.embed_tokens(shifted)
         ie1_tokens = d.calls[1]["inputs_embeds"][..., :8].detach()
         torch.testing.assert_close(ie1_tokens, expected_embed)
+
+    def test_vllm_serving_backend_shifts_drafter_query_positions_across_rounds(self):
+        b = _StubBase(vocab=16, hidden=8)
+        d = _StubDrafter(vocab=16, hidden=4, backbone_hidden=8)
+        comp = Gemma4WithDrafter(b, d, drafter_num_steps=3, serving_backend="vllm")
+
+        ids = torch.randint(1, 16, (2, 5))
+        comp(input_ids=ids)
+        assert b.last_forward_kwargs["position_ids"] is None
+        expected_default = torch.tensor([[0, 0, 1, 2, 3]])
+        for k in range(3):
+            torch.testing.assert_close(d.calls[k]["position_ids"], expected_default)
+
+        d.calls.clear()
+        explicit_pos = torch.tensor([[0, 0, 0, 1, 2], [4, 5, 6, 7, 8]])
+        comp(input_ids=ids, position_ids=explicit_pos)
+        assert b.last_forward_kwargs["position_ids"] is explicit_pos
+        expected_explicit = torch.tensor([[0, 0, 0, 0, 1], [4, 4, 5, 6, 7]])
+        for k in range(3):
+            torch.testing.assert_close(d.calls[k]["position_ids"], expected_explicit)
 
 
 class TestForwardErrors:
@@ -606,6 +650,15 @@ class TestFromPretrainedGuards:
         with pytest.raises(ValueError, match="bfloat16"):
             Gemma4WithDrafter.from_pretrained(base_path="x", drafter_path="y", torch_dtype="float32")
 
+    def test_bad_serving_backend_rejected(self):
+        from typing import cast
+
+        from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterServingBackend
+
+        bad_backend = cast(Gemma4DrafterServingBackend, "trtllm")
+        with pytest.raises(ValueError, match="serving_backend"):
+            Gemma4WithDrafter.from_pretrained(base_path="x", drafter_path="y", serving_backend=bad_backend)
+
     def test_cp_mesh_size_gt_one_rejected(self):
         """Context parallelism (cp axis > 1) is incompatible with the
         shared_kv_states path; the guard runs before any HF load."""
@@ -732,3 +785,12 @@ class TestFromPretrainedHappyPath:
         Gemma4WithDrafter.from_pretrained(base_path="x", drafter_path="y", freeze_config=fc)
         assert captured["image_kwargs"]["freeze_config"] is fc
         assert captured["causal_kwargs"]["freeze_config"] is None
+
+    def test_serving_backend_propagates_to_composite_and_drafter(self, monkeypatch):
+        captured: dict = {}
+        b = _StubBase()
+        d = _StubDrafter()
+        self._patch_loaders(monkeypatch, b, d, captured)
+        comp = Gemma4WithDrafter.from_pretrained(base_path="x", drafter_path="y", serving_backend="vllm")
+        assert comp.serving_backend == "vllm"
+        assert d.serving_backend == "vllm"

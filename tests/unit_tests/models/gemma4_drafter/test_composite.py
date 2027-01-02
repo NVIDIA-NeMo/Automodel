@@ -289,37 +289,58 @@ class TestCompositeForward:
         assert comp.drafter_num_steps == 2
 
 
-def _serve_drafter(comp, ids, num_steps):
+def _serve_drafter(
+    comp: Gemma4WithDrafter,
+    ids: torch.Tensor,
+    num_steps: int,
+    *,
+    serving_backend: str = "hf",
+    position_offset: int = 0,
+) -> list[torch.Tensor]:
     """Draft from every prefix the way HF assisted generation and vLLM do.
 
     After the target sampled ``ids[:, i]`` from its hidden state at ``i - 1``, its KV cache ends at
-    ``i - 1``. The unmodified HF drafter then takes one query at position ``i``.
+    ``i - 1``. HF queries from position ``i`` over ``sliding_window + 1`` keys; vLLM queries from
+    position ``i - 1`` over ``sliding_window`` keys across every draft round.
 
     Args:
         comp: ``Gemma4WithDrafter`` whose sub-models are used.
-        ids: Token ids of shape ``[1, sequence]`` without padding.
+        ids: Tensor of shape ``[1, sequence]`` containing unpadded token ids.
         num_steps: Number of teacher-forced draft steps per prefix.
+        serving_backend: ``"hf"`` or ``"vllm"`` serving contract to simulate.
+        position_offset: RoPE offset added when comparing unpadded serving to implicit left-padding.
 
     Returns:
-        One tensor per step of shape ``[sequence - 1, vocab]``; row ``i - 1`` is drafted from token ``i``.
-        Rows without a teacher-forced input token are NaN.
+        List of ``num_steps`` tensors, each of shape ``[sequence - 1, vocab]``; row ``i - 1`` is
+        drafted from token ``i``, with ``NaN`` past the teacher-forced tail.
     """
     from transformers.models.gemma4_assistant.modeling_gemma4_assistant import Gemma4AssistantForCausalLM
 
     hf_drafter = Gemma4AssistantForCausalLM(comp.drafter.config).to(device=ids.device, dtype=comp.drafter.dtype).eval()
     hf_drafter.load_state_dict(comp.drafter.state_dict())
+    window = comp.drafter.config.get_text_config().sliding_window
     seq = ids.shape[1]
-    base_out = comp.base(input_ids=ids, output_hidden_states=True, return_shared_kv_states=True)
+    base_pos = (
+        torch.arange(seq, device=ids.device, dtype=torch.long).unsqueeze(0) + position_offset
+        if position_offset
+        else None
+    )
+    base_out = comp.base(input_ids=ids, position_ids=base_pos, output_hidden_states=True, return_shared_kv_states=True)
     embed = comp.base.get_input_embeddings()
     steps = [torch.full((seq - 1, embed.weight.shape[0]), float("nan"), device=ids.device) for _ in range(num_steps)]
     for i in range(1, seq):
-        # As after a prefill, pass every key before the query and let the HF mask apply the window.
-        kv = {name: tuple(state[:, :, :i] for state in states) for name, states in base_out.shared_kv_states.items()}
+        start = max(0, i - window) if serving_backend == "vllm" else 0
+        kv = {
+            name: tuple(state[:, :, (start if name == "sliding_attention" else 0) : i] for state in states)
+            for name, states in base_out.shared_kv_states.items()
+        }
         hidden = base_out.hidden_states[-1][:, i - 1 : i]
+        q_pos = position_offset + (i - 1 if serving_backend == "vllm" else i)
+        query_pos = torch.tensor([[q_pos]], device=ids.device)
         for k in range(min(num_steps, seq - i)):
             out = hf_drafter(
                 inputs_embeds=torch.cat([embed(ids[:, i + k : i + k + 1]), hidden], dim=-1),
-                position_ids=torch.tensor([[i]], device=ids.device),
+                position_ids=query_pos,
                 shared_kv_states=kv,
             )
             steps[k][i - 1] = out.logits[0, 0].float()
@@ -359,6 +380,94 @@ def test_training_forward_matches_serving(device_and_dtype, attn_implementation,
         torch.testing.assert_close(train_logits[0, 1 : 1 + valid].float(), serve_logits[:valid], **tolerance)
 
 
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize("padding_mode", ["none", "right", "left", "left_explicit_pos"])
+def test_vllm_training_forward_matches_serving(
+    device_and_dtype: tuple[torch.device, torch.dtype],
+    attn_implementation: str,
+    padding_mode: str,
+) -> None:
+    device, dtype = device_and_dtype
+    torch.manual_seed(0)
+    base, base_text_cfg = _build_tiny_base(device, dtype)
+    drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
+    drafter.set_attn_implementation(attn_implementation)
+    comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=3, serving_backend="vllm")
+    seq = 14
+    assert seq > drafter.config.get_text_config().sliding_window + 2
+    ids = _input_ids(base_text_cfg, device, seq=seq)
+    pad, offset, position_offset = 3, 0, 0
+    batch, mask, pos = ids, None, None
+    if padding_mode == "right":
+        batch = torch.cat([ids, ids.new_zeros(1, pad)], dim=1)
+        mask = torch.cat([torch.ones_like(ids), ids.new_zeros(1, pad)], dim=1)
+    elif padding_mode in ("left", "left_explicit_pos"):
+        offset = pad
+        batch = torch.cat([ids.new_zeros(1, pad), ids], dim=1)
+        mask = torch.cat([ids.new_zeros(1, pad), torch.ones_like(ids)], dim=1)
+        if padding_mode == "left_explicit_pos":
+            pos = (mask.cumsum(dim=-1) - 1).clamp_min(0)
+        else:
+            position_offset = pad
+
+    with torch.no_grad():
+        trained = comp(input_ids=batch, attention_mask=mask, position_ids=pos).drafter_logits
+        served = _serve_drafter(comp, ids, num_steps=3, serving_backend="vllm", position_offset=position_offset)
+
+    tolerance = {} if dtype == torch.float32 else {"atol": 5e-2, "rtol": 5e-2}
+    assert len(trained) == len(served) == 3
+    for k, (train_logits, serve_logits) in enumerate(zip(trained, served, strict=True)):
+        valid = seq - 1 - k
+        assert torch.isfinite(train_logits).all()
+        torch.testing.assert_close(
+            train_logits[0, offset + 1 : offset + 1 + valid].float(), serve_logits[:valid], **tolerance
+        )
+
+
+@pytest.mark.parametrize("accepted_drafts", [0, 1])
+def test_vllm_training_matches_post_rejection_cache_rollback(
+    device_and_dtype: tuple[torch.device, torch.dtype],
+    accepted_drafts: int,
+) -> None:
+    from transformers.models.gemma4_assistant.modeling_gemma4_assistant import Gemma4AssistantForCausalLM
+
+    device, dtype = device_and_dtype
+    torch.manual_seed(0)
+    base, base_text_cfg = _build_tiny_base(device, dtype)
+    drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
+    num_steps = 3
+    comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=num_steps, serving_backend="vllm")
+    hf_drafter = Gemma4AssistantForCausalLM(drafter.config).to(device=device, dtype=dtype).eval()
+    hf_drafter.load_state_dict(drafter.state_dict())
+
+    window = drafter.config.get_text_config().sliding_window
+    t_next = window + 1 + accepted_drafts
+    accepted_seq = _input_ids(base_text_cfg, device, seq=t_next + num_steps)
+    speculative_seq = accepted_seq[:, : window + num_steps + 1].clone()
+    speculative_seq[:, t_next:] = (speculative_seq[:, t_next:] + 7) % base_text_cfg.vocab_size
+
+    with torch.no_grad():
+        spec_base_out = base(input_ids=speculative_seq, output_hidden_states=True, return_shared_kv_states=True)
+        start = max(0, t_next - window)
+        rolled_back_kv = {
+            name: tuple(state[:, :, (start if name == "sliding_attention" else 0) : t_next] for state in states)
+            for name, states in spec_base_out.shared_kv_states.items()
+        }
+        hidden = spec_base_out.hidden_states[-1][:, t_next - 1 : t_next]
+        query_pos = torch.tensor([[t_next - 1]], device=device)
+        embed = base.get_input_embeddings()
+        trained = comp(input_ids=accepted_seq).drafter_logits
+        tolerance = {} if dtype == torch.float32 else {"atol": 5e-2, "rtol": 5e-2}
+        for k in range(num_steps):
+            out = hf_drafter(
+                inputs_embeds=torch.cat([embed(accepted_seq[:, t_next + k : t_next + k + 1]), hidden], dim=-1),
+                position_ids=query_pos,
+                shared_kv_states=rolled_back_kv,
+            )
+            torch.testing.assert_close(trained[k][0, t_next].float(), out.logits[0, 0].float(), **tolerance)
+            hidden = out.last_hidden_state
+
+
 def test_drafter_logits_do_not_depend_on_later_tokens(composite):
     """A drafter that sees the token it must predict trains to a low loss and drafts badly when served."""
     comp, base_text_cfg, _, device, _ = composite
@@ -372,20 +481,49 @@ def test_drafter_logits_do_not_depend_on_later_tokens(composite):
     assert not torch.allclose(actual[:, 7:], expected[:, 7:])
 
 
-def test_left_padding_keeps_drafter_loss_and_gradients_finite(device_and_dtype):
+@pytest.mark.parametrize("serving_backend", ["hf", "vllm"])
+def test_left_padding_keeps_drafter_loss_and_gradients_finite(device_and_dtype, serving_backend):
     """Queries that see no real target KV must not turn the softmax into NaN."""
     device, dtype = device_and_dtype
     torch.manual_seed(0)
     base, base_text_cfg = _build_tiny_base(device, dtype)
     drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
     drafter.set_attn_implementation("sdpa")
-    comp = Gemma4WithDrafter(base, drafter)
+    comp = Gemma4WithDrafter(base, drafter, drafter_num_steps=2, serving_backend=serving_backend)
     ids = _input_ids(base_text_cfg, device, seq=6)
     mask = torch.tensor([[0, 0, 1, 1, 1, 1]], device=device)
-    logits = comp(input_ids=ids, attention_mask=mask).drafter_logits[0]
-    logits.float().logsumexp(-1).sum().backward()
-    assert torch.isfinite(logits).all()
-    assert all(torch.isfinite(p.grad).all() for p in drafter.parameters() if p.grad is not None)
+    drafter_logits = comp(input_ids=ids, attention_mask=mask).drafter_logits
+    loss = sum(step_logits.float().logsumexp(-1).sum() for step_logits in drafter_logits)
+    loss.backward()
+    assert all(torch.isfinite(step_logits).all() for step_logits in drafter_logits)
+    assert drafter.post_projection.weight.grad is not None and torch.any(drafter.post_projection.weight.grad != 0)
+    assert all(torch.isfinite(p.grad).all() for p in comp.parameters() if p.grad is not None)
+
+
+def test_vllm_sliding_window_backward_zeros_evicted_key_gradient(
+    device_and_dtype: tuple[torch.device, torch.dtype],
+) -> None:
+    device, dtype = device_and_dtype
+    torch.manual_seed(0)
+    _, base_text_cfg = _build_tiny_base(device, dtype)
+    drafter, _ = _build_tiny_drafter(base_text_cfg, device, dtype)
+    window = drafter.config.get_text_config().sliding_window
+    seq = window + 2
+    inputs_embeds = torch.randn(1, seq, 2 * base_text_cfg.hidden_size, device=device, dtype=dtype)
+    full_k = torch.randn(1, 1, seq, 16, device=device, dtype=dtype)
+    full_v = torch.randn(1, 1, seq, 16, device=device, dtype=dtype)
+    slide_k = torch.randn(1, 1, seq, 16, device=device, dtype=dtype)
+
+    for backend, expect_key0_grad in (("vllm", False), ("hf", True)):
+        slide_v = torch.randn(1, 1, seq, 16, device=device, dtype=dtype, requires_grad=True)
+        drafter.zero_grad(set_to_none=True)
+        drafter.serving_backend = backend
+        kv = {"full_attention": (full_k, full_v), "sliding_attention": (slide_k, slide_v)}
+        drafter(inputs_embeds=inputs_embeds, shared_kv_states=kv).logits[0, window + 1].float().sum().backward()
+        assert slide_v.grad is not None
+        assert bool(torch.any(slide_v.grad[:, :, 0] != 0)) is expect_key0_grad
+        assert torch.any(slide_v.grad[:, :, 1 : window + 1] != 0)
+        assert not torch.any(slide_v.grad[:, :, window + 1 :] != 0)
 
 
 def test_drafter_rejects_attention_without_an_explicit_mask(composite):

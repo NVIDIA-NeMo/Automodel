@@ -23,6 +23,7 @@ registry.
 """
 
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 import torch
 
@@ -33,6 +34,9 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     reject_unsupported_tie_word_embeddings,
 )
 from nemo_automodel.shared.import_utils import UnavailableError, safe_import_from
+
+Gemma4DrafterServingBackend = Literal["hf", "vllm"]
+_VALID_SERVING_BACKENDS: tuple[str, ...] = get_args(Gemma4DrafterServingBackend)
 
 _GEMMA4_ASSISTANT_MSG = "transformers.models.gemma4_assistant is not available."
 _GEMMA4_ASSISTANT_MODELING = "transformers.models.gemma4_assistant.modeling_gemma4_assistant"
@@ -98,9 +102,18 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
         tie_word_embeddings_support: TieSupport = TieSupport.TIED_ONLY
         _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
 
-        def __init__(self, config: Gemma4AssistantConfig, *, logits_dtype: torch.dtype | None = None):
+        def __init__(
+            self,
+            config: Gemma4AssistantConfig,
+            *,
+            logits_dtype: torch.dtype | None = None,
+            serving_backend: Gemma4DrafterServingBackend = "hf",
+        ) -> None:
+            if serving_backend not in _VALID_SERVING_BACKENDS:
+                raise ValueError(f"serving_backend must be one of {_VALID_SERVING_BACKENDS}, got {serving_backend!r}.")
             reject_unsupported_tie_word_embeddings(type(self), config)
             super().__init__(config)
+            self._serving_backend: Gemma4DrafterServingBackend = serving_backend
             self.lm_head = LMHead.from_linear(self.lm_head, logits_dtype=logits_dtype)
             if self.masked_embedding is not None:
                 # Reuse the initialized HF centroids and token ordering so the state dict is unchanged.
@@ -110,6 +123,17 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
                 full_vocab_head.logits_dtype = logits_dtype
                 self.masked_embedding = full_vocab_head
             self.tie_weights()
+
+        @property
+        def serving_backend(self) -> Gemma4DrafterServingBackend:
+            """Serving contract (``"hf"`` or ``"vllm"``) matched by training attention masks."""
+            return self._serving_backend
+
+        @serving_backend.setter
+        def serving_backend(self, value: Gemma4DrafterServingBackend) -> None:
+            if value not in _VALID_SERVING_BACKENDS:
+                raise ValueError(f"serving_backend must be one of {_VALID_SERVING_BACKENDS}, got {value!r}.")
+            self._serving_backend = value
 
         def create_attention_masks(
             self,
@@ -123,20 +147,25 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
             ends before it. A training forward passes one query per token and the KV of the whole
             sequence, so the same masks would expose future tokens. Query ``i`` holds token ``i``,
             which the target has not processed yet at serving time, so it may attend only to KV
-            positions ``j < i``. In sliding layers it sees the newest ``sliding_window + 1`` of them,
-            because the HF mask counts an inclusive distance from the newest key, not from the query.
+            positions ``j < i``. In sliding layers, ``serving_backend="hf"`` keeps the newest
+            ``sliding_window + 1`` keys (inclusive distance from the newest key), whereas
+            ``serving_backend="vllm"`` keeps the newest ``sliding_window`` keys (matching vLLM
+            ``>=0.21.0`` V1 ``Gemma4Proposer`` with FlashAttention ``(sliding_window - 1, 0)``).
             A query without any visible position attends to itself, which keeps the softmax finite.
 
             Args:
-                inputs_embeds: Projected drafter inputs of shape ``[batch, query, hidden]``.
-                attention_mask: Padding mask of shape ``[batch, kv]``, nonzero for real tokens, or None.
-                shared_kv_states: Target ``(key, value)`` pair per layer type, each of shape
-                    ``[batch, heads, kv, head_dim]``.
+                inputs_embeds: Tensor of shape ``[batch, sequence, hidden]`` of projected queries.
+                attention_mask: Optional tensor of shape ``[batch, kv_sequence]``, nonzero for
+                    unpadded target KV positions (``kv_sequence == sequence`` in training).
+                shared_kv_states: Target ``(key, value)`` pairs per layer type, where ``key`` and
+                    ``value`` are each a tensor of shape ``[batch, kv_heads, kv_sequence, head_dim]``
+                    and ``kv_heads`` is the number of target key/value attention heads.
 
             Returns:
-                Mask per layer type. For more than one query, each has shape ``[batch, 1, query, kv]``
-                and is additive for eager attention or boolean (True attends) for SDPA. A single
-                query keeps the HF masks.
+                Mapping from layer type to attention mask: for ``sequence > 1``, a tensor of shape
+                ``[batch, 1, sequence, kv_sequence]`` (additive for ``"eager"``, boolean for
+                ``"sdpa"``); for ``sequence == 1``, the HF mask (tensor of shape
+                ``[batch, 1, 1, kv_sequence]`` or ``None``).
             """
             batch, num_queries = inputs_embeds.shape[:2]
             if num_queries == 1:
@@ -159,9 +188,10 @@ if _GEMMA4_ASSISTANT_HF_AVAILABLE:
             positions = torch.arange(num_queries, device=inputs_embeds.device)
             distance = positions[:, None] - positions[None, :]
             itself = distance == 0
+            sliding_limit = config.sliding_window if self.serving_backend == "vllm" else config.sliding_window + 1
             allowed = {
                 "full_attention": distance > 0,
-                "sliding_attention": (distance > 0) & (distance <= config.sliding_window + 1),
+                "sliding_attention": (distance > 0) & (distance <= sliding_limit),
             }
             masks = {}
             for layer_type, mask in allowed.items():
@@ -223,4 +253,4 @@ else:
             )
 
 
-__all__ = ["Gemma4DrafterForCausalLM"]
+__all__ = ["Gemma4DrafterForCausalLM", "Gemma4DrafterServingBackend"]

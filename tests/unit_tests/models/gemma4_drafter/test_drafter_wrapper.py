@@ -67,12 +67,14 @@ class TestDrafterModuleImports:
     def test_init_reexports_class(self):
         from nemo_automodel.components.models.gemma4_drafter import (
             Gemma4DrafterForCausalLM,
+            Gemma4DrafterServingBackend,
             Gemma4JointOutput,
             Gemma4WithDrafter,
             ModelClass,
         )
 
         assert Gemma4DrafterForCausalLM is ModelClass
+        assert Gemma4DrafterServingBackend is not None
         assert Gemma4JointOutput is not None
         assert Gemma4WithDrafter is not None
 
@@ -205,6 +207,100 @@ class TestDrafterClassStructure:
 
         # The Hugging Face forward scores the ordered head with the LM head's weight, not through the LM head.
         assert model.masked_embedding(hidden, model.lm_head.weight).dtype == torch.float64
+
+    def test_serving_backend_validation(self):
+        from typing import cast
+
+        from transformers.models.gemma4_assistant.configuration_gemma4_assistant import Gemma4AssistantConfig
+
+        from nemo_automodel.components.models.gemma4_drafter.model import (
+            Gemma4DrafterForCausalLM,
+            Gemma4DrafterServingBackend,
+        )
+
+        text_cfg = _make_tiny_drafter_text_config()
+        cfg = Gemma4AssistantConfig(text_config=text_cfg, backbone_hidden_size=text_cfg.hidden_size)
+        bad_backend = cast(Gemma4DrafterServingBackend, "trtllm")
+        with pytest.raises(ValueError, match="serving_backend"):
+            Gemma4DrafterForCausalLM(cfg, serving_backend=bad_backend)
+
+        model = Gemma4DrafterForCausalLM(cfg)
+        assert model.serving_backend == "hf"
+        model.serving_backend = "vllm"
+        assert model.serving_backend == "vllm"
+        with pytest.raises(ValueError, match="serving_backend"):
+            model.serving_backend = bad_backend
+
+    @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+    def test_create_attention_masks_hf_vs_vllm_sliding_window_boundary(self, attn_implementation: str):
+        from transformers.models.gemma4_assistant.configuration_gemma4_assistant import Gemma4AssistantConfig
+
+        from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterForCausalLM
+
+        text_cfg = _make_tiny_drafter_text_config()
+        text_cfg.sliding_window = 4
+        cfg = Gemma4AssistantConfig(text_config=text_cfg, backbone_hidden_size=text_cfg.hidden_size)
+
+        seq = 8
+        head_dim = 16
+        inputs_embeds = torch.zeros(1, seq, text_cfg.hidden_size)
+        kv_pair = (torch.zeros(1, 1, seq, head_dim), torch.zeros(1, 1, seq, head_dim))
+        shared_kv = {"full_attention": kv_pair, "sliding_attention": kv_pair}
+
+        hf_model = Gemma4DrafterForCausalLM(cfg, serving_backend="hf")
+        vllm_model = Gemma4DrafterForCausalLM(cfg, serving_backend="vllm")
+        hf_model.set_attn_implementation(attn_implementation)
+        vllm_model.set_attn_implementation(attn_implementation)
+        hf_masks = hf_model.create_attention_masks(inputs_embeds, None, shared_kv)
+        vllm_masks = vllm_model.create_attention_masks(inputs_embeds, None, shared_kv)
+
+        def _visible(mask: torch.Tensor | None, query_idx: int) -> list[int]:
+            """Extract unmasked KV indices for one query row.
+
+            Args:
+                mask: Optional tensor of shape ``[batch, 1, sequence, kv_sequence]``, boolean for
+                    SDPA or additive floating-point for eager attention.
+                query_idx: Query sequence index in ``[0, sequence)``.
+
+            Returns:
+                Sorted list of visible key indices for ``query_idx`` in batch row 0.
+            """
+            assert mask is not None
+            row = mask[0, 0, query_idx]
+            active = row if row.dtype == torch.bool else (row == 0)
+            return active.nonzero(as_tuple=False).flatten().tolist()
+
+        # Full attention keeps j < t in both backends (with self-fallback [0] at t=0).
+        assert _visible(hf_masks["full_attention"], 0) == [0]
+        assert _visible(vllm_masks["full_attention"], 0) == [0]
+        for t in range(1, seq):
+            assert _visible(hf_masks["full_attention"], t) == list(range(t))
+            assert _visible(vllm_masks["full_attention"], t) == list(range(t))
+
+        # Below and at t = W (= 4), both backends see all t <= W prior keys [0 .. t - 1].
+        for t in range(1, 5):
+            assert _visible(hf_masks["sliding_attention"], t) == list(range(t))
+            assert _visible(vllm_masks["sliding_attention"], t) == list(range(t))
+
+        # Past the window boundary (t >= W + 1): HF sees W + 1 keys [t - W - 1 .. t - 1],
+        # whereas vLLM sees W keys [t - W .. t - 1] (key 0 drops out at t = 5).
+        assert _visible(hf_masks["sliding_attention"], 5) == [0, 1, 2, 3, 4]
+        assert _visible(vllm_masks["sliding_attention"], 5) == [1, 2, 3, 4]
+        assert _visible(hf_masks["sliding_attention"], 7) == [2, 3, 4, 5, 6]
+        assert _visible(vllm_masks["sliding_attention"], 7) == [3, 4, 5, 6]
+
+        # Padding masks out both leading and trailing pad KV positions in both backends.
+        pad_mask = torch.tensor([[0, 1, 1, 1, 1, 1, 0, 0]])
+        hf_padded = hf_model.create_attention_masks(inputs_embeds, pad_mask, shared_kv)
+        vllm_padded = vllm_model.create_attention_masks(inputs_embeds, pad_mask, shared_kv)
+        assert _visible(hf_padded["sliding_attention"], 1) == [1]
+        assert _visible(vllm_padded["sliding_attention"], 1) == [1]
+        assert _visible(hf_padded["sliding_attention"], 4) == [1, 2, 3]
+        assert _visible(vllm_padded["sliding_attention"], 4) == [1, 2, 3]
+        assert _visible(hf_padded["sliding_attention"], 5) == [1, 2, 3, 4]
+        assert _visible(vllm_padded["sliding_attention"], 5) == [1, 2, 3, 4]
+        assert _visible(hf_padded["sliding_attention"], 7) == [2, 3, 4, 5]
+        assert _visible(vllm_padded["sliding_attention"], 7) == [3, 4, 5]
 
 
 def _make_ordered_drafter_config():

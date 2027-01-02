@@ -45,12 +45,16 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 import torch
 import torch.nn as nn
 
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.gemma4_drafter.model import Gemma4DrafterServingBackend
+
+_VALID_SERVING_BACKENDS: tuple[str, ...] = get_args(Gemma4DrafterServingBackend)
+
 
 if TYPE_CHECKING:
     from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
@@ -104,6 +108,15 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
             token id back into itself, matching the Gemma 4 drafter blog's
             recipe. ``shared_kv_states`` is captured from a single base
             forward and reused at every round.
+        serving_backend: Optional serving contract override. When ``None``
+            (default), preserves ``drafter.serving_backend``. ``"hf"`` matches
+            Hugging Face ``Gemma4AssistantForCausalLM`` assisted generation
+            (query RoPE position ``t`` across draft rounds and
+            ``sliding_window + 1`` visible target keys in sliding layers).
+            ``"vllm"`` matches vLLM ``>=0.21.0`` V1 ``Gemma4Proposer`` with the
+            FlashAttention ``(sliding_window - 1, 0)`` causal window (constant
+            query RoPE position ``t - 1`` across draft rounds and
+            ``sliding_window`` visible target keys in sliding layers).
     """
 
     supports_gradient_checkpointing = True
@@ -118,7 +131,8 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         freeze_base_for_drafter: bool = False,
         share_embedding_with_base: bool = False,
         base_activation_checkpointing: bool = False,
-    ):
+        serving_backend: Gemma4DrafterServingBackend | None = None,
+    ) -> None:
         super().__init__()
         self.base = base
         self.drafter = drafter
@@ -130,6 +144,11 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
 
         if self.drafter_num_steps < 1:
             raise ValueError(f"drafter_num_steps must be >= 1, got {self.drafter_num_steps}.")
+
+        resolved_backend = self.drafter.serving_backend if serving_backend is None else serving_backend
+        if resolved_backend not in _VALID_SERVING_BACKENDS:
+            raise ValueError(f"serving_backend must be one of {_VALID_SERVING_BACKENDS}, got {resolved_backend!r}.")
+        self.drafter.serving_backend = resolved_backend
 
         # Backbone hidden size used to build the drafter's pre-projection input.
         # The drafter's pre_projection layer expects ``2 * backbone_hidden_size``
@@ -234,6 +253,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         freeze_base_for_drafter: bool = False,
         share_embedding_with_base: bool = False,
         base_activation_checkpointing: bool = False,
+        serving_backend: Gemma4DrafterServingBackend = "hf",
         torch_dtype: Any = None,
         attn_implementation: str | None = None,
         use_liger_kernel: bool | None = None,
@@ -277,6 +297,10 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
             base_activation_checkpointing: If True, enable HF gradient
                 checkpointing on the base to reduce activation memory.
                 Important for the 4B + drafter + long-context setting.
+            serving_backend: Serving contract to emulate during training
+                (``"hf"`` for Hugging Face ``Gemma4AssistantForCausalLM`` or
+                ``"vllm"`` for vLLM ``>=0.21.0`` V1 ``Gemma4Proposer`` with
+                FlashAttention ``(sliding_window - 1, 0)``).
             torch_dtype: dtype to use for both sub-models. Must be
                 ``torch.bfloat16`` -- the drafter is bf16-only.
             attn_implementation: Forwarded to both sub-loads.
@@ -311,6 +335,8 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
             )
         if drafter_path is None:
             raise ValueError("Gemma4WithDrafter.from_pretrained requires `drafter_path`.")
+        if serving_backend not in _VALID_SERVING_BACKENDS:
+            raise ValueError(f"serving_backend must be one of {_VALID_SERVING_BACKENDS}, got {serving_backend!r}.")
 
         if pipeline_config is not None:
             raise ValueError(
@@ -421,6 +447,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
             freeze_base_for_drafter=freeze_base_for_drafter,
             share_embedding_with_base=share_embedding_with_base,
             base_activation_checkpointing=base_activation_checkpointing,
+            serving_backend=serving_backend,
         )
 
     # ------------------------------------------------------------------
@@ -439,6 +466,23 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         ``pixel_values_videos``, ``input_features``, ...) are passed straight
         through to the base. Multimodal kwargs are *not* forwarded to the
         drafter (the drafter is text-only).
+
+        Args:
+            input_ids: Tensor of shape ``[batch, sequence]`` containing token ids.
+            attention_mask: Optional tensor of shape ``[batch, sequence]``, nonzero for real tokens.
+            position_ids: Optional tensor of shape ``[batch, sequence]`` or ``[1, sequence]`` with
+                1D RoPE positions (forwarded unchanged to ``self.base``; shifted right by one
+                position ``position_ids[..., max(t - 1, 0)]``, repeating column 0, across drafter
+                rounds when ``serving_backend == "vllm"``).
+            **kwargs: Extra multimodal inputs forwarded to ``self.base``.
+
+        Returns:
+            ``Gemma4JointOutput`` with ``logits`` (tensor of shape ``[batch, sequence, vocab]``),
+            ``drafter_logits`` (list of ``drafter_num_steps`` tensors of shape
+            ``[batch, sequence, vocab]``), ``drafter_loss_weight``, ``hidden_states`` (tuple of
+            base layer tensors of shape ``[batch, sequence, backbone_hidden]``, where
+            ``backbone_hidden`` is the base text hidden size), and ``loss`` (``None``, populated by
+            the recipe).
         """
         # Drop ``labels`` so the base doesn't compute its own internal loss;
         # the recipe handles loss computation against the returned logits.
@@ -509,8 +553,23 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
         #
         # ``shared_kv_states`` is captured once from the base forward and
         # reused at every round since the drafter cross-attends to the target
-        # KV cache rather than building its own. ``position_ids`` and the
-        # token-side ``attention_mask`` are likewise constant across rounds.
+        # KV cache rather than building its own. ``drafter_position_ids`` and
+        # the token-side ``attention_mask`` are likewise constant across rounds:
+        # HF assisted generation queries from ``position_ids[t]``, whereas vLLM's
+        # ``Gemma4Proposer`` (``constant_draft_positions = True``) queries from
+        # the last target position ``position_ids[t - 1]`` in every round.
+        if self.serving_backend == "vllm":
+            base_positions = (
+                torch.arange(input_ids.size(-1), device=input_ids.device, dtype=torch.long).unsqueeze(0)
+                if position_ids is None
+                else position_ids
+            )
+            drafter_position_ids: torch.Tensor | None = torch.cat(
+                [base_positions[..., :1], base_positions[..., :-1]], dim=-1
+            )
+        else:
+            drafter_position_ids = position_ids
+
         drafter_logits_list: list[torch.Tensor] = []
         prev_last_hidden_state: torch.Tensor | None = None
         for k in range(self.drafter_num_steps):
@@ -534,7 +593,7 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
             drafter_out_k = self.drafter(
                 inputs_embeds=inputs_embeds_k,
                 attention_mask=attention_mask,
-                position_ids=position_ids,
+                position_ids=drafter_position_ids,
                 shared_kv_states=shared_kv,
             )
             drafter_logits_list.append(drafter_out_k.logits)
@@ -553,6 +612,17 @@ class Gemma4WithDrafter(nn.Module, HFCheckpointingMixin):
     # ------------------------------------------------------------------
     # Property pass-throughs (so VLM-specific code paths keep working)
     # ------------------------------------------------------------------
+    @property
+    def serving_backend(self) -> Gemma4DrafterServingBackend:
+        """Serving contract (``"hf"`` or ``"vllm"``) shared with ``self.drafter``."""
+        return self.drafter.serving_backend
+
+    @serving_backend.setter
+    def serving_backend(self, value: Gemma4DrafterServingBackend) -> None:
+        if value not in _VALID_SERVING_BACKENDS:
+            raise ValueError(f"serving_backend must be one of {_VALID_SERVING_BACKENDS}, got {value!r}.")
+        self.drafter.serving_backend = value
+
     def get_input_embeddings(self) -> nn.Module:
         return self.base.get_input_embeddings()
 
