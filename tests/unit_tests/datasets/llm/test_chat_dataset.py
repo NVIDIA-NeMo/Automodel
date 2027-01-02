@@ -75,6 +75,19 @@ def test_normalize_messages_supports_reasoning_and_tool_call_fields():
     assert none_reasoning[0]["reasoning_content"] == ""
 
 
+@pytest.mark.parametrize("no_calls", [None, []])
+def test_normalize_messages_drops_tool_calls_without_calls(no_calls):
+    msgs = [
+        {"role": "user", "content": "hi", "tool_calls": no_calls},
+        {"role": "assistant", "content": "hello", "tool_calls": no_calls},
+    ]
+    assert tcd._normalize_messages(msgs) == [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+    ]
+    assert msgs[1]["tool_calls"] == no_calls  # input rows are left untouched
+
+
 def test_normalize_tool_calls_autofills_missing_id_and_type():
     msgs = [
         {
@@ -93,6 +106,28 @@ def test_normalize_tool_calls_autofills_missing_id_and_type():
     assert calls[0]["function"]["arguments"] == '{"x": 1}'
     assert calls[1]["id"] == "call_1"
     assert calls[1]["type"] == "function"
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"city": "北京", "note": "São Paulo"}, '{"city": "北京", "note": "São Paulo"}'),
+        # The tokenizer rejects a lone surrogate, so only that character stays escaped.
+        ({"city": "北京", "note": "\ud83d"}, r'{"city": "北京", "note": "\ud83d"}'),
+    ],
+    ids=["non_ascii", "lone_surrogate"],
+)
+def test_normalize_tool_calls_preserves_unicode_in_dict_arguments(arguments, expected):
+    msgs = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": arguments}}],
+        }
+    ]
+    norm = tcd._normalize_messages(msgs)
+    # Chat templates print the string as is, so \uXXXX escapes would become training text.
+    assert norm[0]["tool_calls"][0]["function"]["arguments"] == expected
 
 
 @pytest.mark.parametrize(
@@ -233,6 +268,24 @@ def test_load_openai_messages_keeps_rows_with_unicode_line_separators(tmp_path):
 
     assert len(rows) == 1
     assert rows[0]["messages"][0]["content"] == "a\u2028b\u2029c\u0085d"
+
+
+@pytest.mark.parametrize(
+    ("split", "expected"),
+    [
+        (None, (None, None)),
+        ("train", ("train", None)),
+        ("train[:]", ("train", (None, None))),
+        ("train[1024:]", ("train", ("1024", None))),
+        ("validation[:-5%]", ("validation", (None, "-5%"))),
+        ("train[-10:90%]", ("train", ("-10", "90%"))),
+        ("train[bad:]", ("train[bad:]", None)),
+    ],
+)
+def test_parse_split_slice(
+    split: str | None, expected: tuple[str | None, tuple[str | None, str | None] | None]
+) -> None:
+    assert tcd._parse_split_slice(split) == expected
 
 
 @pytest.mark.parametrize("suffix", [".jsonl", ".json"])
@@ -665,6 +718,26 @@ class TestParquetLoading:
         assert len(result) == 3
         assert result[0]["messages"][0]["content"] == "hello"
         assert result[2]["messages"][1]["content"] == "bar"
+
+    def test_parquet_tool_calls_only_on_calling_turn(self, tmp_path):
+        """Arrow fills `tool_calls` with null on the other turns; they must still normalize."""
+        from datasets import Dataset
+
+        tool_call = {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": "{}"}}
+        messages = [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": "", "tool_calls": [tool_call]},
+            {"role": "tool", "content": "sunny", "tool_call_id": "call_1"},
+            {"role": "assistant", "content": "It is sunny."},
+        ]
+        Dataset.from_list([{"messages": messages}]).to_parquet(tmp_path / "data.parquet")
+
+        row = tcd._load_openai_messages(str(tmp_path), split="train")[0]
+        assert row["messages"][3]["tool_calls"] is None
+
+        normalized = tcd._normalize_messages(row["messages"])
+        assert ["tool_calls" in m for m in normalized] == [False, True, False, False]
+        assert normalized[1]["tool_calls"] == [tool_call]
 
     def test_directory_without_parquet_falls_through(self, tmp_path):
         """A directory without .parquet files should not be handled by the Parquet path."""

@@ -101,8 +101,21 @@ class _DispatchManager(ABC):
         pass
 
     @abstractmethod
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Get the permuted hidden states by instances."""
+    def get_permuted_hidden_states_by_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Group this rank's dispatched rows by local expert.
+
+        Args:
+            hidden_states: Tensor of shape [received_tokens, hidden] from dispatch on this rank.
+                Some backends already pack these rows by expert.
+
+        Returns:
+            Activations of shape [expert_rows, hidden] and routing weights of shape [expert_rows],
+            with one row per local expert assignment plus any padding. Backends that pack during
+            dispatch can return the input by reference. HybridEP returns None for the weights
+            when no handoff is pending.
+        """
         pass
 
     @abstractmethod
@@ -306,10 +319,16 @@ class _DeepepManager(_DispatchManager):
         self._release_dispatch_state()
         return hidden_states
 
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """
-        - Convert routing map and probabilities to multihot format
-        - Permute tokens using fused kernel
+    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Permute received rows and routing weights into local expert order.
+
+        Args:
+            hidden_states: Tensor of shape [received_tokens, hidden] in this rank's dispatch order.
+
+        Returns:
+            Activations of shape [expert_rows, hidden] and routing weights of shape [expert_rows].
+            A token routed to several local experts contributes one row per expert. Both tensors
+            include any padding rows. Weights are FP32 unless the router requests FP64.
         """
         if self.permute_fusion:
             self.dispatched_routing_map, self.dispatched_probs = fused_indices_to_multihot(
@@ -774,8 +793,19 @@ class _HybridEPManager(_DispatchManager):
     def get_dispatched_metadata(self) -> torch.Tensor:
         return None, self.dispatched_probs
 
-    def get_permuted_hidden_states_by_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # Hand the probabilities to the experts and stop holding them here.
+    def get_permuted_hidden_states_by_experts(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Hand off the routing weights once per HybridEP dispatch.
+
+        Args:
+            hidden_states: Tensor of shape [expert_rows, hidden] already packed by local expert
+                on this rank, including any padding rows.
+
+        Returns:
+            The input tensor of shape [expert_rows, hidden] by reference and its aligned FP32
+            weights of shape [expert_rows]. The weights are None before dispatch or after handoff.
+        """
         dispatched_probs, self.dispatched_probs = self.dispatched_probs, None
         return hidden_states, dispatched_probs
 

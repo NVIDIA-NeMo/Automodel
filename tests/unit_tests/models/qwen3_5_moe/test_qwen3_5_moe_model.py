@@ -529,6 +529,67 @@ class TestQwen3_5MoeModel:
 # Top-level conditional generation model tests
 # ---------------------------------------------------------------------------
 class TestQwen3_5MoeForConditionalGeneration:
+    @pytest.mark.parametrize("outer_root", [True, False])
+    def test_fsdp_embedding_precedes_decoder_with_and_without_images(
+        self, vl_config, backend_config, moe_config, device, outer_root
+    ):
+        """Reproduce the two collective orders from NVIDIA-NeMo/Automodel#4859 on the outer forward."""
+        vl_config.image_token_id, vl_config.video_token_id = 5, 6
+        vl_config.vision_start_token_id, vl_config.vision_end_token_id = 7, 8
+        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
+        calls = []
+        model.get_input_embeddings().register_forward_pre_hook(lambda *_: calls.append("embed"))
+        model.model.language_model.register_forward_pre_hook(lambda *_: calls.append("decoder"))
+        features = torch.randn(2, vl_config.text_config.hidden_size, device=device)
+        # With a replicated tower only the decoder root is sharded.
+        root = model if outer_root else model.model.language_model
+        # Non-persistent buffers can initially be on CPU after native loading.
+        rotary = model.model.visual.rotary_pos_emb.cpu()
+        frequencies = rotary.inv_freq.clone()
+        with (
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is root else None),
+            patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
+        ):
+            encode.return_value.pooler_output = features
+            model(input_ids=torch.tensor([[1, 2, 3, 4]], device=device))
+            assert calls == ["embed", "decoder"]
+            calls.clear()
+            model(
+                input_ids=torch.tensor([[1, 7, 5, 5, 8, 2]], device=device),
+                pixel_values=torch.randn(2, 12, device=device),
+                image_grid_thw=torch.tensor([[1, 1, 2]], device=device),
+                mm_token_type_ids=torch.tensor([[0, 0, 1, 1, 0, 0]], device=device),
+            )
+            assert calls == ["embed", "decoder"]
+            assert rotary.inv_freq.device == device
+            torch.testing.assert_close(rotary.inv_freq.cpu(), frequencies, rtol=0, atol=0)
+
+    def test_precomputed_embeddings_use_one_marker_lookup_on_both_peers(
+        self, vl_config, backend_config, moe_config, device
+    ):
+        """An embeds-only image peer must not enter a sharded table twice."""
+        vl_config.image_token_id, vl_config.video_token_id = 5, 6
+        model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config).to(device)
+        ids = torch.tensor([[1, 5, 5, 2]], device=device)
+        table = model.get_input_embeddings()
+        embeddings = table(ids).detach()
+        calls = []
+        table.register_forward_pre_hook(lambda _m, args: calls.append(args[0].tolist()))
+        features = torch.randn(2, embeddings.size(-1), device=device)
+        with (
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is model else None),
+            patch("nemo_automodel.components.distributed.cp_vision_frame_shard.maybe_distribute_visual") as encode,
+        ):
+            encode.return_value.pooler_output = features
+            model(
+                inputs_embeds=embeddings,
+                pixel_values=torch.zeros(2, 12, device=device),
+                image_grid_thw=torch.tensor([[1, 1, 2]], device=device),
+            )
+            model(inputs_embeds=embeddings)
+        assert calls == [[5, 6], [5, 6]]
+        assert encode.call_count == 1
+
     def test_initialization_configures_backend_components(self, vl_config, backend_config, moe_config):
         model = Qwen3_5MoeForConditionalGeneration(vl_config, backend=backend_config, moe_config=moe_config)
 
@@ -998,6 +1059,18 @@ class TestQwen3_5MoeForCausalLMPipelineRouting:
 # TextModelBackend.forward — padding_mask derived from attention_mask
 # ---------------------------------------------------------------------------
 class TestTextModelBackendPaddingMaskDerivation:
+    def test_cp_keeps_local_router_padding_mask(self, text_config, backend_config, moe_config, device):
+        """Synthetic alignment rows must not contribute to expert load or router loss."""
+        model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)
+        model._cp_enabled = True
+        for layer in model.layers.values():
+            layer.forward = MagicMock(side_effect=lambda x, **kwargs: x)
+        ids = torch.arange(4, device=device).view(1, -1)
+        local_mask = ids >= 2
+        model(input_ids=ids, padding_mask=local_mask)
+        for layer in model.layers.values():
+            torch.testing.assert_close(layer.forward.call_args.kwargs["padding_mask"], local_mask)
+
     def test_forward_derives_padding_mask_from_attention_mask(self, text_config, backend_config, moe_config, device):
         """When padding_mask is None and attention_mask is given, padding_mask = ~attention_mask."""
         model = Qwen3_5MoeTextModelBackend(text_config, backend=backend_config, moe_config=moe_config).to(device)

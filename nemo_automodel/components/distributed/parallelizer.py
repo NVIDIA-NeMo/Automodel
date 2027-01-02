@@ -62,12 +62,14 @@ from nemo_automodel.components.distributed.fsdp_patches import (
 from nemo_automodel.components.distributed.mesh_utils import get_fsdp_dp_mesh
 from nemo_automodel.components.distributed.multimodal_fsdp import (
     FrozenMultimodalSharding,
+    configure_vision_fsdp,
     ignored_params_for_root,
     is_multimodal_module_name,
     iter_multimodal_modules,
     module_is_fully_frozen,
     module_parameters,
     normalize_frozen_multimodal_sharding,
+    supports_empty_forward,
 )
 from nemo_automodel.components.distributed.optimized_tp_plans import (
     LLAMA_NEMOTRON_SUPER_TP_PLAN_NAME,
@@ -326,7 +328,7 @@ class ModelParallelizer:
         fsdp2_forward_prefetch_depth: int = 1,
         reshard_after_forward: bool | None = None,
         activation_checkpointing_scope: ActivationCheckpointingScope | None = "all",
-        frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+        frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
         reapply_trainability: Callable[[nn.Module], None] | None = None,
     ) -> nn.Module:
         """Apply the shared dense FSDP2 implementation."""
@@ -452,14 +454,20 @@ class ModelParallelizer:
         # Evaluate frozen-module ownership only after TP/AC transformations and
         # trainability rebinding so FSDP sees the final module hierarchy.
         frozen_multimodal_modules = [
-            name for name, module in iter_multimodal_modules(model) if module_is_fully_frozen(module)
+            (name, module) for name, module in iter_multimodal_modules(model) if module_is_fully_frozen(module)
         ]
+        # Model-specific sharding hooks may only recognize the original policies.
+        # Use the enclosing unit for encoders with no shared entry point.
+        if frozen_multimodal_sharding == "tower" and not any(
+            supports_empty_forward(module) for _, module in frozen_multimodal_modules
+        ):
+            frozen_multimodal_sharding = "root"
         if frozen_multimodal_sharding == "per_layer" and frozen_multimodal_modules:
             logger.warning(
                 "distributed.multimodal.frozen_sharding='per_layer' selected for %s. Every rank in the FSDP "
                 "group must execute or skip these modules the same number of times and in the same order on every "
                 "microbatch; rank-asymmetric modality execution can hang or desynchronize FSDP collectives.",
-                ", ".join(frozen_multimodal_modules),
+                ", ".join(name for name, _ in frozen_multimodal_modules),
             )
 
         # Set up mixed precision policy
@@ -507,6 +515,11 @@ class ModelParallelizer:
             ignored_multimodal_params=ignored_multimodal_params,
         )
 
+        if frozen_multimodal_sharding == "per_layer":
+            for _, visual in frozen_multimodal_modules:
+                if supports_empty_forward(visual):
+                    configure_vision_fsdp(visual)
+
         input_embedding_reshard_after_forward = (
             reshard_after_forward if reshard_after_forward is not None else not pp_enabled
         )
@@ -552,7 +565,7 @@ class ModelParallelizer:
         fsdp2_backward_prefetch_depth: int = 2,
         fsdp2_forward_prefetch_depth: int = 1,
         reshard_after_forward: bool | None = None,
-        frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+        frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
         ignored_multimodal_params: set[nn.Parameter] | None = None,
     ) -> None:
         """Wrap the model's submodules into FSDP2 units.
@@ -698,7 +711,7 @@ def apply_fsdp2_sharding_recursively(
     fsdp2_forward_prefetch_depth: int = 1,
     reshard_after_forward: bool | None = None,
     model_parallelizer: ModelParallelizer | None = None,
-    frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
     ignored_multimodal_params: set[nn.Parameter] | None = None,
 ) -> None:
     """
@@ -726,8 +739,8 @@ def apply_fsdp2_sharding_recursively(
             ``fully_shard`` reshard behavior.
         model_parallelizer: Optional model sidecar that owns the
             FSDP primitive.
-        frozen_multimodal_sharding: Whether fully frozen multimodal modules are
-            owned by the root FSDP unit, sharded per layer, or replicated.
+        frozen_multimodal_sharding: Whether frozen multimodal modules are sharded
+            as registered towers (default), owned by the root FSDP unit, sharded per layer, or replicated.
         ignored_multimodal_params: Accumulator for replicated frozen multimodal
             parameters that must be ignored by ancestor FSDP roots.
     Note:
@@ -810,8 +823,20 @@ def apply_fsdp2_sharding_recursively(
                     fsdp_units[i].set_modules_to_backward_prefetch(targets)
     else:
         for name, sub_module in module.named_children():
+            if supports_empty_forward(sub_module) and (
+                frozen_multimodal_sharding == "tower" or not module_is_fully_frozen(sub_module)
+            ):
+                shard_module(
+                    sub_module,
+                    mesh=mesh,
+                    mp_policy=mp_policy,
+                    reshard_after_forward=True,
+                    offload_policy=offload_policy,
+                )
+                configure_vision_fsdp(sub_module)
+                continue
             if is_multimodal_module_name(name) and module_is_fully_frozen(sub_module):
-                if frozen_multimodal_sharding in ("root", "replicate"):
+                if frozen_multimodal_sharding in ("tower", "root", "replicate"):
                     logger.info(
                         "Keeping frozen multimodal module %s at FSDP policy %s",
                         name,
@@ -1598,7 +1623,7 @@ def fsdp2_strategy_parallelize(
     fsdp2_forward_prefetch_depth: int = 1,
     reshard_after_forward: bool | None = None,
     activation_checkpointing_scope: ActivationCheckpointingScope | None = "all",
-    frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
     reapply_trainability: Callable[[nn.Module], None] | None = None,
 ) -> nn.Module:
     """
@@ -1631,8 +1656,8 @@ def fsdp2_strategy_parallelize(
             Used when data parallel shard is enabled. Defaults to "dp_shard_cp".
         tp_mesh_name (str): Key name for the tensor parallel mesh in device_mesh.
             Defaults to "tp".
-        frozen_multimodal_sharding: Whether fully frozen multimodal modules are
-            owned by the root FSDP unit (``"root"``), sharded normally
+        frozen_multimodal_sharding: Whether frozen multimodal modules are sharded
+            as registered towers (default), owned by the root FSDP unit (``"root"``), sharded normally
             (``"per_layer"``), or excluded from FSDP and copied on every rank
             (``"replicate"``).
         reapply_trainability: Optional callback that re-resolves parameter

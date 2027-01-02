@@ -143,6 +143,9 @@ class SequentialBucketSampler(Sampler[List[int]]):
 
     def set_epoch(self, epoch: int):
         """Crucial for reproducibility and different shuffles per epoch."""
+        if epoch != self.epoch:
+            self._batches_to_skip = 0
+            self._batches_yielded = 0
         self.epoch = epoch
 
     def state_dict(self) -> Dict:
@@ -156,6 +159,8 @@ class SequentialBucketSampler(Sampler[List[int]]):
         """Restore sampler state; the next __iter__ will skip already-yielded batches."""
         self.epoch = state_dict["epoch"]
         self._batches_to_skip = state_dict["batches_yielded"]
+        # A loader can checkpoint again before the generator runs its first next().
+        self._batches_yielded = self._batches_to_skip
 
     def __iter__(self) -> Iterator[List[int]]:
         # Deterministic generator - SAME seed across all ranks

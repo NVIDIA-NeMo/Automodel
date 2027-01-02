@@ -55,6 +55,34 @@ def _make_gate() -> Gate:
     )
 
 
+def test_gate_updates_from_reloaded_bias() -> None:
+    """Reloading an already trained gate must replace the base of its next update."""
+    gate = _make_gate()
+    gate._cumulative_expert_load = torch.tensor([2, 2, 0, 0])
+    gate.update_bias()
+
+    restored = torch.tensor([0.25, -0.5, 0.75, -1.0])
+    gate.load_state_dict({"e_score_correction_bias": restored}, strict=False)
+    gate._cumulative_expert_load = torch.tensor([0, 2, 0, 2])
+    gate.update_bias()
+    expected = restored + torch.tensor([0.1, -0.1, 0.1, -0.1])
+    torch.testing.assert_close(gate.e_score_correction_bias, expected)
+
+
+def test_weight_only_load_preserves_sub_bf16_bias_updates() -> None:
+    """Two small updates must accumulate across a load that omits the bias."""
+    gate = _make_gate().bfloat16()
+    gate.e_score_correction_bias.fill_(1.0)
+    gate.bias_update_factor = 0.003
+    gate._cumulative_expert_load = torch.tensor([0, 0, 2, 2])
+    gate.update_bias()
+    gate.load_state_dict({"weight": torch.zeros_like(gate.weight)}, strict=False)
+    gate._cumulative_expert_load = torch.tensor([0, 0, 2, 2])
+    gate.update_bias()
+    expected = torch.tensor([1.006, 1.006, 0.994, 0.994], dtype=torch.bfloat16)
+    torch.testing.assert_close(gate.e_score_correction_bias, expected, rtol=0, atol=0)
+
+
 def _run_replicated_bias_load(rank: int, world_size: int, init_file: str) -> None:
     """Load plain and distributed routing-bias tensors into a replicated DTensor buffer."""
     os.environ["GLOO_SOCKET_IFNAME"] = "lo"
@@ -85,6 +113,9 @@ def _run_replicated_bias_load(rank: int, world_size: int, init_file: str) -> Non
         assert gate.e_score_correction_bias.dtype == torch.float32
         torch.testing.assert_close(gate.e_score_correction_bias.to_local(), plain_bias)
 
+        gate._cumulative_expert_load = torch.tensor([2, 2, 0, 0])
+        gate.update_bias()
+
         distributed_bias = distribute_tensor(
             torch.tensor([-1.25, 1.5, -1.75, 2.0], dtype=torch.float32),
             device_mesh=mesh,
@@ -96,6 +127,12 @@ def _run_replicated_bias_load(rank: int, world_size: int, init_file: str) -> Non
             options=StateDictOptions(strict=False),
         )
         torch.testing.assert_close(gate.e_score_correction_bias.to_local(), distributed_bias.to_local())
+
+        expected = distributed_bias.to_local().clone()
+        # A balanced step after the second load must keep the new bias intact.
+        gate._cumulative_expert_load = torch.ones(4, dtype=torch.long)
+        gate.update_bias()
+        torch.testing.assert_close(gate.e_score_correction_bias.to_local(), expected)
 
         sharded_gate = _make_gate()
         sharded_gate.e_score_correction_bias = distribute_tensor(

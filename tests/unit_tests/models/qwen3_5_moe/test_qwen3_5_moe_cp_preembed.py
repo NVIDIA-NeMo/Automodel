@@ -39,11 +39,8 @@ def _build_model(*, rope_index=None, image_token_id=None, video_token_id=None, a
         # Deterministic embeddings: [B, S, H] where each value mirrors the token id.
         return input_ids.unsqueeze(-1).expand(*input_ids.shape, hidden).float()
 
-    # Instance attribute shadows the class method.
-    model.get_input_embeddings = lambda: _embed
-
-    inner = types.SimpleNamespace()
-    inner.visual = None  # no rotary_pos_emb attribute -> hasattr() is False
+    inner = types.SimpleNamespace(language_model=types.SimpleNamespace(embed_for_vision=_embed))
+    inner.visual = None
 
     def _default_rope_index(input_ids, **kwargs):
         # [3, B, S] mRoPE positions + a rope_delta per row.
@@ -137,6 +134,62 @@ class TestPrepareModelInputsForCP:
         assert sharder.shard_batch is shard_batch_aux_only
         assert sharder.local_token_global_indices is round_robin_local_indices
 
+    @pytest.mark.parametrize(
+        "backend,compute_dtype,seq_len,expected",
+        [
+            ("sdpa", torch.float32, 62, 128),
+            ("sdpa", torch.float32, 64, 128),
+            ("sdpa", torch.float32, 125, 128),
+            ("sdpa", torch.float32, 128, 128),
+            ("sdpa", torch.float32, 129, 256),
+            ("sdpa", torch.bfloat16, 62, 64),
+            ("te", torch.float32, 62, 64),
+        ],
+    )
+    def test_cp_chunk_alignment(self, monkeypatch, backend, compute_dtype, seq_len, expected):
+        """Keep PP input width, mRoPE, labels, router masks and MTP shards aligned."""
+        from contextlib import nullcontext
+
+        from nemo_automodel.components.distributed.context_parallel import utils as cp_utils
+        from nemo_automodel.components.distributed.context_parallel.sharder import shard_sequence_for_cp_round_robin
+
+        model = _build_model(attn_backend=backend)
+        model.cp_mesh = types.SimpleNamespace(size=lambda: 2, get_local_rank=lambda: 0)
+        model.config.text_config = types.SimpleNamespace(dtype=torch.float32)
+        state = types.SimpleNamespace(_mp_policy=types.SimpleNamespace(param_dtype=compute_dtype))
+        monkeypatch.setattr(torch.distributed.fsdp.fully_shard, "state", lambda module: state if module is model else None)
+        monkeypatch.setattr(cp_utils, "create_context_parallel_ctx", lambda **kwargs: nullcontext())
+        ids = torch.arange(seq_len).view(1, -1)
+        labels = ids + 1
+        mask = torch.ones_like(ids)
+        mask[:, 0] = 0
+        batch = {"input_ids": ids, "labels": labels, "attention_mask": mask}
+        prepared = model.prepare_model_inputs_for_cp(batch)
+        sharder = prepared.pop("cp_sharder")
+        batch.update(prepared)
+        sharder._cp_mesh = model.cp_mesh
+        _, batch = sharder.shard(batch)
+        assert sharder.shard_layout.original_seq_len == seq_len
+        assert sharder.shard_layout.padded_seq_len == expected
+        assert batch["position_ids"].shape == (3, 1, expected)
+        torch.testing.assert_close(batch["position_ids"][0, :, :seq_len], ids)
+        torch.testing.assert_close(batch["labels"][:, :seq_len], labels)
+        assert (batch["labels"][:, seq_len:] == -100).all()
+        primary = batch["input_ids"]
+        torch.testing.assert_close(primary[:, :seq_len], ids)
+        if backend == "sdpa" and compute_dtype == torch.float32:
+            assert primary.shape == (1, expected)
+            assert batch["padding_mask"][0, 0] and not batch["padding_mask"][:, 1:seq_len].any()
+            assert batch["padding_mask"][:, seq_len:].all()
+        else:
+            assert primary is ids
+        embedded = model.model.language_model.embed_for_vision(primary)
+        local, _, _ = shard_sequence_for_cp_round_robin(model.cp_mesh, embedded)
+        future = sharder.shard_token_tensor(labels, seq_dim=1, fill=-100)
+        assert local.shape[1] == future.shape[1] == expected // 2
+        valid = future != -100
+        torch.testing.assert_close(local[..., 0][valid].long() + 1, future[valid])
+
     def test_single_document_4d_mask_selects_blockdiag_sharder(self):
         from nemo_automodel.components.distributed.blockdiag_cp import make_cp_blockdiag_batch_and_ctx
 
@@ -214,17 +267,15 @@ class TestEmbedAndSpliceForCP:
 
     def test_image_features_scattered_into_embeds(self):
         model = _build_model(image_token_id=99)
-        model.model.visual = types.SimpleNamespace(rotary_pos_emb=types.SimpleNamespace(to=lambda dev: None))
-        feat = torch.full((1, 4), 8.0)
-        model.model.get_image_features = lambda pixel_values, image_grid_thw=None, return_dict=True: (
-            types.SimpleNamespace(pooler_output=[feat])
-        )
 
-        def _mask(input_ids, *, inputs_embeds=None, image_features=None, video_features=None):
-            image_mask = (input_ids == 99).unsqueeze(-1).expand_as(inputs_embeds)
-            return image_mask, torch.zeros_like(image_mask)
+        class Tower(nn.Module):
+            dtype = torch.float32
+            rotary_pos_emb = types.SimpleNamespace(inv_freq=torch.ones(1))
 
-        model.model.get_placeholder_mask = _mask
+            def forward(self, pixel_values, grid_thw, return_dict):
+                return types.SimpleNamespace(pooler_output=torch.full((1, 4), 8.0))
+
+        model.model.visual = Tower()
         emb = model._embed_and_splice_for_cp(
             torch.tensor([[5, 99, 7]]),
             pixel_values=torch.zeros(1, 3, 2, 2),
@@ -236,24 +287,29 @@ class TestEmbedAndSpliceForCP:
         assert torch.allclose(emb[0, 0], torch.full((4,), 5.0))  # text token untouched
 
     def test_image_features_use_frame_sharding_when_active(self, monkeypatch):
-        from nemo_automodel.components.models.qwen3_5_moe import model as model_module
+        from nemo_automodel.components.distributed import cp_vision_frame_shard
 
         model = _build_model(image_token_id=99)
-        model.model.visual = types.SimpleNamespace(dtype=torch.bfloat16)
-        feat = torch.full((1, 4), 8.0)
+        model.model.visual = types.SimpleNamespace(
+            dtype=torch.bfloat16, rotary_pos_emb=types.SimpleNamespace(inv_freq=torch.ones(1))
+        )
         calls = []
+        feat = torch.randn(1, 4)
 
-        def _distribute(visual, pixel_values, grid_thw):
-            calls.append((visual, pixel_values, grid_thw))
+        def _distribute(visual, pixels, grid):
+            calls.append((visual, pixels, grid))
             return types.SimpleNamespace(pooler_output=feat)
 
-        monkeypatch.setattr(model_module, "cp_vision_frame_sharding_active", lambda: True)
-        monkeypatch.setattr(model_module, "maybe_distribute_visual", _distribute)
-
+        monkeypatch.setattr(cp_vision_frame_shard, "maybe_distribute_visual", _distribute)
         grid = torch.tensor([[1, 2, 2]])
-        got = model._encode_vision_for_cp(torch.zeros(1, 3, 2, 2), grid, is_video=False)
-
-        assert got is feat
+        got = model._embed_and_splice_for_cp(
+            torch.tensor([[99]]),
+            pixel_values=torch.zeros(1, 3, 2, 2),
+            image_grid_thw=grid,
+            pixel_values_videos=None,
+            video_grid_thw=None,
+        )
+        torch.testing.assert_close(got[0], feat)
         assert len(calls) == 1
         assert calls[0][0] is model.model.visual
         assert calls[0][1].dtype == torch.bfloat16

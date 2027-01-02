@@ -417,9 +417,10 @@ def fa4_sparse_gqa_attention(
     if not query.is_cuda or any(t.device != query.device for t in (key, value, selected_token_ids)):
         raise ValueError("FA4 QSA requires Q/K/V/routes on the same CUDA device")
     forward_keys, backward_keys = _block_keys(query.device)
-    padded_keys = ((key.shape[1] + 32) // 32) * 32
-    if query.shape[0] * query.shape[1] * padded_keys >= 2**31:
-        raise ValueError("FA4 QSA byte mask exceeds int32 indexing limits")
+    # No size guard on the byte membership table here. The int32 limit belongs to
+    # the FlexAttention path (flex_qsa.py inlines mask_mod into its Triton template);
+    # FA4's preprocessing widens the row index to int64 before the stride multiply
+    # (#4933), so a table above 2**31 entries is still indexed correctly.
     scale = 256**-0.5 if softmax_scale is None else float(softmax_scale)
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("FA4 QSA softmax_scale must be finite and positive")

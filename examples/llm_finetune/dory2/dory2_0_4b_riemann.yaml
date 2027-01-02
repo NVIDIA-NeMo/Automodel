@@ -1,0 +1,128 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Full-parameter SFT on Riemann-8K. Requires FLA 0.6.2 for long documents.
+# See docs/guides/llm/dory2-riemann.mdx for one epoch of SFT and Lean evaluation.
+#   automodel examples/llm_finetune/dory2/dory2_0_4b_riemann.yaml --nproc-per-node 4
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+
+seed: 1111
+
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 1
+  ckpt_every_steps: 336
+  val_every_steps: 336
+  num_epochs: 1
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 25
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-BF16
+  dtype: float32
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    attn: te
+    linear: te
+    gated_delta_product: fla
+    compile_norm: true
+  fsdp_root_layers: 14-37
+  checkpoint_group_size: 4
+  loop_schedule:
+    _target_: nemo_automodel.components.models.dory2.LoopSchedule
+    max_loops: 4
+    seed: 3251
+    sampler: torch
+    one_loop_rank_fraction: 0.0
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: checkpoints/round1
+  model_save_format: safetensors
+  save_consolidated: final
+  save_optimizer: false
+
+distributed:
+  strategy: fsdp2
+  dp_size: none
+  tp_size: 1
+  cp_size: 1
+  sequence_parallel: false
+  activation_checkpointing: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.chunked_ce.ChunkedCrossEntropy
+  chunk_len: 1024
+  compile: false
+  reduction: sum
+
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: WaltonFuture/Riemann-8K-SFT
+  split: train
+  shuffle_seed: 47
+  padding: false
+  truncation: false
+  # Riemann already includes <think> in the assistant text. Supervise through
+  # <|im_end|>, excluding the role header and the newline after the turn.
+  chat_template: |-
+    {%- for message in messages %}
+      {{- '<|im_start|>' + message.role + '\n' }}
+      {%- if message.role == 'assistant' %}
+        {% generation %}{{ (message.content | trim) + '<|im_end|>' }}{% endgeneration %}
+      {%- else %}
+        {{- message.content + '<|im_end|>' }}
+      {%- endif %}
+      {{- '\n' }}
+    {%- endfor %}
+    {%- if add_generation_prompt %}
+      {{- '<|im_start|>assistant\n<think>\n' }}
+    {%- endif %}
+
+packed_sequence:
+  packing_strategy: neat
+  # Fit the longest conversation (134,863 tokens). The reference lengths predict 1,344 packs.
+  packed_sequence_size: 135424
+  drop_long_samples: false
+  cache_dir: .cache/riemann-8k
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  shuffle: true
+  num_workers: 0
+  pin_memory: true
+  drop_last: true
+
+optimizer:
+  _target_: torch.optim.Adam
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  lr: 2.0e-05
+  weight_decay: 0
+
+lr_scheduler:
+  lr_warmup_steps: 11
+  lr_decay_style: cosine
+  min_lr: 0.0
+
+clip_grad_norm:
+  max_norm: 1.0
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200

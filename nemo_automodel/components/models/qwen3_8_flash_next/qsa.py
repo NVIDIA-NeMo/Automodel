@@ -42,6 +42,8 @@ from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
 from nemo_automodel.components.models.qwen3_8_flash_next.cudnn_qsa import cudnn_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.fa4_qsa import fa4_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import FlexQSAMask, flex_sparse_gqa_attention
+from nemo_automodel.components.models.qwen3_8_flash_next.qsa_scores import _reduce_qsa_scores
+from nemo_automodel.components.models.qwen3_8_flash_next.triton_qsa import triton_sparse_gqa_attention
 from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextRMSNorm
 from nemo_automodel.shared.recompute_replay import RecomputeReplay
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -283,10 +285,7 @@ def select_qsa_token_ids(
                     sparse_queries = index_queries[batch_idx, query_start + sparse_start : query_end].float()
                     with torch.autocast(device_type=device.type, enabled=False):
                         scores = torch.einsum("qhd,pd->qhp", sparse_queries, keys)
-                    scores = scores.relu_().sum(dim=1).div_(score_scale)
-                    block_ids = torch.arange(available_blocks, device=device)
-                    sparse_visible = visible_blocks[sparse_start:]
-                    scores.masked_fill_(block_ids.unsqueeze(0) >= sparse_visible.unsqueeze(1), -torch.inf)
+                    scores = _reduce_qsa_scores(scores, visible_blocks[sparse_start:], score_scale)
                     sparse_top_blocks = torch.topk(scores, k=block_budget, dim=-1).indices
                     top_blocks = torch.cat([top_blocks[:sparse_start], sparse_top_blocks], dim=0)
                     valid_blocks = torch.cat(
@@ -462,52 +461,24 @@ def _bf16_flex_sparse_gqa_attention(
     )
 
 
-def _fa4_qsa_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    selected_token_ids: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    flex_mask: FlexQSAMask | None = None,
-) -> torch.Tensor:
-    """Run :func:`fa4_sparse_gqa_attention`; FA4 consumes the routes directly and never takes a Flex mask."""
-    if flex_mask is not None:
-        raise ValueError("FA4 QSA does not consume a FlexAttention mask; build one only for backend.attn='flex'")
-    return fa4_sparse_gqa_attention(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
-
-
-def _cudnn_qsa_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    selected_token_ids: torch.Tensor,
-    *,
-    softmax_scale: float | None = None,
-    flex_mask: FlexQSAMask | None = None,
-) -> torch.Tensor:
-    """Run :func:`cudnn_sparse_gqa_attention`; cuDNN consumes the routes directly and never takes a Flex mask."""
-    if flex_mask is not None:
-        raise ValueError("cuDNN QSA does not consume a FlexAttention mask; build one only for backend.attn='flex'")
-    return cudnn_sparse_gqa_attention(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
-
-
 def select_qsa_cuda_kernel(backend: str) -> Callable[..., torch.Tensor] | None:
     """Return the CUDA QSA kernel selected by ``backend.attn``, resolved once at layer setup.
 
     Args:
-        backend: ``backend.attn`` value; "flex", "fa4" and "cudnn" have CUDA kernels. FA4 requires SM90 or an
+        backend: ``backend.attn`` value; "flex", "triton", "fa4" and "cudnn" have CUDA kernels. FA4 requires SM90 or an
             SM100-family GPU (10.x/11.x), BF16 and D256; cuDNN requires SM100/SM103 BF16 D256 and equal Q/KV
-            extents.
+            extents. Triton consumes indexed BF16 D256 routes on SM90+.
 
     Returns:
-        The kernel, called as ``kernel(query, key, value, selected_token_ids, softmax_scale=..., flex_mask=...)``, or
-        None when the backend has no CUDA QSA kernel. CPU execution needs no kernel, so None is only an error on CUDA.
+        The CUDA kernel, or None for an unsupported backend. Only Flex accepts the ``flex_mask`` keyword.
+        CPU execution always uses the PyTorch oracle.
     """
+    if backend == "triton":
+        return triton_sparse_gqa_attention
     if backend == "fa4":
-        return _fa4_qsa_attention
+        return fa4_sparse_gqa_attention
     if backend == "cudnn":
-        return _cudnn_qsa_attention
+        return cudnn_sparse_gqa_attention
     if backend == "flex":
         return _bf16_flex_sparse_gqa_attention
     return None
@@ -535,7 +506,8 @@ def qsa_gqa_attention(
         key: Tensor [batch, global_keys, kv_heads, head_dim].
         value: Tensor with key's layout. Q/K/V share one dtype and device.
         selected_token_ids: Signed IDs [batch, local_queries, routes] in global
-            K/V coordinates; invalid CUDA IDs are padding. Flex/FA4 collapse duplicates;
+            K/V coordinates. Invalid CUDA IDs are padding. Triton preserves duplicate
+            slots like the CPU oracle. Flex/FA4 collapse duplicates.
             cuDNN requires the ratio-four indexer's distinct complete blocks and causal tails.
         cuda_kernel: Kernel from :func:`select_qsa_cuda_kernel`, or None when
             ``backend.attn`` has no CUDA QSA kernel.
@@ -557,9 +529,11 @@ def qsa_gqa_attention(
         )
     if cuda_kernel is None:
         raise RuntimeError(
-            "Qwen3.8-Flash-Next CUDA QSA requires backend.attn='flex', 'fa4', or 'cudnn'; "
+            "Qwen3.8-Flash-Next CUDA QSA requires backend.attn='flex', 'fa4', 'triton', or 'cudnn'; "
             "call gathered_qsa_gqa_attention directly for a numerical oracle"
         )
+    if flex_mask is None:
+        return cuda_kernel(query, key, value, selected_token_ids, softmax_scale=softmax_scale)
     return cuda_kernel(query, key, value, selected_token_ids, softmax_scale=softmax_scale, flex_mask=flex_mask)
 
 

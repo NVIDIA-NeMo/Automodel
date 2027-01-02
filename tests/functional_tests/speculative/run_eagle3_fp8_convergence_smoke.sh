@@ -22,7 +22,7 @@
 #     ALLOW_NON_SM89=1 to run anyway for a PIPELINE-ONLY check; it will NOT be
 #     treated as discharging the validation debt and says so loudly.)
 #   * torchao installed (the fp8 path imports torchao.float8).
-#   * flash-attn (the draft uses flash_attention_2).
+#   * flash-attn (used by the packed target).
 #   * A local or hub Qwen3-8B target. Override with TARGET=/path/to/Qwen3-8B.
 #
 # USAGE (on an H100 node):

@@ -44,7 +44,7 @@ from nemo_automodel.shared.import_utils import safe_import_from
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 _FLA_MSG = "GLM-5.3 KDA requires the flash-linear-attention/fla extra for GPU training."
-_SHORT_CONV_OK, _fla_causal_conv1d = safe_import_from("fla.modules.conv", "causal_conv1d", msg=_FLA_MSG)
+_SHORT_CONV_OK, _fla_causal_conv1d = safe_import_from("fla.modules.causal_conv1d", "causal_conv1d", msg=_FLA_MSG)
 _CHUNK_KDA_OK, _chunk_kda = safe_import_from("fla.ops.kda", "chunk_kda", msg=_FLA_MSG)
 _KDA_GATE_OK, _fused_kda_gate = safe_import_from("fla.ops.kda.gate", "fused_kda_gate", msg=_FLA_MSG)
 
@@ -913,7 +913,7 @@ class Glm5NextSparseAttention(nn.Module):
         if packed_context.cp_enabled:
             # A short packed sample can leave this contiguous CP interval with
             # no valid queries. Keep the differentiable all-gather connected to
-            # the local output so every CP rank launches its backward AllReduce.
+            # the local output so every CP rank launches its backward reduce-scatter.
             output = output + all_gather_backward_anchor(full_hidden)
         if padding_mask is not None:
             output = output.masked_fill(padding_mask.unsqueeze(-1), 0)

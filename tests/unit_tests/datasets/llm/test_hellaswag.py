@@ -14,6 +14,8 @@
 
 import pytest
 from datasets import Dataset
+from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 
 def _build_tiny_dataset():
@@ -47,6 +49,9 @@ def _patch_external_libs(monkeypatch):
             self.tokenizer = tokenizer
             self.pad_to_max_length = True  # Default value
 
+        def joins_with_space(self):
+            return False
+
         def process(self, ds, _parent):
             # Return dataset unchanged
             return ds
@@ -72,10 +77,47 @@ def test_dataset_basic():
 
     # Target
     tgts = ds.get_target(_build_tiny_dataset())
-    assert tgts == ["e1_c", "e2_a"]
+    assert tgts == [" e1_c", " e2_a"]
 
     row = ds[0]
     assert row["ctx"] == "ctx 1"
+
+
+def _gpt2_type_tokenizer():
+    """Like GPT-2, Llama 3 and Qwen: a space is part of the word after it, and none is added."""
+    vocab = {"<unk>": 0, "<pad>": 1, "a": 2, "\u0120knife": 3, "\u0120is": 4, "\u0120used": 5, "is": 6, "\u0120a": 7}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    return backend
+
+
+def _phi3_type_tokenizer():
+    """Like Phi-3: a space is put before every text, so a second one becomes a token of its own."""
+    vocab = {"<unk>": 0, "<pad>": 1, "\u2581a": 2, "\u2581knife": 3, "\u2581is": 4, "\u2581used": 5, "\u2581": 6}
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.normalizer = normalizers.Sequence([normalizers.Prepend("\u2581"), normalizers.Replace(" ", "\u2581")])
+    backend.pre_tokenizer = pre_tokenizers.Split("\u2581", "merged_with_next")
+    backend.decoder = decoders.Metaspace()
+    return backend
+
+
+@pytest.mark.parametrize("build_backend", [_gpt2_type_tokenizer, _phi3_type_tokenizer])
+def test_context_and_ending_are_separate_words(monkeypatch, build_backend):
+    """HellaSwag endings have no leading space, so the join with the context must have exactly one."""
+    import nemo_automodel.components.datasets.llm.hellaswag as hellaswag_mod
+    from nemo_automodel.components.datasets.utils import SFTSingleTurnPreprocessor
+
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=build_backend(), unk_token="<unk>", pad_token="<pad>")
+    raw = Dataset.from_dict({"ctx": ["a knife"], "endings": [["is used", "a", "a", "a"]], "label": ["0"]})
+    monkeypatch.setattr(hellaswag_mod, "load_dataset", lambda *args, **kwargs: raw)
+    monkeypatch.setattr(hellaswag_mod, "SFTSingleTurnPreprocessor", SFTSingleTurnPreprocessor)
+
+    row = hellaswag_mod.HellaSwag("ignored", tokenizer, pad_to_max_length=False)[0]
+
+    assert tokenizer.decode(row["input_ids"]) == "a knife is used"
+    assert row["input_ids"] == tokenizer("a knife is used")["input_ids"] == [2, 3, 4, 5]
+    assert row["labels"] == [-100, 4, 5, -100]
 
 
 def test_sample_limiting():

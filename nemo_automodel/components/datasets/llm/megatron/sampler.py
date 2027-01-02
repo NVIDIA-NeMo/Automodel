@@ -14,8 +14,8 @@
 
 import abc
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
-from itertools import chain
 from typing import Literal
 
 import torch
@@ -38,8 +38,7 @@ class BaseMegatronSampler:
         drop_last: If True, drop incomplete batches. If False, implementations
             may yield a final partial micro-batch (subject to their constraints).
         global_batch_size: Effective global batch size across all data-parallel
-            ranks; when provided, length is computed in global-batch units and
-            converted to micro-batches.
+            ranks. Used to validate batch sizes and determine optional padding.
         pad_samples_to_global_batch_size: If True and supported by the sampler,
             the last incomplete global batch will be padded to `global_batch_size`
             when `drop_last` is False.
@@ -90,26 +89,24 @@ class BaseMegatronSampler:
 
         logging.info(f"Instantiating MegatronPretrainingSampler with total_samples: {total_samples}")
 
-    def __len__(self):
-        """Return the number of micro-batches this sampler will yield.
+    def _num_padding_samples(self) -> int:
+        if self.drop_last or not self.pad_samples_to_global_batch_size:
+            return 0
+        assert self.global_batch_size is not None
+        return -self.total_samples % self.global_batch_size
 
-        If `global_batch_size` is provided, the length is computed in terms of
-        global batches and converted to micro-batches to align with training
-        loops that iterate by micro-batch.
-        """
-        if self.global_batch_size is not None:
-            if self.drop_last:
-                num_global_batches = self.total_samples // self.global_batch_size
-            else:
-                num_global_batches = (self.total_samples + self.global_batch_size - 1) // self.global_batch_size
-            # return len of dataloader in terms of micro batches to avoid discrepancy between len of dataloader and
-            # num of batches fetched (as training step fetches in terms of micro batches)
-            return num_global_batches * (self.global_batch_size // self.micro_batch_times_data_parallel_size)
-        else:
-            return (self.total_samples - 1) // self.micro_batch_times_data_parallel_size + 1
+    def __len__(self) -> int:
+        """Count the micro-batches yielded on each rank, including any explicit padding."""
+        batch_size = self.micro_batch_times_data_parallel_size
+        if self.drop_last:
+            return self.total_samples // batch_size
+
+        # Without padding the iterator can end partway through an accumulation window.
+        num_samples = self.total_samples + self._num_padding_samples()
+        return (num_samples + batch_size - 1) // batch_size
 
     @abc.abstractmethod
-    def __iter__(self): ...
+    def __iter__(self) -> Iterator[list[int]]: ...
 
 
 class MegatronPretrainingSampler(BaseMegatronSampler):
@@ -156,35 +153,25 @@ class MegatronPretrainingSampler(BaseMegatronSampler):
         end_idx = start_idx + self.micro_batch_size
         return start_idx, end_idx
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[list[int]]:
         """Yield lists of indices forming per-rank micro-batches.
 
         Iterates up to `total_samples`. Optionally pads
         the last global batch when `drop_last` is False and
         `pad_samples_to_global_batch_size` is True.
         """
-        batch = []
-        # Last batch will be dropped if drop_last is not set False
-        indices = range(0, self.total_samples)
-        if (not self.drop_last) and self.pad_samples_to_global_batch_size:
-            pad_samples_num = -len(indices) % self.global_batch_size
-            pad_indices = range(-1, -pad_samples_num - 1, -1)
-            indices = chain(indices, pad_indices)
-
-        for idx in indices:
-            batch.append(idx)
-            if len(batch) == self.micro_batch_times_data_parallel_size:
-                start_idx, end_idx = self.get_start_end_idx()
-                yield batch[start_idx:end_idx]
-                batch = []
-
-        # Check the last partial batch and see drop_last is set
-        if len(batch) > 0 and not self.drop_last:
-            assert not self.pad_samples_to_global_batch_size, (
-                "with pad_samples_to_global_batch_size all batches should be complete"
-            )
-            start_idx, end_idx = self.get_start_end_idx()
-            yield batch[start_idx:end_idx]
+        rank_start, rank_end = self.get_start_end_idx()
+        stride = self.micro_batch_times_data_parallel_size
+        # All ranks take the same number of steps, even if the last local slice is empty.
+        for offset in range(0, len(self) * stride, stride):
+            start, end = offset + rank_start, offset + rank_end
+            if end <= self.total_samples:
+                yield list(range(start, end))
+            elif self.pad_samples_to_global_batch_size:
+                # Padding IDs count down from -1 across ranks and accumulation steps.
+                yield [i if i < self.total_samples else self.total_samples - i - 1 for i in range(start, end)]
+            else:
+                yield list(range(start, self.total_samples))
 
 
 class MegatronPretrainingRandomSampler(BaseMegatronSampler):
@@ -230,30 +217,24 @@ class MegatronPretrainingRandomSampler(BaseMegatronSampler):
         self.seed = seed
         self.consumed_samples = 0
 
-    def __len__(self):
-        """Return the number of micro-batches that will be produced.
+    def set_epoch(self, epoch: int) -> None:
+        """Select the shuffle before StatefulDataLoader skips the saved micro-batches.
 
-        Accounts for `drop_last` by excluding a trailing incomplete global batch.
-        When `global_batch_size` is provided, converts global batches to
-        micro-batches.
+        Args:
+            epoch: Zero-based epoch to start.
         """
-        active_total_samples = self.total_samples - (self.last_batch_size if self.drop_last else 0)
-        num_available_samples = active_total_samples - self.consumed_samples % active_total_samples
-        if self.global_batch_size is not None:
-            if self.drop_last:
-                num_global_batches = num_available_samples // self.global_batch_size
-            else:
-                num_global_batches = (num_available_samples + self.global_batch_size - 1) // self.global_batch_size
-            # return len of dataloader in terms of micro batches to avoid discrepancy between len of dataloader and
-            # num of batches fetched (as training step fetches in terms of micro batches)
-            return num_global_batches * (self.global_batch_size // self.micro_batch_times_data_parallel_size)
-        else:
-            if self.drop_last:
-                return num_available_samples // self.micro_batch_times_data_parallel_size
-            else:
-                return (num_available_samples - 1) // self.micro_batch_times_data_parallel_size
+        self.epoch = epoch
+        self.consumed_samples = epoch * (self.total_samples - self.last_batch_size)
 
-    def __iter__(self):
+    def __len__(self) -> int:
+        """Count the remaining micro-batches, starting a new epoch at an exact boundary."""
+        active_total_samples = self.total_samples - self.last_batch_size
+        if active_total_samples == 0:
+            return 0
+        remaining = active_total_samples - self.consumed_samples % active_total_samples
+        return remaining // self.micro_batch_times_data_parallel_size
+
+    def __iter__(self) -> Iterator[list[int]]:
         """Yield randomized micro-batches for this rank.
 
         Each epoch shuffles indices within the per-rank bucket using
@@ -261,6 +242,8 @@ class MegatronPretrainingRandomSampler(BaseMegatronSampler):
         contiguous micro-batches of size `micro_batch_size` for this rank.
         """
         active_total_samples = self.total_samples - self.last_batch_size
+        if active_total_samples == 0:
+            return
         self.epoch = self.consumed_samples // active_total_samples
         current_epoch_samples = self.consumed_samples % active_total_samples
         assert current_epoch_samples % self.micro_batch_times_data_parallel_size == 0
@@ -273,21 +256,15 @@ class MegatronPretrainingRandomSampler(BaseMegatronSampler):
 
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
-        random_idx = torch.randperm(bucket_size, generator=g).tolist()
-        idx_range = [start_idx + x for x in random_idx[bucket_offset:]]
-
-        batch = []
-        # Last batch if not complete will be dropped.
-        for idx in idx_range:
-            batch.append(idx)
-            if len(batch) == self.micro_batch_size:
+        # Each rank's bucket contains only complete micro-batches. Keep the
+        # permutation compact and materialize Python lists a block at a time.
+        indices = torch.randperm(bucket_size, generator=g)[bucket_offset:]
+        batches = indices.add_(start_idx).view(-1, self.micro_batch_size)
+        batches_per_block = max(1, 4096 // self.micro_batch_size)
+        for start in range(0, len(batches), batches_per_block):
+            for batch in batches[start : start + batches_per_block].tolist():
                 self.consumed_samples += self.micro_batch_times_data_parallel_size
                 yield batch
-                batch = []
-
-        # Check the last partial batch and see drop_last is set
-        if len(batch) > 0 and not self.drop_last:
-            yield batch
 
 
 def create_megatron_sampler(

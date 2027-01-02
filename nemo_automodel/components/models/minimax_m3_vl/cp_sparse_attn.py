@@ -42,7 +42,11 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.utils._python_dispatch import _disable_current_modes
 
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
-from nemo_automodel.components.models.minimax_m3_vl.layers import MiniMaxM3Attention, select_sparse_blocks
+from nemo_automodel.components.models.minimax_m3_vl.layers import (
+    MiniMaxM3Attention,
+    document_start_slots,
+    select_sparse_blocks,
+)
 from nemo_automodel.components.models.minimax_m3_vl.recompute import sparse_route_replay
 
 # Compiled FlexAttention is built lazily (and cached) on first use so that
@@ -104,7 +108,7 @@ def _block_sel_flat_offset(
         batch_idx: Scalar batch coordinate of the table (after any head grouping).
         index_head: Scalar index-head coordinate.
         query_idx: Scalar local query coordinate, already clamped in range.
-        kv_block: Scalar key block coordinate (``kv_idx // block_size``), already clamped.
+        kv_block: Scalar key block coordinate relative to the document start, already clamped.
         num_index_heads: Size of the table's index-head axis.
         query_length: Size of the table's query axis.
         num_blocks: Size of the table's key-block axis.
@@ -372,6 +376,20 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         attention_mask: torch.Tensor | None = None,
         **attn_kwargs: Any,
     ) -> torch.Tensor:
+        """Apply local or context-parallel sparse attention.
+
+        Args:
+            x: Hidden states [batch, local_sequence, hidden].
+            freqs_cis: Rotary table [batch, local_sequence, rotary].
+            attention_mask: Optional local [batch, sequence] or broadcastable
+                [batch, heads, sequence, sequence] keep mask.
+            **attn_kwargs: Packed SDPA supplies integer document IDs in global
+                order [batch, sequence], under _packed_seq_ids locally or
+                cp_document_ids with CP. See _cp_forward for local metadata.
+
+        Returns:
+            Hidden states [batch, local_sequence, hidden] in the input order.
+        """
         cp_mesh = self._cp_mesh
         if cp_mesh is None or cp_mesh.size() <= 1 or self.indexer is None:
             # Local sparse attention owns its explicit keep-mask. Compact packed
@@ -411,7 +429,12 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
                 and self.indexer.block_size == 128
                 and self.head_dim in (64, 128, 256)
             ):
-                return self._local_sparse_forward(x, freqs_cis=freqs_cis, attention_mask=attention_mask)
+                return self._local_sparse_forward(
+                    x,
+                    freqs_cis=freqs_cis,
+                    attention_mask=attention_mask,
+                    document_starts=document_start_slots(attn_kwargs.get("_packed_seq_ids")),
+                )
             if self.indexer is not None and self.backend.attn == "fa4":
                 raise NotImplementedError(
                     "MiniMax M3 local FA4 sparse attention requires CUDA FP16/BF16, "
@@ -428,10 +451,11 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         *,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None,
+        document_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run local BSHD sparse attention without a ``[batch, heads, sequence, sequence]`` mask.
 
-        Block selection is unchanged. The optional caller keep-mask is composed inside
+        The optional caller keep-mask is composed inside
         FlexAttention, including packed document masks and completely masked padding rows.
 
         Args:
@@ -439,6 +463,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             freqs_cis: Non-fused rotary cos/sin table [batch, sequence, rotary_dim].
             attention_mask: Optional [batch, sequence] padding keep-mask or boolean
                 mask broadcastable to [batch, heads, sequence, sequence].
+            document_starts: Optional int64 [batch, sequence] document start slots.
 
         Returns:
             Attention output [batch, sequence, hidden], with zero output for fully
@@ -460,7 +485,8 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         q, k, v = self._project_qkv(x)
         q, k = apply_rotary_emb_qk(q, k, freqs_cis, format="bshd", rope_fusion=self.backend.rope_fusion)
         q_positions = torch.arange(x.shape[1], device=x.device)
-        block_sel = self._select_local_blocks(x, freqs_cis=freqs_cis, q_positions=q_positions)
+        layout = {} if document_starts is None else {"document_starts": document_starts}
+        block_sel = self._select_local_blocks(x, freqs_cis=freqs_cis, q_positions=q_positions, **layout)
         out = self._flex_sparse_attention(
             q,
             k,
@@ -469,6 +495,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             q_positions=q_positions,
             keep_mask=attention_mask,
             rescue_pad_queries=False,
+            **layout,
         )
         return self.o_proj(out.flatten(2))
 
@@ -478,6 +505,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         *,
         freqs_cis: torch.Tensor,
         q_positions: torch.Tensor,
+        document_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Select key blocks once per checkpointed local attention call.
 
@@ -490,6 +518,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             x: Hidden states [batch, sequence, hidden].
             freqs_cis: Rotary cosine/sine table [batch, sequence, rotary_dim].
             q_positions: Global token slots [sequence] for the local sequence.
+            document_starts: Optional int64 [batch, sequence] document start slots.
 
         Returns:
             Boolean selected blocks [batch, index_heads, sequence, key_blocks],
@@ -513,12 +542,24 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
                 local_blocks=self.indexer.local_blocks,
                 score_type=self.indexer.score_type,
                 q_positions=q_positions,
+                document_starts=document_starts,
             )
         if replay is not None and replay[1] == "record":
             replay[0].record(block_sel)
         return block_sel
 
     def _cp_forward(self, x: torch.Tensor, *, freqs_cis: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
+        """Attend from local query slots to gathered keys in global order.
+
+        Args:
+            x: Hidden states [batch, local_sequence, hidden], head then tail chunk.
+            freqs_cis: Rotary table [batch, local_sequence, rotary].
+            **attn_kwargs: Optional padding_mask and position_ids [batch, local_sequence]
+                and packed cp_document_ids [batch, global_sequence] in global order.
+
+        Returns:
+            Hidden states [batch, local_sequence, hidden] in the input order.
+        """
         if x.dim() != 3:
             raise NotImplementedError("MiniMax M3 CP sparse attention supports bshd (3-D) input only.")
         bsz, t_local, _ = x.shape
@@ -592,8 +633,14 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             q_doc = doc_global.index_select(1, q_slots)  # [B, t_local]
 
         # 3. block selection: local queries vs the global key sequence (no grad).
+        idxer = self.indexer
+        # If every causal block fits, the existing document check handles position resets.
+        document_starts = (
+            document_start_slots(doc_global)
+            if packed_ids is not None or k_g.shape[1] > idxer.block_size * idxer.topk_blocks
+            else None
+        )
         with torch.no_grad():
-            idxer = self.indexer
             idx_q = idxer.index_q_norm(
                 idxer.index_q_proj(x).view(bsz, t_local, idxer.num_index_heads, idxer.index_head_dim)
             )
@@ -611,6 +658,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
                 local_blocks=idxer.local_blocks,
                 score_type=idxer.score_type,
                 q_positions=q_slots,
+                document_starts=document_starts,
             )  # [B, H_idx, T_local, num_blocks]
 
         # 4. FlexAttention over the block-sparse mask (local queries x global K/V).
@@ -623,6 +671,7 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
             key_valid=key_valid,
             doc_global=doc_global,
             q_doc=q_doc,
+            document_starts=document_starts,
         )
         return self.o_proj(out.flatten(2))
 
@@ -639,7 +688,27 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         q_doc: torch.Tensor | None = None,
         keep_mask: torch.Tensor | None = None,
         rescue_pad_queries: bool = True,
+        document_starts: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Apply the selected document-local blocks in global key order.
+
+        Args:
+            q: Queries [batch, local_sequence, query_heads, head_dim].
+            k_global: Keys [batch, global_sequence, kv_heads, head_dim].
+            v_global: Values with the same layout as k_global.
+            block_sel: Bool [batch, index_heads, local_sequence, key_blocks].
+            q_positions: Global query slots [local_sequence].
+            key_valid: Optional bool [batch, global_sequence] key validity.
+            doc_global: Optional document IDs [batch, global_sequence].
+            q_doc: Optional query document IDs [batch, local_sequence].
+            keep_mask: Optional mask broadcastable to [batch, query_heads,
+                local_sequence, global_sequence].
+            rescue_pad_queries: Include self for padded CP rows.
+            document_starts: Optional int64 [batch, global_sequence] document start slots.
+
+        Returns:
+            Attention output with the same layout as q.
+        """
         from torch.nn.attention.flex_attention import create_block_mask
 
         bsz, t_local = q.shape[0], q.shape[1]
@@ -676,8 +745,26 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
         # _block_sel_flat_offset.
         sel_heads, sel_queries, sel_blocks = block_sel.shape[1], block_sel.shape[2], block_sel.shape[3]
         block_sel_flat = block_sel.reshape(-1)
+        packed_blocks = None
+        if document_starts is not None:
+            slots = torch.arange(t_global, device=q.device)
+            query_starts = document_starts.index_select(1, q_positions)
+            key_blocks = (slots - document_starts) // block_size
+            packed_blocks = (query_starts, key_blocks)
 
-        def cp_sparse_mask(b, h, q_idx, kv_idx):
+        def cp_sparse_mask(b: torch.Tensor, h: torch.Tensor, q_idx: torch.Tensor, kv_idx: torch.Tensor) -> torch.Tensor:
+            """Check whether a query can attend to a key.
+
+            Args:
+                b: Integer tensor of shape [] indexing the batch, or the flattened
+                    (batch, KV head) pair for grouped masks.
+                h: Integer tensor of shape [] indexing the query head, zero for grouped masks.
+                q_idx: Integer tensor of shape [] indexing a query on this rank.
+                kv_idx: Integer tensor of shape [] indexing a key in global token order.
+
+            Returns:
+                Boolean tensor of shape [] indicating visibility, false for out-of-bounds tile lanes.
+            """
             # Mask construction visits padded tile boundaries too. Read metadata
             # at zero for those lanes, then exclude them with in_bounds below.
             # Using where avoids SymPy Min recursion in compiled ragged masks.
@@ -689,10 +776,15 @@ class MiniMaxM3CPSparseAttention(MiniMaxM3Attention):
                 b = b // self.num_kv_heads
             else:
                 h_idx = h // rep
-            sel_offset = _block_sel_flat_offset(
-                b, h_idx, q_idx, kv_idx // block_size, sel_heads, sel_queries, sel_blocks
-            )
-            keep = (kv_idx <= q_positions[q_idx]) & block_sel_flat[sel_offset]
+            keep = kv_idx <= q_positions[q_idx]
+            if packed_blocks is None:
+                key_block = kv_idx // block_size
+            else:
+                starts, blocks = packed_blocks
+                keep = keep & (kv_idx >= starts[b, q_idx])
+                key_block = blocks[b, kv_idx]
+            sel_offset = _block_sel_flat_offset(b, h_idx, q_idx, key_block, sel_heads, sel_queries, sel_blocks)
+            keep = keep & block_sel_flat[sel_offset]
             if key_valid is not None:
                 keep = keep & key_valid[b, kv_idx]
             if doc_global is not None:

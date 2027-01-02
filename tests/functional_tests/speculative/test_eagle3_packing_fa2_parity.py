@@ -132,10 +132,9 @@ def _build_trainer() -> Eagle3TrainerModule:
     )
     draft_config.draft_vocab_size = VOCAB  # full vocab -> every position supervised
     draft_config.target_hidden_size = HIDDEN
-    # Draft stays on eager (the recipe default): its FA2 path upcasts q/k via fp32
-    # RoPE, which then mismatches the bf16 value cache. The target is the FA2 path
-    # under test here.
-    draft_config.attn_implementation = "eager"
+    # Keep the draft on eager (the recipe default) to isolate the target's packed
+    # FA2 path under test here.
+    draft_config.draft_attn_implementation = "eager"
     draft = LlamaEagle3DraftModel(draft_config).to(device="cuda", dtype=DRAFT_DTYPE)
     selected_token_ids = torch.arange(VOCAB, dtype=torch.long, device="cuda")
     selected_token_mask = torch.ones(VOCAB, dtype=torch.bool, device="cuda")

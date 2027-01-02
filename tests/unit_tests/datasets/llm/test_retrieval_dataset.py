@@ -169,6 +169,7 @@ def test_load_datasets_normalizes_and_errors(tmp_path, monkeypatch):
         "data": [
             {
                 "question_id": "q1",
+                "original_question_id": "q-root",
                 "question": "What?",
                 "corpus_id": "corpusA",
                 "pos_doc": [{"id": "p1"}],
@@ -183,9 +184,18 @@ def test_load_datasets_normalizes_and_errors(tmp_path, monkeypatch):
     assert len(dataset) == 1
     row = dataset[0]
     assert row["question_id"] == "q1"
+    assert row["original_question_id"] == "q-root"
     assert row["pos_doc"][0]["id"] == "p1"
     assert row["neg_doc"][0]["id"] == "n1" and row["neg_doc"][1]["id"] == "n2"
     assert "corpusA" in corpus_dict
+
+    # Arrow requires a consistent lineage column even when only some rows supply numeric IDs.
+    data_ok["data"][0]["original_question_id"] = 42
+    data_ok["data"].append({**data_ok["data"][0], "question_id": "q2"})
+    del data_ok["data"][1]["original_question_id"]
+    f_ok.write_text(json.dumps(data_ok))
+    dataset, _ = rd.load_datasets(str(f_ok))
+    assert list(dataset["original_question_id"]) == ["42", "q2"]
 
     # Missing required field should raise
     bad = {
@@ -1031,6 +1041,29 @@ def test_retrieval_dataset_config_builds_inline_jsonl_for_both_model_types(tmp_p
     assert cross_batch["num_labels"] == [1, 1]
 
 
+@pytest.mark.cpu_only
+def test_retrieval_dataset_cycles_positives_with_persistent_workers(tmp_path):
+    from nemo_automodel.components.datasets.loader import ParallelAwareDataloader
+
+    f = tmp_path / "inline.jsonl"
+    f.write_text(json.dumps({"query": "Q", "pos_doc": ["P1", "P2"], "neg_doc": ["N"]}) + "\n")
+    dataset = rd.RetrievalDatasetConfig(data_dir_list=str(f), n_passages=2, cycle_positive_docs=True).build()
+    loader = ParallelAwareDataloader(
+        dataset, dp_rank=0, dp_world_size=1, batch_size=1, shuffle=False, num_workers=1, persistent_workers=True
+    )
+
+    positives = []
+    try:
+        for epoch in range(3):
+            loader.dataset.set_epoch(epoch)
+            positives.extend(batch["doc_text"][0][0] for batch in loader)
+    finally:
+        if loader._iterator is not None:
+            loader._iterator._shutdown_workers()
+
+    assert positives == ["P1", "P2", "P1"]
+
+
 def test_retrieval_dataset_config_rejects_instructions_without_corpus_metadata(tmp_path):
     """Pure inline records cannot resolve dataset instructions without corpus metadata."""
     f = tmp_path / "inline.jsonl"
@@ -1301,7 +1334,7 @@ def test_hf_corpus_dataset():
 
 
 def test_load_hf_subset(tmp_path, monkeypatch):
-    """Mock hf_hub_download and load_dataset to verify _load_hf_subset output."""
+    """Mock hf_hub_download and load_dataset to verify load_hf_subset output."""
     # Create metadata file (ids_only=false)
     meta_path = tmp_path / "dataset_metadata.json"
     meta_path.write_text(
@@ -1344,9 +1377,10 @@ def test_load_hf_subset(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, corpus_info = rd._load_hf_subset("org/repo", "SubsetA")
+    data_list, corpus_info = rd.load_hf_subset("org/repo", "SubsetA")
 
     assert len(data_list) == 1
+    assert set(data_list[0]) == rd.RetrievalRecord.__required_keys__
     assert data_list[0]["question"] == "What?"
     assert data_list[0]["corpus_id"] == "test_corpus"
     assert data_list[0]["pos_doc"] == [{"id": "p1"}]
@@ -1425,7 +1459,7 @@ def test_load_hf_subset_rejects_ids_only(tmp_path, monkeypatch):
     monkeypatch.setattr(rd, "hf_hub_download", lambda **kw: str(meta_path))
 
     with pytest.raises(ValueError, match="ids_only=true.*not supported for direct HF loading"):
-        rd._load_hf_subset("org/repo", "SciFact")
+        rd.load_hf_subset("org/repo", "SciFact")
 
 
 def test_load_hf_subset_synthesizes_question_id(tmp_path, monkeypatch):
@@ -1442,8 +1476,9 @@ def test_load_hf_subset_synthesizes_question_id(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, _ = rd._load_hf_subset("org/repo", "MySub")
+    data_list, _ = rd.load_hf_subset("org/repo", "MySub")
     assert data_list[0]["question_id"] == "MySub:0"
+    assert data_list[0]["original_question_id"] == "MySub:0"
 
 
 def test_load_hf_subset_allows_empty_neg_doc(tmp_path, monkeypatch):
@@ -1460,7 +1495,7 @@ def test_load_hf_subset_allows_empty_neg_doc(tmp_path, monkeypatch):
 
     monkeypatch.setattr(rd, "load_dataset", fake_load_dataset)
 
-    data_list, _ = rd._load_hf_subset("org/repo", "Sub")
+    data_list, _ = rd.load_hf_subset("org/repo", "Sub")
     assert data_list[0]["neg_doc"] == []
 
 
@@ -1558,6 +1593,58 @@ def test_retrieval_dataset_inline_smoke(tmp_path):
     assert ex["question"] == "Q"
     assert ex["doc_text"] == ["P", "N"]
     assert ex["doc_image"] == ["", ""]
+
+
+@pytest.mark.parametrize("module", [rd, rdi])
+@pytest.mark.parametrize("max_train_samples, expected", [(None, ["Q1", "Q2", "Q3"]), (2, ["Q1", "Q2"])])
+def test_train_data_select_offset_skips_leading_rows(tmp_path, module, max_train_samples, expected):
+    f = tmp_path / "inline.jsonl"
+    f.write_text("\n".join(json.dumps({"query": f"Q{i}", "pos_doc": "P", "neg_doc": ["N"]}) for i in range(4)))
+
+    ds = module.make_retrieval_dataset(
+        data_dir_list=str(f),
+        data_type="train",
+        n_passages=2,
+        max_train_samples=max_train_samples,
+        train_data_select_offset=1,
+    )
+    assert [ds[i]["question"] for i in range(len(ds))] == expected
+
+
+@pytest.mark.parametrize(
+    "config_cls",
+    [rd.RetrievalDatasetConfig, rdi.InlineRetrievalDatasetConfig, rdi.ContextAwareRetrievalDatasetConfig],
+)
+def test_train_data_select_offset_applies_after_shuffle(tmp_path, config_cls):
+    f = tmp_path / "inline.jsonl"
+    f.write_text("\n".join(json.dumps({"query": f"Q{i}", "pos_doc": "P", "neg_doc": ["N"]}) for i in range(8)))
+    shuffled = Dataset.from_dict({"question": [f"Q{i}" for i in range(8)]}).shuffle(seed=42)["question"][:]
+
+    ds = config_cls(
+        data_dir_list=str(f),
+        model_type="bi_encoder",
+        n_passages=2,
+        seed=42,
+        do_shuffle=True,
+        train_data_select_offset=2,
+    ).build()
+    assert [ds[i]["question"] for i in range(len(ds))] == shuffled[2:]
+
+
+@pytest.mark.parametrize("module", [rd, rdi])
+@pytest.mark.parametrize("max_train_samples", [None, 2])
+@pytest.mark.parametrize("offset", [-1, 4, 5])
+def test_train_data_select_offset_out_of_range_is_rejected(tmp_path, module, max_train_samples, offset):
+    f = tmp_path / "inline.jsonl"
+    f.write_text("\n".join(json.dumps({"query": f"Q{i}", "pos_doc": "P", "neg_doc": ["N"]}) for i in range(4)))
+
+    with pytest.raises(ValueError, match="train_data_select_offset must be"):
+        module.make_retrieval_dataset(
+            data_dir_list=str(f),
+            n_passages=2,
+            max_train_samples=max_train_samples,
+            train_data_select_offset=offset,
+        )
 
 
 def test_make_retrieval_dataset_model_type_bi_encoder(tmp_path):

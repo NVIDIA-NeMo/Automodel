@@ -15,8 +15,9 @@
 import glob
 import json
 import os
+import re
 import shutil
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import fields
 from typing import TYPE_CHECKING, Protocol
 
@@ -502,6 +503,15 @@ def _get_hf_peft_config(
     }
     if target_parameters:
         config["target_parameters"] = target_parameters
+    rank_pattern = _extract_expert_rank_pattern(
+        model_parts,
+        target_parameters,
+        default_rank=peft_config.dim,
+        v4_compatible=v4_compatible,
+        pp_group=pp_group,
+    )
+    if rank_pattern:
+        config["rank_pattern"] = rank_pattern
     modules_to_save = _extract_modules_to_save(model_parts, v4_compatible=v4_compatible, pp_group=pp_group)
     if modules_to_save:
         config["modules_to_save"] = modules_to_save
@@ -703,6 +713,86 @@ def _extract_target_parameters(
     return []
 
 
+def _iter_expert_lora_projections(
+    model_parts: Sequence[nn.Module], *, is_gated: bool
+) -> Iterator[tuple[str, tuple[str, ...], int, int]]:
+    """Yield the per-expert projections that each trainable grouped-expert LoRA factor adapts.
+
+    Args:
+        model_parts: This rank's model or pipeline-stage parts.
+        is_gated: Whether the experts have a gate projection next to the up projection.
+
+    Yields:
+        Tuples of the native expert module path, the projection names the factor adapts, the
+        number of experts, and the adapter rank. The A and B factors of a pair yield the same tuple.
+    """
+    gate_and_up = ("gate_proj", "up_proj") if is_gated else ("up_proj",)
+    for model_part in model_parts:
+        for name, param in model_part.named_parameters():
+            expert_path, _, suffix = name.rpartition(".")
+            if not param.requires_grad or suffix not in _MOE_LORA_PARAMETER_SUFFIXES:
+                continue
+            projections = gate_and_up if "gate_and_up" in suffix else ("down_proj",)
+            # A has shape [experts, in, rank] and B has shape [experts, rank, out].
+            rank = param.shape[2] if suffix.endswith("_A") else param.shape[1]
+            yield canonical_parameter_fqn(expert_path.removeprefix("_orig_mod.")), projections, param.shape[0], rank
+
+
+def _extract_expert_rank_pattern(
+    model_parts: Sequence[nn.Module],
+    target_parameters: Sequence[str],
+    *,
+    default_rank: int,
+    v4_compatible: bool = False,
+    pp_group: "ProcessGroup | None" = None,
+) -> dict[str, int]:
+    """Return the PEFT ``rank_pattern`` for expert adapters whose rank is not ``default_rank``.
+
+    With ``moe_rank_scaling`` the experts train at ``dim // n_activated_experts`` while the linear
+    modules keep ``dim``, which ``adapter_config.json`` records as ``r``. PEFT creates every module
+    at rank ``r`` and scales it by ``lora_alpha / r`` unless ``rank_pattern`` names another rank.
+
+    Args:
+        model_parts: This rank's model or pipeline-stage parts.
+        target_parameters: Fused expert parameters of the export; empty when the experts are
+            exported as per-expert modules.
+        default_rank: The rank written as ``r``.
+        v4_compatible: Whether the export targets the legacy Transformers v4 layout.
+        pp_group: Pipeline-parallel process group, or None without pipeline parallelism.
+
+    Returns:
+        Expert ranks by fused parameter name, or by a regular expression that matches the expert
+        projection in every layer and expert. Empty when all adapters use ``default_rank``.
+    """
+    rank_pattern: dict[str, int] = {}
+    adapter = getattr(model_parts[0], "state_dict_adapter", None)
+    if isinstance(adapter, MoESplitExpertsStateDictMixin):
+        for expert_path, projections, _, rank in _iter_expert_lora_projections(
+            model_parts, is_gated=getattr(adapter, "_is_gated_moe", True)
+        ):
+            if rank == default_rank:
+                continue
+            names = target_parameters
+            if not names:
+                names = [f"{expert_path}.0.{projection}" for projection in projections]
+                if isinstance(adapter, StateDictAdapter):
+                    names = [
+                        mapped
+                        for name in names
+                        for mapped in adapter.map_peft_target_modules_to_hf(name, v4_compatible=v4_compatible)
+                    ]
+                # PEFT tests every pattern against every module it adapts, so match all layers and
+                # experts with one pattern instead of listing thousands of names.
+                names = [re.sub(r"\\\.\d+(?=\\\.)", r"\\.\\d+", re.escape(name)) for name in names]
+            rank_pattern.update(dict.fromkeys(names, rank))
+
+    if pp_group is not None and torch.distributed.get_world_size(group=pp_group) > 1:
+        gathered: list[dict[str, int]] = [{}] * torch.distributed.get_world_size(group=pp_group)
+        torch.distributed.all_gather_object(gathered, rank_pattern, group=pp_group)
+        rank_pattern = {name: rank for stage in gathered for name, rank in stage.items()}
+    return rank_pattern
+
+
 def _extract_target_modules(
     model: "nn.Module | list[nn.Module]",
     v4_compatible: bool = False,
@@ -751,33 +841,14 @@ def _extract_target_modules(
         and _has_trainable_moe_lora_parameters(model_parts)
     )
     if _has_split_expert_mixin and not _uses_v5_target_parameters:
-        seen_expert_groups: set[tuple[str, str]] = set()
-        for _mp in model_parts:
-            for name, param in _mp.named_parameters():
-                if not param.requires_grad:
-                    continue
-                for lora_suffix in _MOE_LORA_PARAMETER_SUFFIXES:
-                    if name.endswith(f".{lora_suffix}"):
-                        expert_path = name[: -len(f".{lora_suffix}")]
-                        if expert_path.startswith("_orig_mod."):
-                            expert_path = expert_path[len("_orig_mod.") :]
-                        expert_path = canonical_parameter_fqn(expert_path)
-
-                        group = "gate_and_up" if "gate_and_up" in lora_suffix else "down"
-                        if (expert_path, group) in seen_expert_groups:
-                            break
-                        seen_expert_groups.add((expert_path, group))
-
-                        n_experts = param.shape[0]
-                        is_gated = getattr(adapter, "_is_gated_moe", True)
-                        for expert_id in range(n_experts):
-                            if group == "gate_and_up":
-                                if is_gated:
-                                    final_target_modules.add(f"{expert_path}.{expert_id}.gate_proj")
-                                final_target_modules.add(f"{expert_path}.{expert_id}.up_proj")
-                            else:
-                                final_target_modules.add(f"{expert_path}.{expert_id}.down_proj")
-                        break
+        for expert_path, projections, n_experts, _ in _iter_expert_lora_projections(
+            model_parts, is_gated=getattr(adapter, "_is_gated_moe", True)
+        ):
+            final_target_modules.update(
+                f"{expert_path}.{expert_id}.{projection}"
+                for expert_id in range(n_experts)
+                for projection in projections
+            )
 
     # Adapters whose HF checkpoint layout renames modules (e.g. Kimi K3's
     # mlp.experts.{E}.gate_proj -> block_sparse_moe.experts.{E}.w1, or the

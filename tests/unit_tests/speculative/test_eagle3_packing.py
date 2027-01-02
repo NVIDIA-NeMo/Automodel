@@ -139,7 +139,7 @@ def _build_tiny_draft_model(attn_implementation: str = "eager") -> LlamaEagle3Dr
     config.torch_dtype = torch.float32
     config.draft_vocab_size = 16
     config.target_hidden_size = 32
-    config.attn_implementation = attn_implementation
+    config.draft_attn_implementation = attn_implementation
     return LlamaEagle3DraftModel(config).to(torch.float32)
 
 
@@ -269,7 +269,7 @@ def test_packing_matches_padding_loss_and_grads():
     )
     draft_config.draft_vocab_size = vocab  # full vocab so every position is supervised
     draft_config.target_hidden_size = hidden
-    draft_config.attn_implementation = "eager"
+    draft_config.draft_attn_implementation = "eager"
 
     def build_trainer():
         torch.manual_seed(123)  # identical draft init for both layouts

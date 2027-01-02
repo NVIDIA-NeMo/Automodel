@@ -19,6 +19,22 @@ import pytest
 from nemo_automodel.components.datasets.llm import formatting_utils
 
 
+@pytest.mark.parametrize("original_id", [None, 0, 7])
+def test_add_pad_token_returns_original_id(original_id, monkeypatch):
+    monkeypatch.setattr(formatting_utils, "_warned_add_pad_token", set())
+
+    class Tokenizer:
+        eos_token_id = 7
+        eos_token = "</s>"
+        pad_token_id = original_id
+        pad_token = None if original_id is None else "<pad>"
+
+    tokenizer = Tokenizer()
+    assert formatting_utils._add_pad_token(tokenizer) == original_id
+    assert tokenizer.pad_token_id == (7 if original_id is None else original_id)
+    assert tokenizer.pad_token == ("</s>" if original_id is None else "<pad>")
+
+
 class _CountingTokenizer:
     """Minimal tokenizer stub: each message renders to a fixed token count.
 
@@ -490,3 +506,77 @@ def test_named_chat_template_resolution_is_shared_and_preserves_tool_preference(
     assert resolve({"named": "first", "later": "second"}) == "first"
     assert resolve({"named": "first", "default": "default"}) == "default"
     assert resolve({"default": "default", "tool_use": "tools"}, tools=[]) == "tools"
+
+
+def _plain_text_tokenizer():
+    """Word-level fast tokenizer that, like Llama 3 / Qwen / GPT-NeoX, adds no EOS to plain text."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    vocab = {"<pad>": 0, "</s>": 1, "<unk>": 2}
+    for word in "Question : capital of France ? Answer Paris".split():
+        vocab.setdefault(word, len(vocab))
+    backend = Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    return PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", eos_token="</s>", unk_token="<unk>")
+
+
+@pytest.mark.parametrize(
+    "seq_length,padding,truncation",
+    [(None, "do_not_pad", "do_not_truncate"), (16, "max_length", True)],
+)
+def test_format_prompt_completion_supervises_eos(seq_length, padding, truncation):
+    # Without a final EOS label the model never learns to stop generating.
+    tok = _plain_text_tokenizer()
+    assert tok("Paris")["input_ids"][-1] != tok.eos_token_id
+    out = formatting_utils.format_prompt_completion(
+        tok,
+        "Question : capital of France ? Answer ",
+        "Paris",
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+        seq_length=seq_length,
+        padding=padding,
+        truncation=truncation,
+    )
+    supervised = [label for label in out["labels"] if label != -100]
+    assert supervised == [tok.convert_tokens_to_ids("Paris"), tok.eos_token_id]
+    if seq_length is not None:
+        assert len(out["input_ids"]) == len(out["labels"]) == seq_length
+
+
+def test_format_prompt_completion_keeps_truncated_answer_without_eos():
+    # A completion cut off by truncation must not be taught to stop at the cut.
+    tok = _plain_text_tokenizer()
+    out = formatting_utils.format_prompt_completion(
+        tok,
+        "Question : capital of France ? Answer ",
+        "Paris Paris Paris",
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+        seq_length=8,
+        padding="max_length",
+        truncation=True,
+    )
+    assert tok.eos_token_id not in out["labels"]
+
+
+def test_format_prompt_completion_does_not_duplicate_tokenizer_eos():
+    from tokenizers import processors
+
+    tok = _plain_text_tokenizer()
+    tok.backend_tokenizer.post_processor = processors.TemplateProcessing(
+        single="$A </s>", special_tokens=[("</s>", tok.eos_token_id)]
+    )
+    assert tok("Paris")["input_ids"][-1] == tok.eos_token_id
+    out = formatting_utils.format_prompt_completion(
+        tok,
+        "Question : capital of France ? Answer ",
+        "Paris",
+        eos_token_id=tok.eos_token_id,
+        pad_token_id=tok.pad_token_id,
+    )
+    assert [label for label in out["labels"] if label != -100] == [
+        tok.convert_tokens_to_ids("Paris"),
+        tok.eos_token_id,
+    ]

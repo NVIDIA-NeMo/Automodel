@@ -70,6 +70,18 @@ def test_router_fp32_contract_is_model_owned():
     assert gate.e_score_correction_bias.dtype == torch.float32
     assert moe_block.self_attn.q_proj.weight.dtype == torch.bfloat16
 
+    # BF16 activations must not round the selected weights before expert dispatch.
+    with torch.no_grad():
+        gate.weight[:, 0] = torch.arange(config.num_local_experts)
+    x = torch.zeros(1, config.hidden_size, dtype=torch.bfloat16)
+    x[0, 0] = 1
+    token_mask = torch.ones(1, dtype=torch.bool)
+    weights, indices, _ = gate(x, token_mask, cp_mesh=None)
+    ref_weights, ref_indices, _ = gate(x.float(), token_mask, cp_mesh=None)
+    assert weights.dtype == torch.float32
+    torch.testing.assert_close(indices, ref_indices)
+    torch.testing.assert_close(weights, ref_weights, rtol=0, atol=0)
+
 
 def test_gate_is_fp32_at_construction_for_fsdp_dtype_grouping(monkeypatch):
     """The gate must be fp32 from allocation, before any init or checkpoint cast.
