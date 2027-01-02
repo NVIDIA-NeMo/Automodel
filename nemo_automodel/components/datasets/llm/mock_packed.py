@@ -65,14 +65,17 @@ def make_vocab(vocab_size: int = 100):
     return vocab
 
 
-def gen_sentence_ids(vocab, mean_len: float, std_len: float, max_len: int):
+def gen_sentence_ids(
+    vocab: dict[str, int], mean_len: float, std_len: float, max_len: int, rng: random.Random | None = None
+) -> list[int]:
     """
-    Sentence generator with Gaussian length control.
+    Sentence generator with Gaussian length control. Draws from the global RNG if ``rng`` is None.
     """
+    source = random if rng is None else rng
     words = list(vocab.values())[2:]  # exclude <pad>, <eos>
     # truncated Gaussian
-    L = max(1, min(max_len, int(random.gauss(mean_len, std_len))))
-    return random.choices(words, k=L) + [vocab["<eos>"]]
+    L = max(1, min(max_len, int(source.gauss(mean_len, std_len))))
+    return source.choices(words, k=L) + [vocab["<eos>"]]
 
 
 def flush_block(block, block_size):
@@ -105,12 +108,12 @@ def build_packed_dataset(
     """
     Dataset builder.
     """
-    random.seed(seed)
+    rng = random.Random(seed)
     vocab = make_vocab(vocab_size)
     current, examples = [], []
 
     while len(examples) < num_blocks:
-        sent = gen_sentence_ids(vocab, mean_len, std_len, max_sentence_len)
+        sent = gen_sentence_ids(vocab, mean_len, std_len, max_sentence_len, rng)
 
         # Cut the last sentence at the block end: sentence lengths may never add up to block_size.
         current = (current + sent)[:block_size]
