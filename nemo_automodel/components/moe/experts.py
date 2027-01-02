@@ -220,6 +220,9 @@ if _BIAS_GRAD_TRITON_AVAILABLE:
 # ── EP variable-length collective helpers ──
 
 
+_ALL_GATHER_CONCAT_VARLEN_BACKWARD_CHUNK_TOKENS = 4096
+
+
 class _AllGatherConcatVarlenFn(Function):
     """All-gather with variable local lengths and autograd-safe backward.
 
@@ -249,11 +252,29 @@ class _AllGatherConcatVarlenFn(Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        grad_full = grad_output.contiguous()
-        start = sum(ctx.gathered_lens[: ctx.rank])
+        """Reduce each source rank's token slices without changing the incoming gradient.
+
+        Args:
+            grad_output: Tensor of shape [global_tokens, ...], concatenated in rank order.
+
+        Returns:
+            Gradient of shape [local_tokens, ...] and three None entries.
+        """
         local_len = ctx.gathered_lens[ctx.rank]
-        dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.group)
-        grad_local = grad_full.narrow(0, start, local_len).contiguous()
+        grad_local = grad_output.new_empty((local_len, *grad_output.shape[1:]))
+        offset = 0
+        for source_rank, source_len in enumerate(ctx.gathered_lens):
+            for start in range(0, source_len, _ALL_GATHER_CONCAT_VARLEN_BACKWARD_CHUNK_TOKENS):
+                length = min(_ALL_GATHER_CONCAT_VARLEN_BACKWARD_CHUNK_TOKENS, source_len - start)
+                source = grad_output.narrow(0, offset + start, length)
+                if source_rank == ctx.rank:
+                    chunk = grad_local.narrow(0, start, length)
+                    chunk.copy_(source)
+                else:
+                    chunk = source.clone(memory_format=torch.contiguous_format)
+                dist.all_reduce(chunk, op=dist.ReduceOp.SUM, group=ctx.group)
+                del chunk
+            offset += source_len
         return grad_local, None, None, None
 
 
