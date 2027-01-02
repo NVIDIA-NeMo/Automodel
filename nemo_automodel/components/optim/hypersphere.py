@@ -68,20 +68,81 @@ def normalize_hypersphere_weights(
         None. Each trainable parameter's local shard is updated in place, and so is its optimizer master copy
         (fp32 master, or bf16 parameter plus int16 remainder) when one exists; the norm is computed in fp32.
     """
+    entries: list[
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, list[dist.ProcessGroup]]
+    ] = []
+    sq_list: list[torch.Tensor] = []
+    group_order: list[dist.ProcessGroup] = []
+    seen_groups: set[dist.ProcessGroup] = set()
+
     for _, param, axis in specs:
         if not param.requires_grad:
             continue
         local_param = param._local_tensor if isinstance(param, DTensor) else param
         master, remainder = _get_master(optimizer, param)
         if remainder is not None:
-            fp32 = _combine_bf16_remainder(local_param, remainder)
-            _normalize_(fp32, axis, param, eps)
-            _split_into_bf16_remainder(fp32, local_param, remainder)
+            work = _combine_bf16_remainder(local_param, remainder)
         elif master is not None:
-            _normalize_(master, axis, param, eps)
-            local_param.copy_(master.to(local_param.dtype))
+            work = master
         else:
-            _normalize_(local_param, axis, param, eps)
+            work = local_param
+        groups = _reduction_groups(param, axis)
+        for group in groups:
+            if group not in seen_groups:
+                seen_groups.add(group)
+                group_order.append(group)
+        entries.append((local_param, work, master, remainder, groups))
+        sq_list.append(_squared_norm(work, axis))
+
+    if not entries:
+        return
+
+    if group_order:
+        _reduce_squared_norms_grouped(entries, sq_list, group_order)
+
+    fp32_by_device: dict[torch.device, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+    remainder_entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    copy_buckets: dict[
+        tuple[torch.device, torch.dtype, torch.device], tuple[list[torch.Tensor], list[torch.Tensor]]
+    ] = {}
+    for (local_param, work, master, remainder, _), sq in zip(entries, sq_list, strict=True):
+        sq.sqrt_().add_(eps)
+        if work.dtype == torch.float32:
+            bucket = fp32_by_device.setdefault(work.device, ([], []))
+            bucket[0].append(work)
+            bucket[1].append(sq)
+        else:
+            work.copy_((work.float() / sq).to(work.dtype))
+
+        if remainder is not None:
+            remainder_entries.append((work, local_param, remainder))
+        elif master is not None:
+            cbucket = copy_buckets.setdefault((local_param.device, local_param.dtype, master.device), ([], []))
+            cbucket[0].append(local_param)
+            cbucket[1].append(master)
+
+    for works, norms in fp32_by_device.values():
+        if len(works) == 1:
+            works[0].div_(norms[0])
+        else:
+            try:
+                torch._foreach_div_(works, norms)
+            except RuntimeError:
+                for work, norm in zip(works, norms, strict=True):
+                    work.div_(norm)
+
+    for work, local_param, remainder in remainder_entries:
+        _split_into_bf16_remainder(work, local_param, remainder)
+
+    for dsts, srcs in copy_buckets.values():
+        if len(dsts) == 1:
+            dsts[0].copy_(srcs[0])
+        else:
+            try:
+                torch._foreach_copy_(dsts, srcs)
+            except RuntimeError:
+                for dst, src in zip(dsts, srcs, strict=True):
+                    dst.copy_(src)
 
 
 @torch.no_grad()
@@ -147,6 +208,114 @@ def register_hypersphere_projection(
     return optimizer.register_step_post_hook(project)
 
 
+def _squared_norm(local: torch.Tensor, axis: int) -> torch.Tensor:
+    """Return fp32 squared L2 norms along ``axis`` with ``keepdim=True`` without full-matrix float temporaries."""
+    if local.dtype == torch.float64:
+        local = local.float()
+    return torch.linalg.vector_norm(local, dim=axis, keepdim=True, dtype=torch.float32).square_()
+
+
+def _comm_device_for_group(group: dist.ProcessGroup, tensor_device: torch.device) -> torch.device:
+    """Device used for ``all_reduce`` over ``group`` (CPU-offloaded shards stage through CUDA for NCCL)."""
+    if tensor_device.type == "cpu" and dist.get_backend(group) == "nccl":
+        return torch.device("cuda", torch.cuda.current_device())
+    return tensor_device
+
+
+def _reduce_squared_norms_grouped(
+    entries: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, list[dist.ProcessGroup]]],
+    sq_list: list[torch.Tensor],
+    group_order: list[dist.ProcessGroup],
+) -> None:
+    """Coalesce squared-norm all-reduces into one flat-buffer collective per ``(group, comm_device, dtype)``.
+
+    Note:
+        ``sq_list`` is mutated in place as both input and output. Single-item
+        buckets may be reduced in place or replaced after device staging, and
+        multi-item buckets replace entries with non-overlapping views into one
+        flat buffer (or per-item staged copies on heterogeneous devices).
+        Callers must pass a freshly owned temporary list and read the updated
+        slots after this call returns.
+    """
+    for group in group_order:
+        buckets: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
+        for idx, (entry, sq) in enumerate(zip(entries, sq_list, strict=True)):
+            if group not in entry[4]:
+                continue
+            comm_dev = _comm_device_for_group(group, sq.device)
+            buckets.setdefault((comm_dev, sq.dtype), []).append((idx, sq))
+
+        for (comm_dev, dtype), items in buckets.items():
+            total_numel = sum(sq.numel() for _, sq in items)
+            if total_numel == 0:
+                continue
+            if len(items) == 1:
+                idx, sq = items[0]
+                if comm_dev == sq.device:
+                    dist.all_reduce(sq, group=group)
+                else:
+                    on_dev = sq.to(comm_dev)
+                    dist.all_reduce(on_dev, group=group)
+                    sq_list[idx] = on_dev.to(sq.device)
+                continue
+
+            all_same_dev = all(sq.device == comm_dev for _, sq in items)
+            if all_same_dev:
+                flat = torch.empty(total_numel, dtype=dtype, device=comm_dev)
+                offset = 0
+                slices: list[tuple[int, int, int, torch.Size]] = []
+                for idx, sq in items:
+                    n = sq.numel()
+                    if n > 0:
+                        flat[offset : offset + n].copy_(sq.reshape(-1))
+                    slices.append((idx, offset, offset + n, sq.shape))
+                    offset += n
+                dist.all_reduce(flat, group=group)
+                for idx, start, end, shape in slices:
+                    sq_list[idx] = flat[start:end].view(shape)
+                continue
+
+            all_cpu_offload = comm_dev.type == "cuda" and all(sq.device.type == "cpu" for _, sq in items)
+            if all_cpu_offload:
+                cpu_dev = items[0][1].device
+                flat_cpu = torch.empty(total_numel, dtype=dtype, device=cpu_dev)
+                offset = 0
+                slices = []
+                for idx, sq in items:
+                    n = sq.numel()
+                    if n > 0:
+                        flat_cpu[offset : offset + n].copy_(sq.reshape(-1))
+                    slices.append((idx, offset, offset + n, sq.shape))
+                    offset += n
+                flat_dev = flat_cpu.to(comm_dev)
+                dist.all_reduce(flat_dev, group=group)
+                reduced_cpu = flat_dev.to(cpu_dev)
+                for idx, start, end, shape in slices:
+                    sq_list[idx] = reduced_cpu[start:end].view(shape)
+                continue
+
+            flat = torch.empty(total_numel, dtype=dtype, device=comm_dev)
+            offset = 0
+            het_slices: list[tuple[int, int, int, torch.Size, torch.device]] = []
+            for idx, sq in items:
+                n = sq.numel()
+                if n > 0:
+                    src_flat = sq.reshape(-1)
+                    if comm_dev != sq.device:
+                        src_flat = src_flat.to(comm_dev)
+                    flat[offset : offset + n].copy_(src_flat)
+                het_slices.append((idx, offset, offset + n, sq.shape, sq.device))
+                offset += n
+            dist.all_reduce(flat, group=group)
+            for idx, start, end, shape, orig_dev in het_slices:
+                reduced = flat[start:end].view(shape)
+                if comm_dev != orig_dev:
+                    reduced = reduced.to(orig_dev)
+                else:
+                    reduced = reduced.clone()
+                sq_list[idx] = reduced
+
+
 def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float) -> None:
     """Normalize ``local`` in place to unit L2 norm along ``axis`` of the global parameter.
 
@@ -161,16 +330,20 @@ def _normalize_(local: torch.Tensor, axis: int, param: torch.Tensor, eps: float)
     Returns:
         None. ``local`` is overwritten with ``local / (||local||_axis + eps)`` (fp32 math, ``local``'s dtype).
     """
-    sq = local.float().square().sum(dim=axis, keepdim=True)
+    sq = _squared_norm(local, axis)
     for group in _reduction_groups(param, axis):
-        if sq.device.type == "cpu" and dist.get_backend(group) == "nccl":
-            # CPU-offloaded shards (FSDP2 CPUOffloadPolicy): NCCL reduces only device tensors.
-            on_device = sq.to(torch.device("cuda", torch.cuda.current_device()))
+        comm_dev = _comm_device_for_group(group, sq.device)
+        if comm_dev != sq.device:
+            on_device = sq.to(comm_dev)
             dist.all_reduce(on_device, group=group)
-            sq = on_device.cpu()
+            sq = on_device.to(sq.device)
         else:
             dist.all_reduce(sq, group=group)
-    local.copy_((local.float() / (sq.sqrt() + eps)).to(local.dtype))
+    sq.sqrt_().add_(eps)
+    if local.dtype == torch.float32:
+        local.div_(sq)
+    else:
+        local.copy_((local.float() / sq).to(local.dtype))
 
 
 def _reduction_groups(param: torch.Tensor, axis: int) -> list[dist.ProcessGroup]:
