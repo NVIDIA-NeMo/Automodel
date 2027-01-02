@@ -14,6 +14,7 @@ from nemo_automodel.components.distributed.pipelining.functional import (
     calculate_virtual_stages,
     generate_hf_model_fqn_per_model_part,
 )
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from tests.unit_tests.models.muse_spark.conftest import tiny_backend, tiny_muse_spark_config, tiny_muse_spark_model
 
 
@@ -42,6 +43,36 @@ def test_from_config_takes_logits_dtype() -> None:
         tiny_muse_spark_config(), backend=tiny_backend(), logits_dtype=torch.bfloat16
     )
     assert model.lm_head.logits_dtype == torch.bfloat16
+
+
+@pytest.mark.cpu_only
+def test_muse_replays_with_live_scaled_scores(clean_router_replay_registry: None) -> None:
+    from nemo_automodel.components.models.muse_spark.model import MuseSpark1xOmniForCausalLM
+
+    config = tiny_muse_spark_config()
+    config.moe["router_score_division_eps"] = 0.125
+    model = MuseSpark1xOmniForCausalLM.from_config(
+        config, backend=tiny_backend(), moe_overrides={"enable_routing_replay": True}
+    )
+    model.initialize_weights(torch.device("cpu"), dtype=torch.float32)
+    gates = [layer.feed_forward.gate for layer in model.model.layers]
+    assert RouterReplay.instances() == [gate.router_replay for gate in gates]
+    with torch.no_grad(), RouterReplay.record():
+        model(input_ids=torch.tensor([[1, 2, 3]]))
+    targets = [(ids + 1) % 4 for ids in RouterReplay.collect()]
+    gate = gates[0]
+    x = torch.randn(3, config.hidden_size)
+    with RouterReplay.replay(targets):
+        weights, indices, _ = gate(x, torch.ones(3, dtype=torch.bool), None)
+        torch.testing.assert_close(indices, targets[0])
+        scores = torch.sigmoid((x @ gate.weight.T) * config.router_output_multiplier).gather(1, targets[0])
+        expected = scores / (scores.sum(dim=1, keepdim=True) + 0.125)
+        torch.testing.assert_close(weights, expected)
+        upstream = torch.randn_like(weights)
+        torch.testing.assert_close(
+            torch.autograd.grad(weights, gate.weight, upstream),
+            torch.autograd.grad(expected, gate.weight, upstream),
+        )
 
 
 def test_tiny_text_forward_backward_is_finite() -> None:

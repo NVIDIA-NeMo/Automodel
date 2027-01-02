@@ -281,7 +281,7 @@ def _parallelize_moe(
         reshard_after_forward = moe.reshard_after_forward
         enable_async_tensor_parallel = False
         activation_checkpointing_scope = "all"
-        frozen_multimodal_sharding = "root"
+        frozen_multimodal_sharding = "tower"
 
     parallelize_moe_model(
         model,

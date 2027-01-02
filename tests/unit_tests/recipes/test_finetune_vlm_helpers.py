@@ -2026,6 +2026,37 @@ class TestForwardBackwardStepPP:
         pp_recipe.pp.info.schedule.step.assert_called_once()
         assert len(loss_buffer) == 1
 
+    @pytest.mark.parametrize("local_pixels", [True, False])
+    def test_pp_pairs_vision_plans_with_local_media(self, pp_recipe, monkeypatch, local_pixels):
+        """A rank without local images still needs the same FSDP calls as the other ranks."""
+        from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
+
+        pp_recipe.pp = _MockAutoPipeline(n_microbatches=3)
+        monkeypatch.setattr(
+            "nemo_automodel.components.distributed.context_parallel.utils._make_cp_batch_and_ctx",
+            lambda device_mesh, batch, *a, **k: (lambda: nullcontext(), batch, None),
+        )
+        images = [torch.ones(2, 4), torch.empty(0, 4), torch.full((4, 4), 3.0)]
+        plans = vision_batches([1, 0, 0, 1, 1, 1], pipeline=True)
+        chunks = {"vision_batch": plans}
+        if local_pixels:
+            chunks["pixel_values"] = images
+        tokens = torch.arange(12).reshape(3, 4)
+        batch = {"input_ids": tokens, "labels": tokens.clone(), VLM_PP_MEDIA_KEY: chunks}
+        pp_recipe._forward_backward_step(idx=0, batch=batch, loss_buffer=[], num_label_tokens=12, num_batches=1)
+        [call] = pp_recipe.pp.step_batches
+        assert set(call) == {"microbatch_kwargs"}
+        assert len(call["microbatch_kwargs"]) == 3
+        for i, row in enumerate(call["microbatch_kwargs"]):
+            assert row["vision_batch"] is plans[i]
+            if local_pixels and i != 1:
+                assert row["pixel_values"] is images[i]
+            else:
+                assert "pixel_values" not in row
+        assert chunks["vision_batch"] is plans
+        with pytest.raises(ValueError):
+            vlm_microbatch_kwargs({"vision_batch": plans, "pixel_values": images[:2]})
+
     def test_pp_step_receives_remaining_kwargs(self, pp_recipe, monkeypatch):
         """The recipe passes remaining model kwargs through AutoPipeline.step."""
         pp_recipe.pp = _MockAutoPipeline(has_first_stage=True, has_last_stage=True, n_microbatches=2)
@@ -3642,6 +3673,7 @@ class TestChunkVlmMedia:
         assert first["patch_newline_mask"].tolist() == [True]
         assert second["patch_newline_mask"].tolist() == [False, True, False]
 
+
     def test_prepare_flat_patches_without_image_grid(self):
         pixel_values = torch.arange(5 * 2 * 2 * 2 * 3).reshape(5, 2, 2, 2, 3)
         batch = {
@@ -3904,3 +3936,44 @@ def test_pipeline_image_counts_override_accidental_batch_size_match(pixel_shape)
     torch.testing.assert_close(pixel_chunks[0], pixels)
     torch.testing.assert_close(grid_chunks[0], grids)
     assert pixel_chunks[1].shape[0] == grid_chunks[1].shape[0] == 0
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_media_plan_is_batch_metadata(pipeline):
+    """Model metadata follows the batch through device transfer without changing the shared step."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from nemo_automodel.components.datasets.vlm.pp_media import VLM_PP_MEDIA_KEY
+    from nemo_automodel.components.training.batch import move_batch_to_device
+    from nemo_automodel.recipes.vlm.finetune import FinetuneRecipeForVLM
+
+    recipe = object.__new__(FinetuneRecipeForVLM)
+    recipe._plan_vision = True
+    recipe.loss_fn = torch.nn.CrossEntropyLoss()
+    recipe.pp_enabled = pipeline
+    recipe.pp = SimpleNamespace(pp_batch_size=2, pp_microbatch_size=1) if pipeline else None
+    recipe._dp_allreduce = MagicMock(side_effect=lambda counts: counts)
+    pixels = torch.ones(1, 4)
+    batches = [{"labels": torch.tensor([[1, 2]])} for _ in range(2)]
+    if pipeline:
+        batches[0][VLM_PP_MEDIA_KEY] = {"pixel_values": [None, pixels]}
+    else:
+        batches[0]["pixel_values"] = pixels
+    prepared, labels, _, _ = recipe._prepare_train_batches(batches)
+    assert labels == 4
+    recipe._dp_allreduce.assert_called_once()
+    first, last = (move_batch_to_device(b, torch.device("cpu")) for b in prepared)
+    if pipeline:
+        rows = vlm_microbatch_kwargs(first[VLM_PP_MEDIA_KEY])
+        assert [row["vision_batch"].image for row in rows] == [False, True]
+        assert "pixel_values" not in rows[0]
+        assert rows[1]["pixel_values"] is pixels
+        assert not any(p.image for p in last[VLM_PP_MEDIA_KEY]["vision_batch"])
+        assert "vision_batch" not in batches[0][VLM_PP_MEDIA_KEY]
+        assert VLM_PP_MEDIA_KEY not in batches[1]
+    else:
+        assert first["vision_batch"].image and first["vision_batch"].final
+        assert not last["vision_batch"].image and not last["vision_batch"].final
+        assert first["pixel_values"] is pixels
+    assert all("vision_batch" not in b for b in batches)

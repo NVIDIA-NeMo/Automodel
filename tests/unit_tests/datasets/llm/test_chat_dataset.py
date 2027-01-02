@@ -109,6 +109,28 @@ def test_normalize_tool_calls_autofills_missing_id_and_type():
 
 
 @pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"city": "北京", "note": "São Paulo"}, '{"city": "北京", "note": "São Paulo"}'),
+        # The tokenizer rejects a lone surrogate, so only that character stays escaped.
+        ({"city": "北京", "note": "\ud83d"}, r'{"city": "北京", "note": "\ud83d"}'),
+    ],
+    ids=["non_ascii", "lone_surrogate"],
+)
+def test_normalize_tool_calls_preserves_unicode_in_dict_arguments(arguments, expected):
+    msgs = [
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "get_weather", "arguments": arguments}}],
+        }
+    ]
+    norm = tcd._normalize_messages(msgs)
+    # Chat templates print the string as is, so \uXXXX escapes would become training text.
+    assert norm[0]["tool_calls"][0]["function"]["arguments"] == expected
+
+
+@pytest.mark.parametrize(
     ("message", "error_pattern"),
     [
         (

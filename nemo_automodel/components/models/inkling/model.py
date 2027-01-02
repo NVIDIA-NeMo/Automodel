@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -32,7 +32,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
     reject_unsupported_tie_word_embeddings,
 )
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides, routing_replay_enabled
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -120,6 +120,7 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
         super().__init__()
@@ -135,7 +136,11 @@ class InklingForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSy
                 sub_config.torch_dtype = top_dtype
 
         text_config = config.text_config
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         self.moe_config = moe_config or build_inkling_moe_config(text_config, self.backend)
+        if routing_replay_enabled(moe_overrides):
+            self.moe_config = replace(self.moe_config, enable_routing_replay=True)
         self.model = InklingModel(config, self.backend, self.moe_config)
         self.model.moe_config = self.moe_config
 

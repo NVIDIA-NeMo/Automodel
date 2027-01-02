@@ -117,7 +117,7 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 from nemo_automodel.components.models.deepseek_v3.model import DeepseekV3Model
 from nemo_automodel.components.models.deepseek_v3.rope_utils import freqs_cis_from_position_ids
 from nemo_automodel.components.models.deepseek_v3.state_dict_adapter import DeepSeekV3StateDictAdapter
-from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
@@ -472,12 +472,19 @@ class KimiVLLanguageModelBackend(nn.Module):
     KimiVLForConditionalGeneration to match HF checkpoint structure.
     """
 
-    def __init__(self, config, backend: BackendConfig, *, moe_config: MoEConfig | None = None):
+    def __init__(
+        self,
+        config: DeepseekV3Config,
+        backend: BackendConfig,
+        *,
+        moe_config: MoEConfig | None = None,
+        moe_overrides: MoEOverrides | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.backend = backend
         # Use DeepseekV3Model (backbone only, no lm_head). lm_head is created at KimiVLForConditionalGeneration level.
-        self.model = DeepseekV3Model(config, backend, moe_config=moe_config)
+        self.model = DeepseekV3Model(config, backend, moe_config=moe_config, moe_overrides=moe_overrides)
         self.moe_config = self.model.moe_config
         self.register_buffer("freqs_cis", self.model.freqs_cis, persistent=False)
 
@@ -537,7 +544,14 @@ class KimiVLLanguageModelBackend(nn.Module):
 class KimiVLModel(nn.Module):
     """KimiVL multimodal backbone with a DeepseekV3 text decoder."""
 
-    def __init__(self, config, moe_config: MoEConfig | None = None, backend: BackendConfig | None = None):
+    def __init__(
+        self,
+        config: KimiVLConfig,
+        moe_config: MoEConfig | None = None,
+        backend: BackendConfig | None = None,
+        *,
+        moe_overrides: MoEOverrides | None = None,
+    ) -> None:
         super().__init__()
         self.config = config
         self.backend = backend or BackendConfig()
@@ -545,7 +559,7 @@ class KimiVLModel(nn.Module):
         self.vision_tower = MoonVitPretrainedModel(config.vision_config)
         self.multi_modal_projector = KimiVLMultiModalProjector(config)
         self.language_model = KimiVLLanguageModelBackend(
-            config.text_config, backend=self.backend, moe_config=moe_config
+            config.text_config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides
         )
 
         self.moe_config = self.language_model.moe_config
@@ -667,15 +681,16 @@ class KimiVLForConditionalGeneration(HFCheckpointingMixin, nn.Module, MoEFSDPSyn
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
-    ):
+    ) -> None:
         warn_deprecated_model_class("KimiVLForConditionalGeneration")
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = backend or BackendConfig()
 
-        self.model = KimiVLModel(config, moe_config=moe_config, backend=self.backend)
+        self.model = KimiVLModel(config, moe_config=moe_config, backend=self.backend, moe_overrides=moe_overrides)
         self.moe_config = self.model.moe_config
 
         self.model.language_model.lm_head = LMHead(

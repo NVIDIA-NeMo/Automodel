@@ -348,6 +348,7 @@ def test_shard_batch_aux_only_matches_load_balanced(monkeypatch):
 
     def _fake_ctx(cp_mesh, cp_buffers, cp_seq_dims, cp_no_restore_buffers, cp_rotate_method=None):
         captured["buffers"] = list(cp_buffers)
+        captured["no_restore"] = cp_no_restore_buffers
         return contextlib.nullcontext()
 
     monkeypatch.setattr(cp_utils, "create_context_parallel_ctx", _fake_ctx)
@@ -363,13 +364,21 @@ def test_shard_batch_aux_only_matches_load_balanced(monkeypatch):
         }
 
     batch_lb = make_batch()
-    cs.shard_batch_load_balanced(mesh, None, batch_lb, loss_mask=torch.ones(1, seq))
+    mask_lb = torch.arange(1, seq + 1, dtype=torch.float32).view(1, seq)
+    cs.shard_batch_load_balanced(mesh, None, batch_lb, loss_mask=mask_lb)
     buffers_lb = captured["buffers"]
+    assert mask_lb is buffers_lb[-1] and mask_lb in captured["no_restore"]
 
     batch_aux = make_batch()
     orig_input_ids = batch_aux["input_ids"].clone()
-    cs.shard_batch_aux_only(mesh, None, batch_aux, loss_mask=torch.ones(1, seq))
+    # Padding a view must not overwrite the next two weights in its backing tensor.
+    original = torch.arange(1, seq + 3, dtype=torch.float32).view(1, -1)
+    mask_aux = original[:, :seq]
+    cs.shard_batch_aux_only(mesh, None, batch_aux, loss_mask=mask_aux)
     buffers_aux = captured["buffers"]
+    assert mask_aux is buffers_aux[-1] and mask_aux in captured["no_restore"]
+    torch.testing.assert_close(mask_aux, torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0]]))
+    torch.testing.assert_close(original, torch.arange(1, seq + 3, dtype=torch.float32).view(1, -1))
 
     # aux tensors padded identically (labels -> -100 tail, position_ids -> 0 tail)
     torch.testing.assert_close(batch_lb["labels"], batch_aux["labels"])

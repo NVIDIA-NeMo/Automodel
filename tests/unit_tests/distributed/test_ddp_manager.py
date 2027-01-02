@@ -14,10 +14,13 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+import torch
 import torch.nn as nn
 
 from nemo_automodel.components.distributed import ddp as ddp_mod
 from nemo_automodel.components.distributed.config import DDPConfig
+from nemo_automodel.components.distributed.multimodal_fsdp import register_vision_tower
 
 
 def test_ddp_manager_forwards_ddp_constructor_flags(monkeypatch):
@@ -122,3 +125,29 @@ def test_ddp_manager_forwards_activation_checkpointing_scope(monkeypatch):
 
     apply_selective_ac.assert_called_once_with(model, activation_checkpointing_scope=("vision",))
     ddp_ctor.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "registered, trainable, static",
+    [(True, True, False), (True, True, True), (True, False, True), (False, True, False)],
+)
+def test_ddp_tracks_optional_trainable_parameters_after_freezing(monkeypatch, registered, trainable, static):
+    model = nn.Module()
+    model.visual = nn.Linear(2, 2)
+    if registered:
+        register_vision_tower(model.visual)
+    model.visual.requires_grad_(not trainable)
+    monkeypatch.setattr(ddp_mod.dist, "get_world_size", lambda: 2)
+    ctor = MagicMock()
+    monkeypatch.setattr(ddp_mod, "DDP", ctor)
+    config = DDPConfig(static_graph=static)
+    ddp_mod.parallelize_ddp(
+        model,
+        config,
+        device=torch.device("cpu"),
+        reapply_trainability=lambda module: module.visual.requires_grad_(trainable),
+    )
+    dynamic = registered and trainable
+    assert ctor.call_args.kwargs["find_unused_parameters"] is dynamic
+    assert ctor.call_args.kwargs["static_graph"] is (static and not dynamic)
+    assert config.static_graph is static and not config.find_unused_parameters

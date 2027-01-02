@@ -21,6 +21,7 @@ from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
     chunk_vlm_media,
     prepare_vlm_media_for_pp,
+    pp_vision_slot_counts,
     vlm_microbatch_kwargs,
     wrap_vlm_collate_for_pp,
 )
@@ -300,3 +301,15 @@ def test_no_columns_and_misaligned_columns():
     assert vlm_microbatch_kwargs({}) is None
     with pytest.raises(ValueError):
         vlm_microbatch_kwargs({"pixel_values": [torch.ones(2, 3)], "image_sizes": []})
+
+
+
+def test_pp_vision_slot_counts_keep_unoccupied_microbatches():
+    pixels = torch.ones(3, 4)
+    empty = pixels[:0]
+    chunks = {"pixel_values": [empty, pixels, empty], "pixel_values_videos": [pixels, empty, None]}
+    assert pp_vision_slot_counts(chunks, 3) == [0, 1, 1, 0, 0, 0]
+    assert pp_vision_slot_counts({}, 3) == [0] * 6
+    assert pp_vision_slot_counts({"pixel_values": [[], [pixels]]}, 2) == [0, 0, 1, 0]
+    with pytest.raises(ValueError, match="scheduled microbatches"):
+        pp_vision_slot_counts(chunks, 2)

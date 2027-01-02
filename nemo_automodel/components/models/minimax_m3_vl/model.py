@@ -21,7 +21,7 @@ text model as ``language_model``.
 """
 
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -55,8 +55,8 @@ from nemo_automodel.components.models.minimax_m3_vl.state_dict_adapter import (
     MiniMaxM3VLStateDictAdapter,
 )
 from nemo_automodel.components.models.minimax_m3_vl.vision_encoder import MiniMaxM3VisionModel
+from nemo_automodel.components.moe.config import MoEConfig, MoEOverrides
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
-from nemo_automodel.components.moe.layers import MoEConfig
 from nemo_automodel.components.utils.model_utils import squeeze_input_for_thd
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
@@ -114,11 +114,12 @@ class MiniMaxM3TextModel(nn.Module):
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         backend: BackendConfig,
         *,
         moe_config: MoEConfig | None = None,
-    ):
+        moe_overrides: MoEOverrides | None = None,
+    ) -> None:
         super().__init__()
         self.backend = backend
         # MiniMax M3 routes experts in fp32 (sglang hardcodes the router gate to
@@ -131,7 +132,11 @@ class MiniMaxM3TextModel(nn.Module):
         self.config.num_experts = getattr(config, "num_local_experts", getattr(config, "num_experts", None))
 
         dtype = get_dtype(getattr(config, "torch_dtype", "bfloat16"), torch.bfloat16)
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         self.moe_config = moe_config or build_moe_config(config, dtype)
+        if moe_overrides:
+            self.moe_config = replace(self.moe_config, **moe_overrides)
 
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, dtype=dtype)
 
@@ -185,7 +190,11 @@ class MiniMaxM3TextModel(nn.Module):
 
         # Multi-token prediction (DeepSeek-V3 style); shares the main lm_head.
         num_mtp = int(getattr(config, "num_mtp_modules", 0) or 0)
-        self.mtp = MiniMaxM3MTP(config, self.moe_config, backend, num_mtp) if num_mtp > 0 else None
+        self.mtp = None
+        if num_mtp > 0:
+            # Rollouts only supply expert IDs for the decoder.
+            mtp_moe_config = replace(self.moe_config, enable_routing_replay=False)
+            self.mtp = MiniMaxM3MTP(config, mtp_moe_config, backend, num_mtp)
 
     def make_freqs_cis(self, position_ids: torch.Tensor, **attn_kwargs: Any) -> torch.Tensor:
         return position_ids_to_freqs_cis(
@@ -331,17 +340,20 @@ class MiniMaxM3SparseForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMix
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLTextConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         self.backend = copy(backend) if backend is not None else BackendConfig()
-        self.model = MiniMaxM3TextModel(config, backend=self.backend, moe_config=moe_config)
+        self.model = MiniMaxM3TextModel(
+            config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides
+        )
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, dtype=torch.bfloat16, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = MiniMaxM3StateDictAdapter(
@@ -495,18 +507,21 @@ class MiniMaxM3SparseForConditionalGeneration(HFCheckpointingMixin, nn.Module, M
 
     def __init__(
         self,
-        config: Any,
+        config: MiniMaxM3VLConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: MoEOverrides | None = None,
         logits_dtype: torch.dtype | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.config = config
         reject_unsupported_tie_word_embeddings(type(self), config)
         text_config = config.text_config
         self.backend = copy(backend) if backend is not None else BackendConfig()
-        self.model = MiniMaxM3TextModel(text_config, backend=self.backend, moe_config=moe_config)
+        self.model = MiniMaxM3TextModel(
+            text_config, backend=self.backend, moe_config=moe_config, moe_overrides=moe_overrides
+        )
         self.lm_head = LMHead(
             text_config.hidden_size, text_config.vocab_size, dtype=torch.bfloat16, logits_dtype=logits_dtype
         )

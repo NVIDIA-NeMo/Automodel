@@ -26,6 +26,7 @@ from nemo_automodel.components.models.common.lm_head import LMHead
 from nemo_automodel.components.models.step3p7 import model as step3p7_model
 from nemo_automodel.components.models.step3p7.configuration_step3p7 import Step3p7Config
 from nemo_automodel.components.models.step3p7.model import Step3p7ForConditionalGeneration, Step3p7Model
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 
 def small_config(**kwargs):
@@ -78,6 +79,19 @@ def backend(**kwargs):
     )
     values.update(kwargs)
     return BackendConfig(**values)
+
+
+def test_routing_replay_reaches_step3p5_language_model(clean_router_replay_registry: None) -> None:
+    config = small_config()
+    config.text_config.num_hidden_layers = 1
+    config.text_config.moe_layers_enum = (0,)
+    config.text_config.layer_types = ["full_attention"]
+    model = Step3p7Model(config, backend(), moe_overrides={"enable_routing_replay": True})
+    model.language_model.init_weights(torch.device("cpu"))
+    with RouterReplay.record():
+        model(torch.tensor([[1, 2, 3]]))
+    (routes,) = RouterReplay.collect()
+    assert routes.shape == (3, 1)
 
 
 def test_debug_helpers_and_rank(monkeypatch):

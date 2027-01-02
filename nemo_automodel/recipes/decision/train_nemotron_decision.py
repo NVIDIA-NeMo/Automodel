@@ -405,6 +405,27 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         """Supervision of ``prompt``'s question, aligned with the prompt's option order."""
         return question_targets(record, {prompt.question_id: prompt.labels})[0]
 
+    @staticmethod
+    def _question_logits(
+        record_id: str, prompt: DecisionRead, target: QuestionTarget, values: torch.Tensor
+    ) -> QuestionLogits:
+        """Identify a read's option logits in the option order of ``target``.
+
+        A shuffled read changes the order in which the model sees the options. The ranked probability score sums over
+        the answer levels of a ``score`` question, so the loss needs them in level order again.
+
+        Args:
+            record_id: ID of the record that holds the question.
+            prompt: The read that produced ``values``; its options may be shuffled.
+            target: Supervision of the same question in the checkpoint's option order.
+            values: Tensor of shape [options], in ``prompt.labels`` order.
+
+        Returns:
+            Identified logits whose tensor of shape [options] is in ``target.option_ids`` order.
+        """
+        order = [prompt.labels.index(option) for option in target.option_ids]
+        return QuestionLogits(record_id, target.question_id, target.option_ids, values[order])
+
     def _targets(
         self, record: dict[str, Any], target: QuestionTarget, device: torch.device | None = None
     ) -> DecisionTargets:
@@ -623,7 +644,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
                     self.reader.encode(decision.record, decision.prompt.question_id, shuffle_seed=shuffle)
                     or decision.prompt
                 )
-            targets = self._targets(decision.record, self._target(decision.record, prompt), self.device)
+            targets = self._targets(decision.record, decision.target, self.device)
             reads.append((decision, prompt, targets, self.loss_fn.normalization_weight(targets)))
         # Normalize over the eligible question weights of the whole window on every DP rank.
         window_weight = torch.stack([weight for *_, weight in reads]).sum()
@@ -631,7 +652,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             dist.all_reduce(window_weight, group=self._get_dp_group())
         window_loss = torch.zeros((), device=self.device)
         for decision, prompt, targets, weight in reads:
-            scores = QuestionLogits(str(decision.record["id"]), prompt.question_id, prompt.labels, self._logits(prompt))
+            scores = self._question_logits(str(decision.record["id"]), prompt, decision.target, self._logits(prompt))
             assembled = assemble_decision_batch(logits=[[scores]], targets=targets)
             loss, _ = self.loss_fn(assembled.logits, assembled.targets)
             share = weight / window_weight
@@ -674,7 +695,7 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
             index = window[j * world + rank]
             row = rows[index]
             prompts = self._train_prompts(row, index * 1000003 + self.seed + epoch, canonical_fraction)
-            targets = self._row_targets(row.record, [self._target(row.record, p) for p in prompts], self.device)
+            targets = self._row_targets(row.record, list(row.targets), self.device)
             supervised = (self.loss_fn.normalization_weight(targets) > 0).float()
             items.append((row, prompts, targets, supervised))
         window_rows = torch.stack([supervised for *_, supervised in items]).sum()
@@ -684,8 +705,8 @@ class TrainNemotronDecisionRecipe(BaseRecipe):
         for row, prompts, targets, supervised in items:
             logits = self._packed_logits(row, prompts)
             scores = [
-                QuestionLogits(str(row.record["id"]), prompt.question_id, prompt.labels, values)
-                for prompt, values in zip(prompts, logits, strict=True)
+                self._question_logits(str(row.record["id"]), prompt, target, values)
+                for prompt, target, values in zip(prompts, row.targets, logits, strict=True)
             ]
             assembled = assemble_decision_batch(logits=[scores], targets=targets)
             loss, _ = self.loss_fn(assembled.logits, assembled.targets)

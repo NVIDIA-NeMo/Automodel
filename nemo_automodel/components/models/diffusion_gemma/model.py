@@ -55,6 +55,7 @@ from nemo_automodel._transformers.model_capabilities import ModelCapabilities
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead
+from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -105,12 +106,10 @@ def _make_causal_additive_mask(
     keep = q[:, None] >= q[None, :]  # causal: query attends to <= key
     if sliding_window is not None:
         keep = keep & ((q[:, None] - q[None, :]) < sliding_window)
-    keep = keep[None, None].expand(batch_size, 1, seq_len, seq_len).clone()
+    keep = keep[None, None].expand(batch_size, 1, seq_len, seq_len)
     if padding_mask is not None:
-        keep = keep & (~padding_mask)[:, None, None, :]
-    additive = torch.zeros(keep.shape, dtype=dtype, device=device)
-    additive.masked_fill_(~keep, torch.finfo(dtype).min)
-    return additive
+        keep = keep.masked_fill(padding_mask[:, None, None, :], False)
+    return convert_bool_4d_mask_to_additive(keep, dtype)
 
 
 class DiffusionGemmaBackbone(nn.Module):

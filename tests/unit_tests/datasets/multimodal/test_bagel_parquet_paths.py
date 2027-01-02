@@ -15,6 +15,8 @@
 """Tests for BAGEL parquet shard discovery."""
 
 import os
+import re
+from pathlib import Path
 
 import pytest
 
@@ -32,3 +34,10 @@ def test_selected_files_do_not_depend_on_listing_order(tmp_path, monkeypatch, nu
     assert selected[0] == selected[1]
     assert len(selected[0]) == num_paths
     assert set(selected[0]) == {str(tmp_path / name) for name in names[:num_paths]}
+
+
+def test_folder_without_parquet_files_is_named_in_the_error(tmp_path: Path) -> None:
+    (tmp_path / "part-0.parquet.tmp").touch()
+
+    with pytest.raises(FileNotFoundError, match=re.escape(f"No .parquet files found in {tmp_path}")):
+        get_parquet_data_paths([str(tmp_path)], [2])

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from datasets import load_dataset
 
-from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_limit
+from nemo_automodel.components.datasets.llm.sample_limit import limit_split, resolve_sample_limit
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -96,8 +96,7 @@ class HellaSwag:
             If limit_dataset_samples is an integer, it limits the dataset size using slicing.
         """
         limit_dataset_samples = resolve_sample_limit(limit_dataset_samples, num_samples_limit)
-        if isinstance(limit_dataset_samples, int):
-            split = f"{split}[:{limit_dataset_samples}]"
+        split = limit_split(split, limit_dataset_samples)
         raw_datasets = load_dataset(path_or_dataset, split=split)
         processor = SFTSingleTurnPreprocessor(tokenizer)
         processor.pad_to_max_length = pad_to_max_length

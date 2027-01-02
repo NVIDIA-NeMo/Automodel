@@ -15,13 +15,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final, TypedDict
 
 import torch
 
 from nemo_automodel.components.datasets.vlm.mrope import compute_mrope_position_ids
 
-VLM_PP_MEDIA_KEY = "_vlm_pp_media_chunks"
+if TYPE_CHECKING:
+    from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch
+
+VLM_PP_MEDIA_KEY: Final = "_vlm_pp_media_chunks"
 
 _GRID_KEYS = ("grid_thws", "image_grid_hws", "image_grid_thw", "image_sizes", "image_position_ids")
 _Media = torch.Tensor | list[torch.Tensor]
@@ -373,28 +376,55 @@ def wrap_vlm_collate_for_pp(
     return wrapper
 
 
-def vlm_microbatch_kwargs(chunks: Mapping[str, Sequence[_Media]]) -> list[dict[str, _Media]] | None:
+class PPMediaChunks(TypedDict, total=False):
+    """PP fields used to schedule optional media, in microbatch order."""
+
+    pixel_values: list[_Media | None]
+    pixel_values_videos: list[_Media | None]
+
+
+def pp_vision_slot_counts(chunks: PPMediaChunks, n_microbatches: int) -> list[int]:
+    """Return image/video presence in schedule order, including locally empty slices."""
+    absent = (None,) * n_microbatches
+    images = chunks.get("pixel_values", absent)
+    videos = chunks.get("pixel_values_videos", absent)
+    if len(images) != n_microbatches or len(videos) != n_microbatches:
+        raise ValueError("PP media chunk counts must match the scheduled microbatches")
+    return [int(pixels is not None and len(pixels) > 0) for pair in zip(images, videos, strict=True) for pixels in pair]
+
+
+def vlm_microbatch_kwargs(
+    chunks: Mapping[str, Sequence[_Media | VisionBatch | None]],
+) -> list[dict[str, _Media | VisionBatch]] | None:
     """Map media columns to first-stage kwargs, retaining empty microbatches.
 
     Args:
-        chunks: Per-field slices from the collator in PP schedule order.
+        chunks: Per-field media slices and optional cross-replica vision plans
+            in PP schedule order.
 
     Returns:
-        One mapping per microbatch, or None if the batch has no media columns.
+        One mapping per microbatch, or None if there are no columns.
         Tensor slices retain their original storage.
     """
     if not chunks:
         return None
     return [
-        {key: value for key, value in zip(chunks, row, strict=True) if len(value)}
+        {
+            key: value
+            for key, value in zip(chunks, row, strict=True)
+            # Skip empty local media but keep the plan even on text-only ranks.
+            if value is not None and (not isinstance(value, (torch.Tensor, list)) or len(value) > 0)
+        }
         for row in zip(*chunks.values(), strict=True)
     ]
 
 
 __all__ = [
+    "PPMediaChunks",
     "VLM_PP_MEDIA_KEY",
     "chunk_vlm_media",
     "prepare_vlm_media_for_pp",
+    "pp_vision_slot_counts",
     "vlm_microbatch_kwargs",
     "wrap_vlm_collate_for_pp",
 ]

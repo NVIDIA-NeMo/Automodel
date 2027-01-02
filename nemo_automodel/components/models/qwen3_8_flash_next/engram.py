@@ -392,6 +392,7 @@ class Qwen3_8_FlashNextEngramTableConfig:
             CPU inputs are always validated on the host. The validation path is
             chosen per table (device and this flag), never per request count, so
             an empty requester takes the same collectives as its peers.
+        allow_uneven_rows: Permit an unpadded checkpoint with a shorter final row shard in exact-count mode.
         capacity_mode: Opt-in for bounded workloads. The padded exchange is
             sized once, by the first lookup (its per-peer count maximum x 1.25,
             aligned), read back to the host that one time and fixed from then
@@ -407,6 +408,7 @@ class Qwen3_8_FlashNextEngramTableConfig:
     initializer_range: float = 0.02
     strict_validation: bool = True
     capacity_mode: bool = False
+    allow_uneven_rows: bool = False
 
     def __post_init__(self) -> None:
         if self.num_embeddings <= 0:
@@ -498,6 +500,7 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         # Capacity mode (opt-in, bounded workloads): the padded exchange is sized once from the first lookup and
         # fixed afterwards; every rank sees the same count matrix, so every rank derives the same capacity without
         # a collective on the host value, and a checkpointed forward and its recomputation agree by construction.
+        self.allow_uneven_rows = config.allow_uneven_rows
         self.capacity_mode = bool(config.capacity_mode)
         self._capacity: int | None = None
         self.owner_group_pending = bind_owner_group_later
@@ -506,6 +509,7 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             self.owner_world_size = 0
             self.owner_rank = 0
             self.num_embeddings_per_rank = 0
+            self.local_row_end = 0
         else:
             self._set_owner_geometry(process_group)
         self.weight = self._new_local_shard(device=device, dtype=dtype, requires_grad=True)
@@ -518,12 +522,12 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         dtype: torch.dtype | None,
         requires_grad: bool,
     ) -> nn.Parameter:
-        """Allocate an uninitialized ``[num_embeddings_per_rank, embedding_dim]`` parameter.
+        """Allocate an uninitialized parameter with the rows owned by this rank.
 
         A pending table has no rows yet, so its shard is the ``[0, embedding_dim]`` placeholder.
         """
         return nn.Parameter(
-            torch.empty(self.num_embeddings_per_rank, self.embedding_dim, device=device, dtype=dtype),
+            torch.empty(self.local_row_end, self.embedding_dim, device=device, dtype=dtype),
             requires_grad=requires_grad,
         )
 
@@ -542,18 +546,18 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
                 raise RuntimeError("A distributed process group requires torch.distributed to be initialized")
             self.owner_world_size = dist.get_world_size(process_group)
             self.owner_rank = dist.get_rank(process_group)
-        if self.num_embeddings % self.owner_world_size != 0:
+        if self.num_embeddings % self.owner_world_size != 0 and (not self.allow_uneven_rows or self.capacity_mode):
             raise ValueError(
                 "The padded Engram row count must be divisible by the owner group size: "
                 f"{self.num_embeddings} % {self.owner_world_size} != 0"
             )
-        self.num_embeddings_per_rank = self.num_embeddings // self.owner_world_size
-        self.vocab_start_index = self.owner_rank * self.num_embeddings_per_rank
-        self.vocab_end_index = self.vocab_start_index + self.num_embeddings_per_rank
+        self.num_embeddings_per_rank = (self.num_embeddings + self.owner_world_size - 1) // self.owner_world_size
+        self.vocab_start_index = min(self.owner_rank * self.num_embeddings_per_rank, self.num_embeddings)
+        self.vocab_end_index = min(self.vocab_start_index + self.num_embeddings_per_rank, self.num_embeddings)
         self.global_row_start = self.vocab_start_index
         self.global_row_end = self.vocab_end_index
         self.local_row_start = 0
-        self.local_row_end = self.num_embeddings_per_rank
+        self.local_row_end = self.vocab_end_index - self.vocab_start_index
 
     def bind_owner_group(self, process_group: dist.ProcessGroup) -> None:
         """Bind a pending table to its owner group and allocate the local row shard.
@@ -617,7 +621,7 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             )
 
         expected_global_shape = (self.num_embeddings, self.embedding_dim)
-        expected_local_shape = (self.num_embeddings_per_rank, self.embedding_dim)
+        expected_local_shape = (self.local_row_end, self.embedding_dim)
         if isinstance(self.weight, DTensor):
             if tuple(self.weight.shape) != expected_global_shape:
                 raise ValueError(
@@ -1016,8 +1020,8 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             owner_rank, global_rank, received_count, received_min, received_max, bad_count, bad_min, bad_max = row[:8]
             if bad_count == 0:
                 continue
-            expected_start = owner_rank * self.num_embeddings_per_rank
-            expected_end = expected_start + self.num_embeddings_per_rank
+            expected_start = min(owner_rank * self.num_embeddings_per_rank, self.num_embeddings)
+            expected_end = min(expected_start + self.num_embeddings_per_rank, self.num_embeddings)
             bad_sample = row[8 : 8 + min(sample_size, bad_count)]
             source_sizes = row[base_diagnostic_size : base_diagnostic_size + self.owner_world_size]
             source_bad_counts = row[

@@ -383,22 +383,27 @@ For diagnosis, safety behavior, verification steps, and performance impact, see 
 
 ## Frozen Multimodal FSDP Policy
 
-FSDP2 uses the correctness-first `root` policy for fully frozen vision/audio towers and multimodal projectors.
+FSDP2 defaults to `tower` for fully frozen multimodal modules. You can omit this setting to use the default.
 
 ```yaml
 distributed:
   strategy: fsdp2
   multimodal:
-    frozen_sharding: root
+    frozen_sharding: tower
 ```
 
-The supported policies are:
+- **`tower` (default)** wraps each registered vision tower as one FSDP unit. A rank without images can join the tower's
+  collectives without processing fake pixels. Frozen modules without this support stay with the enclosing FSDP root.
+- **`root`** keeps frozen parameters in the always-run outer FSDP unit. This keeps collectives aligned even when some ranks skip a modality.
+- **`per_layer`** shards layers inside the frozen module separately to reduce peak memory. Each rank must enter the same FSDP units in the same order on every microbatch.
+- **`replicate`** keeps a full copy on each rank, avoiding collectives for those weights at the cost of additional memory.
 
-- `root` (default): The always-run outer FSDP root owns frozen multimodal parameters. This keeps collective ordering aligned when some ranks execute a modality branch and others skip it.
-- `per_layer`: Layers inside the frozen multimodal module get their normal FSDP units. This can reduce peak unshard memory, but it is an expert option: every rank in the FSDP group must execute or skip those units the same number of times and in the same order on every microbatch.
-- `replicate`: Frozen multimodal parameters are excluded from FSDP and copied on every rank. This removes their collectives at the cost of higher per-rank parameter memory.
+This setting has no effect on trainable modules. When the root owns a frozen module outside the inner text model,
+set `distributed.moe.wrap_outer_model: true`. This applies to both `root` and the fallback under `tower`.
 
-This setting does not change modules that contain any trainable parameters. For nested MoE or VLM models, `root` requires `distributed.moe.wrap_outer_model: true` when a fully frozen multimodal module is outside the inner text-model FSDP root. Use `per_layer` or `replicate` if the outer model must remain unwrapped.
+DDP handles skipped trainable modules separately. When a registered media module has trainable parameters,
+AutoModel enables `find_unused_parameters` and disables `static_graph` so batches can alternate between text and media.
+The additional graph traversal applies only to DDP and can add overhead.
 
 ## Interpolate Environment Variables in YAML
 

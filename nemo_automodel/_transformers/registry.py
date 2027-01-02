@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 # parallelization.PARALLELIZER; it requires compatibility with the HF layout.
 MODEL_ARCH_MAPPING = OrderedDict(
     [
+        ("River1ForCausalLM", ("nemo_automodel.components.models.river1.model", "River1ForCausalLM")),
         (
             "Lfm2VlForConditionalGeneration",
             ("nemo_automodel.components.models.d1.vl_model", "Lfm2VlForConditionalGeneration"),
@@ -534,6 +535,7 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
     "lfm3_vl_vision": ("nemo_automodel.components.models.lfm3.config", "Lfm3VlVisionConfig"),
     "llama_nemotron_vl": ("nemo_automodel.components.models.llama_nemotron_vl.model", "LlamaNemotronVLConfig"),
     "llavaonevision1_5": ("nemo_automodel.components.models.llava_onevision.model", "Llavaonevision1_5Config"),
+    "river_1": ("nemo_automodel.components.models.river1.config", "River1Config"),
     "mimo_v2_flash": ("nemo_automodel.components.models.mimo_v2_flash.config", "MiMoV2FlashConfig"),
     "mimo_v2": ("nemo_automodel.components.models.mimo_v2_flash.config", "MiMoV2Config"),
     "minimax_m3_vl": ("nemo_automodel.components.models.minimax_m3_vl.config", "MiniMaxM3VLConfig"),

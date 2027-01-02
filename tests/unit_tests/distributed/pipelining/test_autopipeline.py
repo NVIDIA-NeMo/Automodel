@@ -319,6 +319,9 @@ class TestAutoPipelineKwargsChunkSpec:
     def test_first_stage_receives_presplit_inputs_on_replay_and_interleaved_stages(self, monkeypatch):
         """Use the real PyTorch splitter and replay row zero just as a dynamic shape probe does."""
 
+        from nemo_automodel.components.datasets.vlm.pp_media import vlm_microbatch_kwargs
+        from nemo_automodel.components.distributed.multimodal_fsdp import vision_batches
+
         class Stage(_KwargsChunkHookPart):
             def forward(self, *, position_ids, **media):
                 return position_ids, media
@@ -336,12 +339,16 @@ class TestAutoPipelineKwargsChunkSpec:
         ids = torch.zeros(2, 4, dtype=torch.long)
         pixels = [torch.rand(3, 4, 4), torch.rand(3, 8, 8)]
         grid = torch.tensor([[4, 4], [8, 8]])
-        rows = [{"pixel_values": pixels, "image_sizes": grid}, {}]
+        plans = vision_batches([1, 0, 0, 1], pipeline=True)
+        rows = vlm_microbatch_kwargs(
+            {"pixel_values": [pixels, []], "image_sizes": [grid, grid[:0]], "vision_batch": plans}
+        )
         ap.step(ids, position_ids=positions, microbatch_kwargs=rows)
         for i in (0, 0, 1, 0):
             split = schedule.kwargs_split[i]
             pos, media = first(**split)
             torch.testing.assert_close(pos, positions[:, i : i + 1])
+            assert media.pop("vision_batch") is plans[i]
             if i == 0:
                 assert media["pixel_values"] is pixels
                 assert media["image_sizes"] is grid

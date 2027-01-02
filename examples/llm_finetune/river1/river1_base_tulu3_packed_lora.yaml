@@ -1,0 +1,131 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# 16 four-GPU nodes. EP64 spans the full allocation and each Engram table has 64 row owners.
+# With CP4, 16 data replicas each process one pack per microbatch and accumulate four microbatches.
+
+recipe: TrainFinetuneRecipeForNextTokenPrediction
+seed: 1234
+step_scheduler:
+  global_batch_size: 64
+  local_batch_size: 1
+  max_steps: 100
+  num_epochs: 1
+  val_every_steps: null
+  ckpt_every_steps: 1000
+  save_checkpoint_every_epoch: false
+dist_env:
+  backend: nccl
+  timeout_minutes: 60
+model:
+  _target_: nemo_automodel.NeMoAutoModelForCausalLM.from_pretrained
+  pretrained_model_name_or_path: riverai-org/River-1-Base
+  revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc  # pragma: allowlist secret (public model commit SHA)
+  torch_dtype: bfloat16
+  use_lora_projections: true
+  # Transformers initialization only. River uses backend.attn for the actual attention kernel.
+  attn_implementation: sdpa
+  trust_remote_code: false
+  use_liger_kernel: false
+  use_sdpa_patching: false
+  backend:
+    _target_: nemo_automodel.components.models.river1.backend.River1BackendConfig
+    # TileKernels 1.0.0, TileLang 0.1.11 and apache-tvm-ffi 0.1.11 on GB300.
+    mhc: tile_kernels
+    # To choose cuDNN, set NVTE_FLASH_ATTN=0, NVTE_FUSED_ATTN=1, NVTE_UNFUSED_ATTN=0.
+    attn: te
+    linear: torch
+    rms_norm: torch_fp32
+    experts: torch_mm
+    dispatcher: hybridep
+    dispatcher_num_sms: 20
+    rope_fusion: false
+    enable_hf_state_dict_adapter: true
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 4
+  pp_size: 1
+  ep_size: 64
+  activation_checkpointing: true
+  reshard_after_forward: true
+  mp_policy:
+    _target_: torch.distributed.fsdp.MixedPrecisionPolicy
+    param_dtype: bfloat16
+    reduce_dtype: float32
+    cast_forward_inputs: false
+  moe:
+    reshard_after_forward: true
+    wrap_outer_model: true
+checkpoint:
+  enabled: false
+loss_fn:
+  _target_: nemo_automodel.components.loss.masked_ce.MaskedCrossEntropy
+dataset:
+  _target_: nemo_automodel.components.datasets.llm.chat_dataset.ChatDataset
+  path_or_dataset_id: allenai/tulu-3-sft-mixture
+  split: train[:200000]
+  shuffle_seed: 1234
+  seq_length: 4096
+  padding: false
+  truncation: false
+  # River Base ships no chat template. Reuse the plain Tulu role headers and assistant-only loss.
+  chat_template: examples/llm_finetune/ernie5_5/tulu3_chat_template.jinja
+  tokenizer:
+    _target_: transformers.AutoTokenizer.from_pretrained
+    pretrained_model_name_or_path: riverai-org/River-1-Base
+    revision: ddbd2d063c14c2d8f905eba3088f02e3214776cc  # pragma: allowlist secret (public model commit SHA)
+    split_special_tokens: false
+    pad_token: "[EOS]"
+packed_sequence:
+  packed_sequence_size: 4096
+  packing_strategy: thd
+  pad_to_multiple_of: 1
+  num_proc: 8
+  cache_dir: ./river1_tulu3_packs
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  collate_fn:
+    _target_: nemo_automodel.components.datasets.utils.packed_sequence_thd_collater
+  num_workers: 0
+  drop_last: true
+  shuffle: false
+peft:
+  _target_: nemo_automodel.components._peft.lora.PeftConfig
+  dim: 8
+  alpha: 16
+  lora_dtype: bfloat16
+  use_memory_efficient_lora: false
+  target_modules:
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    - c_proj
+    - gate_proj
+    - up_proj
+    - down_proj
+    - fc1_latent_proj.0
+    - fc2_latent_proj
+    - experts
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.FusedAdam
+  adam_w_mode: true
+  master_weights: true
+  master_weight_dtype: torch.float32
+  # Reconstruct the FP32 master from the BF16 parameter and a 16-bit remainder.
+  store_param_remainders: true
+  exp_avg_dtype: torch.float32
+  exp_avg_sq_dtype: torch.float32
+  lr: 1.0e-5
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.01
+clip_grad_norm:
+  max_norm: 1.0
+ci:
+  nemo_ci_schedule: skipped
+  recipe_owner: huiyingl
+  cluster_tag: gb300
+  nodes: 16
+  nproc_per_node: 4
+  time: "04:00:00"

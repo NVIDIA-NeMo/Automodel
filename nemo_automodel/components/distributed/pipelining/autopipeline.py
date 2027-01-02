@@ -28,6 +28,7 @@ from torch.distributed.pipelining.schedules import _PipelineSchedule
 from torch.distributed.pipelining.stage import PipelineStage
 from torch.utils._pytree import tree_map
 
+from nemo_automodel.components.distributed.multimodal_fsdp import VisionBatch
 from nemo_automodel.components.distributed.pipelining.functional import (
     ParallelizeFnProtocol,
     pipeline_model,
@@ -44,7 +45,7 @@ from nemo_automodel.shared.import_utils import safe_import
 
 logger = logging.getLogger(__name__)
 
-MicrobatchValue = torch.Tensor | list[torch.Tensor]
+MicrobatchValue = torch.Tensor | list[torch.Tensor] | VisionBatch
 
 
 def per_edge_p2p_context(enabled: bool) -> AbstractContextManager:

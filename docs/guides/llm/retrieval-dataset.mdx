@@ -250,8 +250,13 @@ dataloader:
     pad_to_multiple_of: 8
 ```
 
-For all supported source types, `do_shuffle: true` shuffles rows only when `max_train_samples` is set, before
-subsampling. Otherwise, the dataloader or distributed sampler controls training order.
+For all supported source types, `do_shuffle: true` shuffles rows only when `max_train_samples` or a non-zero
+`train_data_select_offset` is set, before the rows are selected. Otherwise, the dataloader or distributed sampler
+controls training order.
+
+`train_data_select_offset` skips that many leading training rows, with or without `max_train_samples`. It must be
+non-negative and less than the number of training rows. To hold out specific leading rows of the source data, keep
+`do_shuffle: false`; with `do_shuffle: true`, the offset skips the first rows of the shuffled order instead.
 
 For inline JSONL, keep the same public config and change the source path:
 
