@@ -708,11 +708,19 @@ class Gate(nn.Module):
             Int64 tensor of shape [n_experts] on the same device as ``indices``,
             containing each expert's load from the local tokens.
         """
-        # Keep the token reduction contiguous to avoid column-reduction scratch storage.
-        expert_mask = indices.new_zeros((self.n_experts, indices.shape[0]))
-        contribution = token_mask.to(dtype=expert_mask.dtype).unsqueeze(0).expand(indices.shape[1], -1)
-        expert_mask.scatter_(dim=0, index=indices.T, src=contribution)
-        return expert_mask.sum(dim=1)
+        contribution = token_mask.to(dtype=indices.dtype).unsqueeze(1).expand_as(indices)
+        # Replays and custom selectors can repeat IDs. Apply the same per-token
+        # counting rule regardless of how the routes were selected.
+        if indices.shape[1] > 1:
+            # A repeated pair is already adjacent.
+            if indices.shape[1] > 2:
+                indices = indices.sort(dim=1).values
+            contribution = contribution.contiguous()
+            contribution[:, 1:].masked_fill_(indices[:, 1:] == indices[:, :-1], 0)
+
+        # Only materialize selected routes, not a dense [experts, tokens] mask.
+        load = indices.new_zeros(self.n_experts, dtype=torch.int64)
+        return load.scatter_add_(0, indices.long().flatten(), contribution.long().flatten())
 
     def _compute_aux_loss(
         self,

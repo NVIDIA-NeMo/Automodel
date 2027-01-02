@@ -497,16 +497,18 @@ def test_dsv4_gates_extreme_negative_gradients(gate_kind: str, base_logit: float
     torch.testing.assert_close(gate.weight.grad.double(), reference_weight.grad, rtol=2e-6, atol=1e-40)
 
 
-def test_vision_gate_uses_hash_for_text_and_visual_bias_for_image_tokens():
+@pytest.mark.parametrize("text_experts", [[1, 2], [1, 1]])
+def test_vision_gate_uses_hash_for_text_and_visual_bias_for_image_tokens(text_experts):
     gate = DeepseekV4VisionGate(
         _vision_config(),
         _moe_config(),
         gate_precision=None,
         hash_routing=True,
     )
+    gate._track_load_balance = True
     with torch.no_grad():
         gate.weight.zero_()
-        gate.tid2eid[3] = torch.tensor([1, 2])
+        gate.tid2eid[3] = torch.tensor(text_experts)
         gate.bias_vl.copy_(torch.arange(8, dtype=torch.float32))
     input_ids = torch.tensor([[3, 256 + IMAGE]])
     types = torch.tensor([[-1, IMAGE]])
@@ -514,8 +516,12 @@ def test_vision_gate_uses_hash_for_text_and_visual_bias_for_image_tokens():
 
     _, indices, _ = gate(torch.zeros(2, 16), torch.ones(2, dtype=torch.bool), None)
 
-    assert indices[0].tolist() == [1, 2]
+    assert indices[0].tolist() == text_experts
     assert indices[1].tolist() == [7, 6]
+    # A token contributes once per expert, even for repeated hash-table entries.
+    expected_load = torch.zeros(8, dtype=torch.int64)
+    expected_load[text_experts + [7, 6]] = 1
+    torch.testing.assert_close(gate._last_expert_load, expected_load)
 
 
 def test_vision_gate_switches_between_text_and_visual_score_bias():

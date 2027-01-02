@@ -183,6 +183,18 @@ def test_record_mode_does_not_change_output():
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.cpu_only
+def test_replay_counts_each_expert_once_per_token():
+    gate = make_gate(n_activated_experts=3, gate_bias_update_factor=0.1)
+    routes = torch.tensor([[2, 0, 2], [0, 1, 4], [2, 2, 2]])
+    mask = torch.tensor([2.75, 0.0, 1.0])
+    with RouterReplay.replay([routes]):
+        gate(torch.randn(3, 16), mask, None)
+
+    # The first token contributes two to experts 0 and 2. The last adds one to 2.
+    torch.testing.assert_close(gate._cumulative_expert_load, torch.tensor([2, 0, 3, 0, 0, 0, 0, 0]))
+
+
 @pytest.mark.parametrize("score_func", SCORE_FUNCS)
 def test_record_replay_roundtrip(score_func):
     torch.manual_seed(0)
