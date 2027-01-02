@@ -60,6 +60,11 @@ class Glm4MoeStateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
         self.dtype = dtype
         self._uses_model_prefix = True
 
+    @property
+    def _v5_peft_target_parameters(self) -> tuple[str, ...]:
+        """GLM MoE models expose fused expert parameters under mlp in Transformers v5."""
+        return ("mlp.experts.gate_up_proj", "mlp.experts.down_proj")
+
     def to_hf(
         self, state_dict: dict[str, Any], exclude_key_regex: str | None = None, quantization: bool = False, **kwargs
     ) -> dict[str, Any]:

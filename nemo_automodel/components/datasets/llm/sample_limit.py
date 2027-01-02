@@ -14,7 +14,10 @@
 
 """Compatibility for the retired dataset sample-limit spelling."""
 
+import logging
 import warnings
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_sample_limit(limit_dataset_samples: int | None, num_samples_limit: int | None) -> int | None:
@@ -34,3 +37,16 @@ def resolve_sample_limit(limit_dataset_samples: int | None, num_samples_limit: i
             raise ValueError("limit_dataset_samples and num_samples_limit must agree when both are provided")
         return num_samples_limit
     return limit_dataset_samples
+
+
+def limit_split(split: str, limit_dataset_samples: int | None) -> str:
+    """Add ``[:limit_dataset_samples]`` to ``split``, unless the split is already sliced.
+
+    ``datasets`` rejects two slices in a row, such as ``train[:100][:5]``.
+    """
+    if limit_dataset_samples is None:
+        return split
+    if "[" in split:
+        logger.warning("Dataset split %s already contains slice, skipping limit_dataset_samples", split)
+        return split
+    return f"{split}[:{limit_dataset_samples}]"

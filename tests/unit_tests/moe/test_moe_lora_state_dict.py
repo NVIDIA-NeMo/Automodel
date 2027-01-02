@@ -19,6 +19,7 @@ per-expert HF PEFT format and back, enabling merge via AutoPeftModelForCausalLM.
 """
 
 import re
+from pathlib import Path
 
 import pytest
 import torch
@@ -28,7 +29,9 @@ from nemo_automodel.components._peft.lora import PeftConfig, apply_lora_to_linea
 from nemo_automodel.components.checkpoint.addons import (
     _extract_target_modules,
     _extract_target_parameters,
+    _get_hf_peft_config,
 )
+from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import GroupedExperts
 from nemo_automodel.components.moe.state_dict_mixin import MoESplitExpertsStateDictMixin
@@ -94,7 +97,9 @@ def _make_moe_config():
     )
 
 
-def _make_tiny_moe_model(device="cpu", target_modules=None):
+def _make_tiny_moe_model(
+    device: str | torch.device = "cpu", target_modules: list[str] | None = None, moe_rank_scaling: bool = False
+) -> nn.Module:
     """Build a 2-layer toy model with GroupedExperts + LoRA on experts."""
     moe_cfg = _make_moe_config()
 
@@ -120,6 +125,7 @@ def _make_tiny_moe_model(device="cpu", target_modules=None):
         target_modules=["*experts*"] if target_modules is None else target_modules,
         dim=LORA_DIM,
         alpha=LORA_ALPHA,
+        moe_rank_scaling=moe_rank_scaling,
     )
     apply_lora_to_linear_modules(model, peft_config)
     return model
@@ -723,6 +729,42 @@ class TestMoELoRASaveRestoreMergeHF:
             assert "lora_" not in name, f"LoRA param {name} should be absent after merge"
         for name, _ in merged.named_modules():
             assert "lora_" not in name, f"LoRA module {name} should be absent after merge"
+
+    # ---- test: moe_rank_scaling experts keep their own rank and scale ----
+
+    def test_rank_scaled_experts_merge_at_their_own_rank(self, tmp_path: Path) -> None:
+        """Per-expert modules load and merge at ``dim // n_activated_experts``, not at ``r``."""
+        import json
+
+        from peft import PeftModel
+        from safetensors.torch import save_file
+
+        torch.manual_seed(42)
+        model = _make_tiny_moe_model(moe_rank_scaling=True)
+        with torch.no_grad():
+            for name, parameter in model.named_parameters():
+                if "lora_" in name:
+                    parameter.normal_()
+        model_state = ModelState(model, is_peft=True)
+        hf_sd = _convert_grouped_to_hf(model_state.state_dict())
+        peft_config = PeftConfig(dim=LORA_DIM, alpha=LORA_ALPHA, moe_rank_scaling=True)
+        config = _get_hf_peft_config(peft_config, model_state, v4_compatible=True)
+        (tmp_path / "adapter_config.json").write_text(json.dumps(config))
+        save_file(hf_sd, str(tmp_path / "adapter_model.safetensors"))
+
+        hf_model = _make_hf_expert_model()
+        base_weights = {name: parameter.detach().clone() for name, parameter in hf_model.named_parameters()}
+        merged = PeftModel.from_pretrained(hf_model, str(tmp_path)).merge_and_unload()
+
+        expert_rank = LORA_DIM // _make_moe_config().n_activated_experts
+        for name, parameter in merged.named_parameters():
+            module = f"base_model.model.{name.removesuffix('.weight')}"
+            lora_a, lora_b = hf_sd[f"{module}.lora_A.weight"], hf_sd[f"{module}.lora_B.weight"]
+            assert lora_a.shape[0] == expert_rank
+            expected = base_weights[name] + (lora_b.float() @ lora_a.float()) * (LORA_ALPHA / expert_rank)
+            torch.testing.assert_close(parameter, expected, rtol=1e-4, atol=1e-4)
+        # One pattern per projection covers every layer and expert.
+        assert len(config["rank_pattern"]) == 3
 
 
 class TestParamWrapperLayoutVersions:

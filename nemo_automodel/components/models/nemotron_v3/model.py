@@ -1227,7 +1227,16 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         # Create cache on first call, or replace non-NemotronHybridCache
         # (transformers v5.5+ GenerationMixin may pre-create a DynamicCache)
         if past_key_values is None or not isinstance(past_key_values, NemotronHybridCache):
-            past_key_values = NemotronHybridCache(self.config, batch_size, self.dtype, self.device)
+            # Use the resolved blocks, including overrides and normalized HF layer names.
+            past_key_values = NemotronHybridCache(
+                self.config,
+                batch_size,
+                self.dtype,
+                self.device,
+                mamba_layer_indices=tuple(
+                    layer.layer_idx for layer in self.model.layers.values() if layer.block_type == "mamba"
+                ),
+            )
             # First call: cache_position covers the full prompt
             if cache_position is None:
                 prompt_len = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]

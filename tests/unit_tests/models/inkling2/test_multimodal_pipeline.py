@@ -87,13 +87,13 @@ def test_image_chunks_pipeline_outputs_and_all_decoder_gradients(monkeypatch: py
         for row in range(2):
             media = {"pixel_values": patches, "image_grid_thw": grid} if row else {}
             expected.append(reference(ids[row : row + 1], mm_token_type_ids=mask[row : row + 1], **media))
-            value = parts[0](ids[row : row + 1], mm_token_type_ids=mask[row : row + 1])
+            value = parts[0](ids[row : row + 1], mm_token_type_ids=mask[row : row + 1], _vlm_microbatch_id=batch["_vlm_microbatch_id"][row : row + 1])
             for part in parts[1:]:
-                value = part(*value, mm_token_type_ids=mask[row : row + 1])
+                value = part(*value, mm_token_type_ids=mask[row : row + 1], _vlm_microbatch_id=batch["_vlm_microbatch_id"][row : row + 1])
             actual.append(value)
             torch.testing.assert_close(value, expected[-1], rtol=0, atol=0)
-        with pytest.raises(ValueError, match="exhausted"):
-            parts[0](ids[:1])
+        with pytest.raises(ValueError, match="Invalid PP media index"):
+            parts[0](ids[:1], _vlm_microbatch_id=torch.tensor([2]))
     assert parts[0]._vlm_pixel_values_chunks is None and parts[0]._vlm_chunk_idx is None
     for got, wanted in zip(reversed(actual), reversed(expected)):
         # Restrict scalar objective, retaining all decoder owners including the output head.

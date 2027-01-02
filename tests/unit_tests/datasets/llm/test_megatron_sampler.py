@@ -15,6 +15,7 @@
 import pytest
 import torch
 from torch.utils.data import DataLoader, TensorDataset
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_automodel.components.datasets.llm.megatron.sampler import (
     MegatronPretrainingRandomSampler,
@@ -43,20 +44,22 @@ def test_epoch_budget_includes_complete_microbatches_after_last_global_batch(ran
 
 
 @pytest.mark.parametrize(
-    "drop_last,global_batch_size,pad,expected",
+    "rank,drop_last,global_batch_size,pad,expected",
     [
-        (True, None, False, [[0, 1], [4, 5]]),
-        (False, 8, False, [[0, 1], [4, 5], [8]]),
-        (False, 8, True, [[0, 1], [4, 5], [8, -1], [-4, -5]]),
+        (0, True, None, False, [[0, 1], [4, 5]]),
+        (0, False, 8, False, [[0, 1], [4, 5], [8]]),
+        (1, False, 8, False, [[2, 3], [6, 7], []]),
+        (0, False, 8, True, [[0, 1], [4, 5], [8, -1], [-4, -5]]),
+        (1, False, 8, True, [[2, 3], [6, 7], [-2, -3], [-6, -7]]),
     ],
 )
 def test_sequential_length_matches_tail_policy(
-    drop_last: bool, global_batch_size: int | None, pad: bool, expected: list[list[int]]
+    rank: int, drop_last: bool, global_batch_size: int | None, pad: bool, expected: list[list[int]]
 ) -> None:
     sampler = MegatronPretrainingSampler(
         total_samples=9,
         micro_batch_size=2,
-        data_parallel_rank=0,
+        data_parallel_rank=rank,
         data_parallel_size=2,
         global_batch_size=global_batch_size,
         drop_last=drop_last,
@@ -84,9 +87,57 @@ def test_random_length_tracks_remaining_microbatches(global_batch_size: int | No
     assert len(sampler) == 3
 
 
+def test_cyclic_sampler_preserves_shuffle_after_partial_iteration() -> None:
+    """A new iterator continues at the next micro-batch even across list blocks."""
+    sampler = MegatronPretrainingRandomSampler(
+        total_samples=10_003, micro_batch_size=3, data_parallel_rank=1, data_parallel_size=2, seed=42
+    )
+    # Drop one sample, then give each rank 5,001 IDs. The last block is short.
+    expected = torch.randperm(5001, generator=torch.Generator().manual_seed(42)) + 5001
+    first = next(iter(sampler))
+    assert first == expected[:3].tolist()
+    assert list(sampler) == expected[3:].view(-1, 3).tolist()
+
+
 def test_random_sampler_drops_incomplete_first_microbatch() -> None:
     sampler = MegatronSamplerConfig(micro_batch_size=2, global_batch_size=8, dataloader_type="cyclic").build(
         dataset_len=3, rank=0, world_size=2
     )
     assert len(sampler) == 0
     assert next(iter(sampler), None) is None
+
+
+@pytest.mark.parametrize("size,cut,workers", [(25, 4, 0), (25, 6, 0), (21, 3, 0), (25, 4, 1), (21, 3, 1)])
+def test_cyclic_resume_preserves_epoch_shuffle(size: int, cut: int, workers: int) -> None:
+    """Restore mid-epoch, at a complete boundary, or during a partial final update."""
+
+    def build():
+        config = MegatronSamplerConfig(micro_batch_size=2, global_batch_size=8, dataloader_type="cyclic")
+        sampler = config.build(dataset_len=size, rank=1, world_size=2)
+        loader = StatefulDataLoader(range(size), batch_sampler=sampler, collate_fn=list, num_workers=workers)
+        scheduler = StepScheduler(8, 2, 2, loader, num_epochs=3, preemption_signal=None)
+        return loader, scheduler
+
+    def updates(scheduler):
+        for epoch in scheduler.epochs:
+            scheduler.set_epoch(epoch)
+            for group in scheduler:
+                yield epoch, group
+
+    loader, scheduler = build()
+    stream = updates(scheduler)
+    for _ in range(cut):
+        next(stream)
+
+    loader_state, scheduler_state = loader.state_dict(), scheduler.state_dict()
+    expected = list(stream)
+    restored, resumed = build()
+    restored.load_state_dict(loader_state)
+    resumed.load_state_dict(scheduler_state)
+    if workers:
+        # An immediate re-save can start prefetching before the next set_epoch.
+        from tqdm import tqdm
+
+        resumed.dataloader = tqdm(restored, disable=True)
+        restored.state_dict()
+    assert list(updates(resumed)) == expected

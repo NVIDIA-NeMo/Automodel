@@ -271,7 +271,10 @@ class StepScheduler(Stateful):
         # exhausted cursor can leak into the new pass (torchdata #1586), or
         # workers can prefetch with the saved epoch instead of the selected one.
         source = iter(stateful)
-        if getattr(sampler, "epoch", self.epoch) != self.epoch:
+        # A wrapper creates a second iterator. Rewind the batch sampler if
+        # workers already advanced it while priming the discarded iterator.
+        restart_batch = stateful.num_workers and loader is not stateful and sampler is stateful.batch_sampler
+        if restart_batch or getattr(sampler, "epoch", self.epoch) != self.epoch:
             set_epoch(self.epoch)
             if stateful.num_workers:
                 return iter(loader)  # Discard indices already queued for the old epoch.
@@ -355,10 +358,19 @@ class StepScheduler(Stateful):
             sampler_set_epoch = getattr(sampler, "set_epoch", None)
             if callable(sampler_set_epoch):
                 sampler_set_epoch(epoch)
+            else:
+                self._set_batch_sampler_epoch()
             collate_fn = getattr(self.dataloader, "collate_fn", None)
             collate_set_epoch = getattr(collate_fn, "set_epoch", None)
             if callable(collate_set_epoch):
                 collate_set_epoch(epoch)
+
+    def _set_batch_sampler_epoch(self) -> None:
+        """Select the shuffle when an explicit batch sampler owns it."""
+        loader = self._stateful_loader if self._stateful_loader is not None else self.dataloader
+        set_epoch = getattr(getattr(loader, "batch_sampler", None), "set_epoch", None)
+        if callable(set_epoch):
+            set_epoch(self.epoch)
 
     @property
     def is_remote_logging_step(self) -> bool:
@@ -493,6 +505,11 @@ class StepScheduler(Stateful):
         self._checkpoint_epoch = state_dict["epoch"] if self._loader_exhausted else None
         self.stream_exhausted = bool(state_dict.get("stream_exhausted", False))
         self._step_in_progress = False
+        # A re-save before the training loop enters set_epoch can start
+        # prefetching immediately in StatefulDataLoader.state_dict().
+        loader = self._stateful_loader
+        if loader is not None and loader.num_workers and loader.batch_size is None:
+            self._set_batch_sampler_epoch()
 
 
 # ---------------------------------------------------------------------------

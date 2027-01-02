@@ -329,7 +329,9 @@ def _clip_grad_norm_impl(
         if target_device is not None:
             break
     if target_device is None:
-        target_device = torch.device("cpu")
+        # An all-text step may skip every trainable parameter. Keep its zero
+        # norm on the same device as other steps for reductions and logging.
+        target_device = parameters[0].device if parameters else torch.device("cpu")
 
     # Compute norm for each sharding group using a scalar-first reduction:
     # sum(|g_local|^p) locally → single-scalar allreduce per Shard mesh dim.
