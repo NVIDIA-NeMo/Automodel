@@ -870,6 +870,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
 
         pbar = self._make_progress_bar()
         log_data = None
+        val_loss = {}
         last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:
@@ -894,18 +895,25 @@ class FinetuneRecipeForVLM(BaseRecipe):
                             best_metric_key=self.best_metric_key,
                         )
                     self._maybe_collect_garbage()
-            if self.step_scheduler.stream_exhausted and log_data is not None:
-                completed_step = self.step_scheduler.step - 1
-                if last_validation_step != completed_step:
-                    val_loss = self._run_validation_loader(step=completed_step)
-                # The closed-pass frontier cannot overwrite a periodic checkpoint.
-                self.save_checkpoint(
-                    self.step_scheduler.epoch,
-                    completed_step,
-                    log_data.metrics["loss"],
-                    val_loss,
-                    best_metric_key=self.best_metric_key,
-                )
+                if (
+                    self.step_scheduler.stream_exhausted
+                    and self.step_scheduler.is_ckpt_step
+                    and (
+                        log_data is not None
+                        or (self._restored_checkpoint_dir is not None and self.step_scheduler.step > 0)
+                    )
+                ):
+                    completed_step = self.step_scheduler.step - 1
+                    if last_validation_step != completed_step and self.step_scheduler.should_validate_on_stream_end:
+                        val_loss = self._run_validation_loader(step=completed_step)
+                    # The closed-pass frontier cannot overwrite a periodic checkpoint.
+                    self.save_checkpoint(
+                        self.step_scheduler.epoch,
+                        completed_step,
+                        log_data.metrics["loss"] if log_data is not None else None,
+                        val_loss,
+                        best_metric_key=self.best_metric_key,
+                    )
         finally:
             close_dataloader(self.dataloader)
             close_dataloader(self.val_dataloader)

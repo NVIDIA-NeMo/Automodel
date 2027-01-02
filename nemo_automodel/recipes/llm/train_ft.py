@@ -1175,13 +1175,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
 
         pbar = self._make_progress_bar()
         train_log_data = None
+        val_losses = {}
         last_validation_step = None
         try:
             for epoch in self.step_scheduler.epochs:
                 self.step_scheduler.set_epoch(epoch)
                 # The step scheduler yields a list of batches with the following properties:
-                # 1. len(batches) == grad_acc_steps
-                # 2. len(batches[0]) == batch_size
+                # 1. The final window can have fewer than grad_acc_steps microbatches.
+                # 2. A final microbatch can be smaller than batch_size.
                 for batches in self.step_scheduler:
                     # If QAT delayed fake-quant is configured, enable after threshold
                     self._enable_qat_if_delayed(self.step_scheduler.step)
@@ -1222,19 +1223,26 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                             best_metric_key=self.best_metric_key,
                         )
                     self._maybe_collect_garbage()
-            if self.step_scheduler.stream_exhausted and train_log_data is not None:
-                completed_step = self.step_scheduler.step - 1
-                if last_validation_step != completed_step:
-                    val_losses = self._run_validation_loaders(step=completed_step)
-                # The closed-pass frontier has a distinct epoch from an in-loop save.
-                # Keep terminal loader state, final export and validation metrics.
-                self.save_checkpoint(
-                    self.step_scheduler.epoch,
-                    completed_step,
-                    train_log_data.metrics["loss"],
-                    val_losses,
-                    best_metric_key=self.best_metric_key,
-                )
+                if (
+                    self.step_scheduler.stream_exhausted
+                    and self.step_scheduler.is_ckpt_step
+                    and (
+                        train_log_data is not None
+                        or (self._restored_checkpoint_dir is not None and self.step_scheduler.step > 0)
+                    )
+                ):
+                    completed_step = self.step_scheduler.step - 1
+                    if last_validation_step != completed_step and self.step_scheduler.should_validate_on_stream_end:
+                        val_losses = self._run_validation_loaders(step=completed_step)
+                    # The closed-pass frontier has a distinct epoch from an in-loop save.
+                    # Keep terminal loader state, final export and validation metrics.
+                    self.save_checkpoint(
+                        self.step_scheduler.epoch,
+                        completed_step,
+                        train_log_data.metrics["loss"] if train_log_data is not None else None,
+                        val_losses,
+                        best_metric_key=self.best_metric_key,
+                    )
         finally:
             close_dataloader(self.dataloader)
             for loader in self.val_dataloaders.values():

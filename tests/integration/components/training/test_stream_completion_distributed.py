@@ -27,7 +27,7 @@ from torch.nn.parallel import DistributedDataParallel
 from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
 
 
-class _Stream:
+class _Stream(torch.utils.data.IterableDataset):
     def __init__(self, count: int, offset: int = 0):
         self.values = iter(range(1 + offset, count + 1 + offset))
         self.read = 0
@@ -49,12 +49,17 @@ def _scheduler(source, *, accumulation: int = 2, max_steps: int = 20, dp_size: i
     ).build(source, dp_size, 1, synchronized_stream=True)
 
 
-def _distributed_worker(rank: int, rendezvous: str, result_dir: str, accumulation: int):
+def _distributed_worker(rank: int, rendezvous: str, result_dir: str, accumulation: int, native: bool):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=30))
     try:
         # The second rank has an entire extra window when rank zero ends.
         source = _Stream(5 if rank == 0 else 8, offset=rank)
-        scheduler = _scheduler(source, accumulation=accumulation, dp_size=2)
+        if native:
+            scheduler = StepSchedulerConfig(
+                global_batch_size=2 * accumulation, num_epochs=1, max_steps=20, preemption_signal=None
+            ).build(torch.utils.data.DataLoader(source, batch_size=None), 2, 1)
+        else:
+            scheduler = _scheduler(source, accumulation=accumulation, dp_size=2)
         model = torch.nn.Linear(1, 1, bias=False)
         with torch.no_grad():
             model.weight.fill_(1.0)
@@ -66,7 +71,7 @@ def _distributed_worker(rank: int, rendezvous: str, result_dir: str, accumulatio
                 optimizer.zero_grad()
                 for batch in batches:
                     inputs = torch.tensor([[float(batch["value"])]])
-                    loss = model(inputs).square().mean() / accumulation
+                    loss = model(inputs).square().mean() / len(batches)
                     loss.backward()
                 optimizer.step()
                 weights.append(model.module.weight.item())
@@ -94,18 +99,21 @@ def _distributed_worker(rank: int, rendezvous: str, result_dir: str, accumulatio
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("accumulation", [1, 2])
-def test_real_two_rank_uneven_exhaustion_matches_full_batch_updates(tmp_path, accumulation):
+def test_real_two_rank_uneven_exhaustion_matches_full_batch_updates(tmp_path, accumulation, native):
     rendezvous = (tmp_path / "rendezvous").as_uri()
-    mp.spawn(_distributed_worker, args=(rendezvous, str(tmp_path), accumulation), nprocs=2, join=True)
+    mp.spawn(_distributed_worker, args=(rendezvous, str(tmp_path), accumulation, native), nprocs=2, join=True)
     # Single-process global-batch reference, including both accumulation microbatches.
     reference = torch.nn.Linear(1, 1, bias=False)
     with torch.no_grad():
         reference.weight.fill_(1.0)
     optimizer = torch.optim.SGD(reference.parameters(), lr=0.01)
     expected = []
-    for start in range(0, 5 - accumulation + 1, accumulation):
-        values = list(range(start + 1, start + accumulation + 1)) + list(range(start + 2, start + accumulation + 2))
+    stop = 5 if native else 5 - 5 % accumulation
+    for start in range(0, stop, accumulation):
+        end = min(start + accumulation, stop)
+        values = list(range(start + 1, end + 1)) + list(range(start + 2, end + 2))
         optimizer.zero_grad()
         reference(torch.tensor(values, dtype=torch.float32).reshape(-1, 1)).square().mean().backward()
         optimizer.step()
@@ -113,7 +121,10 @@ def test_real_two_rank_uneven_exhaustion_matches_full_batch_updates(tmp_path, ac
     for rank in range(2):
         result = json.loads((tmp_path / f"rank-{rank}.json").read_text())
         assert result["weights"] == pytest.approx(expected, abs=1e-7)
-        assert result["state"] == {"step": 5 // accumulation, "epoch": 1, "stream_exhausted": True}
+        state = {"step": len(expected), "epoch": 1}
+        if not native:
+            state["stream_exhausted"] = True
+        assert result["state"] == state
         assert result["read"] == (5 if rank == 0 else 6)
         assert "synchronized training stream failed" in result["error"]
         assert result["cause"] == ("unreadable document" if rank == 0 else "None")

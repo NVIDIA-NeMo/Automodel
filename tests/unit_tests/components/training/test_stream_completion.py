@@ -121,3 +121,24 @@ def test_config_infers_stream_capability_and_preserves_explicit_override():
 
     direct = StepScheduler(1, 1, 1, source, max_steps=3, preemption_signal=None)
     assert "stream_exhausted" not in direct.state_dict()
+
+
+def test_native_stream_cap_does_not_consume_the_next_microbatch():
+    from torch.utils.data import DataLoader, IterableDataset
+
+    class CountingDataset(IterableDataset):
+        def __init__(self):
+            self.read = 0
+
+        def __iter__(self):
+            for _ in range(7):
+                self.read += 1
+                yield self.read
+
+    data = CountingDataset()
+    scheduler = StepSchedulerConfig(global_batch_size=2, max_steps=2, preemption_signal=None).build(
+        DataLoader(data, batch_size=None), 1, 1
+    )
+    assert list(scheduler) == [[1, 2], [3, 4]]
+    assert data.read == 4
+    assert not scheduler.stream_exhausted

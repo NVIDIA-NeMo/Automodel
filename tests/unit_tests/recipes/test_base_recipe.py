@@ -2511,3 +2511,48 @@ def test_checkpoint_scan_prefers_closed_epoch_at_equal_step(tmp_path, monkeypatc
     later_step.mkdir()
     monkeypatch.setattr(Path, "glob", lambda root, pattern: iter((terminal, later_step, periodic)))
     assert find_latest_checkpoint(tmp_path) == later_step
+
+
+def test_resume_at_native_stream_eof_publishes_final_without_another_update(tmp_path):
+    """The last periodic checkpoint can precede the first observation of EOF."""
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from nemo_automodel.components.training.step_scheduler import StepSchedulerConfig
+    from nemo_automodel.recipes.vlm.finetune import FinetuneRecipeForVLM
+
+    class TwoBatches(torch.utils.data.IterableDataset):
+        def __iter__(self):
+            yield from range(2)
+
+    def build():
+        recipe = _ToyRecipe(tmp_path)
+        recipe.dataloader = StatefulDataLoader(TwoBatches(), batch_size=None)
+        recipe.step_scheduler = StepSchedulerConfig(
+            global_batch_size=2, num_epochs=1, max_steps=10, ckpt_every_steps=1, preemption_signal=None
+        ).build(recipe.dataloader, 1, 1)
+        return recipe
+
+    original = build()
+    stream = iter(original.step_scheduler)
+    assert next(stream) == [0, 1]
+    assert original.step_scheduler.is_ckpt_step and not original.step_scheduler.is_last_step
+    original.save_checkpoint(epoch=0, step=0, train_loss=0.125)
+    original._finalize_and_close_checkpointer()
+
+    resumed = build()
+    resumed.load_checkpoint(restore_from="LATEST")
+    resumed.model_parts = [resumed.model]
+    resumed.untrack_state("model_parts")
+    resumed.max_grad_norm = 1.0
+    resumed._make_progress_bar = lambda: None
+    resumed._run_train_optim_step = lambda *args: pytest.fail("replayed an already trained batch")
+    resumed._run_validation_loader = lambda *, step: {}
+    resumed.best_metric_key = "default"
+    resumed.val_dataloader = None
+    resumed.metric_logger_train = resumed.metric_logger_valid = SimpleNamespace(close=lambda: None)
+    FinetuneRecipeForVLM.run_train_validation_loop(resumed)
+
+    terminal = tmp_path / "epoch_1_step_0"
+    assert read_checkpoint_pointer(tmp_path, "LATEST") == terminal
+    assert resumed.checkpointer.model_saves == [(str(terminal), True)]
+    assert json.loads((terminal / "losses.json").read_text())["train_loss"] == 0.125
