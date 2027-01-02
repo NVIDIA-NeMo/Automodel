@@ -14,18 +14,21 @@
 
 """Tests for nemo_automodel.components.optim.optimizer — typed configs + builders."""
 
+import copy
 import dataclasses
 import math
 import sys
 import types
+from datetime import timedelta
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import checkpoint_wrapper
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor, Replicate, Shard
+from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
 
 from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
 from nemo_automodel.components.optim.optimizer import (
@@ -194,7 +197,9 @@ def recorded_optimizer_calls(monkeypatch):
     class Recorder:
         def __init__(self, params, **kwargs):
             calls.append((params, kwargs))
-            self.param_groups = []  # all build() reads back (the bf16 Adam warning, Muon's mesh check)
+            self.param_groups = []
+            self.register_load_state_dict_pre_hook = MagicMock()
+            self.register_load_state_dict_post_hook = MagicMock()
 
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
@@ -441,7 +446,6 @@ class TestBuildOptimizerTuple:
 @pytest.fixture
 def fake_world():
     """Single-process fake 4-rank world for building DTensor meshes on CPU."""
-    import torch.distributed as dist
     from torch.testing._internal.distributed.fake_pg import FakeStore
 
     dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
@@ -451,6 +455,43 @@ def fake_world():
 
 def _dion_test_model():
     return nn.Sequential(nn.Embedding(8, 16), nn.Linear(16, 16, bias=False), nn.Linear(16, 8, bias=False))
+
+
+def _muon_uneven_worker(rank: int, world_size: int, rendezvous: str) -> None:
+    from nemo_automodel.components.optim.optimizer import MuonConfig
+
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=45)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("dp_shard",))
+        config = MuonConfig(lr=0.02, nesterov=True)
+        torch.manual_seed(782)
+        # Use real all-to-all communication without paying the cost of compiling CPU kernels on each rank.
+        with torch.compiler.set_stance(force_backend="eager"):
+            for sizes in ((2, 2, 1), (2, 2, 0)):
+                reference = nn.Linear(8, sum(sizes), bias=False)
+                initial = reference.weight.detach().clone()
+                model = nn.Linear(8, sum(sizes), bias=False)
+                model.weight = nn.Parameter(distribute_tensor(initial.clone(), mesh, [Shard(0)]))
+                assert model.weight.to_local().size(0) == sizes[rank]
+                optimizer = config.build(model, device_mesh=mesh)[0]
+                expected = config.build(reference)[0]
+                for _ in range(2):
+                    grad = torch.randn_like(reference.weight)
+                    model.weight.grad = distribute_tensor(grad.clone(), mesh, [Shard(0)])
+                    reference.weight.grad = grad
+                    optimizer.step()
+                    expected.step()
+                    torch.testing.assert_close(model.weight.full_tensor(), reference.weight)
+                    torch.testing.assert_close(
+                        optimizer.state[model.weight]["momentum"].full_tensor(),
+                        expected.state[reference.weight]["momentum"],
+                    )
+                assert not torch.equal(reference.weight, initial)
+    finally:
+        dist.destroy_process_group()
 
 
 class _TransposedExperts(TransposedMatrixModule, nn.Module):
@@ -546,6 +587,63 @@ class TestDionFamilyConfigs:
         assert type(opt).__name__ == "Muon"
         assert len(opt.param_groups) >= 2  # matrix group + scalar/embed group(s)
 
+    @pytest.mark.parametrize("name", ["muon", "normuon", "dion2", "muown"])
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    def test_adamw_step_dev_resume(self, name: str, dtype: torch.dtype, eager_dion: None) -> None:
+        pytest.importorskip("dion")
+        from nemo_automodel.components.optim.muown import Muown
+
+        def make_optimizer(model: nn.ParameterList) -> torch.optim.Optimizer:
+            if name == "muown":
+                # Muown delegates only cautious AdamW to Dion.
+                return Muown(
+                    [{"params": [model[0]]}, {"params": list(model)[1:], "algorithm": "adamw", "cautious_wd": True}],
+                    weight_decay=0.1,
+                )
+            return build_optimizer_config(name, {}).build(model)[0]
+
+        # Parameters can miss gradients, so their counts need not match the group step.
+        counts = (257, 300, 1000, 100000, 100001)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        model = nn.ParameterList([torch.ones(4, 4)] + [torch.zeros(4) for _ in counts]).to(device=device, dtype=dtype)
+        optimizer = make_optimizer(model)
+        for group in optimizer.param_groups:
+            group["step"] = counts[-1]
+        for param, count in zip(model[1:], counts, strict=True):
+            optimizer.state[param]["step_dev"].fill_(count)
+        saved = copy.deepcopy(optimizer.state_dict())
+        ids = next(group["params"] for group in saved["param_groups"] if group["algorithm"] == "adamw")
+        for key in ids:
+            saved["state"][key]["step_dev"] = saved["state"][key]["step_dev"].cpu()
+        # Legacy checkpoints rely on Dion's group-step fallback.
+        del saved["state"][ids[-1]]["step_dev"]
+
+        restored = copy.deepcopy(model)
+        resumed = make_optimizer(restored)
+        resumed.load_state_dict(saved)
+        assert "step_dev" not in resumed.state[restored[0]]
+        assert "step_dev" not in saved["state"][ids[-1]]
+        assert saved["state"][ids[0]]["step_dev"].item() == counts[0]
+        for param, other, count in zip(model[1:], restored[1:], counts, strict=True):
+            step = resumed.state[other]["step_dev"]
+            assert step.shape == () and step.dtype == torch.float32 and step.device == other.device
+            assert step.item() == count
+            param.grad = torch.ones_like(param)
+            other.grad = param.grad.clone()
+        optimizer.step()
+        resumed.step()
+        for param, other, count in zip(model[1:], restored[1:], counts, strict=True):
+            assert resumed.state[other]["step_dev"].item() == count + 1
+            torch.testing.assert_close(other, param, rtol=0, atol=0)
+
+    @pytest.mark.cpu_only
+    def test_muon_uneven_and_empty_shards_match_unsharded(self, tmp_path):
+        pytest.importorskip("dion")
+        # Other tests disable Dynamo at collection. Dion's fullgraph kernels need it even with the eager backend.
+        with pytest.MonkeyPatch.context() as worker_env:
+            worker_env.delenv("TORCH_COMPILE_DISABLE", raising=False)
+            torch.multiprocessing.spawn(_muon_uneven_worker, args=(3, (tmp_path / "rendezvous").as_uri()), nprocs=3)
+
     @pytest.mark.parametrize("adjust_lr", ["spectral_norm", "rms_norm"])
     def test_muon_transposed_experts_match_independent_matrices(self, adjust_lr, eager_dion):
         # Grouped experts store [expert, in, out]; Muon must update each expert like plain dion.Muon on its
@@ -580,6 +678,7 @@ class TestDionFamilyConfigs:
             mu=0.95,
             nesterov=False,
             epsilon=1e-8,
+            use_polar_express=False,
         )
         for _ in range(3):
             for param, matrices in zip(experts, references):

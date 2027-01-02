@@ -21,6 +21,7 @@ from typing import Any, ClassVar, Protocol
 import torch
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
+from torch.optim.optimizer import StateDict
 
 from nemo_automodel.components.distributed.mesh_utils import get_fsdp_dp_mesh
 from nemo_automodel.shared.matrix_layout import TransposedMatrixModule
@@ -53,6 +54,51 @@ logger = logging.getLogger(__name__)
 
 # PyTorch's native Muon (``torch.optim.Muon``, PyTorch 2.9+) shares its name with ``dion.Muon``.
 _TORCH_MUON = getattr(torch.optim, "Muon", None)
+
+
+def _preserve_adamw_steps(_optimizer: torch.optim.Optimizer, checkpoint: StateDict) -> None:
+    """Carry Dion's counters through PyTorch's parameter-dtype cast as Python numbers.
+
+    Args:
+        _optimizer: Optimizer receiving the checkpoint.
+        checkpoint: PyTorch's shallow copy of the optimizer state dict. Replace only
+            the state mapping and affected entries. Each step_dev is a rank-local
+            FP32 scalar of shape []. Other state tensors retain arbitrary shapes
+            and placements and are left to PyTorch's normal loading policy.
+    """
+    states = checkpoint["state"].copy()
+    for group in checkpoint["param_groups"]:
+        if group["algorithm"] != "adamw":
+            continue
+        for key in group["params"]:
+            state = states.get(key, {})
+            if "step_dev" in state:
+                states[key] = {**state, "step_dev": float(state["step_dev"])}
+    checkpoint["state"] = states
+
+
+def _restore_adamw_steps(optimizer: torch.optim.Optimizer) -> None:
+    """Restore local FP32 scalars before Dion checks their dtype and handles missing counters."""
+    for group in optimizer.param_groups:
+        if group["algorithm"] != "adamw":
+            continue
+        for param in group["params"]:
+            state = optimizer.state.get(param, {})
+            if "step_dev" in state:
+                state["step_dev"] = torch.as_tensor(state["step_dev"], dtype=torch.float32, device=param.device)
+
+
+def register_dion_adamw_step_hooks(optimizer: torch.optim.Optimizer) -> None:
+    """Preserve per-parameter AdamW counts when loading low-precision Dion parameters.
+
+    PyTorch only exempts the literal key ``step`` from its dtype cast. By the
+    time Dion converts ``step_dev`` back to FP32, BF16 has rounded 257 to 256.
+
+    Args:
+        optimizer: Dion optimizer that owns the hooks for its lifetime.
+    """
+    optimizer.register_load_state_dict_pre_hook(_preserve_adamw_steps)
+    optimizer.register_load_state_dict_post_hook(_restore_adamw_steps)
 
 
 def is_dion_optimizer(optimizer_factory: Any) -> bool:

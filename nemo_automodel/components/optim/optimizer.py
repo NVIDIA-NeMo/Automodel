@@ -53,7 +53,12 @@ import torch
 from torch.distributed.tensor import DTensor, Shard
 from torch.nn.parallel import DistributedDataParallel
 
-from nemo_automodel.components.optim.dion import build_dion_optimizer, get_dion_mesh, is_dion_optimizer
+from nemo_automodel.components.optim.dion import (
+    build_dion_optimizer,
+    get_dion_mesh,
+    is_dion_optimizer,
+    register_dion_adamw_step_hooks,
+)
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, register_hypersphere_projection
 from nemo_automodel.components.optim.precision_warnings import warn_if_torch_adam_with_bf16_params
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
@@ -792,7 +797,7 @@ class MuonConfig(_DionConfigBase):
         if self.adjust_lr == "spectral_norm":
             # torch's ParamsT takes plain dicts, so the typed groups are copied at this boundary.
             groups = [dict(split) for group in param_groups for split in self._spectral_norm_groups(group)]
-        return Muon(
+        optimizer = Muon(
             groups,
             distributed_mesh=mesh,
             lr=self.lr,
@@ -804,7 +809,10 @@ class MuonConfig(_DionConfigBase):
             nesterov=self.nesterov,
             flatten=self.flatten,
             use_triton=self.use_triton,
+            use_polar_express=False,  # Preserve AutoModel's Newton–Schulz updates across the Dion upgrade.
         )
+        register_dion_adamw_step_hooks(optimizer)
+        return optimizer
 
     def _spectral_norm_groups(self, group: _DionParamGroup) -> list[_DionParamGroup]:
         """Split a transposed ``[..., in, out]`` matrix group by shape and fold the spectral-norm scale into its LR.
@@ -896,7 +904,7 @@ class NorMuonConfig(_DionConfigBase):
     def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import NorMuon
 
-        return NorMuon(
+        optimizer = NorMuon(
             param_groups,
             distributed_mesh=mesh,
             lr=self.lr,
@@ -906,7 +914,10 @@ class NorMuonConfig(_DionConfigBase):
             betas=self.betas,
             epsilon=self.epsilon,
             adjust_lr=self.adjust_lr,
+            use_polar_express=False,
         )
+        register_dion_adamw_step_hooks(optimizer)
+        return optimizer
 
 
 @dataclass
@@ -922,7 +933,7 @@ class Dion2Config(_DionConfigBase):
     def _make_optimizer(self, param_groups: list[dict[str, Any]], mesh: DeviceMesh | None) -> torch.optim.Optimizer:
         from dion import Dion2
 
-        return Dion2(
+        optimizer = Dion2(
             param_groups,
             distributed_mesh=mesh,
             lr=self.lr,
@@ -932,7 +943,10 @@ class Dion2Config(_DionConfigBase):
             betas=self.betas,
             epsilon=self.epsilon,
             adjust_lr=self.adjust_lr,
+            use_polar_express=False,
         )
+        register_dion_adamw_step_hooks(optimizer)
+        return optimizer
 
 
 @dataclass
