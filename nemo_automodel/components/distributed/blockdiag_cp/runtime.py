@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import os
+from typing import TypeAlias
 
 import torch
 
@@ -27,6 +28,27 @@ from nemo_automodel.components.distributed.blockdiag_cp import state as state_mo
 logger = logging.getLogger(__name__)
 _KV_EXCHANGE_PATH_LOGGED = False
 _KV_XNODE_LOGGED = False
+
+_DiagnosticScalar: TypeAlias = str | int | float | bool | None | list[int]
+_DiagnosticValue: TypeAlias = _DiagnosticScalar | dict[str, _DiagnosticScalar]
+_NeededOnlyDiagnostic: TypeAlias = dict[str, _DiagnosticValue]
+_InvariantKey: TypeAlias = tuple[
+    int,
+    str,
+    str,
+    torch.dtype,
+    torch.dtype,
+    torch.dtype,
+    torch.device,
+    torch.device,
+    torch.device,
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    float,
+    float | None,
+    int,
+]
 
 
 def _cp_group_spans_nodes(group) -> bool:
@@ -120,13 +142,13 @@ def _needed_only_preflight(
 
 
 def _needed_only_kernel_succeeded_on_all_ranks(
-    out,
-    group,
-    device,
+    out: torch.Tensor | None,
+    group: torch.distributed.ProcessGroup | None,
+    device: torch.device,
     *,
-    diagnostic=None,
-    verified_invariants: set | None = None,
-    invariant_key=None,
+    diagnostic: _NeededOnlyDiagnostic | None = None,
+    verified_invariants: set[_InvariantKey] | None = None,
+    invariant_key: _InvariantKey | None = None,
 ) -> bool:
     """Make a rank-local varlen result safe to act on collectively.
 
@@ -359,7 +381,7 @@ def cp_blockdiag_sdpa(
                 dropout_p,
             )
         te_scale = round(float(scale), 10) if (attn_backend == "te" and scale is not None) else None
-        invariant_key = (
+        invariant_key: _InvariantKey = (
             id(group),
             path,
             attn_backend,
@@ -376,7 +398,7 @@ def cp_blockdiag_sdpa(
             te_scale,
             id(gm),
         )
-        verified = step_state.setdefault("_needed_only_verified", set())
+        verified: set[_InvariantKey] = step_state.setdefault("_needed_only_verified", set())
         if _needed_only_kernel_succeeded_on_all_ranks(
             out,
             group,
