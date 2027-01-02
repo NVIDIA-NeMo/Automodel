@@ -30,10 +30,12 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard, distribute_tensor
 
 from nemo_automodel.components.optim.hypersphere import (
+    UnitHypersphereWeights,
     _combine_bf16_remainder,
     _split_into_bf16_remainder,
     normalize_hypersphere_weight_,
     normalize_hypersphere_weights,
+    register_hypersphere_projection,
 )
 
 
@@ -109,6 +111,38 @@ def test_normalize_hypersphere_weights_bf16_remainders_cpu():
     torch.testing.assert_close(rebuilt, master_fp32, atol=0, rtol=0)
     torch.testing.assert_close(p_rem.detach(), p_master.detach(), atol=0, rtol=0)
     torch.testing.assert_close(rebuilt.norm(dim=1), torch.ones(16), atol=1e-5, rtol=0)
+
+
+def test_normalize_hypersphere_fp64_inputs_cpu():
+    """FP64 weights work across single, batched, and optimizer post-hook projection while preserving dtype."""
+    w_single = nn.Parameter(torch.tensor([[3.0, 4.0], [2.0, 0.0]], dtype=torch.float64))
+    expected_single = _reference_normalize(w_single.detach().clone(), 1)
+    normalize_hypersphere_weight_(w_single, 1)
+    assert w_single.dtype == torch.float64
+    torch.testing.assert_close(w_single.detach(), expected_single, atol=1e-6, rtol=1e-6)
+
+    w_batch = nn.Parameter(torch.tensor([[3.0, 4.0], [2.0, 0.0]], dtype=torch.float64))
+    expected_batch = _reference_normalize(w_batch.detach().clone(), 1)
+    w_hook = nn.Parameter(torch.tensor([[3.0, 4.0]], dtype=torch.float64))
+    opt = torch.optim.Adam([w_hook])
+
+    class _SpecModule(UnitHypersphereWeights):
+        def weight_specs(self) -> list[tuple[str, torch.Tensor, int]]:
+            return [("w", w_hook, 1)]
+
+    handle = register_hypersphere_projection(opt, _SpecModule())
+    try:
+        w_hook.grad = torch.tensor([[0.5, -0.25]], dtype=torch.float64)
+        opt.step()
+    finally:
+        handle.remove()
+
+    normalize_hypersphere_weights([("w", w_batch, 1)])
+    assert w_batch.dtype == torch.float64
+    assert w_hook.dtype == torch.float64
+    torch.testing.assert_close(w_batch.detach(), expected_batch, atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(w_hook.detach(), _reference_normalize(w_hook.detach(), 1), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(w_hook.detach().norm(dim=1), torch.ones(1, dtype=torch.float64), atol=1e-5, rtol=0)
 
 
 def test_normalize_hypersphere_weights_empty_and_frozen_noop():

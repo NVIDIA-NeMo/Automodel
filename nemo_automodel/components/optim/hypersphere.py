@@ -210,6 +210,8 @@ def register_hypersphere_projection(
 
 def _squared_norm(local: torch.Tensor, axis: int) -> torch.Tensor:
     """Return fp32 squared L2 norms along ``axis`` with ``keepdim=True`` without full-matrix float temporaries."""
+    if local.dtype == torch.float64:
+        local = local.float()
     return torch.linalg.vector_norm(local, dim=axis, keepdim=True, dtype=torch.float32).square_()
 
 
@@ -225,7 +227,16 @@ def _reduce_squared_norms_grouped(
     sq_list: list[torch.Tensor],
     group_order: list[dist.ProcessGroup],
 ) -> None:
-    """Coalesce squared-norm all-reduces into one flat-buffer collective per ``(group, comm_device, dtype)``."""
+    """Coalesce squared-norm all-reduces into one flat-buffer collective per ``(group, comm_device, dtype)``.
+
+    Note:
+        ``sq_list`` is mutated in place as both input and output. Single-item
+        buckets may be reduced in place or replaced after device staging, and
+        multi-item buckets replace entries with non-overlapping views into one
+        flat buffer (or per-item staged copies on heterogeneous devices).
+        Callers must pass a freshly owned temporary list and read the updated
+        slots after this call returns.
+    """
     for group in group_order:
         buckets: dict[tuple[torch.device, torch.dtype], list[tuple[int, torch.Tensor]]] = {}
         for idx, (entry, sq) in enumerate(zip(entries, sq_list, strict=True)):
