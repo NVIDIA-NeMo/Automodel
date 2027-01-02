@@ -16,6 +16,8 @@ import json
 import threading
 from pathlib import Path
 
+import torch
+
 import nemo_automodel.components.loggers.metric_logger as metric_logger_mod
 from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricLoggerDist
 
@@ -238,3 +240,18 @@ def test_flush_on_an_empty_buffer_is_a_no_op(tmp_path):
         assert logfile.read_text() == ""
     finally:
         logger.close()
+
+
+def test_metric_that_changes_shape_and_dtype_between_steps(tmp_path: Path) -> None:
+    """Per-group values can have a different length on each step, and must not lose the buffered records."""
+    logfile = tmp_path / "metrics.jsonl"
+    values = [torch.tensor([1.0, 2.0]), torch.tensor([3.0]), torch.tensor(4), torch.tensor([5.0, 6.0])]
+
+    with MetricLogger(str(logfile), append=False) as logger:
+        for step, value in enumerate(values):
+            logger.log(metric_logger_mod.MetricsSample(step=step, epoch=0, metrics={"x": value}))
+
+    rows = _read_jsonl(logfile)
+    assert [row["step"] for row in rows] == [0, 1, 2, 3]
+    assert [row["x"] for row in rows] == [[1.0, 2.0], 3.0, 4, [5.0, 6.0]]
+    assert isinstance(rows[2]["x"], int)
