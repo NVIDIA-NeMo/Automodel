@@ -38,6 +38,7 @@ import logging
 import multiprocessing as mp
 import os
 import queue  # for Empty exception handling
+import sys
 from functools import lru_cache
 
 import numpy as np
@@ -327,7 +328,8 @@ def dataset_reader(
             default HF cache location is used.
         out_queue: mp.Queue
             Queue used to hand over raw records to the main process. A ``None``
-            sentinel is pushed after the stream ends to signal completion.
+            sentinel is pushed only after the whole stream was read, so a reader
+            that exits without it has failed.
         chunk_size: int
             Number of samples to read from the dataset at a time.
     """
@@ -343,18 +345,15 @@ def dataset_reader(
         cache_dir=data_cache_dir,
     )
 
-    try:
-        chunk = []
-        for sample in dataset_iter:
-            chunk.append(sample)
-            if len(chunk) == chunk_size:
-                out_queue.put(chunk)
-                chunk = []
-        if chunk:
+    chunk = []
+    for sample in dataset_iter:
+        chunk.append(sample)
+        if len(chunk) == chunk_size:
             out_queue.put(chunk)
-    finally:
-        # Always push sentinel so consumer can terminate.
-        out_queue.put(None)
+            chunk = []
+    if chunk:
+        out_queue.put(chunk)
+    out_queue.put(None)
 
 
 @lru_cache(maxsize=None)
@@ -418,6 +417,9 @@ def main(args):
     Args:
         args: argparse.Namespace
             The parsed command line arguments.
+
+    Raises:
+        SystemExit: If the dataset reader fails before the token budget is exhausted.
     """
     print(args, json.dumps(vars(args), indent=4))
 
@@ -471,9 +473,16 @@ def main(args):
         while not stream_finished or futures:
             # Pull raw samples from the queue to build chunks
             while not stream_finished and len(futures) < max_futures:
+                # Checked before the read: a reader that has exited can no longer add to an empty queue.
+                reader_alive = reader_proc.is_alive()
                 try:
                     chunk = data_queue.get(block=False)
                 except queue.Empty:  # No new sample available right now - proceed to consume futures.
+                    if not reader_alive:
+                        sys.exit(
+                            f"nanogpt_data_processor: the dataset reader failed (exit code {reader_proc.exitcode}); "
+                            f"the output in {output_dir} is missing or incomplete"
+                        )
                     break
                 if chunk is None:  # Sentinel received - no more data coming.
                     stream_finished = True
