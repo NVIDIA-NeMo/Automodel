@@ -21,6 +21,7 @@ from typing import Any
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
@@ -272,21 +273,26 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
         Args:
             fqn: Fully qualified native tensor name.
-            tensor: Native tensor. Grouped routed expert tensors use [experts, hidden, 2 * inter]
-                for gate/up and [experts, inter, hidden] for down.
+            tensor: Grouped expert weights have global shapes [experts, latent, 2 * inter]
+                (gate then up) and [experts, inter, latent] (down), where latent and inter
+                are the routed input and intermediate widths. EP Shard(0) selects local
+                experts. Optional ep_shard Shard(1) also splits the second axis evenly,
+                giving [local_experts, local_latent, 2 * inter] or [local_experts,
+                local_inter, latent]. Other tensors retain their native layouts.
             **kwargs: Adapter options forwarded by checkpoint save/load.
 
         Returns:
-            HF key/tensor pairs. Split expert tensors use Kimi ``w1``/``w2``/``w3`` names.
+            HF key/tensor pairs for local experts: w1 and w3 [inter, latent], w2
+            [latent, inter]. Each retains any ep_shard Shard(1) on its input width.
+            Plain load targets can alias grouped storage. For MXFP4, return independent
+            buffers as in _make_mxfp4_load_destinations and retain only plain splits
+            for decoding into views. The merger rebuilds DTensor splits from local data.
+            Other tensors may alias the input; KDA A_log pads the last axis to a multiple of 128.
         """
         exclude_key_regex = kwargs.get("exclude_key_regex", None)
         split_kwargs = kwargs
         if kwargs.get("quantization", False):
-            # K3's packed checkpoint must first load into compact uint8 buffers,
-            # but the eventual BF16 values can still be written through views
-            # into the model's grouped expert storage. Tell the generic splitter
-            # to preserve those views instead of allocating contiguous BF16
-            # copies, then retain each view until ``from_hf`` dequantizes it.
+            # Split the floating-point destinations before allocating the packed buffers.
             split_kwargs = {**kwargs, "quantization": False}
         expert_result = self._convert_single_merged_expert_to_hf_split_experts(fqn, tensor, **split_kwargs)
         result = expert_result if expert_result is not None else [(fqn, tensor)]
@@ -300,7 +306,7 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
             for key, value in result:
                 if re.search(r"\.block_sparse_moe\.experts\.\d+\.w[123]\.weight$", key):
                     load_views = getattr(self, "_mxfp4_load_views", None)
-                    if load_views is not None:
+                    if load_views is not None and not isinstance(value, DTensor):
                         load_views[self._strip_hf_text_prefix(key)] = value
                     packed_result.extend(self._make_mxfp4_load_destinations(key, value))
                 else:
@@ -384,31 +390,33 @@ class KimiK3StateDictAdapter(MoESplitExpertsStateDictMixin, StateDictAdapter):
 
     @staticmethod
     def _make_mxfp4_load_destinations(key: str, weight: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
-        """Create packed checkpoint destinations matching one plain ``[out, in]`` expert weight."""
-        local = weight.to_local() if hasattr(weight, "to_local") else weight
+        """Allocate rank-local MXFP4 targets with the global shapes DCP reads.
+
+        Args:
+            key: Released expert projection name.
+            weight: Floating-point projection of global shape [output, input].
+                An ep_shard Shard(1) splits it evenly into [output, local_input].
+                Both input widths must be multiples of 32.
+
+        Returns:
+            Independent uint8 targets on the weight's device and mesh: packed
+            bytes [output, input / 2] and scales [output, input / 32]. Shard(1)
+            targets have local shapes [output, local_input / 2] and
+            [output, local_input / 32]. Plain tensors use the global shapes.
+        """
+        local = weight.to_local() if isinstance(weight, DTensor) else weight
         output_features, input_features = local.shape
-        if input_features % 32:
-            raise ValueError(f"K3 MXFP4 input dimension must be divisible by 32, got {input_features}.")
-        return [
-            (
-                f"{key}_packed",
-                torch.empty(
-                    output_features,
-                    input_features // 2,
-                    dtype=torch.uint8,
-                    device=local.device,
-                ),
-            ),
-            (
-                f"{key}_scale",
-                torch.empty(
-                    output_features,
-                    input_features // 32,
-                    dtype=torch.uint8,
-                    device=local.device,
-                ),
-            ),
-        ]
+        if weight.shape[1] % 32 or input_features % 32:
+            raise ValueError(
+                f"K3 MXFP4 input dimensions for {key} must be divisible by 32, "
+                f"got global {weight.shape[1]} and local {input_features}."
+            )
+        packed = local.new_empty((output_features, input_features // 2), dtype=torch.uint8)
+        scale = local.new_empty((output_features, input_features // 32), dtype=torch.uint8)
+        if isinstance(weight, DTensor):
+            packed = DTensor.from_local(packed, weight.device_mesh, weight.placements)
+            scale = DTensor.from_local(scale, weight.device_mesh, weight.placements)
+        return [(f"{key}_packed", packed), (f"{key}_scale", scale)]
 
     def _dequantize_packed_experts(self, state_dict: dict[str, Any]) -> None:
         """Decode packed experts, writing directly into model views when available."""

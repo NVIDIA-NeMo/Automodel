@@ -12,11 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.distributed._tensor.placement_types import Shard
+import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
+import torch.multiprocessing as mp
+from safetensors.torch import save_file
+from torch.distributed.checkpoint.hf_storage import HuggingFaceStorageReader
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor, Shard
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.kimi_k3.state_dict_adapter import (
@@ -203,6 +211,53 @@ def test_kda_fp32_holder_keys_round_trip_to_hf_layout():
         assert _route_kda_fp32_holder(hf_key) == native_key
         assert _route_kda_fp32_holder(native_key) == native_key
         assert _strip_kda_fp32_holder(native_key) == hf_key
+
+
+def _load_mxfp4_shards(rank: int, folder: Path) -> None:
+    dist.init_process_group(
+        "gloo", init_method=(folder / "rendezvous").as_uri(), rank=rank, world_size=2, timeout=timedelta(seconds=45)
+    )
+    try:
+        mesh = init_device_mesh("cpu", (2, 1), mesh_dim_names=("ep_shard", "ep"))
+        placements = (Shard(1), Shard(0))
+        adapter = _tiny_adapter()
+        adapter.moe_config.moe_inter_dim = 64
+        gate_up = "model.layers.1.mlp.experts.gate_and_up_projs"
+        down = "model.layers.1.mlp.experts.down_projs"
+        grouped = {
+            gate_up: DTensor.from_local(torch.empty(4, 32, 128), mesh, placements),
+            down: DTensor.from_local(torch.empty(4, 32, 64), mesh, placements),
+        }
+        targets = adapter.to_hf(grouped, device_mesh=mesh, quantization=True, for_checkpoint_load=True)
+        dcp.load(targets, storage_reader=HuggingFaceStorageReader(str(folder)))
+        restored = adapter.from_hf(targets, device_mesh=mesh)
+        # Each rank holds one 32-channel block. The second block flips both sign bits and doubles the scale.
+        scales = torch.tensor([1, 2, 4, 8])[:, None, None] * (1 if rank == 0 else -2)
+        for key, rows in ((gate_up, [[1.0, 2.0], [0.5, 1.5]]), (down, [[4.0], [3.0]])):
+            expected = torch.tensor(rows).repeat(16, 1).repeat_interleave(64, dim=1)
+            assert restored[key].placements == placements
+            torch.testing.assert_close(restored[key].to_local(), expected * scales, rtol=0, atol=0)
+
+        unaligned = DTensor.from_local(torch.empty(4, 48, 128), mesh, placements)
+        with pytest.raises(ValueError, match=r"w1\.weight.*global 96 and local 48"):
+            adapter.to_hf({gate_up: unaligned}, device_mesh=mesh, quantization=True, for_checkpoint_load=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.cpu_only
+def test_mxfp4_load_sharded_expert_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    checkpoint = {}
+    for expert in range(4):
+        for projection, byte in (("w1", 0x12), ("w2", 0x56), ("w3", 0x34)):
+            base = f"language_model.model.layers.1.block_sparse_moe.experts.{expert}.{projection}.weight"
+            packed = torch.full((64, 32), byte, dtype=torch.uint8)
+            packed[:, 16:] |= 0x88
+            checkpoint[f"{base}_packed"] = packed
+            checkpoint[f"{base}_scale"] = torch.tensor([127 + expert, 128 + expert], dtype=torch.uint8).repeat(64, 1)
+    save_file(checkpoint, tmp_path / "model.safetensors")
+    mp.spawn(_load_mxfp4_shards, args=(tmp_path,), nprocs=2)
 
 
 def test_mxfp4_load_dequantizes_directly_into_noncontiguous_model_view():
