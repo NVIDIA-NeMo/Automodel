@@ -1085,6 +1085,43 @@ class TestNemotronV3KVCache:
             config.ssm_state_size,
         )
 
+    @pytest.mark.cpu_only
+    def test_generation_cache_without_mamba(self, config, backend):
+        """Attention and MLP blocks have no recurrent state."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        model = NemotronHForCausalLM(config, backend=backend)
+        cache = model.prepare_inputs_for_generation(torch.tensor([[1, 2]]))["past_key_values"]
+        assert cache.conv_states == {}
+        assert cache.ssm_states == {}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("attention,mamba", [("attention", "mamba"), ("full_attention", "linear_attention")])
+    def test_generation_cache_reorders_only_mamba_states(self, config, backend, attention, mamba):
+        """Beam expansion preserves noncontiguous layer IDs and the attention cache between them."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        config.layers_block_type = [mamba, attention, mamba]
+        config.num_hidden_layers = len(config.layers_block_type)
+        model = NemotronHForCausalLM(config, backend=backend)
+        cache = model.prepare_inputs_for_generation(torch.tensor([[1, 2], [3, 4]]))["past_key_values"]
+        assert set(cache.conv_states) == set(cache.ssm_states) == {0, 2}
+
+        for idx in (0, 2):
+            cache.conv_states[idx][1].fill_(idx + 1)
+            cache.ssm_states[idx][1].fill_(idx + 2)
+        keys, values = torch.randn(2, 2, config.num_key_value_heads, 2, config.head_dim)
+        cache.update(keys, values, layer_idx=1)
+
+        beams = torch.tensor([1, 0, 1])
+        cache.reorder_cache(beams)
+        for idx in (0, 2):
+            torch.testing.assert_close(cache.conv_states[idx][:, 0, 0], (beams * (idx + 1)).to(model.dtype))
+            torch.testing.assert_close(cache.ssm_states[idx][:, 0, 0, 0], (beams * (idx + 2)).to(model.dtype))
+        torch.testing.assert_close(cache.key_cache[1], keys[beams])
+        torch.testing.assert_close(cache.value_cache[1], values[beams])
+        assert cache.get_seq_length() == 2
+
     def test_cache_kv_update(self, config):
         """Test attention K/V accumulation in cache."""
         from nemo_automodel.components.models.nemotron_v3.cache import NemotronHybridCache
