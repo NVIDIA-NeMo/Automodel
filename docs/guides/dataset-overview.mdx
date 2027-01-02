@@ -41,6 +41,7 @@ dataset:
 
 <Note>
 - If the tokenizer has a usable chat template, `make_squad_dataset` uses it automatically and masks non-answer tokens. Otherwise it uses prompt-and-answer formatting.
+- By default, `mask_generation_prompt: true` excludes the assistant header and any empty reasoning block supplied by the chat template from loss. Set it to `false` to retain the previous labels. This option has no effect on plain prompts.
 - You can use the optional `seq_length` parameter for padding or truncation.
 
 </Note>
@@ -101,6 +102,7 @@ See the detailed guide, [Column-Mapped Text Instruction Dataset](/datasets/colum
 - Tool responses use the `tool` role and must include `tool_call_id`.
 - If your dataset contains `reasoning_content`, your chat template must render it explicitly or it will be dropped.
 - For multi-turn tool-calling datasets, prefer chat templates that use `{% generation %}` blocks so assistant-turn loss masking is exact.
+- GLM chat models end each assistant reply with the next role token (`<|user|>`, `<|observation|>`, or `<|system|>`). Set `chat_template` on both `dataset` and `validation_dataset` to the matching training template listed below so `ChatDataset` supervises turn termination.
 - Set `mask_reasoning_content: true` if you want to train on the final assistant answer while excluding rendered reasoning traces from loss.
 - Set `mask_generation_prompt: true` when fine-tuning a hybrid-reasoning model (Nemotron, Qwen3, GLM, and so on) on non-thinking data.
   - Those chat templates insert an empty reasoning block (for example, `<think></think>`) into every assistant turn that has no `reasoning_content`.
@@ -111,6 +113,20 @@ See the detailed guide, [Column-Mapped Text Instruction Dataset](/datasets/colum
 - Set `skip_invalid_samples: true` for noisy local JSONL so lines that are not valid JSON are skipped instead of failing the load.
 
 </Note>
+
+GLM training `chat_template` paths (relative to the repository root):
+
+| Model | Training `chat_template` |
+| --- | --- |
+| GLM-4.5, GLM-4.5-Air, GLM-4.6 | `examples/llm_finetune/glm/glm4_5_training_chat_template.jinja` |
+| GLM-4.7, GLM-4.7-Flash, GLM-5 | `examples/llm_finetune/glm/glm4_7_training_chat_template.jinja` |
+| GLM-5.1 | `examples/llm_finetune/glm/glm5_1_training_chat_template.jinja` |
+| GLM-5.2 | `examples/llm_finetune/glm/glm5_2_training_chat_template.jinja` |
+| GLM-5.3 | `examples/llm_finetune/glm/glm5_3_training_chat_template.jinja` |
+| GLM-5.3-Flash | `examples/llm_finetune/glm5_next/glm5_3_flash_training_chat_template.jinja` |
+
+On non-reasoning data, GLM-4.5, GLM-5.2, GLM-5.3, and GLM-5.3-Flash supervise closing the empty `<think></think>` block by default, which matches their default inference generation prompt. GLM-4.7, GLM-4.7-Flash, and GLM-5 instead place `</think>` outside `{% generation %}` whenever a turn has no `reasoning_content`, so pass `enable_thinking=False` at inference after non-reasoning fine-tuning. On GLM-4.5 through GLM-5.2, you can optionally set `chat_template_kwargs: {enable_thinking: false}` during training together with `enable_thinking=False` at inference to disable thinking prompts across all turns (recommended on multi-turn non-reasoning data for GLM-5.1).
+
 - Example YAML:
 ```yaml
 dataset:

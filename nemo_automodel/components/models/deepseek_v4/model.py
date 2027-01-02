@@ -104,6 +104,7 @@ from nemo_automodel.components.models.deepseek_v4.vision import (
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import Gate, MoE, sqrt_softplus_stable
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -202,6 +203,24 @@ def apply_deepseek_v4_image_visibility(
     return attention_mask.masked_fill(visible.unsqueeze(1), 0.0)
 
 
+def replace_moe_gate(moe: nn.Module, gate: nn.Module) -> None:
+    """Install ``gate`` as ``moe.gate`` and unregister the replaced gate's routing-replay handle.
+
+    ``MoE`` builds a generic ``Gate`` that registers a ``RouterReplay`` handle when routing replay is
+    enabled. Without unregistering it, the swapped-out gate would leave an extra handle that never
+    records, so ``RouterReplay.collect()`` raises and the per-layer replay tensors no longer line up
+    with the MoE layers.
+
+    Args:
+        moe: MoE module whose ``gate`` is replaced.
+        gate: Replacement gate; it registers its own handle when routing replay is enabled.
+    """
+    replaced = getattr(moe.gate, "router_replay", None)
+    if replaced is not None and replaced in RouterReplay.instances():
+        RouterReplay.instances().remove(replaced)
+    moe.gate = gate
+
+
 class DeepseekV4Block(nn.Module):
     """Single transformer block for DeepSeek V4.
 
@@ -225,22 +244,17 @@ class DeepseekV4Block(nn.Module):
 
         model_dtype = get_dtype(config.torch_dtype, torch.bfloat16)
         self.self_attn = DeepseekV4Attention(config, layer_idx=layer_idx, backend=backend)
-        self.mlp = MoE(moe_config, backend)
-        # Hash routing: the first ``num_hash_layers`` layers use a fixed
-        # tid2eid lookup table instead of the score-based generic Gate.
-        # Swap after MoE construction so the rest of MoE (experts, shared
-        # experts, etc.) keeps its standard layout.
         self.is_hash_routing_layer = layer_idx < int(getattr(config, "num_hash_layers", 0) or 0)
         self.is_vision_routing = int(getattr(config, "vision_n_layers", 0) or 0) > 0
-        if self.is_vision_routing and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4VisionGate(
-                config,
-                moe_config,
-                gate_precision=backend.gate_precision,
-                hash_routing=self.is_hash_routing_layer,
-            )
-        elif self.is_hash_routing_layer and not backend.fake_balanced_gate:
-            self.mlp.gate = DeepseekV4HashGate(config, moe_config)
+        gate = None
+        if not backend.fake_balanced_gate:
+            if self.is_vision_routing:
+                gate = DeepseekV4VisionGate(
+                    config, moe_config, gate_precision=backend.gate_precision, hash_routing=self.is_hash_routing_layer
+                )
+            elif self.is_hash_routing_layer:
+                gate = DeepseekV4HashGate(config, moe_config)
+        self.mlp = MoE(moe_config, backend, gate=gate)
         self.input_layernorm = initialize_rms_norm_module(
             backend.rms_norm, config.hidden_size, eps=config.rms_norm_eps, dtype=model_dtype
         )
@@ -431,6 +445,9 @@ class DeepseekV4HashGate(nn.Module):
         # Ephemeral per-forward input_ids set by the Block (not a parameter /
         # buffer; cleared after each forward to avoid holding references).
         self._pending_input_ids: torch.Tensor | None = None
+        # Rollout Routing Replay (R3): one handle per MoE layer, as for the generic Gate,
+        # so replay tensors line up with the layers and the score fallback can be replayed.
+        self.router_replay: RouterReplay | None = RouterReplay() if moe_config.enable_routing_replay else None
 
     def set_input_ids(self, input_ids: torch.Tensor | None) -> None:
         """Stash the current batch's input_ids for the next ``forward`` call."""
@@ -490,8 +507,7 @@ class DeepseekV4HashGate(nn.Module):
             # Fallback to score-based topk — keeps the module usable in tests or
             # PP stages where input_ids is not threaded through.
             indices = scores.topk(self.topk, dim=-1)[1]
-
-        weights = scores.gather(1, indices.long())
+        weights, indices = replay_and_gather(self.router_replay, scores, indices)
         if self.score_func != "softmax":
             denom = weights.sum(dim=-1, keepdim=True) + 1e-20
             weights = weights / denom
@@ -516,6 +532,9 @@ class DeepseekV4VisionGate(Gate):
         gate_precision: torch.dtype | None,
         hash_routing: bool,
     ) -> None:
+        if moe_config.score_func != "sqrtsoftplus":
+            raise ValueError(f"DeepSeek-V4 Vision requires sqrtsoftplus routing, got {moe_config.score_func}")
+
         super().__init__(moe_config, gate_precision=gate_precision)
         self.vocab_size = int(config.vocab_size)
         self.hash_routing = hash_routing
@@ -559,17 +578,14 @@ class DeepseekV4VisionGate(Gate):
         """Return a local ``[experts]`` tensor from a tensor or DTensor."""
         return tensor.to_local() if isinstance(tensor, DTensor) else tensor
 
-    def _route_scores(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select experts from router logits of layout ``[tokens, experts]``."""
-        if self.score_func != "sqrtsoftplus":
-            raise ValueError(f"DeepSeek-V4 Vision requires sqrtsoftplus routing, got {self.score_func}")
-
+    def _select_experts(self, logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply text hash and visual routing under the Gate._select_experts contract."""
         input_ids = self._pending_input_ids
         vision_token_types = self._pending_vision_token_types
         self._pending_input_ids = None
         self._pending_vision_token_types = None
 
-        original_scores = sqrt_softplus_stable(scores)
+        original_scores = sqrt_softplus_stable(logits)
         num_tokens = original_scores.shape[0]
         if vision_token_types is not None:
             vision_mask = vision_token_types.flatten() >= 0
@@ -601,13 +617,7 @@ class DeepseekV4VisionGate(Gate):
                 correction_bias = correction_bias.to(device=original_scores.device)
             selection_bias = torch.where(vision_mask.unsqueeze(-1), visual_bias, correction_bias)
             indices = (original_scores + selection_bias).topk(self.topk, dim=-1)[1]
-
-        weights = original_scores.gather(1, indices.long())
-        if self.norm_topk_prob and self.topk > 1:
-            weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-            original_scores = original_scores / (original_scores.sum(dim=-1, keepdim=True) + 1e-20)
-        weights = weights * self.route_scale
-        return weights, indices, original_scores
+        return original_scores, indices
 
     def init_dsv4_weights(self) -> None:
         """Initialize visual bias and a deterministic checkpoint-free hash map."""
@@ -1586,14 +1596,29 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                     sliding_window=sliding_window,
                 )
             else:
-                mtp_attn_mask = build_causal_padding_mask(
-                    attention_mask,
-                    seq_len=seq_len,
-                    dtype=hidden_states.dtype,
-                    device=hidden_states.device,
-                    batch_size=batch_size,
-                    sliding_window=sliding_window,
-                )
+                _normalize_thd_packing_metadata(attn_kwargs)
+                packed_seq_lens = None
+                if attn_kwargs.get("qkv_format") == "thd":
+                    packed_seq_lens = attn_kwargs.get("seq_lens_padded")
+                    if packed_seq_lens is None:
+                        packed_seq_lens = attn_kwargs.get("seq_lens")
+                if packed_seq_lens is not None:
+                    mtp_attn_mask = build_packed_causal_padding_mask(
+                        packed_seq_lens,
+                        seq_len=seq_len,
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                        sliding_window=sliding_window,
+                    )
+                else:
+                    mtp_attn_mask = build_causal_padding_mask(
+                        attention_mask,
+                        seq_len=seq_len,
+                        dtype=hidden_states.dtype,
+                        device=hidden_states.device,
+                        batch_size=batch_size,
+                        sliding_window=sliding_window,
+                    )
             mtp_kwargs = {
                 "hidden_states": mtp_hc_hidden,
                 "position_ids": position_ids,

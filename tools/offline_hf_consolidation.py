@@ -53,6 +53,9 @@ from nemo_automodel.components.distributed.init_utils import (
 
 logger = logging.getLogger(__name__)
 
+# A v4-compatible save keeps the original config.json and writes the generated one next to it.
+_MODEL_CONFIG_FILENAMES = frozenset({"config.json", "config.v5.json"})
+
 
 def _configure_logging() -> None:
     """Configure basic logging when the tool runs outside a recipe process."""
@@ -70,7 +73,7 @@ def _config_torch_dtype_value(dtype: torch.dtype) -> str:
 
 
 def _update_config_dtype(config_path: str, cast_dtype: torch.dtype) -> None:
-    """Update config.json torch_dtype to match a requested consolidated weight dtype."""
+    """Update the dtype in a copied model config to match a requested consolidated weight dtype."""
     try:
         with open(config_path, "r") as f:
             config = json.load(f)
@@ -79,6 +82,9 @@ def _update_config_dtype(config_path: str, cast_dtype: torch.dtype) -> None:
         return
 
     config["torch_dtype"] = _config_torch_dtype_value(cast_dtype)
+    # Transformers 5 saves ``dtype`` and reads it before ``torch_dtype``, so a stale value would win.
+    if "dtype" in config:
+        config["dtype"] = config["torch_dtype"]
     with open(config_path, "w") as f:
         json.dump(config, f, indent=2)
         f.write("\n")
@@ -95,7 +101,7 @@ def copy_metadata_files(input_dir: str, output_dir: str, cast_dtype: torch.dtype
             shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
         else:
             shutil.copy2(src_path, dst_path)
-        if cast_dtype is not None and item_name == "config.json" and os.path.isfile(dst_path):
+        if cast_dtype is not None and item_name in _MODEL_CONFIG_FILENAMES and os.path.isfile(dst_path):
             _update_config_dtype(dst_path, cast_dtype)
 
 

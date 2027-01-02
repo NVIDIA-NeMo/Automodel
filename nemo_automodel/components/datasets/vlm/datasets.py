@@ -35,6 +35,7 @@ from PIL import Image
 from transformers import ProcessorMixin
 
 from nemo_automodel.components.datasets.llm.formatting_utils import GENERATION_REGEX
+from nemo_automodel.components.datasets.llm.sample_limit import limit_split
 from nemo_automodel.components.datasets.vlm.conversation import ConversationSample
 from nemo_automodel.components.datasets.vlm.utils import (
     _build_video_metadata,
@@ -136,8 +137,7 @@ def make_cord_v2_dataset(
     **kwargs,
 ):
     """Load and preprocess the CORD-V2 dataset for image-to-text fine-tuning."""
-    if limit_dataset_samples is not None:
-        split = f"{split}[:{limit_dataset_samples}]"
+    split = limit_split(split, limit_dataset_samples)
     dataset = load_dataset(path_or_dataset, split=split)
 
     def format(example):
@@ -569,8 +569,7 @@ def make_spider_dataset(
     Returns:
         datasets.Dataset: Rows with a single ``conversation`` column of text-only user/assistant turns.
     """
-    if limit_dataset_samples is not None:
-        split = f"{split}[:{limit_dataset_samples}]"
+    split = limit_split(split, limit_dataset_samples)
     dataset = _load_hf_or_local(path_or_dataset, split)
     schemas = {row["db_id"]: spider_schema_to_ddl(row) for row in _load_hf_or_local(schema_dataset, "train")}
 
@@ -1651,8 +1650,8 @@ class PreTokenizedDatasetWrapper(torch.utils.data.Dataset):
                         return_assistant_tokens_mask=True,
                         processor_kwargs=processor_kwargs,
                     )
-                elif type(self.processor).__name__ == "MistralCommonBackend":
-                    # MistralCommonBackend owns the HF token API and takes no media kwargs.
+                elif any(base.__name__ == "MistralCommonBackend" for base in type(self.processor).__mro__):
+                    # MistralCommonBackend and its subclasses own the HF token API and take no media kwargs.
                     result = self.processor.apply_chat_template(
                         [conversation], tokenize=True, return_dict=True, return_tensors="pt"
                     )

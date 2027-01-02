@@ -1704,8 +1704,10 @@ def test_apply_fsdp_rejects_root_policy_without_an_owner_for_frozen_multimodal_p
         ("root", True, True),
     ],
 )
+@pytest.mark.parametrize("registered", [False, True])
 def test_apply_fsdp_without_outer_root_allows_supported_multimodal_policies(
     monkeypatch,
+    registered,
     frozen_multimodal_sharding,
     tower_trainable,
     expected_tower_sharded,
@@ -1732,7 +1734,8 @@ def test_apply_fsdp_without_outer_root_allows_supported_multimodal_policies(
 
     class OuterModel:
         def __init__(self):
-            self.model = DummyModel([DummyBlock()])
+            self.model = DummyModel([DummyBlock()], embed_tokens=MagicMock())
+            self.model.embed_for_vision = MagicMock()
             self.vision_tower = Tower()
 
         def named_modules(self):
@@ -1740,6 +1743,10 @@ def test_apply_fsdp_without_outer_root_allows_supported_multimodal_policies(
             yield "vision_tower", self.vision_tower
 
     model = OuterModel()
+    register = MagicMock()
+    monkeypatch.setattr(sys.modules["torch.distributed.fsdp"], "register_fsdp_forward_method", register, raising=False)
+    monkeypatch.setattr(P, "supports_empty_forward", lambda tower: registered and tower is model.vision_tower)
+    monkeypatch.setattr(P, "configure_vision_fsdp", MagicMock())
     P.apply_fsdp(
         model=model,
         fsdp_mesh=object(),
@@ -1749,6 +1756,10 @@ def test_apply_fsdp_without_outer_root_allows_supported_multimodal_policies(
         frozen_multimodal_sharding=frozen_multimodal_sharding,
     )
 
+    if registered:
+        register.assert_called_once_with(model.model, "embed_for_vision")
+    else:
+        register.assert_not_called()
     assert (_find_call_by_first_arg(fully_shard_mock, model.vision_tower) is not None) is expected_tower_sharded
     assert _find_call_by_first_arg(fully_shard_mock, model.model) is not None
     assert _find_call_by_first_arg(fully_shard_mock, model) is None
@@ -1868,7 +1879,7 @@ def test_parallelize_model_calls_subsystems_and_validates(monkeypatch):
     assert ep_enabled is True
     assert ep_shard_enabled is True
     assert ep_shard_mesh_arg.size() == 2
-    assert kwargs.get("frozen_multimodal_sharding") == "root"
+    assert kwargs.get("frozen_multimodal_sharding") == "tower"
 
 
 def test_parallelize_model_passes_frozen_multimodal_sharding_to_apply_fsdp(monkeypatch):

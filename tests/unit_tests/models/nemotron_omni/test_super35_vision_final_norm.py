@@ -251,3 +251,37 @@ def test_model_builds_no_vision_final_layernorm_when_the_config_disables_it(monk
 
     assert model.vision_projector.vision_final_layernorm is None
     assert not any("vision_final_layernorm" in name for name in model.state_dict())
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["timm", "transformers"])
+def test_radio_mlp_matches_megatron_gelu(native: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both RADIO layouts must use the tanh approximation in forward and backward."""
+    from transformers.activations import GELUActivation
+
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.models.nemotron_omni import model as omni_model
+
+    tower = nn.Module()
+    tower.mlp = nn.Module()
+    if native:
+        tower.mlp.activation = GELUActivation()
+    else:
+        tower.mlp.act = nn.GELU()
+    monkeypatch.setattr(omni_model, "NemotronV3ForCausalLM", lambda *args, **kwargs: _LanguageModelStub())
+    monkeypatch.setattr(omni_model.AutoModel, "from_config", lambda *args, **kwargs: tower)
+    config = SimpleNamespace(
+        llm_config=SimpleNamespace(hidden_size=8, num_hidden_layers=1, vocab_size=16, torch_dtype="float32"),
+        vision_config=SimpleNamespace(layer_norm_eps=1e-6),
+        vit_hidden_size=4,
+        projector_hidden_size=12,
+    )
+    model = NemotronOmniForConditionalGeneration(config, backend=BackendConfig(enable_hf_state_dict_adapter=False))
+    mlp = model.vision_model.mlp
+    x = torch.tensor([-3.0, -1.0, 0.0, 0.5, 2.5], requires_grad=True)
+    actual = mlp.activation(x) if native else mlp.act(x)
+    expected = F.gelu(x, approximate="tanh")
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+    grad = torch.arange(1.0, 6.0)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, x, grad)[0], torch.autograd.grad(expected, x, grad)[0], rtol=1e-5, atol=1e-6
+    )

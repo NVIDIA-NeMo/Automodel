@@ -32,7 +32,8 @@ Parameter names match the Hugging Face checkpoint, so it loads without a state-d
 
 Training-only options are constructor arguments (``NeMoAutoModelForCausalLM.from_pretrained`` forwards them):
 ``loop_schedule`` (per-step loop count, :class:`LoopSchedule`), ``truncation_depth`` (backpropagate through the
-last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing) and
+last loops only), ``checkpoint_group_size`` / ``checkpoint_free_layers`` (grouped activation checkpointing),
+``cache_full_attention`` (retain packed attention results during checkpoint replay) and
 ``fsdp_root_layers`` (blocks kept in the root FSDP unit, see ``parallelization.py``). The model keeps no per-step
 state: it is a :class:`~nemo_automodel.components.training.loop_schedule.LoopScheduled`, whose trainer draws each
 step's loop count and passes it to the forward as ``num_loops``, and a
@@ -44,7 +45,8 @@ from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypedDict, cast
 
@@ -52,14 +54,18 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.tensor import DTensor, Shard
 from transformers.cache_utils import Cache, DynamicCache, DynamicLayer
 from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.modeling_utils import PreTrainedModel
-from typing_extensions import Unpack
+from typing_extensions import NotRequired, Unpack
 
-from nemo_automodel.components.distributed.activation_checkpointing import unwrap_checkpoint_wrapper
+from nemo_automodel.components.distributed.activation_checkpointing import (
+    CheckpointInputOffload,
+    unwrap_checkpoint_wrapper,
+)
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead
@@ -69,7 +75,10 @@ from nemo_automodel.components.models.common.tie_word_embeddings import (
 )
 from nemo_automodel.components.models.common.utils import wait_for_collective
 from nemo_automodel.components.models.dory import ngpt_kernels
+from nemo_automodel.components.models.dory._fixed_output_layout import _OutputGroup
+from nemo_automodel.components.models.dory.attention_replay import AttentionReplay
 from nemo_automodel.components.models.dory.config import DoryConfig
+from nemo_automodel.components.models.dory.fixed_output import DoryFixedOutputStep
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -110,16 +119,26 @@ class PackedSequenceKwargs(TypedDict, total=False):
     """Packed-sequence (THD) metadata that :meth:`DoryForCausalLM.forward` passes to every attention block.
 
     Attributes:
+        attention_replay: Optional per-group full-attention cache indexed by physical layer.
         qkv_format: ``"thd"`` for packed input.
         cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
         cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
         max_seqlen: Longest (padded) document length.
     """
 
+    attention_replay: dict[int, AttentionReplay]
     qkv_format: str
     cu_seqlens: torch.Tensor
     cu_seqlens_padded: torch.Tensor
     max_seqlen: int
+
+
+class _DoryFusedOutput(TypedDict):
+    loss: None
+    logits: None
+    hidden_states: tuple[torch.Tensor, ...] | None
+    past_key_values: None
+    fixed_output_prefix: NotRequired[torch.Tensor]
 
 
 class _BlockInputs(PackedSequenceKwargs, total=False):
@@ -595,13 +614,21 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 class DoryAttention(nn.Module):
     """GQA attention with RoPE, nGPT q/k normalization, sigmoid output gate and fnGPT output norm."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: DoryConfig,
+        layer_idx: int,
+        backend: BackendConfig | None = None,
+        *,
+        fuse_packed_rotary_norm: bool = False,
+    ) -> None:
         """Create the projections and nGPT scales of one attention block (full head counts; see the TP plan).
 
         Args:
             config: The model configuration.
             layer_idx: Physical block index; selects sliding-window or full attention from ``config.layer_types``.
             backend: Kernel selection (``backend.attn``, ``backend.linear``); ``None`` uses SDPA and torch linears.
+            fuse_packed_rotary_norm: Enable fused rotary and normalization for eligible packed training inputs.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -632,6 +659,7 @@ class DoryAttention(nn.Module):
         # from training on positions >= sliding_window.
         self.window = config.sliding_window if self.layer_type == "sliding_attention" else None
         self.attn_impl = backend.attn if backend is not None else "sdpa"
+        self.fuse_packed_rotary_norm = fuse_packed_rotary_norm
         # Set by the parallelizer: the tensor-parallel group (the head counts above then become per-rank) and the
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
@@ -657,6 +685,45 @@ class DoryAttention(nn.Module):
         """
         rows = [(p.weight, 1) for p in (self.q_proj, self.k_proj, self.v_proj, self.g_proj)]
         return rows + [(self.o_proj.weight, 0)]
+
+    def _can_fuse_packed_rotary_norm(
+        self, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, scale: torch.Tensor
+    ) -> bool:
+        """Check the qualified local Hopper BF16 attention layout and rotary tables."""
+        if (
+            not self.training
+            or self.cp_size != 1
+            or self.tp_group is not None
+            or torch.compiler.is_compiling()
+            or not ngpt_kernels.HAVE_TRITON
+            or torch.version.cuda is None
+            or not q.is_cuda
+            or q.dtype != torch.bfloat16
+            or k.dtype != torch.bfloat16
+            or q.ndim != 3
+            or q.shape[0] == 0
+            or q.shape[1:] != (16, 256)
+            or k.shape != (q.shape[0], 4, 256)
+            or q.stride(-1) != 1
+            or k.stride(-1) != 1
+        ):
+            return False
+        if (
+            scale.shape != q.shape[1:]
+            or scale.dtype not in (torch.bfloat16, torch.float32)
+            or not scale.is_contiguous()
+            or cos.shape != (q.shape[0], 1, q.shape[-1])
+            or sin.shape != cos.shape
+            or any(
+                table.dtype != torch.float32 or not table.is_contiguous() or table.requires_grad for table in (cos, sin)
+            )
+            or any(t.device != q.device for t in (k, cos, sin, scale))
+        ):
+            return False
+        recipe = _fp8_recipe()
+        return torch.cuda.get_device_capability(q.device) == (9, 0) and (
+            recipe is None or not (recipe.fp8_dpa or recipe.fp8_mha)
+        )
 
     # Opaque to torch.compile: Inductor's own half-rotation kernels measured ~4x slower than TE's on H100.
     @torch.compiler.disable
@@ -714,6 +781,15 @@ class DoryAttention(nn.Module):
 
     @torch.compiler.disable
     def _core_attention_te(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
+    ) -> torch.Tensor:
+        """Apply packed full-attention replay, using the input and output layouts of :meth:`_call_te`."""
+        cache = kwargs.get("attention_replay")
+        if cache is not None and self.layer_idx in cache:
+            return cache[self.layer_idx](q, k, v, lambda: self._call_te(q, k, v, is_thd, kwargs))
+        return self._call_te(q, k, v, is_thd, kwargs)
+
+    def _call_te(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, is_thd: bool, kwargs: PackedSequenceKwargs
     ) -> torch.Tensor:
         """Causal (optionally sliding-window) attention with Transformer Engine.
@@ -854,17 +930,28 @@ class DoryAttention(nn.Module):
         v = v.reshape(*lead, self.num_kv_heads, self.head_dim)
 
         use_te = self.te_attn is not None and past_key_values is None and (is_thd or attention_mask is None)
-        if use_te:
-            # TE fused RoPE, as in the reference implementation (positions restart per packed sequence).
-            q, k = self._te_rope(q, k, position_embeddings[2], is_thd, kwargs, position_embeddings[3])
-        else:
-            cos, sin = position_embeddings[:2]
-            q = _apply_rope(q, cos, sin)
-            k = _apply_rope(k, cos, sin)
-        # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
+        cos, sin = position_embeddings[:2]
         sqk = (_local(self.sqk) * self.sqk_factor).view(self.num_heads, self.head_dim)
-        q = ngpt_kernels.scaled_l2norm(q, sqk, NGPT_EPS)
-        k = justnorm(k)
+        if (
+            self.fuse_packed_rotary_norm
+            and use_te
+            and is_thd
+            and self._can_fuse_packed_rotary_norm(q, k, cos, sin, sqk)
+        ):
+            from nemo_automodel.components.models.dory.packed_rotary_norm import packed_rotary_norm
+
+            q = packed_rotary_norm(q, cos, sin, sqk, NGPT_EPS)
+            k = packed_rotary_norm(k, cos, sin, None, NGPT_EPS)
+        else:
+            if use_te:
+                # TE fused RoPE, as in the reference implementation (positions restart per packed sequence).
+                q, k = self._te_rope(q, k, position_embeddings[2], is_thd, kwargs, position_embeddings[3])
+            else:
+                q = _apply_rope(q, cos, sin)
+                k = _apply_rope(k, cos, sin)
+            # nGPT q/k normalization after RoPE: q -> (sqk * f)^2 * norm(q), k -> norm(k).
+            q = ngpt_kernels.scaled_l2norm(q, sqk, NGPT_EPS)
+            k = justnorm(k)
 
         if past_key_values is not None:
             k, v = past_key_values.update(k.transpose(1, 2), v.transpose(1, 2), cache_layer_idx)
@@ -972,13 +1059,21 @@ class DoryMLP(nn.Module):
 class DoryBlock(nn.Module):
     """One physical block: a single mixer followed by the nGPT SLERP residual update."""
 
-    def __init__(self, config: DoryConfig, layer_idx: int, backend: BackendConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: DoryConfig,
+        layer_idx: int,
+        backend: BackendConfig | None = None,
+        *,
+        fuse_packed_rotary_norm: bool = False,
+    ) -> None:
         """Create the block's mixer (from ``config.layer_types[layer_idx]``) and its SLERP step ``alpha``.
 
         Args:
             config: The model configuration.
             layer_idx: Physical block index.
             backend: Kernel selection, passed to the mixer.
+            fuse_packed_rotary_norm: Forwarded to attention blocks.
         """
         super().__init__()
         self.layer_idx = layer_idx
@@ -988,7 +1083,7 @@ class DoryBlock(nn.Module):
         std = config.initializer_range
         self.mixer: DoryAttention | DoryMLP
         if self.is_attention:
-            self.mixer = DoryAttention(config, layer_idx, backend)
+            self.mixer = DoryAttention(config, layer_idx, backend, fuse_packed_rotary_norm=fuse_packed_rotary_norm)
             self.attn_alpha = nn.Parameter(torch.full((config.hidden_size,), std))
         else:
             self.mixer = DoryMLP(config, backend)
@@ -1107,6 +1202,8 @@ class DoryBackbone(nn.Module):
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        cache_full_attention: bool = False,
+        fuse_packed_rotary_norm: bool = False,
     ) -> None:
         """Create the embedding, the blocks and the RoPE module.
 
@@ -1116,14 +1213,22 @@ class DoryBackbone(nn.Module):
             truncation_depth: See :class:`DoryForCausalLM`.
             checkpoint_group_size: See :class:`DoryForCausalLM`.
             checkpoint_free_layers: See :class:`DoryForCausalLM`.
+            cache_full_attention: See :class:`DoryForCausalLM`.
+            fuse_packed_rotary_norm: See :class:`DoryForCausalLM`.
         """
         super().__init__()
         self.config = config
         self.truncation_depth = truncation_depth
         self.checkpoint_group_size = checkpoint_group_size
         self.checkpoint_free_layers = checkpoint_free_layers
+        self.cache_full_attention = cache_full_attention
         self.embeddings = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([DoryBlock(config, i, backend) for i in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList(
+            [
+                DoryBlock(config, i, backend, fuse_packed_rotary_norm=fuse_packed_rotary_norm)
+                for i in range(config.num_hidden_layers)
+            ]
+        )
         self.rotary_emb = DoryRotaryEmbedding(config)
 
     def _run_segment(
@@ -1133,12 +1238,15 @@ class DoryBackbone(nn.Module):
         rope: dict[str, RopeTables],
         cache_offset: int,
         all_hidden: list[torch.Tensor] | None,
+        *,
+        checkpoint_inputs: CheckpointInputOffload | None = None,
         **kw: Unpack[SegmentKwargs],
     ) -> torch.Tensor:
         """Run consecutive blocks of one segment (input / one recurrent loop / output).
 
         With ``checkpoint_group_size = k > 0`` (training), every ``k`` consecutive blocks are one activation
-        checkpoint, so only 1/k of the block inputs stay resident; numerics are unchanged. Blocks with
+        checkpoint, so only 1/k of the block inputs stay resident. Full-attention outputs and backward
+        state are retained separately when ``cache_full_attention`` is enabled for packed inputs. Blocks with
         ``layer_idx >= num_hidden_layers - checkpoint_free_layers`` are never checkpointed.
 
         Args:
@@ -1153,6 +1261,7 @@ class DoryBackbone(nn.Module):
                 for recurrent loop ``loop``, 0 otherwise).
             all_hidden: Optional list of tensors with the shape of ``h``; appended to in place with block outputs
                 (ungrouped) or checkpoint-group outputs (grouped training). ``None`` records nothing.
+            checkpoint_inputs: Optional pinned storage budget shared by this forward.
             **kw: Forwarded to every block (``attention_mask``, ``past_key_values``, ``positions``, ``fp8_recipe`` and
                 the packed-attention kwargs).
 
@@ -1166,23 +1275,53 @@ class DoryBackbone(nn.Module):
                 if all_hidden is not None:
                     all_hidden.append(h)
             return h
-        from torch.utils.checkpoint import checkpoint
+        from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 
-        def run_group(x: torch.Tensor, group: list[DoryBlock]) -> torch.Tensor:
+        def run_group(
+            x: torch.Tensor, group: list[DoryBlock], replay: dict[int, AttentionReplay] | None = None
+        ) -> torch.Tensor:
             """Run one checkpoint group (re-run in backward when checkpointed).
 
             Args:
                 x: Unit-norm group input with the layout of ``h`` (``[batch, sequence, hidden]`` or packed ``[tokens,
-                    hidden]``); the only activation a checkpointed group saves.
+                    hidden]``).
                 group: Consecutive :class:`DoryBlock` modules of the segment. ``rope``, ``cache_offset`` and ``kw``
                     come from the enclosing call.
+                replay: Optional cache specific to this invocation of the group.
 
             Returns:
                 Unit-norm output of the group's last block, with the shape and dtype of ``x``.
             """
+            group_kw: SegmentKwargs = kw if not replay else {**kw, "attention_replay": replay}
             for layer in group:
-                x = self._run(layer, x, rope, cache_offset, **kw)
+                x = self._run(layer, x, rope, cache_offset, **group_kw)
             return x
+
+        recipe = kw.get("fp8_recipe")
+        delayed = recipe is not None and recipe.delayed()
+        if delayed:
+            available, get_te_contexts = safe_import_from(
+                "transformer_engine.pytorch.distributed", "get_activation_recompute_contexts"
+            )
+            if not available:
+                raise ImportError("Dory grouped delayed FP8 requires Transformer Engine activation-recompute contexts")
+            fp8_group = FP8GlobalStateManager.get_fp8_group()
+
+            def replay_contexts() -> tuple[AbstractContextManager, AbstractContextManager]:
+                forward, recompute = get_te_contexts()
+
+                @contextmanager
+                def replay() -> Iterator[None]:
+                    # The original forward already advanced amax. Restore its saved scales for the replay,
+                    # then leave the live history untouched when the replay autocast exits.
+                    with (
+                        recompute,
+                        te_autocast(enabled=False, recipe=recipe, amax_reduction_group=fp8_group),
+                        te_autocast(enabled=True, recipe=recipe, amax_reduction_group=fp8_group),
+                    ):
+                        yield
+
+                return forward, replay()
 
         first_free = len(self.layers) - self.checkpoint_free_layers
         for start in range(0, len(layers), k):
@@ -1190,7 +1329,33 @@ class DoryBackbone(nn.Module):
             if all(layer.layer_idx >= first_free for layer in group):
                 h = run_group(h, group)
             else:
-                h = checkpoint(run_group, h, group, use_reentrant=False)
+                storage = checkpoint_inputs.save(h) if checkpoint_inputs is not None else nullcontext()
+                with storage:
+                    # Each recurrent visit needs independent state, even for the same physical layers.
+                    attention_replay = None
+                    if self.cache_full_attention and kw.get("qkv_format") == "thd":
+                        attention_replay = {
+                            layer.layer_idx: AttentionReplay()
+                            for layer in group
+                            if layer.layer_type == "full_attention"
+                        }
+                    if delayed:
+                        # TE's saved weight layout depends on whether the input needs a gradient. A
+                        # temporary leaf keeps the layout stable in replay for a frozen input while
+                        # preserving the same checkpoint schedule on every rank.
+                        boundary = h if h.requires_grad else h.detach().requires_grad_()
+                        # TE restores its live metadata at the end of every replayed module.
+                        with set_checkpoint_early_stop(False):
+                            h = checkpoint(
+                                run_group,
+                                boundary,
+                                group,
+                                attention_replay,
+                                use_reentrant=False,
+                                context_fn=replay_contexts,
+                            )
+                    else:
+                        h = checkpoint(run_group, h, group, attention_replay, use_reentrant=False)
             if all_hidden is not None:
                 # Grouped training mode records the group outputs only (they are the checkpoint inputs, so no extra
                 # memory); the last entry is still the final hidden state (all fused-CE training needs).
@@ -1225,6 +1390,23 @@ class DoryBackbone(nn.Module):
             **kw,
         )
 
+    def _run_output_group(self, hidden: torch.Tensor, positions: torch.Tensor, group: _OutputGroup) -> torch.Tensor:
+        """Run the output blocks on complete documents, returning their final ``[rows, hidden]`` states."""
+        rope = self.rotary_emb(positions)
+        first = self.config.n_input_layers + self.config.n_recurrent_layers
+        for block in self.layers[first:]:
+            hidden = self._run(
+                block,
+                hidden,
+                rope,
+                0,
+                qkv_format="thd",
+                positions=positions,
+                cu_seqlens=group.offsets,
+                max_seqlen=group.longest,
+            )
+        return hidden
+
     def forward(
         self,
         inputs_embeds: torch.Tensor,
@@ -1233,6 +1415,9 @@ class DoryBackbone(nn.Module):
         past_key_values: Cache | None = None,
         num_loops: int | None = None,
         output_hidden_states: bool = False,
+        *,
+        prefix_only: bool = False,
+        checkpoint_inputs: CheckpointInputOffload | None = None,
         **kwargs: Unpack[PackedSequenceKwargs],
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...] | None]:
         """Input block, ``num_loops`` recurrent loops and output block.
@@ -1246,6 +1431,8 @@ class DoryBackbone(nn.Module):
             past_key_values: Optional KV cache with one slot per (recurrent loop, layer).
             num_loops: Recurrent loops; ``None`` uses ``config.n_recurrent_loops``.
             output_hidden_states: Whether to return block outputs.
+            prefix_only: Return the recurrent boundary before the output blocks.
+            checkpoint_inputs: Optional pinned storage budget shared by checkpoint groups.
             **kwargs: Packed-attention arguments (``qkv_format="thd"``, ``cu_seqlens``, ...).
 
         Returns:
@@ -1282,7 +1469,9 @@ class DoryBackbone(nn.Module):
 
         # DoryBlocks, possibly inside the trainer's checkpoint wrappers (which forward attribute access).
         blocks = cast(list[DoryBlock], list(self.layers))
-        h = self._run_segment(blocks[:n_in], inputs_embeds, rope, 0, all_hidden, **kw)
+        h = self._run_segment(
+            blocks[:n_in], inputs_embeds, rope, 0, all_hidden, checkpoint_inputs=checkpoint_inputs, **kw
+        )
 
         # Latent recurrence: input_copy initial state, residual input transform, replace output
         # transform, with nGPT boundary normalization.
@@ -1298,10 +1487,22 @@ class DoryBackbone(nn.Module):
                 # Truncated (no-grad) loops record no hidden states: training asks for them only for the final one,
                 # and keeping every block output of an un-checkpointed loop would cost one activation per block.
                 loop_hidden = all_hidden if loop_idx >= grad_start else None
-                h = self._run_segment(recurrent, h, rope, loop_idx * c.num_hidden_layers, loop_hidden, **kw)
+                h = self._run_segment(
+                    recurrent,
+                    h,
+                    rope,
+                    loop_idx * c.num_hidden_layers,
+                    loop_hidden,
+                    checkpoint_inputs=checkpoint_inputs,
+                    **kw,
+                )
                 state = justnorm(h)
 
-        h = self._run_segment(blocks[n_in + n_rec :], state, rope, 0, all_hidden, **kw)
+        if prefix_only:
+            return state, None
+        h = self._run_segment(
+            blocks[n_in + n_rec :], state, rope, 0, all_hidden, checkpoint_inputs=checkpoint_inputs, **kw
+        )
         return h, (tuple(all_hidden) if all_hidden is not None else None)
 
 
@@ -1497,7 +1698,15 @@ class DoryForCausalLM(
             earlier loops run without gradients. ``None`` backpropagates through all loops.
         checkpoint_group_size: Training only. Every ``checkpoint_group_size`` consecutive blocks of a segment form one
             activation checkpoint (``0`` disables it). Replaces the trainer's per-block activation checkpointing.
+        max_pinned_checkpoint_bytes: Per-forward limit for storing grouped checkpoint inputs in pinned CPU memory.
+            Only contiguous CUDA tensors in eager execution are eligible. Zero keeps the inputs on the accelerator.
+            Returned hidden states can still hold device storage.
         checkpoint_free_layers: Training only. The last ``checkpoint_free_layers`` blocks are never checkpointed.
+        cache_full_attention: With grouped activation checkpointing on packed TE inputs, retain each full-attention
+            output and TE backward state to avoid recomputing attention. Trades device memory for fewer quadratic
+            operations. Sliding attention, uncheckpointed layers and inference keep their usual behavior.
+        fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
+            training on the Transformer Engine attention path. Other layouts use the standard operators.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
             rank) with a ``loop_schedule``: ranks may draw different loop counts, and FSDP2 parallelization raises
@@ -1534,6 +1743,9 @@ class DoryForCausalLM(
         truncation_depth: int | None = None,
         checkpoint_group_size: int = 0,
         checkpoint_free_layers: int = 0,
+        max_pinned_checkpoint_bytes: int = 0,
+        cache_full_attention: bool = False,
+        fuse_packed_rotary_norm: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1542,14 +1754,21 @@ class DoryForCausalLM(
         Raises:
             NotImplementedError: If ``config`` ties the word embeddings.
             ValueError: For ``truncation_depth < 1``, negative ``checkpoint_group_size`` / ``checkpoint_free_layers``,
-                or unparsable ``fsdp_root_layers``.
+                incompatible ``cache_full_attention`` options or unparsable ``fsdp_root_layers``.
         """
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         if truncation_depth is not None and truncation_depth < 1:
             raise ValueError(f"truncation_depth must be >= 1 or None, got {truncation_depth}")
+        if cache_full_attention and (not checkpoint_group_size or backend is None or backend.attn != "te"):
+            raise ValueError("cache_full_attention requires checkpoint_group_size > 0 and backend.attn='te'")
         if checkpoint_group_size < 0 or checkpoint_free_layers < 0:
             raise ValueError("checkpoint_group_size and checkpoint_free_layers must be >= 0")
+        if max_pinned_checkpoint_bytes < 0 or (max_pinned_checkpoint_bytes and not checkpoint_group_size):
+            raise ValueError(
+                "Dory pinned checkpoint storage needs a nonnegative budget and grouped activation checkpointing"
+            )
+        self.max_pinned_checkpoint_bytes = max_pinned_checkpoint_bytes
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
         self.loop_schedule = loop_schedule
@@ -1560,9 +1779,70 @@ class DoryForCausalLM(
             truncation_depth=truncation_depth,
             checkpoint_group_size=checkpoint_group_size,
             checkpoint_free_layers=checkpoint_free_layers,
+            cache_full_attention=cache_full_attention,
+            fuse_packed_rotary_norm=fuse_packed_rotary_norm,
         )
         self.lm_head = DoryLMHead(config.hidden_size, config.vocab_size, config.initializer_range, logits_dtype)
         self.post_init()
+
+    def fixed_output_step(
+        self, *, group_rows: int, group_count: int = 4, allow_split: bool = True
+    ) -> DoryFixedOutputStep:
+        """Create a fixed output session for one local packed training update.
+
+        Args:
+            group_rows: Required row count of each group of complete documents.
+            group_count: Number of equal-row groups expected in the pack.
+            allow_split: Whether to offer the split for this update.
+
+        Returns:
+            Session owning the grouped backwards. Packs that cannot fill all groups follow the whole-pack path.
+            Use on a single device or on world-size FSDP2/HSDP without tensor or context parallelism.
+            Under FSDP, every rank enters one session per update and both the output blocks and LM head
+            need their own units on the root's mesh.
+        """
+        if not self.training or not torch.is_grad_enabled():
+            raise ValueError("Dory fixed output requires training with gradients enabled")
+        first = self.config.n_input_layers + self.config.n_recurrent_layers
+        output_units = ()
+        weight = self.backbone.embeddings.weight
+        # FSDP2 changes the module type in place. Capture the validated wrapper at the factory boundary.
+        fsdp_root = self if isinstance(self, FSDPModule) else None
+        if fsdp_root is not None:
+            if (
+                not isinstance(weight, DTensor)
+                or sorted(weight.device_mesh.mesh.flatten().tolist()) != list(range(dist.get_world_size()))
+                or sum(isinstance(placement, Shard) for placement in weight.placements) != 1
+            ):
+                raise ValueError("Dory fixed output requires FSDP over the full data-parallel world")
+            recurrent = self.backbone.layers[self.config.n_input_layers : first]
+            if any(isinstance(block, FSDPModule) for block in recurrent):
+                raise ValueError("Dory fixed output requires recurrent blocks owned by the root FSDP unit")
+            blocks = self.backbone.layers[first:]
+            if not blocks or any(not isinstance(block, FSDPModule) for block in blocks):
+                raise ValueError("Dory fixed output requires separately sharded output blocks")
+            if not isinstance(self.lm_head, FSDPModule):
+                raise ValueError("Dory fixed output requires a separately FSDP-sharded LM head")
+            head_weight = self.lm_head.weight
+            if not isinstance(head_weight, DTensor) or head_weight.device_mesh != weight.device_mesh:
+                raise ValueError("Dory fixed output requires the LM head and root to use the same FSDP mesh")
+            output_units = tuple(cast(FSDPModule, block) for block in blocks) + (self.lm_head,)
+        elif isinstance(weight, DTensor) or (dist.is_initialized() and dist.get_world_size() > 1):
+            raise ValueError("Dory fixed output requires FSDP2 for distributed training")
+        if any(
+            isinstance(block.mixer, DoryAttention) and (block.mixer.tp_group is not None or block.mixer.cp_size > 1)
+            for block in self.backbone.layers
+        ):
+            raise ValueError("Dory fixed output requires tensor and context parallel sizes of one")
+        return DoryFixedOutputStep(
+            self,
+            output_units,
+            self.backbone._run_output_group,
+            fsdp_root=fsdp_root,
+            allow_split=allow_split and self.backend.te_fp8 is None and self.backend.te_nvfp4 is None,
+            group_rows=group_rows,
+            group_count=group_count,
+        )
 
     def get_input_embeddings(self) -> nn.Module:
         """Return the token embedding.
@@ -1730,8 +2010,9 @@ class DoryForCausalLM(
         return_dict: bool | None = None,
         compute_logits: bool = True,
         num_loops: int | None = None,
+        fixed_output_step: DoryFixedOutputStep | None = None,
         **kwargs: Any,
-    ) -> CausalLMOutputWithPast:
+    ) -> CausalLMOutputWithPast | _DoryFusedOutput:
         """Run the looped decoder and the LM head.
 
         Args:
@@ -1754,6 +2035,9 @@ class DoryForCausalLM(
             compute_logits: ``False`` skips the LM head (fused-loss training reads ``hidden_states`` instead).
             num_loops: Recurrent loops for this call (in training, the trainer passes the step's ``loop_schedule``
                 draw); ``None`` runs ``config.n_recurrent_loops``.
+            fixed_output_step: Optional active packed training session with external loss and
+                ``compute_logits=False``. On a split the result includes the live recurrent boundary as
+                ``fixed_output_prefix``; fallback returns only the final state in ``hidden_states``.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
                 and ``max_seqlen`` as an int or a one-element tensor). Typed ``Any`` because the set of keys and
@@ -1769,6 +2053,10 @@ class DoryForCausalLM(
         Raises:
             ValueError: For packed (THD) input without ``backend.attn="te"``, or without ``position_ids``.
         """
+        if fixed_output_step is not None and (
+            not fixed_output_step._owns_forward(self) or compute_logits or labels is not None
+        ):
+            raise ValueError("Dory fixed output requires an active session, compute_logits=False and external targets")
         is_thd = kwargs.get("qkv_format") == "thd"
         if is_thd and self.backend.attn != "te":
             # Without TE attention the packs are not flattened and would fail later with a shape error.
@@ -1814,16 +2102,52 @@ class DoryForCausalLM(
             if past_key_values is None and not use_cache:
                 past_key_values = None
 
+        split_output = False
+        if fixed_output_step is not None:
+            split_output = fixed_output_step._admit(
+                inputs_embeds,
+                positions,
+                packed.get("cu_seqlens"),
+                packed.get("cu_seqlens_padded"),
+                eligible=(
+                    is_thd
+                    and past_key_values is None
+                    and _fp8_recipe() is None
+                    and torch.is_grad_enabled()
+                    and inputs_embeds.dtype in (torch.bfloat16, torch.float32)
+                    and (
+                        not torch.is_autocast_enabled(inputs_embeds.device.type)
+                        or torch.get_autocast_dtype(inputs_embeds.device.type) == torch.bfloat16
+                    )
+                ),
+            )
+        # Dory's budget spans all checkpoint groups in this forward, including recurrent visits.
+        checkpoint_inputs = None
+        if self.max_pinned_checkpoint_bytes and inputs_embeds.is_cuda and not torch.compiler.is_compiling():
+            checkpoint_inputs = CheckpointInputOffload(self.max_pinned_checkpoint_bytes)
         hidden, all_hidden = self.backbone(
             inputs_embeds,
             positions,
             attention_mask=attention_mask,
             past_key_values=past_key_values if use_cache else None,
             num_loops=num_loops,
-            output_hidden_states=bool(output_hidden_states),
+            output_hidden_states=bool(output_hidden_states) and fixed_output_step is None,
+            prefix_only=split_output,
+            checkpoint_inputs=checkpoint_inputs,
             **packed,
         )
-        if output_hidden_states:
+        if fixed_output_step is not None:
+            fixed_output_step._record_forward(split=split_output)
+            if split_output:
+                return {
+                    "loss": None,
+                    "logits": None,
+                    "hidden_states": None,
+                    "past_key_values": None,
+                    "fixed_output_prefix": hidden,
+                }
+            all_hidden = (hidden,)
+        elif output_hidden_states:
             all_hidden = all_hidden + (hidden,)
         logits = self.lm_head(hidden) if compute_logits else None
         if logits is not None and is_thd:
@@ -1839,7 +2163,7 @@ class DoryForCausalLM(
             )
         if logits is None:
             # Fused-CE training path: a plain dict keeps ``out["logits"]`` accessible (HF ModelOutput drops None).
-            return {"loss": loss, "logits": None, "hidden_states": all_hidden, "past_key_values": None}
+            return {"loss": None, "logits": None, "hidden_states": all_hidden, "past_key_values": None}
         return DoryCausalLMOutput(
             loss=loss,
             logits=logits,

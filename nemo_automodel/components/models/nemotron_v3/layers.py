@@ -564,6 +564,9 @@ class NemotronV3Mamba2Mixer(nn.Module):
             bias=self.conv1d.bias,
             activation=self.activation,
         ).transpose(1, 2)[:, :seq_len]
+        if attention_mask is not None:
+            # The conv bias makes padded positions nonzero again; zero them to keep them out of the SSM state.
+            hidden_states_B_C = hidden_states_B_C * attention_mask.unsqueeze(-1).to(hidden_states_B_C.dtype)
 
         groups_time_state_size = self.n_groups * self.ssm_state_size
         hidden_states_inner, B, C = torch.split(

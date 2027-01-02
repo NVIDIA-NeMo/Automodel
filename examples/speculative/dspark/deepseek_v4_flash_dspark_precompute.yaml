@@ -11,6 +11,8 @@
 # point `deepseek_v4_flash_dspark.yaml`'s `recipe_args.cached_target_path` at the same
 # directory (and drop its `distributed.ep_size` back to a single-node mesh, since the
 # heavy target is no longer loaded during training).
+# Caches built with the old [40, 41, 42] layer selection must be recomputed
+# into a fresh cache_output_dir.
 #
 # ---------------------------------------------------------------------------
 # HARDWARE: same as online V4 training -- AT LEAST 2 nodes (16 x 80GB), because the
@@ -30,7 +32,7 @@
 #
 # To sanity-check the whole path on ONE node in minutes, set
 # recipe_args.target_num_hidden_layers to a small value (e.g. 4) so the target fits,
-# and target_layer_ids to layers that exist in the reduced stack (e.g. [1, 2, 3]).
+# and target_layer_ids to SGLang-capturable layers in the reduced stack (e.g. [0, 1, 2]).
 # A cache produced against a reduced target is a validation aid only, not usable.
 
 dist_env:
@@ -64,7 +66,7 @@ recipe_args:
   cache_shard_size: 256      # samples per shard; must be a multiple of micro_batch_size
 
   # --- captured target features (must match PHASE-2 training) ---
-  target_layer_ids: [40, 41, 42]   # 3 late feature layers of the full 43-layer V4 target
+  target_layer_ids: [39, 40, 41]   # match training; layer 42 has no SGLang aux capture point
   draft_num_hidden_layers: 2       # only used to derive default target_layer_ids when unset
 
   # --- REQUIRED chat template (V4-Flash tokenizer ships none) ---

@@ -104,7 +104,7 @@ def split_integer_exp_decay(S, ng_sample_decay=1.0):
 
 def pil_img2rgb(image):
     """Convert a PIL image to RGB, compositing transparent pixels on white."""
-    if image.mode == "RGBA" or image.info.get("transparency", None) is not None:
+    if image.has_transparency_data:
         image = image.convert("RGBA")
         white = Image.new(mode="RGB", size=image.size, color=(255, 255, 255))
         white.paste(image, mask=image.split()[3])

@@ -185,3 +185,16 @@ def test_outer_bf16_autocast_does_not_lower_the_fp32_hyper_connection_arithmetic
                 lowered = module(streams)
         for actual, expected in zip(*((x if isinstance(x, tuple) else (x,)) for x in (lowered, plain))):
             assert actual.dtype == expected.dtype and torch.equal(actual, expected)
+
+
+def test_moe_overrides_reach_backbone_gates(clean_router_replay_registry: None) -> None:
+    from nemo_automodel.components.models.hy_v4_flash.model import HYV4FlashForCausalLM
+    from nemo_automodel.components.moe.router_replay import RouterReplay
+    from tests.unit_tests.models.hy_v4_flash.conftest import CPU_BACKEND, tiny_config
+
+    config = tiny_config(vision={"num_hidden_layers": 0})
+    model = HYV4FlashForCausalLM.from_config(config, backend=CPU_BACKEND, moe_overrides={"enable_routing_replay": True})
+    gates = [layer.mlp.gate for layer in model.model.layers if isinstance(layer.mlp, MoE)]
+    assert gates and RouterReplay.instances() == [gate.router_replay for gate in gates]
+    with pytest.raises(ValueError, match="both moe_config and moe_overrides"):
+        HYV4FlashForCausalLM.from_config(config, model.moe_config, CPU_BACKEND, moe_overrides={})

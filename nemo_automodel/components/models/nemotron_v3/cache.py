@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from transformers import NemotronHConfig
 
 
 class NemotronHybridCache:
@@ -29,13 +32,32 @@ class NemotronHybridCache:
 
     is_compileable = False
 
-    def __init__(self, config, batch_size: int, dtype: torch.dtype, device: torch.device):
+    def __init__(
+        self,
+        config: "NemotronHConfig",
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        *,
+        mamba_layer_indices: tuple[int, ...] | None = None,
+    ) -> None:
+        """Initialize a hybrid generation cache.
+
+        Args:
+            config: Nemotron-H model configuration.
+            batch_size: Number of sequences, including beams.
+            dtype: Recurrent state dtype.
+            device: Device for recurrent state tensors.
+            mamba_layer_indices: Original layer indices that need convolution and SSM states.
+                Omit to allocate for every layer. An empty tuple allocates no recurrent states.
+        """
         self.has_previous_state = False
         self.conv_kernel_size = config.conv_kernel
 
         intermediate_size = config.mamba_num_heads * config.mamba_head_dim
         conv_dim = intermediate_size + 2 * config.n_groups * config.ssm_state_size
 
+        state_layers = range(config.num_hidden_layers) if mamba_layer_indices is None else mamba_layer_indices
         self.conv_states = {
             i: torch.zeros(
                 batch_size,
@@ -44,7 +66,7 @@ class NemotronHybridCache:
                 device=device,
                 dtype=dtype,
             )
-            for i in range(config.num_hidden_layers)
+            for i in state_layers
         }
         self.ssm_states = {
             i: torch.zeros(
@@ -55,7 +77,7 @@ class NemotronHybridCache:
                 device=device,
                 dtype=dtype,
             )
-            for i in range(config.num_hidden_layers)
+            for i in state_layers
         }
 
         # Identify first attention layer for get_seq_length()

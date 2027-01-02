@@ -14,6 +14,7 @@
 
 """Unit tests for lazy import __init__.py patterns in datasets.diffusion, flow_matching, and _diffusers."""
 
+import ast
 import subprocess
 import sys
 from pathlib import Path
@@ -147,6 +148,43 @@ def _run_in_fresh_python(script: str) -> None:
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.cpu_only
+def test_diffusion_getattr_type_hints_remain_lazy() -> None:
+    """Resolve the return annotation without importing torch or the export owners."""
+    _run_in_fresh_python(
+        """
+import sys
+from types import FunctionType
+from typing import get_type_hints
+
+from nemo_automodel.components.datasets import diffusion
+
+assert get_type_hints(diffusion.__getattr__)["return"] == type | FunctionType | tuple[str, ...]
+assert "torch" not in sys.modules
+assert not any(name.startswith(diffusion.__name__ + ".") for name in sys.modules)
+"""
+    )
+
+
+@pytest.mark.cpu_only
+def test_diffusion_type_checking_exports_match_lazy_attrs() -> None:
+    """Check that each explicit re-export points to the same symbol at runtime."""
+    from nemo_automodel.components.datasets import diffusion
+
+    tree = ast.parse(Path(diffusion.__file__).read_text(encoding="utf-8"))
+    # The guard is false at runtime, so read its imports from the source.
+    static_exports = {
+        alias.asname: ("." * statement.level + (statement.module or ""), alias.name)
+        for guard in tree.body
+        if isinstance(guard, ast.If) and isinstance(guard.test, ast.Name) and guard.test.id == "TYPE_CHECKING"
+        for statement in guard.body
+        if isinstance(statement, ast.ImportFrom)
+        for alias in statement.names
+        if alias.asname is not None
+    }
+    assert static_exports == diffusion._LAZY_ATTRS
 
 
 def test_text_worker_imports_remain_lightweight():

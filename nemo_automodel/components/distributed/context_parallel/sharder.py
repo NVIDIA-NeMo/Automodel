@@ -796,7 +796,7 @@ def _pad_cp_buffers_to_divisor(
         batch_buffer_keys: Map from buffer index to its batch key (buffers not
             sourced from the batch are omitted).
         seq_len: The pre-pad sequence length.
-        cp_divisor: ``2 * cp_size``.
+        cp_divisor: Multiple required by the CP layout and attention kernel.
         batch: The batch dict; padded batch-sourced buffers are mirrored back.
 
     Returns:
@@ -814,9 +814,14 @@ def _pad_cp_buffers_to_divisor(
         else:
             fill_val = _ROUND_ROBIN_PAD_FILL.get(batch_buffer_keys.get(i), 0)
             pad_val = torch.full(pad_shape, fill_val, dtype=buf.dtype, device=buf.device)
-        old_buf = buf
-        cp_buffers[i] = torch.cat([buf, pad_val], dim=dim)
-        if old_buf in cp_no_restore_buffers:
+        padded = torch.cat([buf, pad_val], dim=dim)
+        if i in batch_buffer_keys:
+            cp_buffers[i] = padded
+        else:
+            # The caller retains the external loss mask. Let CP shard that
+            # same tensor without resizing storage shared with other views.
+            buf.set_(padded)
+        if buf in cp_no_restore_buffers:
             new_no_restore.add(cp_buffers[i])
     # Mirror every batch-sourced cp_buffer back into ``batch`` so any downstream
     # consumer reading from the dict sees the padded shape.
@@ -938,14 +943,15 @@ def shard_batch_load_balanced(
 
 
 def shard_batch_aux_only(
-    cp_mesh,
-    tp_mesh,
-    batch,
+    cp_mesh: DeviceMesh,
+    tp_mesh: DeviceMesh | None,
+    batch: dict[str, torch.Tensor],
     *,
-    loss_mask=None,
+    loss_mask: torch.Tensor | None = None,
     padding_token_id: int = 0,
     extra_seq_buffers: dict[str, int] | None = None,
-):
+    sdpa_dtype: torch.dtype | None = None,
+) -> tuple[Callable, dict[str, torch.Tensor], ShardLayout]:
     """Round-robin CP shard of the no-grad AUXILIARY streams only.
 
     The framework-owned peer of :func:`shard_batch_load_balanced` for models that
@@ -968,13 +974,19 @@ def shard_batch_aux_only(
         tp_mesh: The tensor-parallel device (sub)mesh (or None); unused here.
         batch: The full-sequence batch; aux tensors are padded/mirrored in place
             and the primary stream (``input_ids``/``inputs_embeds``) is left
-            full-length. ``labels`` is required.
-        loss_mask: Optional per-token loss mask ``[batch, sequence]``, sharded
-            alongside the batch.
-        padding_token_id: Accepted per the contract but unused (the primary
-            stream is not sharded here).
+            full-length. The primary IDs [batch, sequence] or embeddings
+            [batch, sequence, hidden] also receive any FP32 kernel padding.
+            Labels [batch, sequence] are required. Positions can be [batch,
+            sequence] or [axes, batch, sequence].
+        loss_mask: Optional non-gradient weights [batch, sequence]. CP pads
+            and shards this tensor in place, leaving [batch, local_sequence]
+            on the caller's device after the context exits.
+        padding_token_id: Token ID for extra kernel alignment padding.
         extra_seq_buffers: Additional batch keys mapped to their sequence axis,
             padded and sharded alongside the aux tensors.
+        sdpa_dtype: Attention compute dtype for torch ring SDPA. FP32 uses
+            efficient attention and needs aligned head and tail chunks. Other
+            backends leave this unset and use ordinary head-tail padding.
 
     Returns:
         ``(ctx_factory, batch, ShardLayout)`` where entering ``ctx_factory()``
@@ -987,11 +999,24 @@ def shard_batch_aux_only(
         get_train_context,
     )
 
-    batch.pop("attention_mask", None)
-
-    _, _, seq_len, _, position_ids, pos_seq_dim = _normalize_cp_primary_and_positions(batch)
-
+    primary_key, primary, seq_len, _, position_ids, pos_seq_dim = _normalize_cp_primary_and_positions(batch)
     labels = batch["labels"]
+    cp_divisor = 2 * cp_mesh.size()
+    if sdpa_dtype == torch.float32:
+        # Efficient SDPA rounds each partial log-sum-exp buffer to 32 rows.
+        # Torch CP merges it with the output without trimming that padding.
+        cp_divisor *= 32
+        convert_attention_mask_to_padding_mask(batch)
+        pad_len = (-seq_len) % cp_divisor
+        if pad_len:
+            # PP infers the transfer size from the unsharded primary tensor.
+            # In-forward embedding and MTP shards must see this same length.
+            fill = padding_token_id if primary_key == "input_ids" else 0
+            batch[primary_key] = _pad_tensor_seq_dim_(primary, 1, pad_len, fill)
+            if "padding_mask" not in batch:
+                batch["padding_mask"] = torch.zeros_like(labels, dtype=torch.bool)
+    else:
+        batch.pop("attention_mask", None)
 
     # The primary stream is deliberately excluded: the model embeds and shards
     # it inside its forward. Only the no-grad aux streams enter the CP buffers.
@@ -1021,7 +1046,6 @@ def shard_batch_aux_only(
         cp_seq_dims.append(extra_seq_dim)
         cp_no_restore_buffers.add(buffer)
 
-    cp_divisor = cp_mesh.size() * 2
     cp_buffers, cp_no_restore_buffers = _pad_cp_buffers_to_divisor(
         cp_buffers, cp_seq_dims, cp_no_restore_buffers, batch_buffer_keys, seq_len, cp_divisor, batch
     )

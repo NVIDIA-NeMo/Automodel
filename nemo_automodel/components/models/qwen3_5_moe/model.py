@@ -18,10 +18,11 @@ import copy
 import inspect
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, Union
+from typing import Any, Union, cast
 
 import torch
 import torch.nn as nn
+from torch.distributed.fsdp import fully_shard
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from nemo_automodel.shared.import_utils import UnavailableError, UnavailableMeta
@@ -69,9 +70,10 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     shard_sequence_for_cp_contiguous,
     shard_sequence_for_cp_round_robin,
 )
-from nemo_automodel.components.distributed.cp_vision_frame_shard import (
-    cp_vision_frame_sharding_active,
-    maybe_distribute_visual,
+from nemo_automodel.components.distributed.multimodal_fsdp import (
+    VisionBatch,
+    apply_vision,
+    register_vision_tower,
 )
 from nemo_automodel.components.distributed.pipelining.media import next_vlm_media_chunk
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
@@ -873,9 +875,9 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
                     "Disable packing or use the supported SDPA block-diagonal CP path for Qwen3.5-MoE."
                 )
             attention_mask = None
-            from nemo_automodel.components.distributed.blockdiag_cp import current_blockdiag_cp_state
-
-            if current_blockdiag_cp_state() is None:
+            # CP can supply a local mask to exclude alignment padding from
+            # the MoE router. Only a full-sequence mask is incompatible.
+            if padding_mask is not None and padding_mask.shape != inputs_embeds.shape[:2]:
                 padding_mask = None
 
         hidden_states = inputs_embeds
@@ -937,6 +939,17 @@ class Qwen3_5MoeTextModelBackend(nn.Module):
             past_key_values=None,
             rope_deltas=None,
         )
+
+    def embed_for_vision(self, input_ids: torch.Tensor) -> torch.Tensor:
+        """Enter the text FSDP root before its embedding when the outer wrapper is unsharded.
+
+        Args:
+            input_ids: Integer text IDs [batch, sequence] or marker IDs [2].
+
+        Returns:
+            Embeddings [batch, sequence, hidden] or [2, hidden].
+        """
+        return self.embed_tokens(input_ids)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -1293,6 +1306,14 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         """Request compact NEAT document IDs when TE consumes packed offsets."""
         return "document_ids" if self.backend.attn == "te" else "block_causal"
 
+    @staticmethod
+    def _vision_prefetch_modules(stage: nn.Module) -> tuple[nn.Module | None, nn.Module | None]:
+        """Resolve this stage's first decoder block and embedding after PP splits the model."""
+        text = cast(Qwen3_5MoeForConditionalGeneration, stage).model.language_model
+        if text is None:
+            return None, None
+        return next(text.layers.children(), None), text.embed_tokens
+
     @dataclass(frozen=True)
     class ModelCapabilities:
         """Declared parallelism capabilities for this model class."""
@@ -1366,6 +1387,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
         # Swap HF model wrapper with our NeMo-aware version
         self.model.__class__ = Qwen3_5MoeModel
+        register_vision_tower(self.model.visual, prefetch_modules=self._vision_prefetch_modules)
 
         # Replace HF text decoder with our NeMo backend
         text_config = config.text_config if hasattr(config, "text_config") else config
@@ -1437,39 +1459,6 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         )
         fp32_safe_rotary.to(rotary.inv_freq.device)
         vision_model.rotary_pos_emb = fp32_safe_rotary
-
-    def _encode_vision_for_cp(
-        self,
-        pixel_values: torch.Tensor,
-        grid_thw: torch.Tensor,
-        *,
-        is_video: bool,
-    ) -> torch.Tensor:
-        """Encode one modality into flat, entry-ordered visual tokens under CP.
-
-        Args:
-            pixel_values: Patch rows of shape ``[total_patch_rows, patch_dim]``
-                for all image or video entries, frame-contiguous in entry order.
-            grid_thw: Per-entry temporal/height/width grids of shape
-                ``[num_entries, 3]``.
-            is_video: Whether the replicated fallback uses the video feature
-                helper instead of the image feature helper.
-
-        Returns:
-            Flat merged-token embeddings of shape ``[visual_tokens, hidden]``
-            in original entry order. When CP vision frame sharding is active, each
-            rank computes a frame partition and the differentiable gather
-            reconstructs this replicated output.
-        """
-        if cp_vision_frame_sharding_active():
-            return maybe_distribute_visual(
-                self.model.visual, pixel_values.type(self.model.visual.dtype), grid_thw
-            ).pooler_output
-        if is_video:
-            outputs = self.model.get_video_features(pixel_values, grid_thw, return_dict=True)
-        else:
-            outputs = self.model.get_image_features(pixel_values, grid_thw, return_dict=True)
-        return torch.cat(outputs.pooler_output, dim=0)
 
     def get_pipeline_kwargs_chunk_dims(self, kwargs: dict[str, Any]) -> dict[str, int]:
         """Split the mRoPE position ids on their batch axis under PP; see :func:`mrope_position_ids_chunk_dims`."""
@@ -1566,8 +1555,16 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                 local_token_global_indices=contiguous_local_indices,
             )
         else:
+            shard_batch = shard_batch_aux_only
+            if self.backend.attn == "sdpa" and self.cp_mesh is not None:
+                # FSDP can store FP32 weights but run attention in BF16.
+                # PyTorch exposes the active precision policy on its root state.
+                text = self.model.language_model
+                state = fully_shard.state(self) or fully_shard.state(text)
+                dtype = state._mp_policy.param_dtype if state is not None else None
+                shard_batch = partial(shard_batch_aux_only, sdpa_dtype=dtype or next(text.parameters()).dtype)
             cp_sharder = ContextParallelSharder(
-                shard_batch=shard_batch_aux_only,
+                shard_batch=shard_batch,
                 local_token_global_indices=round_robin_local_indices,
             )
 
@@ -1604,8 +1601,10 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
 
     def _embed_and_splice_for_cp(
         self,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None,
         *,
+        vision_batch: VisionBatch | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         pixel_values: torch.Tensor | None,
         pixel_values_videos: torch.Tensor | None,
         image_grid_thw: torch.Tensor | None,
@@ -1618,7 +1617,9 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         pre-CP-refactor pre-embed.
 
         Args:
+            vision_batch: Cross-replica media plan for this microbatch, if scheduled.
             input_ids: Token ids ``[batch, sequence]`` (full, unsharded).
+            inputs_embeds: Optional precomputed token embeddings instead of IDs.
             pixel_values: Optional packed image patches for HF vision encoding.
             pixel_values_videos: Optional packed video patches.
             image_grid_thw: Per-image ``[num_images, 3]`` T/H/W grid.
@@ -1628,44 +1629,53 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             ``inputs_embeds`` of shape ``[batch, sequence, hidden]`` with image /
             video features scattered into their placeholder positions.
         """
-        inputs_embeds = self.get_input_embeddings()(input_ids)
+        visual = self.model.visual
+        # Even with precomputed embeddings, all peers enter the same embedding
+        # unit once. A single two-row lookup recovers both marker vectors.
+        if inputs_embeds is None:
+            lookup = input_ids
+        else:
+            lookup = torch.tensor(
+                [self.config.image_token_id, self.config.video_token_id],
+                device=inputs_embeds.device,
+            )
+        # When only the text root is sharded, FSDP wraps this method at
+        # setup. Otherwise it is just the ordinary token lookup.
+        embedded = self.model.language_model.embed_for_vision(lookup)
+        if inputs_embeds is None:
+            inputs_embeds = embedded
+            image_mask = input_ids == self.config.image_token_id if pixel_values is not None else None
+            video_mask = input_ids == self.config.video_token_id if pixel_values_videos is not None else None
+        else:
+            image_mask = (inputs_embeds == embedded[0]).all(-1) if pixel_values is not None else None
+            video_mask = (inputs_embeds == embedded[1]).all(-1) if pixel_values_videos is not None else None
 
-        # The HF visual tower's bidirectional attention is not CP-sharded; when this
-        # splice runs in-forward under an active CP ring context it must suspend the
-        # ring dispatcher, or torch's load-balanced ring SDPA all-gathers the vision
-        # Q/K/V and rejects the non-causal attention. No-op when CP is inactive.
-        from nemo_automodel.components.distributed.context_parallel.utils import (
-            cp_dispatcher_suspended,  # noqa: PLC0415
+        # A replicated or layer-sharded tower can leave its non-persistent
+        # rotary buffer on CPU after native checkpoint materialization.
+        if pixel_values is not None or pixel_values_videos is not None:
+            rotary = visual.rotary_pos_emb
+            if rotary.inv_freq.device != inputs_embeds.device:
+                rotary.to(inputs_embeds.device)
+
+        inputs_embeds = apply_vision(
+            visual,
+            inputs_embeds,
+            pixel_values,
+            image_grid_thw,
+            image_mask,
+            vision_batch=vision_batch,
+            cp_mesh=self.cp_mesh,
         )
-
-        with cp_dispatcher_suspended(self.cp_mesh):
-            if pixel_values is not None:
-                if hasattr(self.model.visual, "rotary_pos_emb"):
-                    self.model.visual.rotary_pos_emb.to(pixel_values.device)
-                image_embeds = self._encode_vision_for_cp(pixel_values, image_grid_thw, is_video=False).to(
-                    inputs_embeds.device, inputs_embeds.dtype
-                )
-                image_mask, _ = self.model.get_placeholder_mask(
-                    input_ids,
-                    inputs_embeds=inputs_embeds,
-                    image_features=image_embeds,
-                )
-                inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-
-            if pixel_values_videos is not None:
-                if hasattr(self.model.visual, "rotary_pos_emb"):
-                    self.model.visual.rotary_pos_emb.to(pixel_values_videos.device)
-                video_embeds = self._encode_vision_for_cp(pixel_values_videos, video_grid_thw, is_video=True).to(
-                    inputs_embeds.device, inputs_embeds.dtype
-                )
-                _, video_mask = self.model.get_placeholder_mask(
-                    input_ids,
-                    inputs_embeds=inputs_embeds,
-                    video_features=video_embeds,
-                )
-                inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
-
-        return inputs_embeds
+        return apply_vision(
+            visual,
+            inputs_embeds,
+            pixel_values_videos,
+            video_grid_thw,
+            video_mask,
+            vision_batch=vision_batch,
+            cp_mesh=self.cp_mesh,
+            is_video=True,
+        )
 
     def get_pipeline_stage_metas(
         self,
@@ -1712,6 +1722,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         self,
         input_ids: torch.Tensor | None = None,
         *,
+        vision_batch: VisionBatch | None = None,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -1723,10 +1734,11 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         logits_to_keep: Union[int, torch.Tensor] = 0,
         output_hidden_states: bool | None = None,
         **kwargs: Any,
-    ):
+    ) -> CausalLMOutputWithPast:
         """Run Qwen3.5-MoE VLM generation with model-owned CP embedding.
 
         Args:
+            vision_batch: Cross-replica media plan for this microbatch, if scheduled.
             input_ids: Token ids of shape ``[batch, sequence]``. Under CP this
                 remains full-length until multimodal features are spliced.
             position_ids: Optional mRoPE positions of shape
@@ -1804,26 +1816,29 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
         # Auxiliary streams and mRoPE positions already use the matching layout.
         cp_size = self.cp_mesh.size() if self.cp_mesh is not None else 1
         mtp_embed_inputs = None
+        if pixel_values is not None and pixel_values.numel() == 0:
+            pixel_values = image_grid_thw = None
+        if pixel_values_videos is not None and pixel_values_videos.numel() == 0:
+            pixel_values_videos = video_grid_thw = None
+        has_media = pixel_values is not None or pixel_values_videos is not None
+        # Order the lookup by the owner of the text table, independently of
+        # whether the visual tower is sharded, replicated, or absent locally.
+        text_mtp_inputs = None
         if (
             cp_size <= 1
-            and self.mtp is not None
-            and self.training
-            and inputs_embeds is None
-            and input_ids is not None
-            and not torch.is_floating_point(input_ids)
+            and (inputs_embeds is not None or (input_ids is not None and not torch.is_floating_point(input_ids)))
+            and self.model.language_model.embed_tokens is not None
             and (
-                (isinstance(pixel_values, torch.Tensor) and pixel_values.numel() > 0)
-                or (isinstance(pixel_values_videos, torch.Tensor) and pixel_values_videos.numel() > 0)
+                fully_shard.state(self) is not None
+                or fully_shard.state(self.model.language_model) is not None
+                or (self.mtp is not None and self.training and has_media and inputs_embeds is None)
             )
         ):
-            # MTP predicts from the same fused text/vision embedding stream as
-            # the backbone. Re-embedding media placeholder IDs would silently
-            # discard the continuous image/video features on the CP1 reference.
             # Build the mRoPE positions first: input_ids and the grids are dropped
             # below, so self.model takes its text-only path and cannot build them,
             # and the backbone and the MTP head would get 1-D positions.
             mm_token_type_ids = kwargs.get("mm_token_type_ids")
-            if position_ids is None and mm_token_type_ids is not None:
+            if has_media and input_ids is not None and position_ids is None and mm_token_type_ids is not None:
                 position_ids, rope_deltas = self.model.get_rope_index(
                     input_ids,
                     mm_token_type_ids=mm_token_type_ids,
@@ -1832,27 +1847,35 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
                     attention_mask=attention_mask,
                 )
                 self.model.rope_deltas = rope_deltas
+            # Text MTP shifts IDs and fills with token 0. Its embedding need
+            # not be zero, and the router still sees the masked tail. Look up
+            # the extra rows together so every rank enters the table once.
+            text_depth = 0
+            if self.mtp is not None and self.training and not has_media and inputs_embeds is None:
+                text_depth = self.mtp.num_depths
+                input_ids = torch.nn.functional.pad(input_ids, (0, text_depth))
             inputs_embeds = self._embed_and_splice_for_cp(
                 input_ids,
+                vision_batch=vision_batch,
+                inputs_embeds=inputs_embeds,
                 pixel_values=pixel_values,
                 pixel_values_videos=pixel_values_videos,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
             )
+            if text_depth:
+                length = inputs_embeds.size(-2) - text_depth
+                text_mtp_inputs = tuple(inputs_embeds.narrow(-2, i, length) for i in range(1, text_depth + 1))
+                inputs_embeds = inputs_embeds.narrow(-2, 0, length)
             input_ids = None
             for media_key in ("pixel_values", "pixel_values_videos", "image_grid_thw", "video_grid_thw"):
                 kwargs.pop(media_key, None)
         if cp_size > 1 and inputs_embeds is None and input_ids is not None and not torch.is_floating_point(input_ids):
             is_first_stage = getattr(self.model.language_model, "embed_tokens", None) is not None
-            is_last_stage = getattr(self, "lm_head", None) is not None
             if is_first_stage:
-                if not is_last_stage and (pixel_values is not None or pixel_values_videos is not None):
-                    raise NotImplementedError(
-                        "Qwen3.5-MoE does not support image/video microbatch chunking under combined "
-                        "pipeline + context parallelism; use a text-only batch for cp>1 and pp>1."
-                    )
                 inputs_embeds = self._embed_and_splice_for_cp(
                     input_ids,
+                    vision_batch=vision_batch,
                     pixel_values=pixel_values,
                     pixel_values_videos=pixel_values_videos,
                     image_grid_thw=image_grid_thw,
@@ -1948,7 +1971,7 @@ class Qwen3_5MoeForConditionalGeneration(HFCheckpointingMixin, HFQwen3_5MoeForCo
             elif input_ids is None:
                 mtp_per_depth_h = self.mtp(
                     mtp_hidden,
-                    embed_inputs=_rolled_embed_inputs(source_embeds, self.mtp.num_depths),
+                    embed_inputs=text_mtp_inputs or _rolled_embed_inputs(source_embeds, self.mtp.num_depths),
                     position_ids=mtp_position_ids,
                     attention_mask=attention_mask,
                     padding_mask=padding_mask,

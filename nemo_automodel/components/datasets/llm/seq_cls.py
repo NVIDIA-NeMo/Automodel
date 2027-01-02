@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from datasets import load_dataset
 
-from nemo_automodel.components.datasets.llm.sample_limit import resolve_sample_limit
+from nemo_automodel.components.datasets.llm.sample_limit import limit_split, resolve_sample_limit
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -74,8 +74,7 @@ class GLUE_MRPC:
         limit_dataset_samples: int | None = None,
     ) -> None:
         limit_dataset_samples = resolve_sample_limit(limit_dataset_samples, num_samples_limit)
-        if isinstance(limit_dataset_samples, int):
-            split = f"{split}[:{limit_dataset_samples}]"
+        split = limit_split(split, limit_dataset_samples)
         raw = load_dataset("glue", "mrpc", split=split, trust_remote_code=trust_remote_code)
 
         # Resolve max_length

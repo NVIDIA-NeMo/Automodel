@@ -21,8 +21,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
-from typing import Any, List, Tuple, Union
+from typing import Any, List, Tuple, TypedDict, Union, cast
 
+import torch
 from datasets import Dataset, concatenate_datasets, load_dataset
 from huggingface_hub import HfApi, hf_hub_download
 from PIL import Image
@@ -371,6 +372,7 @@ def load_datasets(
                 raise ValueError(f"Missing required fields: {missing} in train_data item: {item}")
             normalized_item = {
                 "question_id": item["question_id"],
+                "original_question_id": str(item.get("original_question_id", item["question_id"])),
                 "question": item["question"],
                 "corpus_id": item["corpus_id"],
             }
@@ -445,8 +447,32 @@ def _list_hf_subsets(repo_id: str) -> List[str]:
 # ---------------------------------------------------------------------------
 
 
-def _load_hf_subset(repo_id: str, subset: str):
+class DocumentReference(TypedDict):
+    """Reference to a document in the associated retrieval corpus."""
+
+    id: str
+
+
+class RetrievalRecord(TypedDict):
+    """Normalized query and document references for one Hugging Face retrieval record."""
+
+    question_id: str
+    original_question_id: str
+    question: str
+    corpus_id: str
+    pos_doc: list[DocumentReference]
+    neg_doc: list[DocumentReference]
+
+
+def load_hf_subset(repo_id: str, subset: str) -> tuple[list[RetrievalRecord], CorpusInfo]:
     """Load a single HF subset and return ``(normalized_data_list, CorpusInfo)``.
+
+    Args:
+        repo_id: Hugging Face dataset repository name.
+        subset: Query subset name paired with a corresponding corpus split.
+
+    Returns:
+        Normalized training records and the associated corpus with its metadata.
 
     Note:
         The direct ``hf://`` path currently expects the Automodel retrieval schema:
@@ -514,13 +540,17 @@ def _load_hf_subset(repo_id: str, subset: str):
             f"adapter/preprocessor before using direct hf:// loading."
         )
 
-    # 5. Normalize to the standard {question_id, question, corpus_id, pos_doc, neg_doc} shape
-    normalized_data = []
+    # 5. Normalize to the standard {question_id, original_question_id, question, corpus_id, pos_doc, neg_doc} shape
+    normalized_data: list[RetrievalRecord] = []
     for idx, item in enumerate(queries_hf):
-        normalized_item = {
-            "question_id": str(item.get("question_id", f"{subset}:{idx}")),
+        question_id = str(item.get("question_id", f"{subset}:{idx}"))
+        normalized_item: RetrievalRecord = {
+            "question_id": question_id,
+            "original_question_id": str(item.get("original_question_id", question_id)),
             "question": item["question"],
             "corpus_id": corpus_id,
+            "pos_doc": [],
+            "neg_doc": [],
         }
         # pos_doc
         pos_docs = item["pos_doc"]
@@ -528,7 +558,6 @@ def _load_hf_subset(repo_id: str, subset: str):
             pos_docs = [pos_docs]
         if not pos_docs:
             raise ValueError(f"HF subset {repo_id}/{subset} record {idx} has empty pos_doc")
-        normalized_item["pos_doc"] = []
         for doc in pos_docs:
             if isinstance(doc, dict) and "id" in doc:
                 normalized_item["pos_doc"].append({"id": str(doc["id"])})
@@ -538,7 +567,6 @@ def _load_hf_subset(repo_id: str, subset: str):
         neg_docs = item.get("neg_doc", [])
         if not isinstance(neg_docs, list):
             neg_docs = [neg_docs]
-        normalized_item["neg_doc"] = []
         for doc in neg_docs:
             if isinstance(doc, dict) and "id" in doc:
                 normalized_item["neg_doc"].append({"id": str(doc["id"])})
@@ -561,8 +589,10 @@ def _load_hf_sources(hf_entries: List[Tuple[int | None, str]], seed: int = 42):
 
         for sub in subsets:
             logging.info(f"Loading HF subset: {repo_id}/{sub}")
-            data_list, corpus_info = _load_hf_subset(repo_id, sub)
-            source_data.extend(data_list)
+            data_list, corpus_info = load_hf_subset(repo_id, sub)
+            # TypedDict rows are dictionaries at runtime. The sampler and Dataset.from_list
+            # read these rows without mutating them, so avoid copying the entire subset.
+            source_data.extend(cast(list[dict[str, str | list[DocumentReference]]], data_list))
             if corpus_info.corpus_id in corpus_dict:
                 existing = corpus_dict[corpus_info.corpus_id]
                 if existing.path != corpus_info.path:
@@ -772,12 +802,12 @@ class RetrievalTransform:
         self.corpus_dict = corpus_dict
         self.use_dataset_instruction = use_dataset_instruction
         self.model_type = model_type
-        self.cycle_positive_docs = cycle_positive_docs
         self.use_text_in_document = use_text_in_document
-        self.epoch = 0
+        # Persistent DataLoader workers must see epoch updates made by the parent.
+        self._epoch = torch.zeros((), dtype=torch.int64, device="cpu").share_memory_() if cycle_positive_docs else None
 
     def __call__(self, examples):
-        epoch = self.epoch if self.cycle_positive_docs else 0
+        epoch = int(self._epoch.item()) if self._epoch is not None else 0
         if self.model_type == "cross_encoder":
             return _cross_encoder_transform_func(
                 examples,
@@ -796,9 +826,10 @@ class RetrievalTransform:
             use_text_in_document=self.use_text_in_document,
         )
 
-    def set_epoch(self, epoch: int):
-        """Update the epoch for positive document cycling."""
-        self.epoch = epoch
+    def set_epoch(self, epoch: int) -> None:
+        """Update the epoch for positive document cycling before iterating the loader."""
+        if self._epoch is not None:
+            self._epoch.fill_(epoch)
 
 
 def make_retrieval_dataset(
@@ -834,10 +865,10 @@ def make_retrieval_dataset(
         eval_negative_size: Number of negative documents for evaluation
         seed: Random seed for reproducibility (for shuffling if needed)
         do_shuffle: Shuffle dataset rows before subset selection. Only applied when
-            ``max_train_samples`` is set; otherwise iteration order is controlled by
-            the dataloader's sampler (e.g. ``StatefulDistributedSampler``).
+            ``max_train_samples`` or ``train_data_select_offset`` is set; otherwise iteration
+            order is controlled by the dataloader's sampler (e.g. ``StatefulDistributedSampler``).
         max_train_samples: Maximum number of training samples to use
-        train_data_select_offset: Offset for selecting training samples
+        train_data_select_offset: Number of leading rows to skip, with or without ``max_train_samples``
         use_dataset_instruction: Whether to use instruction from dataset's metadata
         cycle_positive_docs: Whether training should cycle through positive documents across epochs.
             Defaults to ``False`` (always use the first positive document). Set to ``True`` only
@@ -920,12 +951,12 @@ def make_retrieval_dataset(
     logging.info(f"Loaded dataset with {len(dataset)} examples")
 
     if data_type == "train":
-        if max_train_samples is not None:
+        if max_train_samples is not None or train_data_select_offset:
+            from nemo_automodel.components.datasets.llm.retrieval_dataset_inline import select_train_rows
+
             if do_shuffle:
                 dataset = dataset.shuffle(seed=seed)
-            dataset = dataset.select(
-                range(train_data_select_offset, min(train_data_select_offset + max_train_samples, len(dataset)))
-            )
+            dataset = select_train_rows(dataset, max_train_samples, train_data_select_offset)
 
         negative_size = n_passages - 1
         transform = RetrievalTransform(
@@ -982,11 +1013,12 @@ class RetrievalDatasetConfig:
     seed: int = 42
     """Random seed for shuffling / sampling."""
     do_shuffle: bool = False
-    """Shuffle dataset rows before subset selection (only when ``max_train_samples`` is set)."""
+    """Shuffle dataset rows before subset selection (only when ``max_train_samples`` or
+    ``train_data_select_offset`` is set)."""
     max_train_samples: int | None = None
     """Maximum number of training samples to use."""
     train_data_select_offset: int = 0
-    """Offset for selecting training samples."""
+    """Number of leading training rows to skip, with or without ``max_train_samples``."""
     use_dataset_instruction: bool = False
     """Whether to use the instruction from the dataset's metadata."""
     cycle_positive_docs: bool = False

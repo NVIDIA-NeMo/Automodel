@@ -201,7 +201,7 @@ def worker(precision: str, output: Path) -> None:
         losses = [] if pipeline.info.has_last_stage else None
         with stage_vlm_media_for_pp(pipeline, parts, batch):
             pipeline.step(
-                local_ids, target=local_labels if pipeline.info.has_last_stage else None, losses=losses, **cpbatch
+                local_ids, target=local_labels if pipeline.info.has_last_stage else None, losses=losses, **cpbatch, **batch
             )
         scale_grads_and_clip_grad_norm(
             None,

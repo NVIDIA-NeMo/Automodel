@@ -94,13 +94,17 @@ class DeepseekV4MTPBlock(nn.Module):
             # the current visual path.
             from nemo_automodel.components.models.deepseek_v4.model import (  # noqa: PLC0415
                 DeepseekV4VisionGate,
+                replace_moe_gate,
             )
 
-            self.mlp.gate = DeepseekV4VisionGate(
-                config,
-                moe_config,
-                gate_precision=backend.gate_precision,
-                hash_routing=False,
+            replace_moe_gate(
+                self.mlp,
+                DeepseekV4VisionGate(
+                    config,
+                    moe_config,
+                    gate_precision=backend.gate_precision,
+                    hash_routing=False,
+                ),
             )
         self.input_layernorm = initialize_rms_norm_module(backend.rms_norm, H, eps=eps, dtype=dtype)
         self.post_attention_layernorm = initialize_rms_norm_module(backend.rms_norm, H, eps=eps, dtype=dtype)

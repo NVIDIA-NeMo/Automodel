@@ -90,7 +90,7 @@ def _chunk_configs() -> list:
     ]
 
 
-@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"])
+@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"], cache_results=True)
 @triton.jit
 def _attn_res_fwd_kernel(
     br_ptr,
@@ -171,7 +171,7 @@ def _attn_res_fwd_kernel(
     tl.store(a_ptr + st + offs_b, dot, mask=valid)
 
 
-@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"])
+@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"], cache_results=True)
 @triton.jit
 def _attn_res_bwd_coef_kernel(
     br_ptr,
@@ -232,7 +232,7 @@ def _attn_res_bwd_coef_kernel(
     tl.store(cx_ptr + st + offs_b, -(ds * a * r * r * r) / H, mask=valid)
 
 
-@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"])
+@triton.autotune(configs=_chunk_configs(), key=["T", "H", "NB"], cache_results=True)
 @triton.jit
 def _attn_res_bwd_grad_kernel(
     br_ptr,

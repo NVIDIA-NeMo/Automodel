@@ -998,6 +998,50 @@ class TestNemotronHForCausalLM:
         assert prompt_len <= output_ids.shape[1] <= prompt_len + max_new_tokens
 
 
+def _generate_logits(model, input_ids, attention_mask, prompt, max_new_tokens=4):
+    """Return the logits of every generated step, shape [batch, max_new_tokens, vocab]."""
+    prompt_values = input_ids if prompt == "input_ids" else model.get_input_embeddings()(input_ids)
+    output = model.generate(
+        **{prompt: prompt_values},
+        attention_mask=attention_mask,
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        output_logits=True,
+        return_dict_in_generate=True,
+    )
+    return torch.stack(output.logits, dim=1)
+
+
+def _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device, tolerance, prompt="input_ids"):
+    """Generate from a two-row batch whose second row is left-padded, and from each row alone."""
+    from transformers import PretrainedConfig
+
+    from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+    # No EOS token, so every row generates the same number of steps.
+    hf_config = PretrainedConfig(is_encoder_decoder=False, eos_token_id=None, pad_token_id=0)
+    for attr, val in vars(config).items():
+        setattr(hf_config, attr, val)
+    hf_config.torch_dtype = "float32"
+
+    torch.manual_seed(0)
+    model = NemotronHForCausalLM(hf_config, backend=backend).to(device=device, dtype=torch.float32).eval()
+
+    input_ids = torch.randint(2, config.vocab_size, (2, 8), device=device)
+    attention_mask = torch.ones_like(input_ids)
+    input_ids[1, :pad_len] = 0
+    attention_mask[1, :pad_len] = 0
+
+    with torch.no_grad():
+        prefill = model(**model.prepare_inputs_for_generation(input_ids, attention_mask=attention_mask)).logits
+    assert torch.isfinite(prefill).all()  # at the padded positions too
+
+    batched = _generate_logits(model, input_ids, attention_mask, prompt)
+    for row, start in ((0, 0), (1, pad_len)):
+        alone = _generate_logits(model, input_ids[row : row + 1, start:], attention_mask[row : row + 1, start:], prompt)
+        torch.testing.assert_close(batched[row : row + 1], alone, rtol=tolerance, atol=tolerance)
+
+
 class TestNemotronV3KVCache:
     """Test NemotronHybridCache and cached generation."""
 
@@ -1040,6 +1084,43 @@ class TestNemotronV3KVCache:
             config.mamba_head_dim,
             config.ssm_state_size,
         )
+
+    @pytest.mark.cpu_only
+    def test_generation_cache_without_mamba(self, config, backend):
+        """Attention and MLP blocks have no recurrent state."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        model = NemotronHForCausalLM(config, backend=backend)
+        cache = model.prepare_inputs_for_generation(torch.tensor([[1, 2]]))["past_key_values"]
+        assert cache.conv_states == {}
+        assert cache.ssm_states == {}
+
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("attention,mamba", [("attention", "mamba"), ("full_attention", "linear_attention")])
+    def test_generation_cache_reorders_only_mamba_states(self, config, backend, attention, mamba):
+        """Beam expansion preserves noncontiguous layer IDs and the attention cache between them."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        config.layers_block_type = [mamba, attention, mamba]
+        config.num_hidden_layers = len(config.layers_block_type)
+        model = NemotronHForCausalLM(config, backend=backend)
+        cache = model.prepare_inputs_for_generation(torch.tensor([[1, 2], [3, 4]]))["past_key_values"]
+        assert set(cache.conv_states) == set(cache.ssm_states) == {0, 2}
+
+        for idx in (0, 2):
+            cache.conv_states[idx][1].fill_(idx + 1)
+            cache.ssm_states[idx][1].fill_(idx + 2)
+        keys, values = torch.randn(2, 2, config.num_key_value_heads, 2, config.head_dim)
+        cache.update(keys, values, layer_idx=1)
+
+        beams = torch.tensor([1, 0, 1])
+        cache.reorder_cache(beams)
+        for idx in (0, 2):
+            torch.testing.assert_close(cache.conv_states[idx][:, 0, 0], (beams * (idx + 1)).to(model.dtype))
+            torch.testing.assert_close(cache.ssm_states[idx][:, 0, 0, 0], (beams * (idx + 2)).to(model.dtype))
+        torch.testing.assert_close(cache.key_cache[1], keys[beams])
+        torch.testing.assert_close(cache.value_cache[1], values[beams])
+        assert cache.get_seq_length() == 2
 
     def test_cache_kv_update(self, config):
         """Test attention K/V accumulation in cache."""
@@ -1140,6 +1221,75 @@ class TestNemotronV3KVCache:
         # Both should produce the same tokens
         min_len = min(output_cached.shape[1], generated.shape[1])
         assert torch.equal(output_cached[:, :min_len], generated[:, :min_len])
+
+    @pytest.mark.parametrize("pad_len", [0, 4])
+    @pytest.mark.parametrize("prompt", ["input_ids", "inputs_embeds"])
+    def test_generate_left_padded_batch_matches_rows_alone(self, config, backend, prompt, pad_len):
+        """A left-padded row must generate the same logits as the row alone, in prefill and in every decode step."""
+        _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device="cpu", tolerance=1e-4, prompt=prompt)
+
+    def test_right_padding_keeps_prefill_logits(self, config, backend):
+        """Right padding comes after the real tokens, so their prefill logits must not change."""
+        from nemo_automodel.components.models.nemotron_v3.model import NemotronHForCausalLM
+
+        config.torch_dtype = "float32"
+        torch.manual_seed(0)
+        model = NemotronHForCausalLM(config, backend=backend).to(torch.float32).eval()
+        input_ids = torch.randint(2, config.vocab_size, (1, 8))
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[:, 5:] = 0
+
+        with torch.no_grad():
+            padded = model(**model.prepare_inputs_for_generation(input_ids, attention_mask=attention_mask)).logits
+            alone = model(**model.prepare_inputs_for_generation(input_ids[:, :5])).logits
+        assert torch.isfinite(padded).all()
+        torch.testing.assert_close(padded[:, :5], alone, rtol=1e-4, atol=1e-4)
+
+    def test_mamba_prefill_keeps_padding_out_of_the_scan(self, config, monkeypatch):
+        """Padded positions must reach the SSM scan as zeros although the convolution has a bias.
+
+        The Mamba kernels are replaced, so this runs with or without mamba_ssm and causal_conv1d installed.
+        """
+        import sys
+        import types
+
+        from nemo_automodel.components.models.nemotron_v3.cache import NemotronHybridCache
+        from nemo_automodel.components.models.nemotron_v3.layers import NemotronV3Mamba2Mixer
+
+        scan_inputs = []
+
+        def causal_conv1d_fn(x, weight, bias, activation):
+            out = torch.nn.functional.conv1d(x, weight[:, None], bias, padding=weight.shape[1] - 1, groups=x.shape[1])
+            return torch.nn.functional.silu(out[..., : x.shape[-1]])
+
+        def mamba_chunk_scan_combined(x, dt, A, B, C, **kwargs):
+            scan_inputs.append(torch.cat([part.flatten(2) for part in (x, B, C)], dim=-1))
+            return x, None
+
+        for name, function in (
+            ("causal_conv1d", causal_conv1d_fn),
+            ("mamba_ssm.ops.triton.ssd_combined", mamba_chunk_scan_combined),
+        ):
+            module = types.ModuleType(name)
+            setattr(module, function.__name__, function)
+            monkeypatch.setitem(sys.modules, name, module)
+
+        torch.manual_seed(0)
+        mixer = NemotronV3Mamba2Mixer(config, layer_idx=0).to(torch.float32)
+        monkeypatch.setattr(mixer.norm, "forward", lambda hidden_states, gate=None: hidden_states)
+        assert mixer.conv1d.bias.abs().max() > 0
+
+        pad_len, seq_len = 3, 8
+        hidden = torch.randn(1, seq_len, config.hidden_size)
+        attention_mask = torch.ones(1, seq_len, dtype=torch.long)
+        attention_mask[:, :pad_len] = 0
+        for states, mask in ((hidden, attention_mask), (hidden[:, pad_len:], None)):
+            cache = NemotronHybridCache(config, 1, torch.float32, torch.device("cpu"))
+            mixer(states, attention_mask=mask, past_key_values=cache, cache_position=torch.arange(states.shape[1]))
+
+        padded, alone = scan_inputs
+        assert (padded[:, :pad_len] == 0).all()
+        torch.testing.assert_close(padded[:, pad_len:], alone)
 
     def test_cache_get_seq_length_empty(self, config):
         """Test get_seq_length returns 0 when cache is empty."""
@@ -1278,6 +1428,13 @@ class TestNemotronV3MambaCacheGPU:
         assert output_ids.shape[0] == batch_size
         assert output_ids.shape[1] >= prompt_len
         assert output_ids.shape[1] <= prompt_len + max_new_tokens
+
+    @skip_if_no_mamba
+    @pytest.mark.parametrize("pad_len", [0, 4])
+    @pytest.mark.triton_autotune
+    def test_hybrid_generate_left_padded_batch_matches_rows_alone(self, config, backend, pad_len):
+        """The same check as the CPU test, with Mamba layers and the real kernels."""
+        _assert_padded_batch_matches_rows_alone(config, backend, pad_len, device="cuda", tolerance=1e-3)
 
     # @skip_if_no_mamba
     @pytest.mark.skip

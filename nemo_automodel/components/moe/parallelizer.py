@@ -43,12 +43,14 @@ from nemo_automodel.components.distributed.fsdp_patches import (
 from nemo_automodel.components.distributed.multimodal_fsdp import (
     MULTIMODAL_TOWER_NAMES,
     FrozenMultimodalSharding,
+    configure_vision_fsdp,
     ignored_params_for_root,
     iter_multimodal_modules,
     module_is_fully_frozen,
     module_parameters,
     normalize_frozen_multimodal_sharding,
     shard_multimodal_module,
+    supports_empty_forward,
 )
 from nemo_automodel.components.distributed.pipelining.hf_utils import get_text_module
 from nemo_automodel.components.moe.experts import GroupedExpertsDeepEP, GroupedExpertsTE
@@ -1006,7 +1008,7 @@ def apply_fsdp(
     reshard_after_forward: bool = False,
     lm_head_precision: str | torch.dtype | None = None,
     wrap_outer_model: bool = True,
-    frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
     enable_fsdp2_prefetch: bool = False,
     model_parallelizer: "ModelParallelizer | None" = None,
     *,
@@ -1131,10 +1133,10 @@ def apply_fsdp(
 
     frozen_multimodal_modules = [
         (module_name, module_params)
-        for module_name, _, module_params, is_fully_frozen in multimodal_modules
-        if is_fully_frozen
+        for module_name, module, module_params, is_fully_frozen in multimodal_modules
+        if is_fully_frozen and not (supports_empty_forward(module) and frozen_multimodal_sharding == "tower")
     ]
-    if frozen_multimodal_sharding == "root" and not wrap_outer_model and model is not _model:
+    if frozen_multimodal_sharding in ("tower", "root") and not wrap_outer_model and model is not _model:
         inner_root_params = set(module_parameters(_model))
         unowned_module_names = [
             module_name
@@ -1311,7 +1313,10 @@ def apply_fsdp(
 
     ignored_multimodal_params: set[nn.Parameter] = set()
     for module_name, module, module_params, is_fully_frozen in multimodal_modules:
-        if not is_fully_frozen:
+        if supports_empty_forward(module) and (frozen_multimodal_sharding == "tower" or not is_fully_frozen):
+            fully_shard_default(module, reshard_after_forward=True)
+            configure_vision_fsdp(module)
+        elif not is_fully_frozen:
             # Trainable multimodal modules keep normal standalone sharding; this
             # policy is intentionally limited to fully frozen modules.
             #
@@ -1327,11 +1332,13 @@ def apply_fsdp(
             fully_shard_default(module)
         elif frozen_multimodal_sharding == "per_layer":
             shard_multimodal_module(module, fully_shard_default)
+            if supports_empty_forward(module):
+                configure_vision_fsdp(module)
         else:
             logger.info(
                 "Keeping frozen multimodal module %s at FSDP policy %s",
                 module_name,
-                frozen_multimodal_sharding,
+                "root" if frozen_multimodal_sharding == "tower" else frozen_multimodal_sharding,
             )
             if frozen_multimodal_sharding == "replicate":
                 ignored_multimodal_params.update(module_params)
@@ -1350,6 +1357,17 @@ def apply_fsdp(
             )
         inner_ignored_params = ignored_multimodal_params | fsdp_excluded_params
         fully_shard_default(_model, ignored_params=ignored_params_for_root(_model, inner_ignored_params))
+
+    # The first lookup must enter the text root even for a replicated or
+    # layer-sharded frozen tower. Later pipeline stages have no table.
+    if (
+        not wrap_outer_model
+        and embed_tokens is not None
+        and any(supports_empty_forward(module) for _, module, _, _ in multimodal_modules)
+    ):
+        from torch.distributed.fsdp import register_fsdp_forward_method
+
+        register_fsdp_forward_method(_model, "embed_for_vision")
 
     # If model has a nested structure (outer model wrapping inner _model), wrap the outer model if requested.
     if wrap_outer_model and model is not _model:
@@ -1462,7 +1480,7 @@ def parallelize_model(
     tp_shard_plan: dict[str, ParallelStyle] | str | None = None,
     sequence_parallel: bool = False,
     enable_async_tensor_parallel: bool = False,
-    frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
+    frozen_multimodal_sharding: FrozenMultimodalSharding = "tower",
     enable_fsdp2_prefetch: bool = False,
     fsdp2_forward_prefetch_depth: int = 1,
     fsdp2_backward_prefetch_depth: int = 2,

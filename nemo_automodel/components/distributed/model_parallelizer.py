@@ -286,7 +286,7 @@ def _parallelize_moe(
         enable_fsdp2_prefetch = False
         forward_depth = backward_depth = 0
         activation_checkpointing_scope = "all"
-        frozen_multimodal_sharding = "root"
+        frozen_multimodal_sharding = "tower"
 
     parallelize_moe_model(
         model,

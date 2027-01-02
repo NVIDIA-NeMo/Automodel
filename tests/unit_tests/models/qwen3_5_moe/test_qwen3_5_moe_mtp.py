@@ -75,6 +75,33 @@ def _backend():
 
 
 class TestQwen3_5MoeMTP:
+    def test_text_mtp_uses_token_zero_for_each_future_depth(self):
+        """Masked tail tokens still contribute to the MoE router auxiliary loss."""
+        model = Qwen3_5MoeForConditionalGeneration(_tiny_vl_config(mtp_num_hidden_layers=2), backend=_backend())
+        model.train()
+        table = model.get_input_embeddings()
+        # Make row 0 trainable even if it is the checkpoint's padding row.
+        table.padding_idx = None
+        with torch.no_grad():
+            table.weight[0].fill_(0.125)
+        ids = torch.tensor([[3, 2, 1, 4], [8, 7, 6, 5]])
+        lookups = []
+        table.register_forward_pre_hook(lambda _, args: lookups.append(args[0]))
+        with (
+            patch("nemo_automodel.components.models.qwen3_5_moe.model.fully_shard.state", side_effect=lambda module: True if module is model else None),
+            patch.object(model.mtp, "forward", return_value=[]) as mtp,
+            patch.object(model.model, "forward", return_value=SimpleNamespace(last_hidden_state=table.weight[ids])) as decoder,
+        ):
+            model(input_ids=ids)
+
+        assert len(lookups) == 1
+        torch.testing.assert_close(decoder.call_args.kwargs["inputs_embeds"], table.weight[ids])
+        first, second = mtp.call_args.kwargs["embed_inputs"]
+        torch.testing.assert_close(first, table.weight[torch.tensor([[2, 1, 4, 0], [7, 6, 5, 0]])])
+        torch.testing.assert_close(second, table.weight[torch.tensor([[1, 4, 0, 0], [6, 5, 0, 0]])])
+        (first.sum() + second.sum()).backward()
+        torch.testing.assert_close(table.weight.grad[0], torch.full_like(table.weight[0], 6))
+
     def test_vlm_declares_mtp_cp_and_prepares_multi_axis_inputs(self):
         model = Qwen3_5MoeForConditionalGeneration(_tiny_vl_config(mtp_num_hidden_layers=1), backend=_backend())
         batch = {

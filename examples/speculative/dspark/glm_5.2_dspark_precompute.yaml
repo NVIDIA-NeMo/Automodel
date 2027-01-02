@@ -60,8 +60,8 @@ recipe_args:
   cache_shard_size: 256      # samples per shard; must be a multiple of micro_batch_size
 
   # --- captured target features (must match PHASE-2 training) ---
-  # GLM-5.2 ships a chat template in its tokenizer, so recipe_args.chat_template is not
-  # required here; set it only to override the tokenizer's own template.
+  # Must match the training recipe's chat_template so cached loss_mask and final stop token align.
+  chat_template: examples/llm_finetune/glm/glm5_2_training_chat_template.jinja
   target_layer_ids: [75, 76, 77]   # 3 late feature layers of the full 78-layer GLM-5.2 target
   draft_num_hidden_layers: 3       # only used to derive default target_layer_ids when unset
 

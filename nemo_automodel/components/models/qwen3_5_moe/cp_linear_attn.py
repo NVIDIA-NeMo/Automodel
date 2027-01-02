@@ -483,7 +483,7 @@ class CPAwareGatedDeltaNet(Qwen3_5MoeGatedDeltaNet):
         Returns:
             [B, D, S_local] conv output with correct boundary handling.
         """
-        from fla.modules.convolution import causal_conv1d as fla_causal_conv1d
+        _, fla_causal_conv1d = safe_import_from("fla.modules.causal_conv1d", "causal_conv1d")
 
         conv_in = mixed_qkv.transpose(1, 2).contiguous()  # [B, S_local, D]
         conv_outs = []

@@ -78,6 +78,15 @@ class StateDictAdapter(ABC):
         """
         return self._supports_low_memory_dcp_load
 
+    @property
+    def loads_quantized_checkpoint_in_place(self) -> bool:
+        """Whether DCP can write a quantized base checkpoint into model storage without dequantizing it.
+
+        Enable this only when the model stores the checkpoint's own quantized tensors, so that the direct DCP load
+        of a checkpoint whose config declares a quantization method needs no converted copy.
+        """
+        return False
+
     def iter_checkpoint_load_parts(
         self,
         model_state_dict: dict[str, torch.Tensor],

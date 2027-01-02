@@ -16,6 +16,7 @@
 
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -193,7 +194,20 @@ class Step5ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
+        """Build the model.
+
+        Args:
+            config: Step-5 text config, or the VL config whose text config is used.
+            moe_config: Complete MoE config; replaces the one derived from ``config``.
+            backend: Kernel and dispatcher selection.
+            logits_dtype: LM head output dtype.
+            moe_overrides: MoEConfig fields to replace in the derived MoE config, such as
+                ``{"enable_routing_replay": True}`` to give each gate a RouterReplay hook.
+        """
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
         reject_unsupported_tie_word_embeddings(type(self), config)
         super().__init__(config)
         text = config.text_config if isinstance(config, Step5VLConfig) else config
@@ -234,6 +248,8 @@ class Step5ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
             dtype=dtype,
             gate_dtype=torch.float32,
         )
+        if moe_overrides:
+            moe_config = replace(moe_config, **moe_overrides)
         if not moe_config.swiglu_clamp_after_activation:
             raise ValueError("Step5 requires post-SiLU clamping in its MoEConfig")
         self.model = Step5TextModel(text, self.backend, moe_config, dtype=dtype)
@@ -250,9 +266,11 @@ class Step5ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
         config: Step5Config | Step5VLConfig,
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
+        *,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> "Step5ForCausalLM":
         """Construct a model through the AutoModel registry."""
-        return cls(config, moe_config=moe_config, backend=backend)
+        return cls(config, moe_config=moe_config, backend=backend, moe_overrides=moe_overrides)
 
     @torch.no_grad()
     def init_weights(self, buffer_device: torch.device | None = None) -> None:
@@ -471,8 +489,9 @@ class Step5ForConditionalGeneration(Step5ForCausalLM):
         backend: BackendConfig | None = None,
         *,
         logits_dtype: torch.dtype | None = None,
+        moe_overrides: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(config, moe_config, backend, logits_dtype=logits_dtype)
+        super().__init__(config, moe_config, backend, logits_dtype=logits_dtype, moe_overrides=moe_overrides)
         self.vision_model = Step5VisionEncoder(config.vision_config)
         self.vit_large_projector = nn.Linear(
             config.vision_config.width * 4, config.hidden_size, bias=config.projector_bias

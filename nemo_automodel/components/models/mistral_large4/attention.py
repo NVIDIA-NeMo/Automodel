@@ -256,6 +256,22 @@ class SequenceLayout:
         )
 
 
+def weighted_relu_index_scores(query: torch.Tensor, key: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """Score keys for multi-head indexer queries: the head-weighted sum of the rectified dot products.
+
+    Args:
+        query: FP32 tensor of shape [..., queries, heads, head_dim].
+        key: FP32 tensor of shape [..., keys, head_dim].
+        weights: FP32 tensor of shape [..., queries, heads]; the weight of every head for every query.
+
+    Returns:
+        FP32 tensor of shape [..., queries, keys]: ``sum_h weights[q, h] * relu(query[q, h] . key[k]) /
+        sqrt(head_dim)``.
+    """
+    scores = torch.einsum("...thd,...sd->...ths", query, key) * query.shape[-1] ** -0.5
+    return torch.einsum("...th,...ths->...ts", weights, scores.relu())
+
+
 class MistralLarge4Indexer(nn.Module):
     """Frozen hard DSA selector; an indexer training objective has not been specified."""
 
@@ -308,8 +324,7 @@ class MistralLarge4Indexer(nn.Module):
             # Query chunking bounds temporary scores; no persistent sequence-squared cache.
             for start in range(0, x.shape[0], 128):
                 end = min(start + 128, x.shape[0])
-                scores = torch.einsum("thd,sd->ths", q[start:end].float(), k.float()) * c.index_head_dim**-0.5
-                scores = torch.einsum("th,ths->ts", weights[start:end], scores.relu())
+                scores = weighted_relu_index_scores(q[start:end].float(), k.float(), weights[start:end])
                 scores = scores.masked_fill(~layout.allowed(start, end), -torch.inf)
                 values, indices = scores.sort(dim=-1, descending=True, stable=True)
                 width = min(c.index_topk, k.shape[0])

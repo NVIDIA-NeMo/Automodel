@@ -169,6 +169,7 @@ class NemotronV3Model(nn.Module):
                 moe_inter_dim=_global_or_first("moe_intermediate_size", "moe_inter_dim"),  # For routed experts
                 norm_topk_prob=config.norm_topk_prob,
                 router_bias=False,
+                router_weights_fp32=True,
                 expert_bias=config.mlp_bias,
                 expert_activation="relu2",  # NemotronV3 uses ReLU² activation
                 dtype=config.torch_dtype,
@@ -1226,7 +1227,16 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         # Create cache on first call, or replace non-NemotronHybridCache
         # (transformers v5.5+ GenerationMixin may pre-create a DynamicCache)
         if past_key_values is None or not isinstance(past_key_values, NemotronHybridCache):
-            past_key_values = NemotronHybridCache(self.config, batch_size, self.dtype, self.device)
+            # Use the resolved blocks, including overrides and normalized HF layer names.
+            past_key_values = NemotronHybridCache(
+                self.config,
+                batch_size,
+                self.dtype,
+                self.device,
+                mamba_layer_indices=tuple(
+                    layer.layer_idx for layer in self.model.layers.values() if layer.block_type == "mamba"
+                ),
+            )
             # First call: cache_position covers the full prompt
             if cache_position is None:
                 prompt_len = inputs_embeds.shape[1] if inputs_embeds is not None else input_ids.shape[1]
@@ -1256,6 +1266,9 @@ class NemotronHForCausalLM(HFCheckpointingMixin, GenerationMixin, nn.Module, MoE
         )
         kv_len = past_key_values.get_seq_length() + query_len
         causal_mask = self._make_causal_mask(query_len, kv_len, batch_size, self.dtype, self.device)
+        if attention_mask is not None and attention_mask.dim() == 2:
+            # Mask the padded keys in the prefill and in every decode step.
+            causal_mask.masked_fill_(attention_mask[:, None, None, -kv_len:] == 0, float("-inf"))
 
         model_inputs["causal_mask_mapping"] = {"full_attention": causal_mask}
         model_inputs["past_key_values"] = past_key_values

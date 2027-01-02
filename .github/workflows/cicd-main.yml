@@ -48,7 +48,7 @@ jobs:
       contents: read
       pull-requests: read
       id-token: write
-    uses: ./.github/workflows/_pre-flight.yml
+    uses: $/.github/workflows/_pre-flight.yml
     with:
       default_runner_prefix: ${{ vars.DEFAULT_RUNNER_PREFIX }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
