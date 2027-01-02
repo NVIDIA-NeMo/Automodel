@@ -314,6 +314,7 @@ def _precompute_stage_shapes(
     microbatch_size: int,
     seq_len: int,
     tensor_dtype: torch.dtype | None = None,
+    packed_sequence: bool = False,
 ) -> int:
     """Precompute input/output meta tensors for each pipeline stage to bypass serial shape inference.
 
@@ -358,12 +359,15 @@ def _precompute_stage_shapes(
 
         get_stage_metas = _get_optional_hook(stage.submod, "get_pipeline_stage_metas")
         if get_stage_metas is not None:
-            inputs_meta, outputs_meta = get_stage_metas(
-                is_first=stage.is_first,
-                microbatch_size=microbatch_size,
-                seq_len=seq_len,
-                dtype=model_dtype,
-            )
+            stage_meta_kwargs = {
+                "is_first": stage.is_first,
+                "microbatch_size": microbatch_size,
+                "seq_len": seq_len,
+                "dtype": model_dtype,
+            }
+            if "packed_sequence" in inspect.signature(get_stage_metas).parameters:
+                stage_meta_kwargs["packed_sequence"] = packed_sequence
+            inputs_meta, outputs_meta = get_stage_metas(**stage_meta_kwargs)
             _set_stage_metas(stage, inputs_meta, outputs_meta)
             primary_output = outputs_meta[0]
             local_token_counts.append(
@@ -373,24 +377,32 @@ def _precompute_stage_shapes(
             )
             continue
 
+        batch_seq_shape = (seq_len,) if packed_sequence else (microbatch_size, seq_len)
+
         # --- inputs_meta ---
         if stage.is_first:
-            # First stage receives input_ids: [mb, seq_len] int64
-            inputs_meta = (torch.empty(microbatch_size, seq_len, device="meta", dtype=torch.long),)
+            # THD packed microbatches arrive at stage0 as [1, T]: the sharder
+            # emits [num_chunks, T] and TensorChunkSpec(0) slices dim 0 before
+            # the model's own THD squeeze runs, so PipelineStage's runtime
+            # validation keeps the singleton batch axis. Padded inputs are
+            # [mb, S]. Inter-stage activations below stay flat [T, H].
+            first_input_shape = (1, seq_len) if packed_sequence else (microbatch_size, seq_len)
+            inputs_meta = (torch.empty(*first_input_shape, device="meta", dtype=torch.long),)
         else:
-            inputs_meta = (torch.empty(microbatch_size, seq_len, hidden_size, device="meta", dtype=model_dtype),)
+            inputs_meta = (torch.empty(*batch_seq_shape, hidden_size, device="meta", dtype=model_dtype),)
 
         # --- outputs_meta ---
         has_lm_head = hasattr(stage.submod, "lm_head") and stage.submod.lm_head is not None
         emits_hidden_states = getattr(stage.submod, "_pp_return_hidden_states", False) is True
         if has_lm_head and not emits_hidden_states:
-            # Last stage with lm_head produces logits: [mb, seq_len, vocab_size], in the head's logits_dtype
-            # when it sets one (an LMHead); any other head returns the model dtype.
+            # Last stage with lm_head produces logits over the same token layout,
+            # in the head's logits_dtype when it sets one (an LMHead); any other
+            # head returns the model dtype.
             head_dtype = getattr(stage.submod.lm_head, "logits_dtype", None)
             logits_dtype = head_dtype if isinstance(head_dtype, torch.dtype) else model_dtype
-            primary_output_meta = torch.empty(microbatch_size, seq_len, vocab_size, device="meta", dtype=logits_dtype)
+            primary_output_meta = torch.empty(*batch_seq_shape, vocab_size, device="meta", dtype=logits_dtype)
         else:
-            primary_output_meta = torch.empty(microbatch_size, seq_len, hidden_size, device="meta", dtype=model_dtype)
+            primary_output_meta = torch.empty(*batch_seq_shape, hidden_size, device="meta", dtype=model_dtype)
         outputs_meta = (primary_output_meta,)
         _set_stage_metas(stage, inputs_meta, outputs_meta)
         local_token_counts.append(microbatch_size * seq_len)
@@ -536,6 +548,7 @@ def reset_pp_stage_shapes(
     microbatch_size: int,
     seq_len: int,
     tensor_dtype: torch.dtype | None = None,
+    packed_sequence: bool = False,
 ) -> int:
     """Reset pipeline stage infrastructure and recompute shapes for a new sequence length.
 
@@ -586,7 +599,12 @@ def reset_pp_stage_shapes(
 
     # Analytically set shapes for the new seq_len (no forward pass)
     local_num_tokens = _precompute_stage_shapes(
-        stages, model_config, microbatch_size, seq_len, tensor_dtype=tensor_dtype
+        stages,
+        model_config,
+        microbatch_size,
+        seq_len,
+        tensor_dtype=tensor_dtype,
+        packed_sequence=packed_sequence,
     )
     _check_stage_reinit_is_static(schedule, stages)
 
