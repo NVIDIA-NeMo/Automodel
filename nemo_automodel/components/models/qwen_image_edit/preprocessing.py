@@ -38,6 +38,10 @@ PIL_AVAILABLE, Image = safe_import(
     "PIL.Image",
     msg="Qwen image-edit preprocessing requires Pillow from the diffusion media dependencies",
 )
+_, ImageOps = safe_import(
+    "PIL.ImageOps",
+    msg="Qwen image-edit preprocessing requires Pillow from the diffusion media dependencies",
+)
 # diffusers is imported lazily in _load_pipeline: importing it initializes the
 # CUDA driver, and this module is pulled in by the tools.diffusion.processors
 # package, whose importers (e.g. the preprocessing CLI parent process) must
@@ -623,12 +627,12 @@ def _validate_output_directory(output_dir: Path, *, manifest_path: Path) -> None
 
 
 def _load_unique_images(media: tuple[_MediaReference, ...]) -> dict[str, Image.Image]:
-    """Load each manifest-relative media file once as an RGB image."""
+    """Load each manifest-relative media file once as an upright RGB image."""
     images = {}
     for reference in media:
         if reference.file_name not in images:
             with Image.open(reference.path) as image:
-                images[reference.file_name] = image.convert("RGB")
+                images[reference.file_name] = ImageOps.exif_transpose(image).convert("RGB")
     return images
 
 

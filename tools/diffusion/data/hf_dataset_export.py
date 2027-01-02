@@ -548,8 +548,11 @@ def _write_sidecar_caption(caption_file: Path, caption: str, caption_field: str)
 
 
 def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> None:
-    """Write an image-like HF cell to disk."""
-    from PIL import Image
+    """Write an image-like HF cell to disk.
+
+    Re-encoding drops the EXIF orientation tag, so encoded images are rotated upright first.
+    """
+    from PIL import Image, ImageOps
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -562,7 +565,7 @@ def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> 
         raw_path = media_value.get("path") or media_value.get("url")
         if raw_bytes is not None:
             with Image.open(_bytes_io(raw_bytes)) as image:
-                image.convert("RGB").save(output_path)
+                ImageOps.exif_transpose(image).convert("RGB").save(output_path)
             return
         if raw_path:
             _copy_or_download(raw_path, output_path, download_timeout)
@@ -570,7 +573,7 @@ def _write_image(media_value: Any, output_path: Path, download_timeout: int) -> 
 
     if isinstance(media_value, (bytes, bytearray, memoryview)):
         with Image.open(_bytes_io(media_value)) as image:
-            image.convert("RGB").save(output_path)
+            ImageOps.exif_transpose(image).convert("RGB").save(output_path)
         return
 
     if isinstance(media_value, (str, Path)):
