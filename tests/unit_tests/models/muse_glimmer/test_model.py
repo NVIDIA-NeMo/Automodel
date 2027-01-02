@@ -27,6 +27,7 @@ from nemo_automodel import NeMoAutoModelForCausalLM, NeMoAutoModelForImageTextTo
 from nemo_automodel._transformers.registry import ModelRegistry
 from nemo_automodel.components.checkpoint.state_dict_adapter import StateDictAdapter
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
 from nemo_automodel.components.models.muse_glimmer.config import MuseGlimmerConfig
 from nemo_automodel.components.models.muse_glimmer.model import (
     MuseGlimmerAttention,
@@ -526,6 +527,59 @@ def test_packed_thd_forward_keeps_a_batch_axis():
     assert output.logits.shape == (1, tokens, config.vocab_size)
     expected_loss = torch.nn.functional.cross_entropy(output.logits[0, :-1].float(), input_ids[0, 1:])
     torch.testing.assert_close(output.loss, expected_loss)
+
+
+@pytest.mark.parametrize("attn", ["sdpa", "eager"])
+def test_packed_documents_keep_their_sliding_window(attn: str) -> None:
+    """A packed document must give the same logits as the document alone.
+
+    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
+    """
+    torch.manual_seed(0)
+    backend = BackendConfig(attn=attn, linear="torch", rms_norm="torch", enable_hf_state_dict_adapter=False)
+    model = MuseGlimmerForConditionalGeneration(_tiny_config(sliding_window=4), backend=backend).eval()
+    # Both documents are longer than the sliding window.
+    documents = [torch.arange(3, 12), torch.arange(12, 19)]
+    document_ids = torch.cat([torch.full_like(doc, index) for index, doc in enumerate(documents, 1)])[None]
+    allowed = indexed_mask_to_4d_block_causal(document_ids)
+    mask = allowed if attn == "sdpa" else torch.zeros(allowed.shape).masked_fill(~allowed, torch.finfo().min)
+
+    with torch.no_grad():
+        packed = model(
+            input_ids=torch.cat(documents)[None],
+            attention_mask=mask,
+            position_ids=torch.cat([torch.arange(len(doc)) for doc in documents])[None],
+        ).logits[0]
+        alone = torch.cat([model(input_ids=doc[None]).logits[0] for doc in documents])
+
+    torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "excluded", [None, float("-inf"), torch.finfo(torch.float32).min], ids=["boolean", "inf", "finite"]
+)
+def test_sliding_window_hides_every_key_from_an_emptied_query(excluded: float | None) -> None:
+    """Without full attention, a query whose only visible key leaves the window must read no other token.
+
+    The tokens have shape [1, 10] and the mask has shape [1, 1, 10, 10].
+    """
+    torch.manual_seed(0)
+    config = _tiny_config(sliding_window=4, layer_types=["sliding_attention"] * 4)
+    backend = BackendConfig(attn="sdpa", linear="torch", rms_norm="torch", enable_hf_state_dict_adapter=False)
+    model = MuseGlimmerForConditionalGeneration(config, backend=backend).eval()
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 1
+    mask = allowed[None, None]
+    if excluded is not None:
+        mask = torch.zeros(mask.shape).masked_fill(~mask, excluded)
+    tokens = torch.arange(3, 13)[None]
+    changed = torch.full_like(tokens, 2)
+    changed[0, 5] = tokens[0, 5]
+
+    with torch.no_grad():
+        before, after = (model(input_ids=ids, attention_mask=mask).logits[0, 5] for ids in (tokens, changed))
+
+    torch.testing.assert_close(after, before, rtol=0, atol=0)
 
 
 def test_packed_thd_selects_sliding_window_transport_for_long_documents():

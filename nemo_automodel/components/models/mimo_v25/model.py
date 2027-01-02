@@ -34,7 +34,10 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
-from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    restrict_4d_mask_to_sliding_window,
+)
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -137,7 +140,10 @@ def eager_attention_forward(
     value_states = repeat_kv(value, module.num_key_value_groups)
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
     if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
+        attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]
+        # Softmax gives NaN for a query with every key hidden. Return zeros for it, as SDPA does.
+        hidden = torch.isneginf(attention_mask).all(dim=-1, keepdim=True)
+        attn_weights = attn_weights + attention_mask.masked_fill(hidden, 0.0)
 
     if sinks is not None:
         sink_bias = module.attention_sink_bias.reshape(1, -1, 1, 1).expand(query.shape[0], -1, query.shape[-2], -1)
@@ -151,6 +157,8 @@ def eager_attention_forward(
 
     probs = F.dropout(probs, p=dropout, training=module.training)
     attn_output = torch.matmul(probs, value_states)
+    if attention_mask is not None:
+        attn_output = attn_output.masked_fill(hidden, 0.0)
     return attn_output.transpose(1, 2).contiguous(), probs
 
 
@@ -496,7 +504,8 @@ class MiMoV2Model(nn.Module):
             position_ids=position_ids,
         )
         pad_mask = attention_mask if isinstance(attention_mask, torch.Tensor) else None
-        return {
+        sliding = create_sliding_window_causal_mask(**mask_kwargs) if self.has_sliding_layers else None
+        masks = {
             "full_attention": _ensure_additive_mask(
                 create_causal_mask(**mask_kwargs),
                 batch_size=batch_size,
@@ -507,7 +516,7 @@ class MiMoV2Model(nn.Module):
                 sliding_window=None,
             ),
             "sliding_attention": _ensure_additive_mask(
-                create_sliding_window_causal_mask(**mask_kwargs) if self.has_sliding_layers else None,
+                sliding,
                 batch_size=batch_size,
                 seq_len=seq_len,
                 dtype=dtype,
@@ -516,6 +525,11 @@ class MiMoV2Model(nn.Module):
                 sliding_window=self.config.sliding_window,
             ),
         }
+        if self.has_sliding_layers and pad_mask is not None and pad_mask.ndim == 4:
+            masks["sliding_attention"] = restrict_4d_mask_to_sliding_window(
+                masks["sliding_attention"], self.config.sliding_window
+            )
+        return masks
 
     def forward(
         self,

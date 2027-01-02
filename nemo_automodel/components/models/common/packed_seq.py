@@ -39,8 +39,10 @@ __all__ = [
     "FLASH_VARLEN_KWARGS",
     "PackedSeqParams",
     "convert_bool_4d_mask_to_additive",
+    "guard_empty_rows",
     "indexed_mask_to_4d_block_causal",
     "packed_seq_params_from_doc_ids",
+    "restrict_4d_mask_to_sliding_window",
     "to_flash_attention_kwargs",
 ]
 
@@ -190,6 +192,62 @@ def _extract_disjoint_positive_runs(attention_mask: torch.Tensor) -> list[tuple[
         end = starts_list[idx + 1] if (idx + 1 < num_runs and rows_list[idx + 1] == row) else sequence_length
         spans.append((row, start, end))
     return spans
+
+
+def restrict_4d_mask_to_sliding_window(attention_mask: torch.Tensor, sliding_window: int) -> torch.Tensor:
+    """Limit a 4D mask to the tokens a causal sliding-window layer may see.
+
+    Transformers' ``create_sliding_window_causal_mask`` returns a supplied 4D mask
+    unchanged, so a block-causal document mask reaches sliding-window layers without
+    their window. Distances inside one document do not depend on its place in the pack.
+
+    Args:
+        attention_mask: Tensor of shape [batch, heads_or_one, query, key], boolean or integer
+            with nonzero where attention is allowed, or additive with zero where it is allowed.
+            Queries are the last ``query`` key positions. Input is not mutated.
+        sliding_window: Number of most recent tokens visible to a query, itself included.
+
+    Returns:
+        New mask of the same shape that also blocks later keys and keys ``sliding_window``
+        or more tokens before the query. Additive masks keep their dtype and their values inside
+        the window, and get ``-inf`` outside it. A query that loses its last visible key gets
+        ``-inf`` for every key. Other masks are boolean.
+    """
+    query_length, key_length = attention_mask.shape[-2:]
+    keys = torch.arange(key_length, device=attention_mask.device)
+    queries = keys[key_length - query_length :, None]
+    outside_window = (keys > queries) | (keys <= queries - sliding_window)
+    if not attention_mask.is_floating_point():
+        return attention_mask.bool().masked_fill(outside_window, False)
+
+    windowed = attention_mask.masked_fill(outside_window, float("-inf"))
+    # Softmax ignores a value that all keys share. So a finite minimum does not hide the keys of a query that
+    # loses its last visible key. Padding queries have no visible key from the start and keep their finite values.
+    lowest = torch.finfo(attention_mask.dtype).min
+    emptied = (attention_mask > lowest).any(dim=-1, keepdim=True) & (windowed <= lowest).all(dim=-1, keepdim=True)
+    return windowed.masked_fill_(emptied, float("-inf"))
+
+
+def guard_empty_rows(mask: torch.Tensor, *, eager: bool) -> torch.Tensor:
+    """Prevent an empty packed query from attending to other tokens.
+
+    Args:
+        mask: Boolean SDPA mask or additive bias [batch, heads_or_one, sequence, sequence].
+        eager: Whether the consumer applies an ordinary softmax to the biased scores.
+
+    Returns:
+        Mask of the same shape and dtype. Boolean masks already encode empty rows
+        for SDPA and pass through unchanged. The input is never modified.
+    """
+    if not mask.is_floating_point():
+        return mask
+    # A finite minimum across a whole row gives uniform attention. SDPA
+    # handles -inf rows, whereas ordinary softmax needs one finite score.
+    empty = mask.amax(dim=-1) <= torch.finfo(mask.dtype).min
+    safe = mask.masked_fill(empty.unsqueeze(-1), float("-inf"))
+    if eager:
+        safe.diagonal(offset=mask.size(-1) - mask.size(-2), dim1=-2, dim2=-1).masked_fill_(empty, 0.0)
+    return safe
 
 
 def indexed_mask_to_4d_block_causal(attention_mask: torch.Tensor) -> torch.Tensor:

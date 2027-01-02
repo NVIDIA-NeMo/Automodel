@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
 from nemo_automodel.components.models.laguna.config import LagunaConfig
 from nemo_automodel.components.models.laguna.model import LagunaForCausalLM
 from nemo_automodel.components.moe.layers import MoE
@@ -105,6 +106,66 @@ def test_laguna_forward_tiny_config_with_moe_layer(monkeypatch):
         output = model(input_ids=input_ids, attention_mask=attention_mask)
 
     assert output.logits.shape == (1, 4, 32)
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize(("layer_type", "sliding_window"), [("sliding_attention", 4), ("full_attention", None)])
+def test_laguna_packed_documents_keep_their_sliding_window(
+    layer_type: str, sliding_window: int | None, attn_implementation: str
+) -> None:
+    """A packed document must give the same logits as the document alone, with and without a window.
+
+    The pack has shape [1, 16] and its mask [1, 1, 16, 16].
+    """
+    config = _dense_tiny_config()
+    config.layer_types = ["full_attention", layer_type]
+    config.sliding_window = sliding_window
+    config._attn_implementation = attn_implementation
+    torch.manual_seed(0)
+    model = LagunaForCausalLM(config, backend=_backend()).float().eval()
+    # Both documents are longer than the sliding window of 4.
+    documents = [torch.arange(1, 10), torch.arange(10, 17)]
+    document_ids = torch.cat([torch.full_like(doc, index) for index, doc in enumerate(documents, 1)])[None]
+
+    with torch.no_grad():
+        packed = model(
+            input_ids=torch.cat(documents)[None],
+            attention_mask=indexed_mask_to_4d_block_causal(document_ids),
+            position_ids=torch.cat([torch.arange(len(doc)) for doc in documents])[None],
+        ).logits[0]
+        alone = torch.cat([model(input_ids=doc[None]).logits[0] for doc in documents])
+
+    torch.testing.assert_close(packed, alone, rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+@pytest.mark.parametrize("excluded", [None, float("-inf")], ids=["boolean", "inf"])
+def test_laguna_sliding_window_hides_every_key_from_an_emptied_query(
+    excluded: float | None, attn_implementation: str
+) -> None:
+    """Without full attention, a query whose only visible key leaves the window must read no other token.
+
+    The tokens have shape [1, 10] and the mask has shape [1, 1, 10, 10].
+    """
+    config = _dense_tiny_config()
+    config.layer_types = ["sliding_attention", "sliding_attention"]
+    config._attn_implementation = attn_implementation
+    torch.manual_seed(0)
+    model = LagunaForCausalLM(config, backend=_backend()).float().eval()
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 1
+    mask = allowed[None, None]
+    if excluded is not None:
+        mask = torch.zeros(mask.shape).masked_fill(~mask, excluded)
+    tokens = torch.arange(3, 13)[None]
+    changed = torch.full_like(tokens, 2)
+    changed[0, 5] = tokens[0, 5]
+
+    before, after = (model(input_ids=ids, attention_mask=mask).logits[0] for ids in (tokens, changed))
+    before.sum().backward()
+
+    torch.testing.assert_close(after[5], before[5], rtol=0, atol=0)
+    assert all(param.grad.isfinite().all() for param in model.parameters() if param.grad is not None)
 
 
 def test_laguna_initialize_weights_cpu_path(monkeypatch):

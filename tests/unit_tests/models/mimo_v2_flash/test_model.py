@@ -684,3 +684,33 @@ def test_non_te_layout_does_not_read_packed_ids_on_host(tiny_config, backend_con
     # A meta tensor has no scalar values to synchronize to the host.
     document_ids = torch.empty_like(tokens, device="meta")
     torch.testing.assert_close(model(input_ids=tokens, _packed_seq_ids=document_ids), model(input_ids=tokens))
+
+
+@pytest.mark.parametrize("excluded", [None, float("-inf")], ids=["boolean", "inf"])
+def test_sliding_window_hides_every_key_from_an_emptied_query(
+    tiny_config: MiMoV2FlashConfig, backend_config: BackendConfig, excluded: float | None
+) -> None:
+    """Without full attention, a query whose only visible key leaves the window must read no other token.
+
+    The tokens have shape [1, 10] and the mask has shape [1, 1, 10, 10].
+    """
+    # The attention sink would take the whole weight of such a query.
+    tiny_config.add_swa_attention_sink_bias = False
+    tiny_config.moe_layer_freq = [0, 0, 0, 0]
+    tiny_config.hybrid_layer_pattern = [1, 1, 1, 1]
+    torch.manual_seed(0)
+    model = MiMoV2FlashForCausalLM(tiny_config, backend=backend_config).float().eval()
+    allowed = torch.ones(10, 10, dtype=torch.bool).tril()
+    allowed[5] = torch.arange(10) == 0
+    mask = allowed[None, None]
+    if excluded is not None:
+        mask = torch.zeros(mask.shape).masked_fill(~mask, excluded)
+    tokens = torch.arange(3, 13)[None]
+    changed = torch.full_like(tokens, 2)
+    changed[0, 5] = tokens[0, 5]
+
+    before, after = (model(input_ids=ids, attention_mask=mask).logits[0] for ids in (tokens, changed))
+    before.sum().backward()
+
+    torch.testing.assert_close(after[5], before[5], rtol=0, atol=0)
+    assert all(param.grad.isfinite().all() for param in model.parameters() if param.grad is not None)

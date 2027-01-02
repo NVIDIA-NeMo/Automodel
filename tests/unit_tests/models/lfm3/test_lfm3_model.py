@@ -278,3 +278,19 @@ def test_a_few_optimizer_steps_reduce_the_loss(reference):
         losses.append(loss.item())
 
     assert losses[-1] < losses[0] and all(np.isfinite(losses))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("implementation", ["sdpa", "eager"])
+def test_neat_vl_matches_separate_documents(implementation: str) -> None:
+    from tests.unit_tests.models.common.neat_windows import assert_neat_matches_documents
+
+    torch.manual_seed(11)
+    metadata = json.loads(REFERENCE.with_suffix(".json").read_text())
+    config = Lfm3VlConfig(
+        text_config=metadata["text_config"],
+        vision_config=metadata["vision_config"],
+        attn_implementation=implementation,
+        **metadata["vl_config"],
+    )
+    assert_neat_matches_documents(Lfm3VlForConditionalGeneration(config).float().train())

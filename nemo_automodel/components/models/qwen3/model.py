@@ -44,6 +44,7 @@ from nemo_automodel.components.attention.utils import (
 )
 from nemo_automodel.components.models.common import BackendConfig, LMHead, slice_logits_to_keep
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
+from nemo_automodel.components.models.common.packed_seq import guard_empty_rows, restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import TieSupport
 from nemo_automodel.components.models.common.utils import cast_model_to_dtype
 from nemo_automodel.components.models.llama.rope_utils import (
@@ -336,6 +337,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
             if past_key_values is not None:
                 raise ValueError("Packed THD training does not support past_key_values.")
 
+        packed = kwargs.get("_packed_seq_ids") is not None and past_key_values is None
         if not is_thd and use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
         if not is_thd and cache_position is None:
@@ -364,7 +366,14 @@ class Qwen3Model(Qwen3PreTrainedModel):
             }
             causal_mask_mapping = {"full_attention": create_causal_mask(**mask_kwargs)}
             if self.has_sliding_layers:
-                causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
+                if packed and attention_mask is not None and attention_mask.ndim == 4:
+                    # A prepared NEAT mask supplies document boundaries but no layer window.
+                    sliding = restrict_4d_mask_to_sliding_window(attention_mask, self.config.sliding_window)
+                    eager = self.config._attn_implementation == "eager"
+                    causal_mask_mapping["full_attention"] = guard_empty_rows(attention_mask, eager=eager)
+                    causal_mask_mapping["sliding_attention"] = guard_empty_rows(sliding, eager=eager)
+                else:
+                    causal_mask_mapping["sliding_attention"] = create_sliding_window_causal_mask(**mask_kwargs)
 
         hidden_states = inputs_embeds
         position_embeddings = self._position_embeddings(

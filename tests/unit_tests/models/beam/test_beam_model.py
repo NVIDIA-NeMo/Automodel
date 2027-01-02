@@ -21,6 +21,7 @@ import tempfile
 import pytest
 import torch
 
+from nemo_automodel.components.models.beam.config import BeamConfig
 from nemo_automodel.components.models.beam.layers import (
     _cp_local_positions,
     is_moe_layer,
@@ -30,6 +31,7 @@ from nemo_automodel.components.models.beam.layers import (
 )
 from nemo_automodel.components.models.beam.model import BeamForCausalLM, beam_moe_config
 from nemo_automodel.components.models.beam.parallelization import PARALLELIZER, BeamModelParallelizer
+from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.layers import MLP, MoE
 
 from .utils import hf_model_and_checkpoint, native_from_hf
@@ -403,3 +405,13 @@ class TestFp32Router:
         assert parallelizer is PARALLELIZER and isinstance(parallelizer, BeamModelParallelizer)
         # the MoE/EP path only routes FSDP units through model sidecars that opt in
         assert parallelizer._customizes_moe_fsdp
+
+
+@pytest.mark.cpu_only
+def test_neat_window_matches_separate_documents(beam_config: BeamConfig, backend_config: BackendConfig) -> None:
+    from tests.unit_tests.models.common.neat_windows import assert_neat_matches_documents
+
+    torch.manual_seed(7)
+    model = BeamForCausalLM(beam_config, backend=backend_config).eval()
+    model.initialize_weights(torch.device("cpu"), dtype=torch.float32)
+    assert_neat_matches_documents(model)

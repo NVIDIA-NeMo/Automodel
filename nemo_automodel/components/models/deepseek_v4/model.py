@@ -59,6 +59,7 @@ from nemo_automodel.components.models.common import (
 )
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -1534,6 +1535,13 @@ class DeepseekV4ForCausalLM(HFCheckpointingMixin, nn.Module, MoEFSDPSyncMixin):
                 "DSV4 visual fine-tuning currently requires num_nextn_predict_layers=0; "
                 "visual pseudo-token shifting for MTP is not implemented"
             )
+        document_ids = attn_kwargs.get("_packed_seq_ids")
+        if not thd_mode and document_ids is not None and attention_mask is not None and attention_mask.ndim == 4:
+            if self.config.sliding_window:
+                attention_mask = restrict_4d_mask_to_sliding_window(attention_mask, self.config.sliding_window)
+            # The compressor groups keys separately and needs the same boundaries.
+            attn_kwargs.setdefault("packed_seq_ids", document_ids)
+
         model_out = self.model(
             input_ids,
             position_ids=position_ids,

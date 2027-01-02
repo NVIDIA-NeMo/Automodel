@@ -29,7 +29,10 @@ from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS, dynamic_rope_u
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
-from nemo_automodel.components.models.common.packed_seq import convert_bool_4d_mask_to_additive
+from nemo_automodel.components.models.common.packed_seq import (
+    convert_bool_4d_mask_to_additive,
+    restrict_4d_mask_to_sliding_window,
+)
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -220,10 +223,15 @@ def _eager_attention_forward(
     value_states = _repeat_kv(value, module.num_key_value_groups)
     attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
     if attention_mask is not None:
-        attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
+        attention_mask = attention_mask[:, :, :, : key_states.shape[-2]]
+        # Softmax gives NaN for a query with every key hidden. Return zeros for it, as SDPA does.
+        hidden = torch.isneginf(attention_mask).all(dim=-1, keepdim=True)
+        attn_weights = attn_weights + attention_mask.masked_fill(hidden, 0.0)
     attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
     attn_weights = F.dropout(attn_weights, p=dropout, training=module.training)
     attn_output = torch.matmul(attn_weights, value_states)
+    if attention_mask is not None:
+        attn_output = attn_output.masked_fill(hidden, 0.0)
     return attn_output.transpose(1, 2).contiguous(), attn_weights
 
 
@@ -734,7 +742,7 @@ class LagunaModel(nn.Module):
         full = create_causal_mask(**mask_kwargs)
         sliding = create_sliding_window_causal_mask(**mask_kwargs) if self.has_sliding_layers else None
         tensor_attention_mask = attention_mask if isinstance(attention_mask, torch.Tensor) else None
-        return {
+        masks = {
             "full_attention": _ensure_additive_mask(
                 full,
                 batch_size=batch_size,
@@ -754,6 +762,11 @@ class LagunaModel(nn.Module):
                 sliding_window=self.config.sliding_window,
             ),
         }
+        if self.has_sliding_layers and tensor_attention_mask is not None and tensor_attention_mask.ndim == 4:
+            masks["sliding_attention"] = restrict_4d_mask_to_sliding_window(
+                masks["sliding_attention"], self.config.sliding_window
+            )
+        return masks
 
     def forward(
         self,

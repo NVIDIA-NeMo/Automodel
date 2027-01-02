@@ -224,6 +224,25 @@ class GptOssAttention(nn.Module):
         q, k, v, _attn_kwargs = preprocess_args_and_kwargs_for_attn(
             q, k, v, attention_mask, self.backend.attn, **updated_attn_kwargs
         )
+        if (
+            self.backend.attn == "flex"
+            and qkv_format == "bshd"
+            and attn_kwargs.get("_packed_seq_ids") is not None
+            and attention_mask is not None
+            and attention_mask.ndim == 4
+        ):
+            # Only the local window is cacheable. Document boundaries change with each pack.
+            mask = attention_mask.expand(bsz, self.num_attention_heads, seqlen, seqlen)
+
+            def packed_score(
+                score: torch.Tensor, b: torch.Tensor, h: torch.Tensor, query: torch.Tensor, key: torch.Tensor
+            ) -> torch.Tensor:
+                entry = mask[b, h, query, key]
+                if mask.is_floating_point():
+                    return torch.where(entry == torch.finfo(mask.dtype).min, float("-inf"), score + entry)
+                return torch.where(entry.bool(), score, float("-inf"))
+
+            _attn_kwargs["score_mod"] = packed_score
         output = self.attn_func(q, k, v, **_attn_kwargs)
         output = postprocess_output_for_attn(output, self.backend.attn)
 

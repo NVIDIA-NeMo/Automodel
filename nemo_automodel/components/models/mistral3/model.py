@@ -40,6 +40,7 @@ from transformers.utils import TransformersKwargs, can_return_tuple, logging
 
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.packed_seq import guard_empty_rows, restrict_4d_mask_to_sliding_window
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -463,6 +464,7 @@ class Ministral3Model(Ministral3PreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
+        packed = kwargs.get("_packed_seq_ids") is not None and past_key_values is None
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache(config=self.config)
 
@@ -483,6 +485,10 @@ class Ministral3Model(Ministral3PreTrainedModel):
             past_key_values=past_key_values,
             position_ids=position_ids,
         )
+
+        if packed and self.config.sliding_window and attention_mask is not None and attention_mask.ndim == 4:
+            causal_mask = restrict_4d_mask_to_sliding_window(attention_mask, self.config.sliding_window)
+            causal_mask = guard_empty_rows(causal_mask, eager=self.config._attn_implementation == "eager")
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids=position_ids)

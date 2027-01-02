@@ -850,3 +850,40 @@ def test_te_sliding_window_key_coverage(layout: str) -> None:
     key, query = torch.arange(seq, device="cuda")[:, None], torch.arange(seq, device="cuda")[None, :]
     expected = (key <= query) & (key > query - window)
     assert (attended != expected).nonzero().tolist() == []  # [key, query] pairs that differ
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("sliding", [False, True])
+@torch.no_grad()
+def test_neat_flex_keeps_documents_separate(
+    gpt_config: GptOssConfig, backend_config: BackendConfig, monkeypatch: pytest.MonkeyPatch, sliding: bool
+) -> None:
+    from torch.nn.attention.flex_attention import flex_attention
+
+    from nemo_automodel.components.attention.flex_attention import FlexAttention
+    from nemo_automodel.components.models.common.packed_seq import indexed_mask_to_4d_block_causal
+
+    # Use the real PyTorch operation without the GPU compilation wrapper.
+    monkeypatch.setattr(FlexAttention, "flex_attn", flex_attention)
+    monkeypatch.setattr(FlexAttention, "block_masks", {})
+    torch.manual_seed(7)
+    gpt_config.sliding_window = 4
+    attn = GptOssAttention(gpt_config, backend_config, use_sliding_attention=sliding).float()
+    attn.init_weights(torch.device("cpu"))
+    x = torch.randn(1, 16, gpt_config.hidden_size)
+    angles = torch.randn(1, 8, gpt_config.head_dim // 2)
+    freqs = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    ids = torch.tensor([[1] * 8 + [2] * 8])
+    mask = indexed_mask_to_4d_block_causal(ids)
+    packed = attn(x, freqs.repeat(1, 2, 1), attention_mask=mask, _packed_seq_ids=ids)
+    alone = torch.cat([attn(doc, freqs) for doc in x.chunk(2, dim=1)], dim=1)
+    torch.testing.assert_close(packed, alone)
+    # A second pack of identical geometry must not reuse the previous document mask.
+    denied = torch.finfo(x.dtype).min
+    additive = torch.zeros(mask.shape).masked_fill(~mask, denied)
+    additive[..., 10, :] = denied
+    additive[..., 14, 13] = 3.0
+    changed = attn(x, freqs.repeat(1, 2, 1), attention_mask=additive, _packed_seq_ids=ids)
+    assert changed.isfinite().all()
+    torch.testing.assert_close(changed[:, 10], attn.o_proj.bias[None])
+    assert not torch.equal(changed[:, 14], packed[:, 14])
