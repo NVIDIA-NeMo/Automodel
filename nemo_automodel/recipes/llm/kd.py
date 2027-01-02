@@ -56,6 +56,7 @@ from nemo_automodel.components.distributed.pipelining.config import PipelineConf
 from nemo_automodel.components.distributed.tp_replicas import synchronize_tp_replica_gradients
 from nemo_automodel.components.distributed.utils import get_sync_ctx
 from nemo_automodel.components.loggers.metric_logger import MetricsSample
+from nemo_automodel.components.loggers.mlflow_utils import to_float_metrics
 from nemo_automodel.components.loss.linear_ce_base import LinearCrossEntropy
 from nemo_automodel.components.loss.utils import (
     _count_label_tokens,
@@ -86,10 +87,13 @@ from nemo_automodel.recipes.kd_utils import (
     configure_kd_teacher_packing,
     create_kd_distributed_setups,
     materialize_teacher_logits,
+    separate_validation_metrics,
 )
 from nemo_automodel.recipes.llm.train_ft import (
+    _HAS_MLFLOW,
     TrainFinetuneRecipeForNextTokenPrediction,
     build_model,
+    mlflow,
 )
 
 logger = logging.getLogger(__name__)
@@ -1245,6 +1249,13 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(metrics, step=log_data.step)
+        # MLflow and Comet keep one series per name, so training and validation need different names.
+        if val_name == "default":
+            metrics = separate_validation_metrics(metrics)
+        if _HAS_MLFLOW and mlflow.active_run() is not None:
+            mlflow.log_metrics(to_float_metrics(metrics), step=log_data.step)
+        if self.comet_logger is not None:
+            self.comet_logger.log_metrics(metrics, step=log_data.step)
 
         if not metric_logger is None:
             metric_logger.log(log_data)
@@ -1294,13 +1305,17 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         if not self.dist_env.is_main:
             return
 
-        # Log to remote services (WandB) according to step_scheduler frequency.
+        # Log to remote services (WandB, Trackio, MLflow, Comet) according to step_scheduler frequency.
         if self.step_scheduler.is_remote_logging_step:
             if self.wandb_run is not None:
                 self.wandb_run.log(log_data.to_dict(), step=log_data.step)
             trackio_logger = getattr(self, "trackio_logger", None)
             if trackio_logger is not None:
                 trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+            if _HAS_MLFLOW and mlflow.active_run() is not None:
+                mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
+            if self.comet_logger is not None:
+                self.comet_logger.log_metrics(log_data.to_dict(), step=log_data.step)
 
         # JSONL training log (always log for detailed local records).
         self.metric_logger_train.log(log_data)

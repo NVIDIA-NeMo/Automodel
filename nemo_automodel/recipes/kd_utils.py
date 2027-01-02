@@ -19,7 +19,7 @@ from __future__ import annotations
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import torch
 import torch.distributed as dist
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 
 RUN_TEACHER = 1
 STOP_TEACHER = 0
+
+_MetricValue = TypeVar("_MetricValue")
 
 
 class _ConfigLike(Protocol):
@@ -82,6 +84,14 @@ def configure_kd_teacher_packing(
             "NEAT-packed KD requires teacher and student to use the same packed mask layout. "
             "Select compatible attention backends or disable sequence packing."
         )
+
+
+def separate_validation_metrics(metrics: dict[str, _MetricValue]) -> dict[str, _MetricValue]:
+    """Prefix validation metrics with ``val/`` so they don't share a name with training metrics.
+
+    ``val_loss`` keeps its name, which training never uses.
+    """
+    return {k if k == "val_loss" else f"val/{k}": v for k, v in metrics.items()}
 
 
 def materialize_teacher_logits(
