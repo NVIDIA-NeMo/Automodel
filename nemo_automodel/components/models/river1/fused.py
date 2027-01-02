@@ -5,6 +5,10 @@
 
 Each chain computes the arithmetic of the eager layers in FP32 and rounds once to the
 activation dtype. Compiled numerics are close to eager, not bitwise identical.
+
+Architecture reference (modeling_river1.py and numerics_river1.py)
+https://huggingface.co/riverai-org/River-1-Base/tree/ddbd2d063c14c2d8f905eba3088f02e3214776cc
+River-1 Open Model License Agreement, Copyright © River AI Inc.
 """
 
 from collections.abc import Callable
