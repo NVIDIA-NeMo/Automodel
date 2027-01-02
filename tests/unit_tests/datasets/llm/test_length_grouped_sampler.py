@@ -173,6 +173,66 @@ class TestYieldedTracking:
         assert len(second) == len(sampler)
 
 
+def test_first_sample_does_not_read_the_whole_shard(monkeypatch) -> None:
+    import torch
+
+    sampler = LengthGroupedSampler(_make_dataset([2] * 32), batch_size=4, num_replicas=1, rank=0)
+    reads = []
+    index_select = torch.index_select
+
+    def record_gather(input, dim, index):
+        result = index_select(input, dim, index)
+        reads.append(result.numel())
+        return result
+
+    monkeypatch.setattr(torch, "index_select", record_gather)
+    first = next(iter(sampler))
+    assert first in sampler.sorted_indices
+    assert sum(reads) == sampler.batch_size
+
+
+def test_grouped_batches_and_resume_across_refills() -> None:
+    import torch
+    from torch.utils.data import BatchSampler
+
+    for bs in (1, 8):
+        n = 8193
+        sampler = LengthGroupedSampler(
+            _make_dataset([1] * n), batch_size=bs, seed=17, num_replicas=1, rank=0, drop_last=False
+        )
+        sampler.set_epoch(4)
+        chunks = [list(range(i, min(i + bs, n))) for i in range(0, n, bs)]
+        order = torch.randperm(len(chunks), generator=torch.Generator().manual_seed(21)).tolist()
+        expected = [idx for ci in order for idx in chunks[ci]]
+        batches = BatchSampler(sampler, bs, drop_last=False)
+        assert list(batches) == [expected[i : i + bs] for i in range(0, n, bs)]
+        for offset in (4096, 4097, 4105, n - 1, n):
+            iterator = iter(sampler)
+            for _ in range(offset):
+                next(iterator)
+            state = sampler.state_dict()
+            assert state == {"epoch": 4, "yielded": offset}
+            sampler.load_state_dict(state)
+            assert list(sampler) == expected[offset:]
+            assert sampler.state_dict() == {"epoch": 4, "yielded": n}
+
+
+def test_resume_after_shuffled_short_chunk(monkeypatch):
+    import torch
+
+    # Rank 1 owns five samples. Put the one-sample tail first, then resume
+    # halfway through the following full chunk.
+    sampler = LengthGroupedSampler(
+        _make_dataset(range(1, 12)), batch_size=2, seed=0, num_replicas=2, rank=1, drop_last=False
+    )
+    monkeypatch.setattr(torch, "randperm", lambda n, *, generator: torch.tensor([2, 0, 1]))
+    expected = [1, 9, 7, 5, 3]
+    assert list(sampler) == expected
+    sampler.load_state_dict({"yielded": 2, "epoch": 0})
+    assert list(sampler) == expected[2:]
+    assert sampler.yielded == len(expected)
+
+
 # ---------------------------------------------------------------------------
 # Length computation
 # ---------------------------------------------------------------------------

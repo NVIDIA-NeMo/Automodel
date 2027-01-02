@@ -32,7 +32,6 @@ Usage::
 
 from __future__ import annotations
 
-import itertools
 import logging
 import time
 from typing import Any, Dict, Iterator
@@ -100,36 +99,43 @@ class LengthGroupedSampler(Sampler[int]):
 
         # Interleaved sharding: rank 0 gets [0, N, 2N, ...], rank 1 gets [1, N+1, 2N+1, ...]
         # This ensures each rank gets a balanced mix from the sorted order.
-        self.sorted_indices = sorted_all[self.rank :: self.num_replicas]
+        shard = sorted_all[self.rank :: self.num_replicas]
 
         # Drop tail so all ranks have the same length
         if self.drop_last:
-            total = len(self.sorted_indices)
+            total = len(shard)
             usable = (total // self.batch_size) * self.batch_size
             if usable < total:
-                self.sorted_indices = self.sorted_indices[:usable]
+                shard = shard[:usable]
 
         # Cross-rank alignment
         if dist.is_initialized() and self.num_replicas > 1:
             device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            count = torch.tensor(len(self.sorted_indices), dtype=torch.long, device=device)
+            count = torch.tensor(len(shard), dtype=torch.long, device=device)
             dist.all_reduce(count, op=dist.ReduceOp.MIN)
             min_count = count.item()
-            if min_count < len(self.sorted_indices):
+            if min_count < len(shard):
                 logger.info(
                     "LengthGroupedSampler: truncating from %d to %d samples to align across ranks.",
-                    len(self.sorted_indices),
+                    len(shard),
                     min_count,
                 )
-                self.sorted_indices = self.sorted_indices[:min_count]
+                shard = shard[:min_count]
 
+        # Keep one packed copy on the host and gather rows from it each epoch.
+        self._sorted_indices = torch.tensor(shard, dtype=torch.long, device="cpu")
         logger.info(
             "LengthGroupedSampler: rank=%d, %d samples, batch_size=%d, %d chunks",
             self.rank,
-            len(self.sorted_indices),
+            len(shard),
             self.batch_size,
-            len(self.sorted_indices) // max(self.batch_size, 1),
+            len(shard) // max(self.batch_size, 1),
         )
+
+    @property
+    def sorted_indices(self) -> list[int]:
+        """Return the rank's sorted sample IDs as a list for inspection."""
+        return self._sorted_indices.tolist()
 
     @staticmethod
     def _compute_lengths(dataset: Dataset) -> list[int]:
@@ -184,6 +190,16 @@ class LengthGroupedSampler(Sampler[int]):
         """Set the epoch for deterministic per-epoch shuffling."""
         self.epoch = epoch
 
+    @property
+    def yielded(self) -> int:
+        """Checkpoint the exact cursor even in the middle of a gathered block."""
+        return self._block_end - len(self._pending)
+
+    @yielded.setter
+    def yielded(self, value: int) -> None:
+        self._block_end = value
+        self._pending: list[int] = []
+
     def state_dict(self) -> Dict[str, Any]:
         return {"yielded": self.yielded, "epoch": self.epoch}
 
@@ -200,17 +216,50 @@ class LengthGroupedSampler(Sampler[int]):
         g = torch.Generator()
         g.manual_seed(self.seed + self.epoch)
 
-        # Chunk sorted indices into groups of batch_size, then shuffle chunks
+        # One row per full chunk. A short final chunk can land anywhere in
+        # the permutation, so keep its position when skipping resumed samples.
         bs = self.batch_size
-        chunks = [self.sorted_indices[i : i + bs] for i in range(0, len(self.sorted_indices), bs)]
-        chunk_perm = torch.randperm(len(chunks), generator=g)
-        indices = []
-        for ci in chunk_perm:
-            indices.extend(chunks[ci])
+        full, tail = divmod(len(self), bs)
+        perm = torch.randperm(full + int(tail > 0), generator=g)
+        chunks = self._sorted_indices[: full * bs].view(full, bs)
+        if tail:
+            split = int((perm == full).nonzero().item())
+            runs = (perm[:split], perm[split + 1 :])
+        else:
+            runs = (perm,)
 
-        for idx in itertools.islice(indices, self.yielded, None):
-            self.yielded += 1
-            yield idx
+        skip = self.yielded
+        if skip < 0:
+            raise ValueError(f"yielded must be non-negative, got {skip}")
+        first_batch_end = skip + bs
+        for i, run in enumerate(runs):
+            if i == 1:
+                # The partial chunk separates the two runs of full chunks.
+                for idx in self._sorted_indices[full * bs + skip :].tolist():
+                    self._block_end += 1
+                    yield idx
+                skip = max(0, skip - tail)
+
+            if skip >= len(run) * bs:
+                skip -= len(run) * bs
+                continue
+            start, offset = divmod(skip, bs)
+            skip = 0
+            # Gather just the first chunk, then amortize the tensor and
+            # Python conversions over bounded blocks of sample indices.
+            block = max(1, 4096 // bs)
+            while start < len(run):
+                end = start + (1 if self.yielded < first_batch_end else block)
+                indices = torch.index_select(chunks, 0, run[start:end]).flatten()
+                # Pop in sample order without updating a Python counter for each ID.
+                pending = indices[offset:].tolist()
+                pending.reverse()
+                self._pending = pending
+                self._block_end += len(pending)
+                while pending:
+                    yield pending.pop()
+                start = end
+                offset = 0
 
     def __len__(self) -> int:
-        return len(self.sorted_indices)
+        return self._sorted_indices.numel()
