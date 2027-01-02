@@ -22,6 +22,9 @@ import torch
 
 from nemo_automodel.shared.utils import dtype_from_str
 
+# Count valid token-expert assignments, before any replicas are placed.
+DEFAULT_EPLB_MIN_ROUTES_PER_RANK = 16_384
+
 # Scalar MoEConfig fields accepted by model constructors via moe_overrides.
 MoEOverrides: TypeAlias = Mapping[str, bool | int | float | str | torch.dtype | None]
 

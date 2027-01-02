@@ -97,6 +97,7 @@ from nemo_automodel.components.checkpoint.utils import (
 from nemo_automodel.shared.embedding_padding import zero_embedding_row_
 from nemo_automodel.shared.import_utils import get_torch_version
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.training_step import reset_step_history
 
 if TYPE_CHECKING:
     from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -1166,6 +1167,8 @@ class Checkpointer:
             is_init_step
             and _should_dequantize_base_checkpoint(model_state.model[0], self.config.dequantize_base_checkpoint)
         )
+
+        reset_step_history(model_state.model)
 
         # Check if this model requires tensor merging (e.g., Mixtral with grouped experts)
         model_type = getattr(getattr(model_state.model[0], "config", None), "model_type", None)

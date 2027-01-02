@@ -31,7 +31,7 @@ from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import Replicate, Shard
 from torch.distributed.tensor.experimental import register_sharding
 
-from nemo_automodel.components.moe.config import NcclEpConfig
+from nemo_automodel.components.moe.config import DEFAULT_EPLB_MIN_ROUTES_PER_RANK, NcclEpConfig
 from nemo_automodel.shared.import_utils import safe_import, safe_import_from
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from nemo_automodel.shared.utils import dtype_from_str
@@ -718,6 +718,27 @@ class BackendConfig:
         nccl_ep: NCCL-EP settings; ``max_tokens_per_rank`` is required when selecting
             "nccl_ep". NCCL-EP sizes its own kernels and ignores ``dispatcher_num_sms``.
         mok: Mixture-of-Kittens tuning settings used when ``dispatcher="mok"``.
+        eplb_replicas: Temporary expert slots per EP rank for dynamic training load balancing.
+            Zero disables planning, transfers and placement state. CUDA training requires BF16, bias-free
+            torch_mm experts and a blocking flex dispatcher. Each planned visit uses its current routes.
+        eplb_trigger: "always" (default) plans every training forward using its current routes,
+            including the first visit. "history" selects visits using the previous step's load,
+            with a cold first step. Both modes reuse the visit's decision during activation recomputation.
+        eplb_planner: Registered current-route planner name. The default "ultraep" uses UltraEP's GPU
+            quota solver within one NVLink domain. "deepep" selects the DeepEP planner. External
+            planners can register additional names. Set eplb_replicas above zero to enable planning.
+        eplb_prewarm_grad_reductions: Prewarm DeepEP gradient-reduction width specializations at
+            pool setup using a small view of its communication storage. Defaults to False.
+        eplb_transport: Registered weight and gradient transport name. The default "deepep" uses DeepEP 2.6.
+            External transports can register additional names. UltraEP transport requires
+            its own planner and a single NVLink domain. With HybridEP dispatch this route needs the HybridEP
+            bindings for token communication and UltraEP for load balancing.
+        eplb_min_routes_per_rank: Only plan visits whose previous EP-wide mean number of
+            valid token-expert assignments per rank strictly exceeds this value. Zero removes
+            the traffic floor, leaving the imbalance check and replica limit in effect.
+        eplb_min_excess: Minimum number of routed expert rows by which the busiest rank must
+            exceed the mean in the same NVLink domain. Uses the previous optimizer step's
+            corresponding layer visit. Zero keeps the existing ratio and volume checks alone.
         dispatcher_share_token_dispatcher: Whether flex token dispatchers share a communication
             manager instance across MoE layers. NCCL-EP always keeps routing state layer-local.
         dispatcher_async_dispatch: Whether DeepEP/UCCL-EP dispatch and combine should return
@@ -849,6 +870,13 @@ class BackendConfig:
     nccl_ep: NcclEpConfig = field(default_factory=NcclEpConfig)
     te_grouped_tensor: bool = False
     dispatcher_num_sms: int = 20
+    eplb_replicas: int = 0
+    eplb_trigger: Literal["history", "always"] = "always"
+    eplb_planner: str = "ultraep"
+    eplb_transport: str = "deepep"
+    eplb_prewarm_grad_reductions: bool = False
+    eplb_min_routes_per_rank: int = DEFAULT_EPLB_MIN_ROUTES_PER_RANK
+    eplb_min_excess: int = 0
     dispatcher_share_token_dispatcher: bool = True
     dispatcher_async_dispatch: bool = False
     # HybridEP only, dynamic routing: after one blocking calibration dispatch per communication manager (one
@@ -1070,6 +1098,31 @@ class BackendConfig:
             )
         # The sync-free knobs only mean something to the HybridEP dispatcher; elsewhere the capacity factor
         # would silently switch off the empty-expert fallback the other dispatchers can hit.
+        if self.eplb_trigger not in ("history", "always"):
+            raise ValueError("eplb_trigger must be 'history' or 'always'")
+        if self.eplb_trigger == "always" and (
+            self.eplb_min_excess or self.eplb_min_routes_per_rank not in (0, DEFAULT_EPLB_MIN_ROUTES_PER_RANK)
+        ):
+            raise ValueError("Custom EPLB load thresholds require eplb_trigger='history'")
+        from nemo_automodel.components.moe.eplb import validate_eplb_backends
+
+        validate_eplb_backends(self.eplb_planner, self.eplb_transport)
+        if type(self.eplb_replicas) is not int or self.eplb_replicas < 0:
+            raise ValueError("eplb_replicas must be a non-negative integer")
+        if type(self.eplb_min_routes_per_rank) is not int or not 0 <= self.eplb_min_routes_per_rank < 2**31:
+            raise ValueError("eplb_min_routes_per_rank must be a non-negative int32 route count")
+        if type(self.eplb_min_excess) is not int or not 0 <= self.eplb_min_excess < 2**31:
+            raise ValueError("eplb_min_excess must be a non-negative int32 row count")
+        if self.eplb_min_excess and not self.eplb_replicas:
+            raise ValueError("eplb_min_excess requires eplb_replicas")
+        if self.eplb_replicas and (
+            self.experts != "torch_mm"
+            or self.dispatcher not in ("hybridep", "deepep", "uccl_ep", "nccl_ep")
+            or self.benchmark_static_routing
+            or self.dispatcher_async_dispatch
+            or self.dispatcher_capacity_factor is not None
+        ):
+            raise ValueError("eplb_replicas requires torch_mm and dynamic blocking flex dispatch")
         sync_free_requested = self.dispatcher_capacity_factor is not None or self.dispatcher_equal_token_counts
         if sync_free_requested and self.dispatcher != "hybridep":
             raise ValueError(

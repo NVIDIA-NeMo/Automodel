@@ -14,21 +14,27 @@
 
 """Run with torchrun on two SM90+ GPUs in an NCCL-EP-enabled container."""
 
+import argparse
 import logging
 import os
+from contextlib import nullcontext
 from datetime import timedelta
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 from torch.utils.checkpoint import checkpoint
 
 from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.moe.eplb_deepep import finalize_eplb
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.nccl_ep import finalize_nccl_ep
+from nemo_automodel.components.moe.parallelizer import _replay_eplb_placement_on_recompute
+from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
+from nemo_automodel.shared.training_step import begin_step
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +135,7 @@ def _check_case(experts, global_up, global_down, *, rank, world_size, case, chec
     logger.info("rank=%d case=%s checkpoint=%s: output, gradients, norm and update passed", rank, case, checkpointed)
 
 
-def _check_checkpoint_recompute(mesh, *, rank: int, world_size: int) -> None:
+def _check_checkpoint_recompute(mesh, *, rank: int, world_size: int, eplb: bool) -> None:
     """Compare gradients with and without non-reentrant recomputation at a realistic size.
 
     NCCL-EP backward reuses the forward's routing handle while recomputation
@@ -141,6 +147,7 @@ def _check_checkpoint_recompute(mesh, *, rank: int, world_size: int) -> None:
         mesh: One-dimensional EP device mesh.
         rank: EP rank.
         world_size: EP size.
+        eplb: Also exercise the optional DeepEP 2.6 replica kernels.
     """
     tokens, hidden_dim, top_k = 4096, 512, 4
     config = MoEConfig(
@@ -197,9 +204,117 @@ def _check_checkpoint_recompute(mesh, *, rank: int, world_size: int) -> None:
         torch.testing.assert_close(recomputed, eager, rtol=0, atol=0, msg=f"{name} gradients differ under recompute")
     logger.info("rank=%d case=recompute tokens=%d: gradients match without recomputation", rank, tokens)
 
+    finalize_nccl_ep()
+    if eplb:
+        _check_replication(mesh, config, global_up, global_down)
+
+
+def _check_replication(mesh: DeviceMesh, config: MoEConfig, up: torch.Tensor, down: torch.Tensor) -> None:
+    """Visit the same two-rank layer twice, changing the hot owner and replaying both visits."""
+    tokens = 8192
+    k = config.n_activated_experts
+    mask = torch.arange(tokens, device="cuda") != 0
+    hidden = torch.randn(tokens, config.dim, device="cuda", dtype=torch.bfloat16)
+    logits = torch.randn(tokens, config.n_routed_experts, device="cuda")
+    upstream = torch.randn_like(hidden)
+    targets = torch.stack([torch.arange(k, device="cuda") + v * (config.n_routed_experts // 2) for v in range(2)])
+    targets = targets[:, None, :].expand(-1, tokens, -1).contiguous()
+    handle = RouterReplay()
+    runs = []
+    for slots in (0, 2):
+        backend = BackendConfig(
+            dispatcher="nccl_ep",
+            experts="torch_mm",
+            nccl_ep={"max_tokens_per_rank": tokens},
+            attn="sdpa",
+            linear="torch",
+            eplb_replicas=slots,
+        )
+        experts = MoE(config, backend).experts.cuda().bfloat16()
+        experts.gate_and_up_projs = torch.nn.Parameter(distribute_tensor(up, mesh, [Shard(0)]))
+        experts.down_projs = torch.nn.Parameter(distribute_tensor(down, mesh, [Shard(0)]))
+        experts.init_token_dispatcher(mesh)
+        x = hidden.detach().requires_grad_()
+        scores = logits.detach().requires_grad_()
+        visits = []
+
+        def run_visit(x: torch.Tensor, scores: torch.Tensor, visit: int) -> torch.Tensor:
+            handle.visit = visit
+            probs, ids = replay_and_gather(handle, scores.softmax(-1), scores.topk(k).indices)
+            assert torch.equal(ids, targets[visit])
+            visits.append(visit)
+            return experts(x, mask, probs, ids)
+
+        replica_rows = []
+        if slots:
+            # A separate priming batch heats owner zero. The second measured visit changes the hot owner.
+            begin_step([experts])
+            assert not experts.balancer.enabled
+            prime_ids = torch.arange(k - 1, -1, -1, device="cuda").expand(tokens, k).contiguous()
+            with torch.no_grad():
+                for _ in range(2):
+                    experts(
+                        torch.zeros_like(hidden),
+                        torch.ones_like(mask),
+                        torch.full_like(prime_ids, 1 / k, dtype=torch.float32),
+                        prime_ids,
+                    )
+            begin_step([experts])
+            assert experts.balancer.enabled == [True, True]
+            dispatch = experts.token_dispatcher.token_permutation2
+
+            def count_replicas(**kwargs):
+                ids = kwargs["token_indices"]
+                used = (ids >= 0) & (ids.remainder(experts.balancer.stride) >= experts.balancer.local)
+                replica_rows.append((handle.visit, torch._C._current_graph_task_id() >= 0, used.sum().detach()))
+                return dispatch(**kwargs)
+
+            experts.token_dispatcher.token_permutation2 = count_replicas
+        with RouterReplay.replay([targets]):
+            context_fn = _replay_eplb_placement_on_recompute(experts, lambda: (nullcontext(), nullcontext()))
+            outputs = [
+                checkpoint(run_visit, x, scores, visit, use_reentrant=False, context_fn=context_fn)
+                for visit in range(2)
+            ]
+            ((outputs[0].float() - outputs[1].float()) * upstream).sum().backward()
+        assert sorted(visits) == [0, 0, 1, 1]
+        if slots:
+            assert len(experts.balancer.history) == 2
+            assert sorted((visit, recompute) for visit, recompute, _ in replica_rows) == [
+                (0, False),
+                (0, True),
+                (1, False),
+                (1, True),
+            ]
+            used = torch.stack([count for _, _, count in sorted(replica_rows, key=lambda row: row[:2])])
+            dist.all_reduce(used)
+            first, first_replay, second, second_replay = used.tolist()
+            assert first == first_replay > 0 and second == second_replay > 0
+            logger.info("Dynamic replication moved %s and %s routes. Recompute matched.", first, second)
+
+        assert scores.grad.count_nonzero() and not scores.grad[~mask].count_nonzero()
+        runs.append(
+            [
+                *outputs,
+                x.grad,
+                scores.grad,
+                experts.gate_and_up_projs.grad.to_local(),
+                experts.down_projs.grad.to_local(),
+            ]
+        )
+        finalize_nccl_ep()
+    for actual, reference in zip(runs[1], runs[0], strict=True):
+        # BF16 combine can add the same contributions in a different order.
+        error = (actual.float() - reference.float()).norm() / reference.float().norm()
+        assert error < 0.01, error
+    logger.info("EP replication with two R3 visits: outputs, inputs, live scores and owner gradients passed")
+
 
 def main() -> None:
     """Validate routed expert outputs and a training step on the EP group."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--eplb", action="store_true", help="Also verify DeepEP 2.6 load balancing with NCCL-EP")
+    args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("nccl", timeout=timedelta(minutes=5))
@@ -245,9 +360,10 @@ def main() -> None:
                 )
         # NCCL-EP keeps one configuration per process; rebuild it at the larger size.
         finalize_nccl_ep()
-        _check_checkpoint_recompute(mesh, rank=rank, world_size=world_size)
+        _check_checkpoint_recompute(mesh, rank=rank, world_size=world_size, eplb=args.eplb)
     finally:
         torch.cuda.synchronize()
+        finalize_eplb()
         finalize_nccl_ep()
         dist.destroy_process_group()
 

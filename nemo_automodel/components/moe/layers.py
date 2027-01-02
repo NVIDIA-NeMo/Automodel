@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 
 import torch
@@ -37,6 +40,40 @@ from nemo_automodel.components.moe.megatron.moe_utils import (
 )
 from nemo_automodel.components.moe.mok_experts import GroupedExpertsMoK
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
+
+
+@dataclass
+class _GateSACVisit:
+    gate: nn.Module
+    mode: AbstractContextManager
+    calls: int = 0
+
+
+_GATE_SAC: ContextVar[_GateSACVisit | None] = ContextVar("gate_sac", default=None)
+
+
+@contextmanager
+def bind_gate_sac(gate: nn.Module, mode: AbstractContextManager, *, forward: bool):
+    """Bind one independent visit and reject a completed forward that bypassed its gate."""
+    visit = _GateSACVisit(gate, mode)
+    token = _GATE_SAC.set(visit)
+    try:
+        yield
+        if forward and visit.calls != 1:
+            raise RuntimeError(f"Gate-scoped SAC expected one forward gate call, observed {visit.calls}")
+    finally:
+        _GATE_SAC.reset(token)
+
+
+@contextmanager
+def require_bound_gate_sac(gate: nn.Module, context: AbstractContextManager):
+    """Reject model checkpoint hooks that discard this frame's gate SAC binding."""
+    parent = _GATE_SAC.get()
+    with context:
+        visit = _GATE_SAC.get()
+        if visit is None or visit is parent or visit.gate is not gate:
+            raise RuntimeError("The model checkpoint context did not enter its gate SAC binding")
+        yield
 
 
 def sqrt_softplus_stable(scores: torch.Tensor) -> torch.Tensor:
@@ -315,6 +352,7 @@ class Gate(nn.Module):
             gate_precision (torch.dtype | None): Precision for gate computations (linear, softmax/sigmoid).
         """
         super().__init__()
+        self._gate_sac_enabled = False
         self.dim = config.dim
         self.n_experts = config.n_routed_experts
         self.topk = config.n_activated_experts
@@ -572,6 +610,21 @@ class Gate(nn.Module):
             indices: Integer tensor of shape [tokens, topk] with expert indices.
             aux_loss: Scalar auxiliary load-balancing loss, or None.
         """
+        scope = _GATE_SAC.get() if self._gate_sac_enabled else None
+        if scope is not None and scope.gate is self:
+            scope.calls += 1
+            if scope.calls != 1:
+                raise RuntimeError("Gate-scoped SAC does not support multiple gate calls in one checkpoint frame")
+            with scope.mode:
+                return self._gate_forward(x, token_mask, cp_mesh)
+        return self._gate_forward(x, token_mask, cp_mesh)
+
+    def _gate_forward(
+        self,
+        x: torch.Tensor,
+        token_mask: torch.Tensor,
+        cp_mesh: DeviceMesh | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         original_dtype = x.dtype
 
         if self.gate_precision is not None:

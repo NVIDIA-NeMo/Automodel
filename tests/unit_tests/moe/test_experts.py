@@ -51,6 +51,7 @@ requires_grouped_mm = pytest.mark.skipif(
 )
 
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.moe import eplb_deepep as lb
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.experts import (
     GroupedExperts,
@@ -1012,6 +1013,46 @@ class TestGroupedExpertsDeepEP:
         assert stabilized.dtype == torch.bfloat16
         assert _stabilize_empty_routing_probs_dtype(nonempty_probs, torch.bfloat16) is nonempty_probs
 
+    @pytest.mark.parametrize("minimum", [8_192, 16_384, 32_768])
+    @pytest.mark.parametrize("extra_tokens", [0, 1])
+    def test_eplb_bypasses_unreachable_threshold(self, moe_config, extra_tokens, local_eplb_pool, minimum):
+        """The NCCL-EP bound is shared by all ranks, including when actual row counts differ."""
+        moe_config.n_activated_experts = 4
+        backend = BackendConfig(
+            dispatcher="nccl_ep",
+            experts="torch_mm",
+            nccl_ep={"max_tokens_per_rank": minimum // 4 + extra_tokens},
+            eplb_trigger="history",
+            eplb_planner="deepep",
+            eplb_min_routes_per_rank=minimum,
+            eplb_replicas=2,
+        )
+        experts = GroupedExpertsDeepEP(moe_config, backend=backend, dispatcher_backend="nccl_ep")
+        mesh = _mock_eplb_mesh(2)
+        with patch("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher") as dispatcher:
+            experts.init_token_dispatcher(mesh)
+        assert (experts.balancer is not None) == bool(extra_tokens)
+        if experts.balancer is not None:
+            assert experts.balancer.min_routes_per_rank == minimum
+        assert dispatcher.call_args.kwargs["num_local_experts"] == moe_config.n_routed_experts // 2 + 2 * extra_tokens
+
+    def test_eplb_rejects_partially_frozen_experts_before_dispatch(self, moe_config):
+        backend = BackendConfig(dispatcher="hybridep", experts="torch_mm", eplb_replicas=2)
+        experts = GroupedExpertsDeepEP(moe_config, backend=backend, dispatcher_backend="hybridep")
+        experts.ep_size = 2
+        experts.n_routed_experts = moe_config.n_routed_experts
+        experts.token_dispatcher = Mock()
+        experts.balancer = Mock()
+        experts.down_projs.requires_grad_(False)
+        with pytest.raises(ValueError, match="Both expert projections"):
+            experts(
+                torch.empty(1, moe_config.dim),
+                torch.ones(1, dtype=torch.bool),
+                torch.ones(1, 1),
+                torch.zeros(1, 1, dtype=torch.long),
+            )
+        experts.balancer.route.assert_not_called()
+
     def test_grouped_experts_deepep_token_dispatcher_init(self, moe_config):
         """Test token dispatcher initialization."""
         experts = GroupedExpertsDeepEP(moe_config)
@@ -1270,10 +1311,12 @@ class TestGroupedExpertsDeepEP:
         ):
             torch.testing.assert_close(actual.grad, reference.grad)
 
-    def test_grouped_experts_provides_dispatcher_pipeline_runtime_initializers(self, moe_config):
+    @pytest.mark.parametrize("compact_idle", [False, True])
+    def test_grouped_experts_provides_dispatcher_pipeline_runtime_initializers(self, moe_config, compact_idle):
         moe_config.dtype = torch.float32
         experts = GroupedExpertsDeepEP(moe_config)
         initializer = object()
+        experts.owner_dispatcher = Mock() if compact_idle else None
         experts.token_dispatcher = Mock()
         experts.token_dispatcher.get_pipeline_runtime_initializers.return_value = (initializer,)
 
@@ -1281,6 +1324,7 @@ class TestGroupedExpertsDeepEP:
         experts.token_dispatcher.get_pipeline_runtime_initializers.assert_called_once_with(
             hidden_dim=moe_config.expert_dim,
             dtype=torch.bfloat16,
+            owner_dispatcher=experts.owner_dispatcher,
         )
 
     @pytest.mark.parametrize("train_router", [False, True])
@@ -4343,3 +4387,350 @@ class TestDispatcherRecomputeCacheKnob:
         experts.dispatcher_recompute_cache = "moe_tail"
         experts(*args[:4])
         assert deferred == [1]  # with no reader of the output the GEMM is skipped as before
+
+
+def _mock_eplb_mesh(size: int, rank: int = 0) -> Mock:
+    """Describe logical ranks and device type while keeping tensors on CPU."""
+    mesh = Mock(device_type="cuda")
+    mesh.size.return_value = mesh.get_group.return_value.size.return_value = size
+    mesh.get_local_rank.return_value = mesh.get_group.return_value.rank.return_value = rank
+    return mesh
+
+
+@pytest.fixture
+def local_eplb_pool(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Keep the real planner and placement metadata while replacing device transport."""
+
+    def make_pool(group: Mock, slots: int, up: tuple[int, int], down: tuple[int, int]) -> Mock:
+        return Mock(
+            weights=(torch.empty(0), torch.empty(0)),
+            host=torch.empty((group.size(), slots), dtype=torch.int32),
+            rank=group.rank(),
+            group_rank=group.rank(),
+            domain=group.size(),
+            index_dtype=torch.long,
+        )
+
+    factory = Mock(side_effect=make_pool)
+    monkeypatch.setattr(lb, "_pools", {})
+    monkeypatch.setattr(lb, "ReplicaPool", factory)
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda: SimpleNamespace(shared_memory_per_block_optin=232448)
+    )
+    return factory
+
+
+def _local_visit_balancer(local: int, slots: int = 1, equal_rows: bool = False) -> lb.VisitBalancer:
+    """Build the production balancer over the test pool."""
+    return lb.VisitBalancer(
+        _mock_eplb_mesh(2).get_group(),
+        local,
+        slots,
+        (2, 2),
+        (2, 2),
+        compact_idle=True,
+        alignment=1,
+        equal_token_counts=equal_rows,
+    )
+
+
+def test_pinned_eplb_placement_replays_each_visit_without_collectives(
+    moe_config: MoEConfig,
+    local_eplb_pool: Mock,
+) -> None:
+    """A cold visit and a planned visit replay their own IDs and placement."""
+    from contextlib import nullcontext
+
+    from nemo_automodel.components.moe.experts import _route_with_eplb
+    from nemo_automodel.components.moe.parallelizer import _replay_eplb_placement_on_recompute
+
+    backend = BackendConfig(
+        experts="torch_mm",
+        dispatcher="hybridep",
+        eplb_replicas=1,
+        eplb_trigger="history",
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend)
+    balancer = _local_visit_balancer(4)
+    experts.balancer = balancer
+    ids = torch.tensor([[0, 1], [2, 3]])
+    mask = torch.tensor([True, False])
+    planned = torch.tensor([[0, 4], [-1, -1]])
+    mapping = torch.tensor([[1], [-1]], dtype=torch.int32)
+    plan = balancer.pool.buffer.lb_get_redundancy_mapping
+    plan.return_value = planned, mapping
+    balancer.enabled = [False, True]
+    record, replay = _replay_eplb_placement_on_recompute(experts, lambda: (nullcontext(), nullcontext()))()
+    with record:
+        cold = _route_with_eplb(balancer, ids, mask)
+        balancer.observe(0, torch.zeros(4, dtype=torch.int32), None, ids.numel())
+        hot = _route_with_eplb(balancer, ids, mask)
+    assert cold[0] is ids and cold[1] is None
+    assert hot[0] is planned and isinstance(hot[1], lb.Placement)
+    torch.testing.assert_close(plan.call_args.args[0], torch.tensor([[0, 1], [-1, -1]]))
+    with replay:
+        assert _route_with_eplb(balancer, ids, mask) is cold
+        assert _route_with_eplb(balancer, ids, mask) is hot
+    plan.assert_called_once()
+
+
+@pytest.mark.parametrize("has_callback", [False, True])
+@pytest.mark.parametrize("cache_hit", [False, True])
+def test_eplb_moe_tail_defers_both_groups_only_without_callback(
+    moe_config: MoEConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    local_eplb_pool: Mock,
+    has_callback: bool,
+    cache_hit: bool,
+) -> None:
+    """The real placement skips the down projection only when nobody consumes its value."""
+    from nemo_automodel.components.moe import experts as experts_module
+
+    backend = BackendConfig(
+        experts="torch_mm",
+        dispatcher="hybridep",
+        eplb_replicas=1,
+        dispatcher_recompute_cache="moe_tail",
+        eplb_trigger="history",
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend)
+    x, mask, probs, ids, hidden, permuted_probs = TestGroupedExpertsDeepEP._prepare_forward_path(experts, 3)
+    local = moe_config.n_routed_experts
+    balancer = _local_visit_balancer(local)
+    experts.balancer = balancer
+    balancer.enabled = [True]
+    mapping = torch.tensor([[local], [-1]], dtype=torch.int32)
+    balancer.pool.buffer.lb_get_redundancy_mapping.return_value = ids, mapping
+    counts = torch.zeros(local + 1, dtype=torch.int32)
+    counts[0], counts[-1] = 1, 2
+    experts.token_dispatcher.token_permutation2.return_value = hidden, counts, permuted_probs
+    experts.expert_activation = lambda y, p: y
+    calls = []
+
+    def projection(rows, weight, owner, replica, placement, index, pending, skip, pair):
+        assert pair is None
+        calls.append((index, placement.rows, placement.replicas, skip))
+        return rows
+
+    monkeypatch.setattr(lb._Projection, "apply", projection)
+    monkeypatch.setattr(experts_module, "hybridep_combine_output_cached", lambda: cache_hit)
+    out = experts(x.bfloat16(), mask, probs, ids, post_expert_output=torch.tanh if has_callback else None)
+    assert calls == [(0, 1, 1, False), (1, 1, 1, cache_hit and not has_callback)]
+    torch.testing.assert_close(out, hidden.tanh() if has_callback else hidden)
+
+
+@pytest.mark.parametrize(("equal_rows", "num_tokens"), [(True, 4), (True, 5), (False, 4)])
+def test_hybridep_no_transfer_dispatch(
+    moe_config: MoEConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    local_eplb_pool: Mock,
+    equal_rows: bool,
+    num_tokens: int,
+) -> None:
+    """Use the matching owner dispatch and combine, including padding and short visits."""
+    from nemo_automodel.components.moe import experts as experts_module
+
+    backend = BackendConfig(
+        experts="torch_mm",
+        dispatcher="hybridep",
+        eplb_replicas=2,
+        dispatcher_equal_token_counts=equal_rows,
+        eplb_trigger="history",
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend, dispatcher_backend="hybridep")
+    args = TestGroupedExpertsDeepEP._prepare_forward_path(experts, num_tokens)
+    experts.owner_dispatcher = experts.token_dispatcher
+    experts.token_dispatcher = Mock()
+    balancer = _local_visit_balancer(moe_config.n_routed_experts, 2, equal_rows)
+    experts.balancer = balancer
+    # A previously hot visit at the traffic limit must stay on the compact owner layout.
+    short = equal_rows and num_tokens <= 4
+    balancer.enabled = [short]
+    args[1][-1] = False
+    balancer.min_routes_per_rank = 4 * moe_config.n_activated_experts
+    monkeypatch.setattr(experts_module, "_torch_mm_experts_fwd", lambda x, *a, **k: x)
+    experts(*args[:4])
+    balancer.pool.buffer.lb_get_redundancy_mapping.assert_not_called()
+    assert (balancer.history == [None]) == short
+    experts.token_dispatcher.token_permutation2.assert_not_called()
+    experts.token_dispatcher.token_unpermutation.assert_not_called()
+    experts.owner_dispatcher.token_permutation2.assert_called_once()
+    experts.owner_dispatcher.token_unpermutation.assert_called_once()
+    assert (experts.owner_dispatcher.token_permutation2.call_args.kwargs["token_indices"][-1] == -1).all()
+
+
+def test_hybridep_aligned_placement_does_not_add_replicas(
+    moe_config: MoEConfig,
+    local_eplb_pool: Mock,
+) -> None:
+    """Keep compact owner IDs cold and pad only the hot dispatcher's physical stride."""
+    moe_config.n_routed_experts = 128
+    backend = BackendConfig(
+        dispatcher="hybridep",
+        experts="torch_mm",
+        eplb_replicas=2,
+        dispatcher_hybridep_permute_fusion=False,
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend, dispatcher_backend="hybridep")
+    with patch("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher") as new:
+        experts.init_token_dispatcher(_mock_eplb_mesh(4, 1))
+    balancer = experts.balancer
+    assert balancer.slots == 2
+    ids = torch.tensor([0, 31, 32, 127, -1])
+    assert balancer.owner_ids(ids) is ids
+    # Vendor IDs use 32 owners + 2 replicas. HybridEP's row stride is 36.
+    assert balancer.layout[[0, 31, 32, 33, 34, 133, -1]].tolist() == [0, 31, 32, 33, 36, 139, -1]
+    assert [c.kwargs["num_local_experts"] for c in new.call_args_list] == [36, 32]
+    assert [c.kwargs["max_num_local_experts"] for c in new.call_args_list] == [36, 36]
+
+
+@pytest.mark.parametrize(
+    ("local", "slots", "max_local", "width", "compact"),
+    [(3, 2, 3, 8, False), (3, 1, 3, 4, False), (14, 2, 17, 20, False), (16, 2, 17, 20, True)],
+)
+@pytest.mark.parametrize("fused", [False, True])
+def test_hybridep_global_stride_and_owner_eligibility(
+    moe_config: MoEConfig,
+    local_eplb_pool: Mock,
+    local: int,
+    slots: int,
+    max_local: int,
+    width: int,
+    compact: bool,
+    fused: bool,
+) -> None:
+    """Size the global allocation for the widest layer before the first dispatch."""
+    moe_config.n_routed_experts = local * 2
+    config = BackendConfig(
+        dispatcher="hybridep",
+        experts="torch_mm",
+        eplb_replicas=slots,
+        dispatcher_hybridep_permute_fusion=fused,
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=config, dispatcher_backend="hybridep")
+    with patch("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher") as dispatcher:
+        experts.init_token_dispatcher(_mock_eplb_mesh(2, 1), max_num_local_experts=max_local)
+    assert all(c.kwargs["max_num_local_experts"] == width for c in dispatcher.call_args_list)
+    assert experts.balancer.compact_idle == compact
+    assert (experts.owner_dispatcher is not None) == compact
+
+
+def test_hybridep_loop_replays_active_idle_dispatcher_pairs(
+    moe_config: MoEConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    local_eplb_pool: Mock,
+) -> None:
+    """Three visits replay their physical IDs and dispatcher choices in reverse call order."""
+    from contextlib import nullcontext
+
+    from nemo_automodel.components.moe import experts as experts_module
+    from nemo_automodel.components.moe.parallelizer import _replay_eplb_placement_on_recompute
+
+    backend = BackendConfig(
+        experts="torch_mm",
+        dispatcher="hybridep",
+        eplb_replicas=2,
+        eplb_trigger="history",
+        eplb_planner="deepep",
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend)
+    x, mask, p, ids, hidden, scores = TestGroupedExpertsDeepEP._prepare_forward_path(experts, 2)
+    wide = experts.token_dispatcher
+    owner = Mock()
+    owner.token_permutation2.return_value = wide.token_permutation2.return_value
+    owner.token_unpermutation.side_effect = lambda y: y
+    experts.owner_dispatcher = owner
+    local = moe_config.n_routed_experts
+    balancer = _local_visit_balancer(local, 2)
+    experts.balancer = balancer
+    balancer.enabled = [True, False, True]
+    counts = torch.zeros(local + 2, dtype=torch.int32)
+    counts[0], counts[local] = 1, 1
+    wide.token_permutation2.return_value = hidden, counts, scores
+    mapping = torch.tensor([[local, -1], [-1, -1]], dtype=torch.int32)
+    plan = balancer.pool.buffer.lb_get_redundancy_mapping
+    plan.side_effect = [(ids + 1, mapping), (ids + 2, mapping)]
+    calls = Mock()
+    calls.attach_mock(wide.token_unpermutation, "wide")
+    calls.attach_mock(owner.token_unpermutation, "owner")
+    monkeypatch.setattr(experts_module, "_torch_mm_experts_fwd", lambda value, *a, **kw: value)
+    experts.expert_activation = lambda y, p: y
+    placements = []
+
+    def projection(rows, weight, owner_offsets, replica_offsets, placement, index, pending, skip, pair):
+        assert pair is None
+        if index == 0:
+            placements.append(placement)
+            if pending is not None:
+                pending.wait()
+                placement.copies = (torch.empty(0), torch.empty(0))
+        return rows
+
+    monkeypatch.setattr(lb._Projection, "apply", projection)
+    contexts = [
+        _replay_eplb_placement_on_recompute(experts, lambda: (nullcontext(), nullcontext()))() for _ in range(3)
+    ]
+    for record, _ in contexts:
+        with record:
+            experts(x.bfloat16(), mask, p, ids)
+    # Re-enter the recipe's replay contexts with the same graph-task signal as checkpoint backward.
+    with patch.object(torch._C, "_current_graph_task_id", return_value=0):
+        for _, replay in reversed(contexts):
+            with replay:
+                experts(x.bfloat16(), mask, p, ids)
+    assert plan.call_count == 2
+    assert balancer.pool.buffer.lb_prefetch_weights.call_count == 2
+    assert len(balancer.history) == 3
+    assert placements[0] is placements[3] and placements[1] is placements[2] and placements[0] is not placements[1]
+    assert [record[0] for record in calls.mock_calls] == ["wide", "owner", "wide"] * 2
+    for actual, offset in zip(wide.token_permutation2.call_args_list, (1, 2, 2, 1), strict=True):
+        torch.testing.assert_close(actual.kwargs["token_indices"], ids + offset)
+
+
+def test_eplb_rejects_cpu_mesh_only_when_replication_requested(
+    moe_config: MoEConfig,
+) -> None:
+    """A plain dispatcher supports CPU construction; GPU EPLB fails before loading DeepEP."""
+    mesh = _mock_eplb_mesh(2)
+    mesh.device_type = "cpu"
+    for slots in (0, 1):
+        config = BackendConfig(dispatcher="hybridep", experts="torch_mm", eplb_replicas=slots)
+        experts = GroupedExpertsDeepEP(moe_config, backend=config, dispatcher_backend="hybridep")
+        with patch("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher") as dispatcher:
+            if slots:
+                with pytest.raises(ValueError, match="CUDA expert-parallel mesh"):
+                    experts.init_token_dispatcher(mesh)
+                dispatcher.assert_not_called()
+            else:
+                experts.init_token_dispatcher(mesh)
+                dispatcher.assert_called_once()
+                assert experts.balancer is None
+
+
+def test_eplb_configured_traffic_cutoff(moe_config: MoEConfig, local_eplb_pool: Mock) -> None:
+    """The static shortcut and the next visit use the configured number of routes."""
+    dispatcher = "hybridep"
+    moe_config.n_routed_experts = 128
+    backend = BackendConfig(
+        experts="torch_mm",
+        dispatcher=dispatcher,
+        dispatcher_equal_token_counts=True,
+        eplb_replicas=4,
+        eplb_trigger="history",
+        eplb_planner="deepep",
+        eplb_min_routes_per_rank=8_192,
+    )
+    experts = GroupedExpertsDeepEP(moe_config, backend=backend, dispatcher_backend=dispatcher)
+    with (
+        patch("nemo_automodel.components.moe.experts.MoEFlexTokenDispatcher"),
+    ):
+        experts.init_token_dispatcher(_mock_eplb_mesh(4, 1))
+    balancer = experts.balancer
+    assert balancer.min_routes_per_rank == 8_192
+    assert balancer._short_visit(8_192)
+    assert not balancer._short_visit(8_193)

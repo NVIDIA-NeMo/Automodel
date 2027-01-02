@@ -636,6 +636,8 @@ class GroupedExpertsDeepEPLoRA(GroupedExpertsDeepEP):
         lora_A_init_method: LoraAInitMethod | str = "xavier",
         lora_dtype: torch.dtype | str | None = None,
     ) -> None:
+        if orig_module.eplb_replicas:
+            raise ValueError("EPLB does not support routed expert LoRA adapters")
         # Preserve the existing base storage, including its dtype and device.
         with torch.device("meta"):
             super().__init__(

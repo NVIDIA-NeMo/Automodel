@@ -131,6 +131,33 @@ def single_rank_gloo():
         dist.destroy_process_group()
 
 
+def test_non_pp_kd_commits_step_history_once_before_microbatches(single_rank_gloo):
+    """The same student observes the previous step only after both microbatches."""
+    from nemo_automodel.shared.training_step import register_step_hook
+
+    model = nn.Linear(1, 1)
+    device_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("tp",))
+    recipe = _make_recipe(model, device_mesh, None)
+    history = []
+    steps = []
+
+    def commit(modules, reset):
+        assert modules == [model] and not reset
+        steps.append(tuple(history))
+        history.clear()
+
+    def train_microbatch(i, batch, **kwargs):
+        history.append(i)
+        return torch.tensor(1.0), torch.tensor(0.75), torch.tensor(0.25)
+
+    register_step_hook(model, commit)
+    recipe._forward_backward_step = train_microbatch
+    for _ in range(3):
+        recipe._run_train_optim_step([{"labels": torch.tensor([[1, 2]])}] * 2, max_grad_norm=None)
+    assert steps == [(), (0, 1), (0, 1)]
+    assert history == [0, 1]
+
+
 def test_llm_kd_non_pp_step_clips_gradients_across_device_meshes(single_rank_gloo):
     """The non-PP KD step clips mixed EP and DP DTensor gradients together."""
     expert_mesh = DeviceMesh("cpu", torch.tensor([0]), mesh_dim_names=("ep",))
