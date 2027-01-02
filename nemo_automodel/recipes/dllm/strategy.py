@@ -1912,11 +1912,11 @@ class LafaStrategy(DLLMStrategy):
         """Return the loss components summed over the micro-batches since the last call on this rank, and reset them.
 
         Raises:
-            RuntimeError: If no training micro-batch has run since the last call.
+            RuntimeError: If no micro-batch has run since the last call.
         """
         sums, self._loss_sums = self._loss_sums, None
         if sums is None:
-            raise RuntimeError("No Lafa training micro-batch has run since the loss components were last taken.")
+            raise RuntimeError("No Lafa micro-batch has run since the loss components were last taken.")
         return sums
 
     def forward_backward(
@@ -1942,8 +1942,7 @@ class LafaStrategy(DLLMStrategy):
             num_diffusion_tokens: The step's flow tokens over every micro-batch and data-parallel rank.
             num_ar_tokens: The step's AR tokens likewise; None divides the AR loss by the micro-batch's own.
             num_batches: Micro-batches in the step.
-            is_train: Run self-conditioning, the backward and the warper update, and record the loss components;
-                False for validation.
+            is_train: Run self-conditioning, the backward and the warper update; False for validation.
         """
         settings = self._settings()
         loss_fn = self._loss_fn
@@ -2001,8 +2000,8 @@ class LafaStrategy(DLLMStrategy):
             )
             loss_buffer.append(losses.total_loss.detach().clone())
             recipe._dllm_loss_buffer.append(losses.dllm_loss)
+            self._loss_sums = add_loss_sums(self._loss_sums, losses)
             if is_train:
-                self._loss_sums = add_loss_sums(self._loss_sums, losses)
                 (losses.total_loss * recipe._get_dp_group_size(include_cp=True)).backward()
                 # After the backward, so the estimation forwards do not add to the autograd graph's memory.
                 update_time_warper(

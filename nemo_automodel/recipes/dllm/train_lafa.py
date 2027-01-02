@@ -41,6 +41,7 @@ each micro-batch. The recipe keeps what outlives a micro-batch:
   sample's noise and times do not depend on the parallel topology and a resumed run draws the same;
 - Lafa's losses in each step's metrics, next to ``loss`` and ``dllm_loss``: ``flow_ce_loss``, and ``ar_loss`` and
   ``denoise_mse_loss`` when they are on;
+- the validation loss, which divides each of those losses by its own token count over the whole validation set;
 - the warp start step the run resolved, in the ``config.yaml`` of its checkpoints, which the export reads.
 
 Usage: ``automodel <config.yaml>`` with ``recipe: LafaSFTRecipe``.
@@ -49,9 +50,11 @@ Usage: ``automodel <config.yaml>`` with ``recipe: LafaSFTRecipe``.
 from __future__ import annotations
 
 import logging
+import math
 import os
 
 import torch
+from torch.utils.data import DataLoader
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
 from nemo_automodel.components.config.loader import ConfigNode
@@ -62,6 +65,7 @@ from nemo_automodel.components.models.lafa.settings import LafaStepSettings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.models.lafa.warper_file import find_starting_warper
 from nemo_automodel.components.training.ema import EMAManager
+from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.recipes._typed_config import RecipeConfig
 from nemo_automodel.recipes.dllm.lafa_settings import read_step_settings
 from nemo_automodel.recipes.dllm.strategy import LafaStrategy
@@ -309,6 +313,77 @@ class LafaSFTRecipe(DiffusionLMSFTRecipe):
         totals = self._dp_allreduce(torch.stack(list(components.values())), include_cp=True).tolist()
         sample.metrics.update(zip(components, totals, strict=True))
         return sample
+
+    @torch.no_grad()
+    def _run_validation_epoch(self, val_dataloader: DataLoader) -> MetricsSample:
+        """Run one validation pass, dividing each of Lafa's losses by its own token count over the whole set.
+
+        The parent weights each batch's total loss by its flow tokens, which drops the AR loss of a batch whose answers
+        fill no block. Here each loss is summed over the batches and data-parallel ranks first. A loss without tokens
+        is left out of ``val_loss``, with a warning; with nothing left it is NaN, which never becomes ``LOWEST_VAL``.
+
+        Args:
+            val_dataloader: Micro-batch dicts whose ``input_ids`` and ``loss_mask`` are Tensors of shape
+                [batch, sequence].
+
+        Returns:
+            The step's validation metrics; ``num_label_tokens`` is the flow-token count.
+        """
+        strategy = self.dllm_strategy
+        if not isinstance(strategy, LafaStrategy):
+            raise ValueError(f"LafaSFTRecipe trains with dllm.mode lafa, got {self.dllm_mode!r}.")
+        device = self.dist_env.device
+        # flow cross-entropy, AR and denoising sums, then flow and AR token counts
+        totals = torch.zeros(5, dtype=torch.float64, device=device)
+        with ScopedRNG(seed=1, ranked=True):
+            for model in self.model_parts:
+                model.eval()
+            for batch in val_dataloader:
+                num_flow_tokens, num_ar_tokens = strategy.pre_step(self, [batch])
+                # Divided by 1, so the losses come back as sums over the tokens.
+                strategy.forward_backward(
+                    self,
+                    0,
+                    batch,
+                    loss_buffer=[],
+                    num_diffusion_tokens=1,
+                    num_ar_tokens=1,
+                    num_batches=1,
+                    is_train=False,
+                )
+                sums = strategy.take_loss_sums()
+                for index, value in enumerate(sums):
+                    if value is not None:
+                        totals[index] += value.to(device)
+                totals[3] += num_flow_tokens
+                totals[4] += num_ar_tokens
+        self._dllm_loss_buffer.clear()
+        flow_ce, ar, mse, flow_tokens, ar_tokens = self._dp_allreduce(totals, include_cp=True).tolist()
+
+        loss_fn = self.dllm_loss_fn
+        terms = []
+        if flow_tokens:
+            flow_ce_weight = loss_fn.flow_ce_weight if loss_fn.flow_ce_enable else 0.0
+            terms.append((flow_ce_weight * flow_ce + loss_fn.denoise_mse_weight * mse) / flow_tokens)
+        if loss_fn.ar_loss and ar_tokens:
+            terms.append(loss_fn.ar_loss_weight * ar / ar_tokens)
+        if not terms:
+            logger.warning("The validation set has nothing to score, so val_loss is NaN.")
+        elif not flow_tokens:
+            logger.warning(
+                "The validation set has no complete block of answer tokens, so val_loss is the AR loss alone."
+            )
+        return MetricsSample(
+            step=self.step_scheduler.step,
+            epoch=self.step_scheduler.epoch,
+            metrics={
+                "val_loss": sum(terms) if terms else math.nan,
+                "lr": self.optimizer[0].param_groups[0]["lr"],
+                "num_label_tokens": int(flow_tokens),
+                "mem": torch.cuda.max_memory_allocated() / 1024**3,
+            },
+        )
+
 
 def main(config_path: str | None = None) -> None:
     """Train from the command line. ``automodel <config.yaml>`` runs this file when it starts several processes.

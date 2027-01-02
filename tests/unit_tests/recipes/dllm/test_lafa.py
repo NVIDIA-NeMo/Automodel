@@ -535,7 +535,7 @@ def test_times_follow_the_time_warper_once_it_starts():
         assert (drawn >= 1 - (position + 1) / BLOCK - 1e-6).all() and (drawn <= 1 - position / BLOCK + 1e-6).all()
 
 
-def test_validation_does_not_self_condition_or_record_components():
+def test_validation_does_not_self_condition():
     model = _model(SELF_COND)
     # The coin is up at this step.
     recipe = _recipe(model, step=SELF_COND_METADATA["global_step"])
@@ -545,8 +545,6 @@ def test_validation_does_not_self_condition_or_record_components():
     _embedded_times(recipe, model, _batch(SELF_COND))
 
     assert len(passes) == 1
-    with pytest.raises(RuntimeError, match="No Lafa training micro-batch"):
-        recipe.dllm_strategy.take_loss_sums()
 
 
 def _bare_recipe(model: torch.nn.Module, dllm: dict[str, object] | None = None) -> LafaSFTRecipe:
@@ -780,6 +778,102 @@ def test_sample_generators_are_seeded_by_step_row_and_stream():
     step_three = seeds()
     recipe.step_scheduler.step = 4
     assert not set(step_three) & set(seeds())
+
+
+def _answers(counts: list[int]) -> dict[str, torch.Tensor]:
+    """A batch of shape [len(counts), 16]: a prompt of 4 positions, then ``counts[row]`` answer positions."""
+    generator = torch.Generator().manual_seed(len(counts) + sum(counts))
+    input_ids = torch.randint(0, 20, (len(counts), 16), generator=generator)
+    loss_mask = torch.zeros_like(input_ids)
+    for row, count in enumerate(counts):
+        loss_mask[row, 4 : 4 + count] = 1
+    return {"input_ids": input_ids, "loss_mask": loss_mask}
+
+
+def _fixed_draw(input_ids: torch.Tensor, generators: list[torch.Generator], *, step: int) -> LafaFlowDraw:
+    """No noise and t = 0.5 everywhere, so a loss does not depend on how rows are batched."""
+    return LafaFlowDraw(noise=torch.zeros(*input_ids.shape, REFERENCE["noise"].shape[-1]), t=torch.full(input_ids.shape, 0.5))
+
+
+def _validation_recipe(ar_loss: bool, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    cfg = {**DLLM_CFG, "ar_loss": ar_loss, "ar_loss_weight": 0.5, "denoise_mse_weight": 0.25}
+    recipe = _recipe(_model(REFERENCE), step=0, dllm_cfg=cfg)
+    recipe.dllm_strategy.sample_flow = _fixed_draw
+    recipe.step_scheduler.epoch = 0
+    recipe.optimizer = [SimpleNamespace(param_groups=[{"lr": 0.0}])]
+    recipe._dp_allreduce = lambda tensor, include_cp=False: tensor
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *args, **kwargs: 0)
+    return recipe
+
+
+def _expected_val_loss(recipe: SimpleNamespace, batches: list[dict[str, torch.Tensor]]) -> float:
+    """Each loss summed over every batch and divided by its own token count, computed from the logits."""
+    loss_fn, model = recipe.dllm_loss_fn, recipe.model_parts[0]
+    flow_sum = mse_sum = ar_sum = 0.0
+    flow_tokens = ar_tokens = 0
+    for batch in batches:
+        input_ids, answers = batch["input_ids"], batch["loss_mask"].bool()
+        draw = _fixed_draw(input_ids, [], step=0)
+        with torch.no_grad():
+            output = model.eval()(input_ids, answers, t=draw.t, noise=draw.noise, expected_embeddings=True)
+        length = input_ids.shape[1]
+        flow = lafa_flow_mask(answers, BLOCK)
+        log_probs = output.logits[:, length:].float().log_softmax(-1)
+        flow_sum -= log_probs.gather(-1, input_ids[..., None])[..., 0][flow].sum().item()
+        error = (output.expected_embeddings - output.clean_embeddings).float().pow(2).sum(-1)
+        mse_sum += error[flow].sum().item()
+        clean = output.logits[:, : length - 1].float().log_softmax(-1)
+        ar_sum -= clean.gather(-1, input_ids[:, 1:, None])[..., 0][answers[:, 1:]].sum().item()
+        flow_tokens += int(flow.sum())
+        ar_tokens += int(answers[:, 1:].sum())
+    total = 0.0
+    if flow_tokens:
+        total += (loss_fn.flow_ce_weight * flow_sum + loss_fn.denoise_mse_weight * mse_sum) / flow_tokens
+    if loss_fn.ar_loss:
+        total += loss_fn.ar_loss_weight * ar_sum / ar_tokens
+    return total
+
+
+@pytest.mark.parametrize(
+    "batches",
+    [
+        pytest.param([[2, 3], [1, 2]], id="short_only"),
+        pytest.param([[2, 3], [9, 12]], id="short_and_long_apart"),
+        pytest.param([[2, 9], [3, 12]], id="short_and_long_together"),
+        pytest.param([[2, 3, 9, 12]], id="one_batch"),
+    ],
+)
+def test_validation_divides_each_loss_by_its_own_token_count(batches, monkeypatch, caplog):
+    recipe = _validation_recipe(True, monkeypatch)
+    batches = [_answers(counts) for counts in batches]
+
+    metrics = LafaSFTRecipe._run_validation_epoch(recipe, batches).metrics
+
+    assert metrics["val_loss"] == pytest.approx(_expected_val_loss(recipe, batches), rel=1e-5)
+    assert metrics["val_loss"] > 0
+    flow_tokens = sum(int(lafa_flow_mask(b["loss_mask"].bool(), BLOCK).sum()) for b in batches)
+    assert metrics["num_label_tokens"] == flow_tokens
+    assert ("no complete block" in caplog.text) == (flow_tokens == 0)
+
+
+@pytest.mark.parametrize("counts, ar_loss", [([2, 3], False), ([0, 0], True)])
+def test_validation_with_nothing_to_score_reports_nan(counts, ar_loss, monkeypatch, caplog):
+    recipe = _validation_recipe(ar_loss, monkeypatch)
+
+    metrics = LafaSFTRecipe._run_validation_epoch(recipe, [_answers(counts)]).metrics
+
+    assert np.isnan(metrics["val_loss"])
+    assert "nothing to score" in caplog.text
+
+
+def test_validation_leaves_no_losses_for_the_next_training_step(monkeypatch):
+    recipe = _validation_recipe(True, monkeypatch)
+
+    LafaSFTRecipe._run_validation_epoch(recipe, [_answers([9, 12])])
+
+    assert recipe._dllm_loss_buffer == []
+    with pytest.raises(RuntimeError, match="No Lafa micro-batch"):
+        recipe.dllm_strategy.take_loss_sums()
 
 
 def _spy_on_warper_updates(recipe: SimpleNamespace) -> list[tuple[int, int]]:

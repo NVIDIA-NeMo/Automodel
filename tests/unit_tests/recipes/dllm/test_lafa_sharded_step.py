@@ -26,6 +26,7 @@ where the recipe clips: nothing may reshard the model in between.
 """
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -36,7 +37,16 @@ from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
-from tests.unit_tests.recipes.dllm.test_lafa import DLLM_CFG, SELF_COND, SELF_COND_METADATA, _batch, _model, _recipe
+from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
+from tests.unit_tests.recipes.dllm.test_lafa import (
+    DLLM_CFG,
+    SELF_COND,
+    SELF_COND_METADATA,
+    _batch,
+    _fixed_draw,
+    _model,
+    _recipe,
+)
 
 pytestmark = pytest.mark.cpu_only
 
@@ -98,6 +108,24 @@ def _worker(rank: int, init_file: str) -> None:
         assert float(norm) == pytest.approx(float(single_norm), rel=1e-4)
         torch.testing.assert_close(recipe.time_warper.loss_ema, single.time_warper.loss_ema, atol=1e-5, rtol=1e-5)
         assert not torch.equal(single.time_warper.loss_ema, torch.ones_like(single.time_warper.loss_ema))
+
+        # Validation where one rank has no complete answer block scores as one process with both rows.
+        short = torch.zeros_like(whole_batch["loss_mask"][:1])
+        short[:, 4:6] = 1
+        validation = {**whole_batch, "loss_mask": torch.cat([short, whole_batch["loss_mask"][1:]])}
+        torch.cuda.max_memory_allocated = lambda *args, **kwargs: 0
+        losses = []
+        for each, batch in ((single, validation), (recipe, {k: v[rank : rank + 1] for k, v in validation.items()})):
+            each.step_scheduler.epoch = 0
+            each.optimizer = [SimpleNamespace(param_groups=[{"lr": 0.0}])]
+            each.dllm_strategy.sample_flow = _fixed_draw
+            each._dp_allreduce = (
+                (lambda tensor, include_cp=False: tensor)
+                if each is single
+                else (lambda tensor, include_cp=False: dist.all_reduce(tensor) or tensor)
+            )
+            losses.append(LafaSFTRecipe._run_validation_epoch(each, [batch]).metrics["val_loss"])
+        assert losses[1] == pytest.approx(losses[0], rel=1e-5) and losses[0] > 0
     finally:
         dist.destroy_process_group()
 
