@@ -26,6 +26,8 @@ from typing import TypedDict
 
 from transformers import PretrainedConfig
 
+from nemo_automodel.components.models.river1.flops import model_flops
+
 ConfigValue = bool | int | float | str | list["ConfigValue"] | dict[str, "ConfigValue"] | None
 
 
@@ -73,6 +75,7 @@ class River1Config(PretrainedConfig):
     """Configure local GQA, global MLA, latent experts, and n-gram memory."""
 
     model_type = "river_1"
+    flops_formula = staticmethod(model_flops)
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(

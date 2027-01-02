@@ -115,6 +115,8 @@ def test_released_checkpoint_layout_on_meta() -> None:
     assert state["layers.1.engram.table"].shape == (733337300, 160)
     assert state["layers.30.engram.table"].shape == (733351712, 160)
     assert state["layers.0.mlp.expert_mlp.w_gate"].shape == (1536, 4096, 2048)
+    assert state["layers.0.shared.1.w_gate"].shape == (8192, 4096)
+    assert state["layers.0.shared.1.w_down"].shape == (4096, 8192)
     assert state["layers.0.mlp.router"].dtype == torch.float32
     assert state["layers.1.mlp.router"].dtype == torch.bfloat16
     assert state["layers.30.mlp.router_bias"].dtype == torch.float32
@@ -167,8 +169,6 @@ def test_checkpoint_views_reach_model_storage():
         ("model.layers.0.mlp.moe.fc1_latent_proj.1.weight", "layers.0.mlp.latent_norm.weight", False),
         ("model.layers.0.mlp.moe.fc2_latent_proj.weight", "layers.0.mlp.w_latent_up", True),
         ("model.layers.0.mlp.moe.experts.down_projs", "layers.0.mlp.expert_mlp.w_down", False),
-        ("model.layers.0.shared.1.gate_proj.weight", "layers.0.shared.1.w_gate", True),
-        ("model.layers.1.shared.0.down_proj.weight", "layers.1.shared.0.w_down", True),
     ]
     state = {native: torch.empty(3, 5) for native, _, _ in mapping}
     views = adapter.to_hf(state)
@@ -187,6 +187,22 @@ def test_independent_expert_tensors_import_in_gate_up_order():
     up = gate + 123
     result = adapter.from_hf({"layers.3.mlp.expert_mlp.w_up": up, "layers.3.mlp.expert_mlp.w_gate": gate})
     torch.testing.assert_close(result["model.layers.3.mlp.moe.experts.gate_and_up_projs"], torch.cat((gate, up), -1))
+
+
+def test_shared_experts_merge_in_checkpoint_order():
+    adapter = River1StateDictAdapter(River1Config(), BackendConfig())
+    first, second = torch.arange(15.0).reshape(3, 5), torch.arange(15.0, 30).reshape(3, 5)
+    for role, merged in (("gate", torch.cat((first.T, second.T), 0)), ("down", torch.cat((first.T, second.T), 1))):
+        native = f"model.layers.3.mlp.moe.shared_experts.{role}_proj.weight"
+        released = {f"layers.3.shared.1.w_{role}": second, f"layers.3.shared.0.w_{role}": first}
+        torch.testing.assert_close(adapter.from_hf(released), {native: merged})
+        torch.testing.assert_close(adapter.to_hf({native: merged}), released)
+        parameter = torch.zeros_like(merged)
+        views = adapter.to_hf({native: parameter}, for_checkpoint_load=True)
+        for key, value in released.items():
+            views[key].copy_(value)
+        assert adapter.from_hf(views)[native] is parameter
+        torch.testing.assert_close(parameter, merged)
 
 
 def _distributed_storage(rank: int, rendezvous: str):

@@ -56,6 +56,7 @@ def _moe_config(*, enable_routing_replay: bool = False) -> River1Config:
         num_experts_per_token=2,
         expert_intermediate_size=8,
         latent_dim=4,
+        shared_expert_intermediate_size=6,
         gated_norm_sites=[],
         gated_norm_rank=4,
         enable_routing_replay=enable_routing_replay,
@@ -141,9 +142,8 @@ def test_routed_expert_forward_and_lora_update() -> None:
         mlp.norm.weight.fill_(1)
         moe.fc1_latent_proj[1].weight.fill_(1)
     read = torch.randn(2, 3, cfg.hidden_size)
-    actual, h = mlp(read)
+    actual = mlp(read)
     norm = F.rms_norm(read, (cfg.hidden_size,), eps=cfg.layer_norm_eps)
-    torch.testing.assert_close(h, norm)
     latent = F.rms_norm(norm @ moe.fc1_latent_proj[0].weight.T, (cfg.latent_dim,), eps=cfg.layer_norm_eps)
     scores = norm @ moe.gate.router
     chosen = scores.topk(2, dim=-1).indices
@@ -156,6 +156,12 @@ def test_routed_expert_forward_and_lora_update() -> None:
     all_outputs = torch.stack(expert_outputs, dim=-2)
     selected = all_outputs.gather(-2, chosen.unsqueeze(-1).expand(-1, -1, -1, cfg.latent_dim))
     expected = (selected * probs.unsqueeze(-1)).sum(-2) @ moe.fc2_latent_proj.weight.T
+    shared = moe.shared_experts
+    width = cfg.shared_expert_intermediate_size
+    for j in range(cfg.num_shared_experts):
+        rows = slice(j * width, (j + 1) * width)
+        hidden = F.silu(norm @ shared.gate_proj.weight[rows].T) * (norm @ shared.up_proj.weight[rows].T)
+        expected = expected + hidden @ shared.down_proj.weight[:, rows].T
     torch.testing.assert_close(actual, expected)
 
     peft = PeftConfig(target_modules=["experts"], dim=2, alpha=4, use_memory_efficient_lora=False)
@@ -166,7 +172,7 @@ def test_routed_expert_forward_and_lora_update() -> None:
     before = {k: v.detach().clone() for k, v in trainable.items()}
     for _ in range(2):
         optimizer.zero_grad()
-        mlp(read)[0].square().sum().backward()
+        mlp(read).square().sum().backward()
         optimizer.step()
     for k, param in trainable.items():
         assert param.grad is not None and param.grad.abs().sum() > 0
@@ -248,12 +254,14 @@ def _train_lora(rank: int, checkpoint: str, rendezvous: str) -> None:
                 (layer.moe.fc2_latent_proj, "mlp.w_latent_up"),
             ]:
                 torch.testing.assert_close(module.weight.full_tensor(), expected[prefix + key].T, rtol=0, atol=0)
-            for j, shared in enumerate(layer.shared):
-                for role in ("gate", "up", "down"):
-                    module = getattr(shared, role + "_proj")
-                    torch.testing.assert_close(
-                        module.weight.full_tensor(), expected[f"{prefix}shared.{j}.w_{role}"].T, rtol=0, atol=0
-                    )
+            shared = layer.moe.shared_experts
+            for role, module, axis in (
+                ("gate", shared.gate_proj, 0),
+                ("up", shared.up_proj, 0),
+                ("down", shared.down_proj, 1),
+            ):
+                merged = torch.cat([expected[f"{prefix}shared.{j}.w_{role}"].T for j in range(2)], dim=axis)
+                torch.testing.assert_close(module.weight.full_tensor(), merged, rtol=0, atol=0)
             assert all(
                 isinstance(p, DTensor) and p.placements == (Shard(0),)
                 for n, p in experts.named_parameters()
@@ -264,9 +272,7 @@ def _train_lora(rank: int, checkpoint: str, rendezvous: str) -> None:
         for i, layer in model.model.layers.items():
             prefix = f"model.layers.{i}."
             dense_names = ["mlp.moe.fc1_latent_proj.0", "mlp.moe.fc2_latent_proj"]
-            dense_names.extend(
-                f"shared.{j}.{role}_proj" for j in range(len(layer.shared)) for role in ("gate", "up", "down")
-            )
+            dense_names.extend(f"mlp.moe.shared_experts.{role}_proj" for role in ("gate", "up", "down"))
             wanted.update(
                 prefix + target + ".lora_" + side + ".weight" for target in dense_names for side in ("A", "B")
             )

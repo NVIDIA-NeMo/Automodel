@@ -24,6 +24,7 @@ from nemo_automodel.components.distributed import ModelParallelizer
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshAxisName, MeshContext
 from nemo_automodel.components.distributed.mesh_utils import get_flat_mesh
+from nemo_automodel.components.models.river1.backend import River1BackendConfig
 from nemo_automodel.components.models.river1.engram import River1Engram
 from nemo_automodel.components.models.river1.layers import River1FinalMHC, River1MHC
 from nemo_automodel.components.models.river1.moe import River1Gate
@@ -75,20 +76,38 @@ class River1ModelParallelizer(ModelParallelizer):
                 # PP stages have distinct parameters and must have distinct owner groups.
                 module.bind_owner_mesh(get_flat_mesh(mesh_context.device_mesh, MeshAxisName.DP_CP))
 
+    def _apply_moe(self, model: nn.Module, mesh_context: MeshContext) -> nn.Module:
+        from .model import River1ForCausalLM
+
+        if isinstance(model, River1ForCausalLM) and isinstance(model.backend, River1BackendConfig):
+            counts = model.backend.checkpoint_free_layers
+            if counts:
+                if len(counts) != mesh_context.pp_size:
+                    raise ValueError(
+                        f"checkpoint_free_layers needs one count per pipeline stage ({mesh_context.pp_size})"
+                    )
+                mesh = mesh_context.device_mesh
+                stage = mesh[MeshAxisName.PP].get_local_rank() if mesh is not None and mesh_context.pp_enabled else 0
+                layers = list(model.model.layers.values())
+                for layer in layers[max(0, len(layers) - counts[stage]) :]:
+                    layer._nemo_disable_activation_checkpointing = True
+        return super()._apply_moe(model, mesh_context)
+
     def _fully_shard_module(
         self,
-        module: nn.Module,
+        module: nn.Module | list[nn.Module],
         *,
         mesh: DeviceMesh,
         mp_policy: MixedPrecisionPolicy | None,
         offload_policy: OffloadPolicy | None = None,
         reshard_after_forward: bool | int | None = None,
         ignored_params: set[nn.Parameter] | None = None,
-    ) -> nn.Module:
+    ) -> nn.Module | list[nn.Module]:
         """Shard a unit, preserving callable FP32 leaves and existing Engram placement.
 
         Args:
-            module: FSDP unit selected by the dense or expert parallelizer.
+            module: FSDP unit selected by the dense or expert parallelizer, or the
+                controllers of all blocks that share one FP32 unit.
             mesh: FSDP mesh for ordinary parameters in this unit.
             mp_policy: Compute and reduction precision for ordinary parameters.
             offload_policy: Parameter and gradient offload settings.
@@ -100,6 +119,14 @@ class River1ModelParallelizer(ModelParallelizer):
             The module sharded in place.
         """
         fp32 = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32, cast_forward_inputs=False)
+        if isinstance(module, list):
+            return fully_shard(
+                module,
+                mesh=mesh,
+                mp_policy=fp32,
+                offload_policy=offload_policy,
+                reshard_after_forward=reshard_after_forward,
+            )
         for child in module.modules():
             if child is not module and _requires_fp32(child) and not isinstance(child, FSDPModule):
                 fully_shard(

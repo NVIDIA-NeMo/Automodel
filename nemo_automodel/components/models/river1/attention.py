@@ -31,8 +31,10 @@ from nemo_automodel.components.models.common.utils import BackendConfig
 from nemo_automodel.components.models.inkling2.context_parallel import gather_sequence
 from nemo_automodel.shared.import_utils import safe_import_from
 
+from . import fused
+from .backend import is_fused
 from .config import River1Config
-from .layers import River1MHC, River1NormGate, River1RMSNorm, River1ShortConv, river_rms_norm
+from .layers import River1MHC, River1NormGate, River1RMSNorm, River1ShortConv, gated_norm, river_rms_norm
 
 _HAS_VARLEN, varlen_attn = safe_import_from("torch.nn.attention.varlen", "varlen_attn")
 
@@ -169,6 +171,34 @@ def _ssmax(positions: torch.Tensor, docs: torch.Tensor, clipped: bool) -> torch.
     return base.pow(0.1)[:, :, None, None]
 
 
+@torch.no_grad()
+def batch_layout(positions: torch.Tensor, docs: torch.Tensor, config: River1Config) -> fused.BatchLayout:
+    """Build the metadata that every layer of the fused path reads for unsharded rows [B, L]."""
+    batch, length = docs.shape
+    same = docs[:, 1:] == docs[:, :-1]
+    steps = positions[:, 1:] - positions[:, :-1]
+    cuts = (~same).nonzero()
+    bad = (same & (steps != 1)).any().to(cuts.dtype).expand(1, 2)
+    # One host transfer per batch.
+    host = torch.cat((bad, cuts)).tolist()
+    if host[0][0]:
+        raise ValueError("River1 fused attention needs consecutive positions within a document")
+    offsets = sorted({row * length for row in range(batch + 1)} | {row * length + col + 1 for row, col in host[1:]})
+    angles = _rotary_angles(positions, config.rotary_dim, config.rope_theta).unsqueeze(-2)
+    return fused.BatchLayout(
+        segments=docs.int() if len(host) > 1 else None,
+        cu_seqlens=torch.tensor(offsets, dtype=torch.int32, device=docs.device),
+        max_length=max(b - a for a, b in zip(offsets, offsets[1:])),
+        cosine=angles.cos().float(),
+        sine=angles.sin().float(),
+        scale=(
+            _ssmax(positions, docs, config.global_ssmax_clipped)
+            if config.global_ssmax
+            else torch.ones(batch, length, 1, 1, device=docs.device)
+        ),
+    )
+
+
 class River1Attention(nn.Module):
     """Local windowed GQA and global projected MLA with exclusive attention."""
 
@@ -192,6 +222,8 @@ class River1Attention(nn.Module):
             raise ValueError("rotary_dim must be even and fit within each attention head")
         if self.num_heads % self.num_kv_heads:
             raise ValueError("num_heads must be divisible by num_kv_heads")
+        use_fused = is_fused(backend)
+        self.dense_attention: nn.Module | None = None
         self.te_attention: nn.Module | None = None
         if backend.attn == "te":
             available, DotProductAttention = safe_import_from(
@@ -212,10 +244,24 @@ class River1Attention(nn.Module):
                 window_size=(-1 if self.is_global else config.sliding_window - 1, 0),
                 softmax_scale=self.head_dim**-0.5,
             )
+            if use_fused:
+                # One document per row needs no offsets; the dense layout skips THD bookkeeping.
+                self.dense_attention = DotProductAttention(
+                    num_attention_heads=self.num_heads,
+                    kv_channels=self.head_dim,
+                    num_gqa_groups=self.num_kv_heads,
+                    attention_dropout=0.0,
+                    qkv_format="bshd",
+                    attn_mask_type="causal",
+                    window_size=(-1 if self.is_global else config.sliding_window - 1, 0),
+                    softmax_scale=self.head_dim**-0.5,
+                )
         h = config.hidden_size
         self.mhc = River1MHC(config, backend)
-        self.norm = River1RMSNorm(h, config.layer_norm_eps)
-        self.gated_norm = River1NormGate(h, config.gated_norm_rank) if "attention" in config.gated_norm_sites else None
+        self.norm = River1RMSNorm(h, config.layer_norm_eps, use_fused)
+        self.gated_norm = (
+            River1NormGate(h, config.gated_norm_rank, use_fused) if "attention" in config.gated_norm_sites else None
+        )
         query_width = self.num_heads * self.head_dim
         if config.use_lora_projections:
             self.q_proj = nn.Linear(h, query_width, bias=False)
@@ -249,17 +295,22 @@ class River1Attention(nn.Module):
         conv = self.sconv_c if self.is_mla else self.sconv_k
         conv.cp_mesh = cp_mesh
 
-    def forward(self, read: torch.Tensor, positions: torch.Tensor, docs: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, read: torch.Tensor, positions: torch.Tensor, docs: torch.Tensor, layout: fused.BatchLayout | None = None
+    ) -> torch.Tensor:
         """Compute the residual branch for this rank's contiguous query shard.
 
         Args:
             read: Floating mHC readout [batch, local_sequence, hidden_size].
             positions: Integer token positions [batch, global_sequence], increasing within each document.
             docs: Integer document IDs [batch, global_sequence], unique per document within each batch row.
+            layout: Metadata from :func:`batch_layout`; selects the fused path for unsharded rows.
 
         Returns:
             Projected attention output [batch, local_sequence, hidden_size] in the output projection dtype.
         """
+        if layout is not None:
+            return self._forward_fused(read, positions, docs, layout)
         c = self.config
         local_length = read.size(1)
         cp_rank = self.cp_mesh.get_local_rank() if self.cp_mesh is not None else 0
@@ -319,4 +370,54 @@ class River1Attention(nn.Module):
         exclusive = (y - coefficient * own).flatten(-3, -2)
         gate = (2 * torch.sigmoid(x @ self.attn_gate.to(x.dtype))).unsqueeze(-1)
         output = (exclusive * gate).flatten(-2)
+        return self.o_proj(output) if c.use_lora_projections else output @ self.w_o.to(x.dtype)
+
+    def _forward_fused(
+        self, read: torch.Tensor, positions: torch.Tensor, docs: torch.Tensor, layout: fused.BatchLayout
+    ) -> torch.Tensor:
+        """Unsharded attention with a shared layout and compiled per-head chains."""
+        c = self.config
+        x = gated_norm(read, self.norm, self.gated_norm)
+        q = (self.q_proj(x) if c.use_lora_projections else x @ self.w_q.to(x.dtype)).unflatten(
+            -1, (self.num_heads, self.head_dim)
+        )
+        source = x
+        if self.is_mla:
+            source = self.sconv_c(self.c_proj(x) if c.use_lora_projections else x @ self.w_c.to(x.dtype), docs, layout)
+        keys = self.k_proj(source) if c.use_lora_projections else source @ self.w_k.to(source.dtype)
+        if not self.is_mla:
+            keys = self.sconv_k(keys, docs, layout)
+        k = keys.unflatten(-1, (-1, self.head_dim))[:, :, : self.num_kv_heads]
+        v = self.v_proj(source) if c.use_lora_projections else source @ self.w_v.to(source.dtype)
+        v = v.unflatten(-1, (-1, self.head_dim))[:, :, : self.num_kv_heads]
+        if self.rotary_dim:
+            q, k = fused.compiled(fused.qk_rope)(q, k, layout.cosine, layout.sine, c.qk_norm_eps, c.qk_mult)
+        else:
+            q, k = fused.compiled(fused.qk_scale)(q, k, layout.scale, c.qk_norm_eps, c.qk_mult)
+        window = None if self.is_global else c.sliding_window
+        if self.dense_attention is not None and layout.segments is None:
+            y = self.dense_attention(q, k, v).view_as(q)
+        elif self.te_attention is not None:
+            y = self.te_attention(
+                q.flatten(0, 1),
+                k.flatten(0, 1),
+                v.flatten(0, 1),
+                cu_seqlens_q=layout.cu_seqlens,
+                cu_seqlens_kv=layout.cu_seqlens,
+                max_seqlen_q=layout.max_length,
+                max_seqlen_kv=layout.max_length,
+                pad_between_seqs=False,
+            ).view_as(q)
+        elif self.use_varlen and q.is_cuda:
+            y = _varlen_attention(q, k, v, positions, docs, 0, window)
+        else:
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                k.transpose(1, 2),
+                v.transpose(1, 2),
+                attn_mask=_visible(positions, docs, window),
+                enable_gqa=self.num_heads != self.num_kv_heads,
+            ).transpose(1, 2)
+        gate = x @ self.attn_gate.to(x.dtype)
+        output = fused.compiled(fused.exclusive_gate)(y, v, gate, c.exclusive_self_attention_eps)
         return self.o_proj(output) if c.use_lora_projections else output @ self.w_o.to(x.dtype)

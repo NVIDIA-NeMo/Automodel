@@ -14,14 +14,16 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import MLP, MoE
+from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.components.moe.router_replay import RouterReplay, replay_and_gather
 
+from . import fused
+from .backend import is_fused
 from .config import River1Config
-from .layers import River1MHC, River1NormGate, River1RMSNorm
+from .layers import River1MHC, River1NormGate, River1RMSNorm, gated_norm
 
 
-def river_moe_config(config: River1Config) -> MoEConfig:
+def river_moe_config(config: River1Config, *, fused_weighting: bool = False) -> MoEConfig:
     """Translate the released latent widths and routing semantics into native MoE settings."""
     return MoEConfig(
         dim=config.hidden_size,
@@ -30,7 +32,8 @@ def river_moe_config(config: River1Config) -> MoEConfig:
         moe_latent_size=config.latent_dim,
         n_routed_experts=config.num_experts,
         n_activated_experts=config.num_experts_per_token,
-        n_shared_experts=0,
+        n_shared_experts=config.num_shared_experts,
+        shared_expert_inter_dim=config.shared_expert_intermediate_size,
         n_expert_groups=1,
         n_limited_groups=1,
         train_gate=True,
@@ -39,7 +42,8 @@ def river_moe_config(config: River1Config) -> MoEConfig:
         score_func="sigmoid",
         norm_topk_prob=True,
         route_scale=config.router_combine_sum,
-        apply_router_weight_after_down=True,
+        # Bias-free SwiGLU is linear in the down projection, so weighting inside the activation is equivalent.
+        apply_router_weight_after_down=not fused_weighting,
         enable_routing_replay=config.enable_routing_replay,
     )
 
@@ -99,40 +103,39 @@ class _NormalizedProjection(nn.Sequential):
         return None
 
 
-class River1SharedExpert(MLP):
-    """Full-width SwiGLU expert applied to every token."""
-
-    def __init__(self, config: River1Config, backend: BackendConfig) -> None:
-        super().__init__(config.hidden_size, config.shared_expert_intermediate_size, backend.linear)
-
-
 class River1MLP(nn.Module):
-    """Normalize the mHC read and evaluate the latent routed feed-forward block."""
+    """Normalize the mHC read and evaluate the routed and shared feed-forward block."""
 
     def __init__(self, config: River1Config, layer_idx: int, backend: BackendConfig) -> None:
         super().__init__()
         self.mhc = River1MHC(config, backend)
-        self.norm = River1RMSNorm(config.hidden_size, config.layer_norm_eps)
+        self.fused = is_fused(backend)
+        self.norm = River1RMSNorm(config.hidden_size, config.layer_norm_eps, self.fused)
         self.gated_norm = (
-            River1NormGate(config.hidden_size, config.gated_norm_rank) if "mlp" in config.gated_norm_sites else None
+            River1NormGate(config.hidden_size, config.gated_norm_rank, self.fused)
+            if "mlp" in config.gated_norm_sites
+            else None
         )
-        self.moe = MoE(river_moe_config(config), backend, gate=River1Gate(config, layer_idx))
+        # Throughput runs replace the router: random weights route unevenly.
+        gate = None if backend.fake_balanced_gate else River1Gate(config, layer_idx)
+        self.moe = MoE(river_moe_config(config, fused_weighting=self.fused), backend, gate=gate)
         self.moe.fc1_latent_proj = _NormalizedProjection(
-            self.moe.fc1_latent_proj, River1RMSNorm(config.latent_dim, config.layer_norm_eps)
+            self.moe.fc1_latent_proj, River1RMSNorm(config.latent_dim, config.layer_norm_eps, self.fused)
         )
 
-    def forward(self, read: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Project normalized hidden states into expert space, route, and project back.
+    def forward(self, read: torch.Tensor) -> torch.Tensor:
+        """Normalize hidden states and sum the latent routed and full-width shared experts.
 
         Args:
             read: Tensor of shape [batch, sequence, hidden] read from the residual streams.
                 Under context parallelism, sequence is the local sequence length.
 
         Returns:
-            The routed branch output and the normalized input for the shared experts.
-            Both tensors have shape [batch, sequence, hidden] on the same local tokens.
+            Tensor of shape [batch, sequence, hidden] on the same local tokens.
         """
-        h = self.norm(read)
-        if self.gated_norm is not None:
-            h = h * self.gated_norm(h)
-        return self.moe(h), h
+        if self.fused:
+            with fused.outside_dispatch_modes():
+                h = gated_norm(read, self.norm, self.gated_norm)
+        else:
+            h = gated_norm(read, self.norm, self.gated_norm)
+        return self.moe(h)

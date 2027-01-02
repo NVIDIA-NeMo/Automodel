@@ -15,6 +15,7 @@
 """River-1 FSDP placement, mixed precision and pipeline stage boundaries."""
 
 import copy
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,11 +23,13 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from safetensors.torch import load_file, save_file
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.tensor import DTensor, Shard
 
+from nemo_automodel.components.checkpoint.config import CheckpointingConfig
 from nemo_automodel.components.distributed.config import FSDP2Config
 from nemo_automodel.components.distributed.mesh import MeshContext
 from nemo_automodel.components.distributed.parallelizer_utils import fully_shard_by_dtype
@@ -177,3 +180,73 @@ def test_packed_stage_boundary_preserves_engram_inputs_and_gradients(
         assert tensor.shape == send.shape == recv.shape
         assert tensor.dtype == send.dtype == recv.dtype
     assert emitted[0].shape == hidden.shape
+
+
+_CHECKPOINT_BACKEND = BackendConfig(
+    attn="sdpa", linear="torch", experts="torch", dispatcher="torch", enable_hf_state_dict_adapter=True
+)
+
+
+def _round_trip_stage(rank: int, root: str, config: River1Config) -> None:
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{root}/store", rank=rank, world_size=6)
+    try:
+        mesh = init_device_mesh("cpu", (2, 3), mesh_dim_names=("pp", "dp"))
+        stage = mesh.get_local_rank("pp")
+        model = River1ForCausalLM(config, backend=_CHECKPOINT_BACKEND)
+        del model.model.layers[str(1 - stage)]
+        if stage == 0:
+            model.model.final = model.lm_head = None
+        else:
+            model.model.embed_tokens = model.model.embed = None
+        fully_shard(model, mesh=mesh["dp"])
+        checkpointer = CheckpointingConfig(
+            enabled=True,
+            save_consolidated=False,
+            model_save_format="safetensors",
+            model_repo_id=f"{root}/base",
+            checkpoint_dir=f"{root}/run",
+        ).build(mesh.get_local_rank("dp"), 0, stage, pp_group=mesh["pp"].get_group())
+        try:
+            checkpointer.load_base_model(model, torch.device("cpu"), f"{root}/base", f"{root}/base")
+            released = load_file(f"{root}/base/model.safetensors")
+            shared = model.model.layers[str(stage)].moe.shared_experts
+            expected = {}
+            for role, module, axis in (
+                ("gate", shared.gate_proj, 0),
+                ("up", shared.up_proj, 0),
+                ("down", shared.down_proj, 1),
+            ):
+                parts = [released[f"layers.{stage}.shared.{j}.w_{role}"].T for j in range(2)]
+                expected[role] = torch.cat(parts, dim=axis)
+                assert module.weight.placements == (Shard(0),)
+                torch.testing.assert_close(module.weight.full_tensor(), expected[role], rtol=0, atol=0)
+            checkpointer.save_model(model, f"{root}/run")
+            for module in shared.children():
+                module.weight.to_local().detach().zero_()
+            checkpointer.load_model(model, f"{root}/run/model")
+            for role, module in (("gate", shared.gate_proj), ("up", shared.up_proj), ("down", shared.down_proj)):
+                torch.testing.assert_close(module.weight.full_tensor(), expected[role], rtol=0, atol=0)
+        finally:
+            checkpointer.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_shared_experts_load_and_save_across_uneven_shards_and_stages(tmp_path: Path, tiny_config: River1Config):
+    torch.manual_seed(7)
+    tiny_config.engram_config = None
+    tiny_config.dtype = torch.float32
+    tiny_config.architectures = ["River1ForCausalLM"]
+    tiny_config.numerical_contract = {"fp8_gemms": "off"}
+    model = River1ForCausalLM(tiny_config, backend=_CHECKPOINT_BACKEND)
+    tensors = {
+        k: v.detach().contiguous().clone() for k, v in model.state_dict_adapter.to_hf(model.state_dict()).items()
+    }
+    (tmp_path / "base").mkdir()
+    save_file(tensors, str(tmp_path / "base" / "model.safetensors"))
+    (tmp_path / "base" / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": dict.fromkeys(tensors, "model.safetensors")})
+    )
+    tiny_config.save_pretrained(tmp_path / "base")
+    mp.spawn(_round_trip_stage, (str(tmp_path), tiny_config), nprocs=6, join=True)

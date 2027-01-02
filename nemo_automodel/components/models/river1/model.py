@@ -39,7 +39,9 @@ from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE
 from nemo_automodel.shared.utils import dtype_from_str
 
-from .attention import River1Attention
+from . import fused
+from .attention import River1Attention, batch_layout
+from .backend import is_fused
 from .config import River1Config
 from .cp import CPBatch, prepare_cp_inputs
 from .engram import River1Engram
@@ -53,7 +55,7 @@ from .layers import (
     River1RMSNorm,
     River1ShortConv,
 )
-from .moe import River1MLP, River1SharedExpert, river_moe_config
+from .moe import River1Gate, River1MLP, river_moe_config
 from .packing import prepare_inputs
 from .pipeline import River1PipelineMixin
 from .state_dict_adapter import River1StateDictAdapter
@@ -71,12 +73,12 @@ class River1Layer(nn.Module):
 
     def __init__(self, config: River1Config, layer_idx: int, backend: BackendConfig) -> None:
         super().__init__()
-        self.engram = River1Engram(config, layer_idx) if layer_idx in config.engram_layers else None
+        self.engram = River1Engram(config, layer_idx, is_fused(backend)) if layer_idx in config.engram_layers else None
         self.attn = River1Attention(config, layer_idx, backend)
         self.sconv_attn = River1ShortConv(config.hidden_size, config.short_conv_kernel)
         self.mlp = River1MLP(config, layer_idx, backend)
-        self.shared = nn.ModuleList(River1SharedExpert(config, backend) for _ in range(config.num_shared_experts))
         self.sconv_mlp = River1ShortConv(config.hidden_size, config.short_conv_kernel)
+        self._nemo_disable_activation_checkpointing = False
 
     @property
     def self_attn(self) -> River1Attention:
@@ -89,7 +91,13 @@ class River1Layer(nn.Module):
         return self.mlp.moe
 
     def forward(
-        self, x: torch.Tensor, positions: torch.Tensor, docs: torch.Tensor, input_ids: torch.Tensor
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        docs: torch.Tensor,
+        input_ids: torch.Tensor,
+        layout: fused.BatchLayout | None = None,
+        memory: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply the two residual updates in checkpoint order.
 
@@ -98,40 +106,66 @@ class River1Layer(nn.Module):
             positions: Global integer rotary positions [batch, sequence].
             docs: Globally numbered document IDs [batch, sequence].
             input_ids: Vocabulary IDs [batch, sequence] used by Engram.
+            layout: Batch metadata that selects the fused path for unsharded rows.
+            memory: Optional Engram embeddings [batch, local_sequence, width] fetched by the caller.
 
         Returns:
             Updated streams [batch, local_sequence, streams, hidden].
         """
+        if layout is not None:
+            return self._forward_fused(x, positions, docs, input_ids, layout, memory)
         if self.engram is not None:
             x = self.engram(x, input_ids, docs)
         read, post, mixing = self.attn.mhc(x)
         branch = self.sconv_attn(self.attn(read, positions, docs), docs)
         x = self.attn.mhc.post(x, branch, post, mixing)
         read, post, mixing = self.mlp.mhc(x)
-        branch, normalized = self.mlp(read)
-        for expert in self.shared:
-            branch = branch + expert(normalized)
+        branch = self.mlp(read)
         return self.mlp.mhc.post(x, self.sconv_mlp(branch, docs), post, mixing)
+
+    def _forward_fused(
+        self,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        docs: torch.Tensor,
+        input_ids: torch.Tensor,
+        layout: fused.BatchLayout,
+        memory: torch.Tensor | None,
+    ) -> torch.Tensor:
+        with fused.outside_dispatch_modes():
+            if self.engram is not None:
+                x = self.engram(x, input_ids, docs, memory)
+            read, post, mixing = self.attn.mhc(x)
+            branch = self.sconv_attn(self.attn(read, positions, docs, layout), docs, layout)
+            x = self.attn.mhc.post(x, branch, post, mixing)
+            read, post, mixing = self.mlp.mhc(x)
+        branch = self.mlp(read)
+        with fused.outside_dispatch_modes():
+            return self.mlp.mhc.post(x, self.sconv_mlp(branch, docs, layout), post, mixing)
 
 
 class River1Model(nn.Module):
     """Text backbone, optionally trimmed to one pipeline stage."""
 
-    def __init__(self, config: River1Config, backend: BackendConfig, *, revision: str | None) -> None:
+    def __init__(
+        self, config: River1Config, backend: BackendConfig, *, revision: str | None, engram_source: str | None = None
+    ) -> None:
         super().__init__()
         self.config = config
         self.cp_mesh: DeviceMesh | None = None
+        self.fused = is_fused(backend)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         gate = config.gated_norm_rank if "embedding" in config.gated_norm_sites else None
-        self.embed = River1GatedRMSNorm(config.hidden_size, config.layer_norm_eps, gate)
+        self.embed = River1GatedRMSNorm(config.hidden_size, config.layer_norm_eps, gate, self.fused)
         self.layers = nn.ModuleDict({str(i): River1Layer(config, i, backend) for i in range(config.num_hidden_layers)})
-        self.final = River1FinalBlock(config)
+        self.final = River1FinalBlock(config, self.fused)
         self.engram_snapshot_dir: Path | None = None
-        if config.engram_layers and config.name_or_path:
+        source = engram_source or config.name_or_path
+        if config.engram_layers and source:
             relative_asset = Path(config.engram_file)
             if not relative_asset.parts or relative_asset.is_absolute() or ".." in relative_asset.parts:
                 raise ValueError(f"Invalid relative River-1 Engram asset path: {config.engram_file!r}")
-            path = Path(cached_file(config.name_or_path, config.engram_file, revision=revision)).absolute()
+            path = Path(cached_file(source, config.engram_file, revision=revision)).absolute()
             # Keep the snapshot path. Resolving this symlink would lead into the Hub's shared blobs directory.
             self.engram_snapshot_dir = path.parents[len(relative_asset.parts) - 1]
             for layer in self.layers.values():
@@ -160,8 +194,15 @@ class River1Model(nn.Module):
             # once per stage, keeping embeddings and the four residual streams local.
             metadata = torch.stack((input_ids, positions, docs), dim=-1)
             input_ids, positions, docs = gather_sequence(metadata, self.cp_mesh, differentiable=False).unbind(-1)
-        for layer in self.layers.values():
-            x = layer(x, positions, docs, input_ids)
+        if self.fused and (self.cp_mesh is None or self.cp_mesh.size() == 1):
+            layout = batch_layout(positions, docs, self.config)
+            for layer in self.layers.values():
+                # The owner exchange synchronizes with the host; keep it out of the checkpoint recompute.
+                memory = None if layer.engram is None else layer.engram.lookup(input_ids, docs, x.size(1))
+                x = layer(x, positions, docs, input_ids, layout, memory)
+        else:
+            for layer in self.layers.values():
+                x = layer(x, positions, docs, input_ids)
         return self.final(x) if self.final is not None else x
 
 
@@ -194,8 +235,20 @@ class River1ForCausalLM(River1PipelineMixin, HFCheckpointingMixin, PreTrainedMod
         *,
         moe_overrides: MoEOverrides | None = None,
         revision: str | None = None,
+        engram_source: str | None = None,
         logits_dtype: torch.dtype | None = torch.float32,
     ) -> None:
+        """Build the model.
+
+        Args:
+            config: River-1 architecture.
+            backend: Execution options; defaults to portable PyTorch kernels.
+            moe_overrides: Optional routing replay settings.
+            revision: Hub revision of the Engram hash asset.
+            engram_source: Hub id or directory holding the Engram hash asset, for builds from a
+                configuration whose ``name_or_path`` stays empty so that no weights are fetched.
+            logits_dtype: Output dtype of the LM head.
+        """
         reject_unsupported_tie_word_embeddings(type(self), config)
         if moe_overrides:
             config = copy(config)
@@ -206,8 +259,11 @@ class River1ForCausalLM(River1PipelineMixin, HFCheckpointingMixin, PreTrainedMod
         )
         if self.backend.rms_norm != "torch_fp32":
             raise ValueError("River-1 requires rms_norm='torch_fp32' to preserve the reference reduction precision")
-        if self.backend.dispatcher == "mok" or self.backend.fake_balanced_gate:
-            raise ValueError("River-1 requires its learned latent routing and separate shared experts")
+        if self.backend.dispatcher == "mok":
+            raise ValueError(
+                "River-1 does not support dispatcher='mok': MoK lacks latent experts and "
+                "shared experts wider than one routed expert"
+            )
         if config.numerical_contract.get("fp8_gemms", "off") != "off":
             logger.info("River-1 training disables the checkpoint's evaluation-only NVFP4/MXFP8 emulation")
         self._keep_in_fp32_modules_strict = [
@@ -215,8 +271,11 @@ class River1ForCausalLM(River1PipelineMixin, HFCheckpointingMixin, PreTrainedMod
             *(f"layers.{i}.mlp.moe.gate.router" for i in range(config.router_fp32_first_layers)),
         ]
         self.cp_mesh: DeviceMesh | None = None
-        self.moe_config = river_moe_config(config)
-        self.model = River1Model(config, self.backend, revision=revision)
+        self.moe_config = river_moe_config(config, fused_weighting=is_fused(self.backend))
+        self.model = River1Model(config, self.backend, revision=revision, engram_source=engram_source)
+        if is_fused(self.backend):
+            # One resident FSDP unit for every block's small FP32 controllers.
+            self._fsdp_shard_across_blocks = ("mhc",)
         self.lm_head = LMHead(config.hidden_size, config.vocab_size, logits_dtype=logits_dtype)
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = River1StateDictAdapter(config, self.backend)
@@ -363,10 +422,9 @@ class River1ForCausalLM(River1PipelineMixin, HFCheckpointingMixin, PreTrainedMod
                 module.init_weights()
             elif isinstance(module, River1MLP):
                 module.moe.init_weights(device, init_std=std)
-                nn.init.normal_(module.moe.gate.router, std=std)
-                module.moe.gate.router_bias.zero_()
-            elif isinstance(module, River1SharedExpert):
-                module.init_weights(device, init_std=std)
+                if isinstance(module.moe.gate, River1Gate):
+                    nn.init.normal_(module.moe.gate.router, std=std)
+                    module.moe.gate.router_bias.zero_()
 
 
 River1ForCausalLM.parallelizer = PARALLELIZER

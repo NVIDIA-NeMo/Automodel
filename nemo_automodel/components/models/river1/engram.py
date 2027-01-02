@@ -32,6 +32,8 @@ from torch.distributed.device_mesh import DeviceMesh
 
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextEngramTableConfig
 
+from . import fused
+
 if TYPE_CHECKING:
     from .config import River1Config
 
@@ -42,9 +44,10 @@ class River1Engram(nn.Module):
     Args:
         config: Model configuration with Engram hash, table and stream dimensions.
         layer_idx: Global transformer layer index that selects the checkpoint's table and hash parameters.
+        fused: Run the smooth gate as one compiled chain.
     """
 
-    def __init__(self, config: River1Config, layer_idx: int) -> None:
+    def __init__(self, config: River1Config, layer_idx: int, fused: bool = False) -> None:
         super().__init__()
         cfg = config.engram_config
         self.cp_mesh: DeviceMesh | None = None
@@ -74,6 +77,7 @@ class River1Engram(nn.Module):
         self.q = nn.Parameter(torch.ones(config.mhc_streams, config.hidden_size, dtype=torch.bfloat16))
         self.k = nn.Parameter(torch.ones_like(self.q))
         self.hash_tensors: tuple[torch.Tensor, ...] = ()
+        self.fused = fused and self.smooth
         nn.init.normal_(self.wkv, std=self.initializer_range)
 
     @torch.no_grad()
@@ -165,25 +169,35 @@ class River1Engram(nn.Module):
         per_order = torch.stack(hashes, dim=-1).unsqueeze(-1)
         return (per_order % primes.view(-1, self.heads) + offsets.view(-1, self.heads)).flatten(-2)
 
-    def forward(self, x: torch.Tensor, input_ids: torch.Tensor, docs: torch.Tensor) -> torch.Tensor:
+    def lookup(self, input_ids: torch.Tensor, docs: torch.Tensor, length: int) -> torch.Tensor:
+        """Fetch the n-gram embeddings [batch, length, width] of this rank's ``length`` tokens."""
+        start = 0
+        if self.cp_mesh is not None and self.cp_mesh.size() > 1:
+            start = self.cp_mesh.get_local_rank() * length
+        history_start = max(0, start - self.max_ngram + 1)
+        span = slice(history_start, start + length)
+        addresses = self.addresses(input_ids[:, span], docs[:, span])
+        return self.table(addresses[:, start - history_start :].contiguous()).flatten(-2)
+
+    def forward(
+        self, x: torch.Tensor, input_ids: torch.Tensor, docs: torch.Tensor, embeddings: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Add the gated memory value to each residual stream.
 
         Args:
             x: Local residual streams of shape [batch, local_sequence, streams, hidden].
             input_ids: Original vocabulary token IDs of shape [batch, sequence].
             docs: Document IDs of shape [batch, sequence].
+            embeddings: Optional result of :meth:`lookup`, fetched outside a checkpointed layer.
 
         Returns:
             Updated streams with the same shape and dtype as the input streams.
         """
-        start = 0
-        if self.cp_mesh is not None and self.cp_mesh.size() > 1:
-            start = self.cp_mesh.get_local_rank() * x.size(1)
-        history_start = max(0, start - self.max_ngram + 1)
-        span = slice(history_start, start + x.size(1))
-        addresses = self.addresses(input_ids[:, span], docs[:, span])
-        embeddings = self.table(addresses[:, start - history_start :].contiguous()).flatten(-2)
+        if embeddings is None:
+            embeddings = self.lookup(input_ids, docs, x.size(1))
         projected = embeddings.to(self.wkv.dtype) @ self.wkv
+        if self.fused:
+            return fused.compiled(fused.engram_gate)(x, projected, self.q, self.k, self.qk_eps)
         streams, width = x.shape[-2:]
         keys, values = projected.float().split((streams * width, width), dim=-1)
         keys = keys.unflatten(-1, (streams, width))
