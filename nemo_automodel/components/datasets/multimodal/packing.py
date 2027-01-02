@@ -380,7 +380,8 @@ class PackedDataset(torch.utils.data.IterableDataset):
             self._load_rng_state_dict(loaded_state.get("rng"))
             self._loaded_state = None
         else:
-            base_seed = int(getattr(self, "_global_seed", None) or getattr(self, "_data_seed", 0))
+            global_seed = getattr(self, "_global_seed", None)
+            base_seed = int(global_seed if global_seed is not None else getattr(self, "_data_seed", 0))
             rank_seed = base_seed * max(1, self.world_size) + int(self.local_rank)
             rank_seed = rank_seed * max(1, self.num_workers) + int(worker_id)
             rank_seed = rank_seed & 0xFFFFFFFF
