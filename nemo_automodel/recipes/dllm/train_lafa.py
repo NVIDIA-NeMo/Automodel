@@ -54,6 +54,8 @@ import math
 import os
 
 import torch
+import torch.nn as nn
+from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 
 from nemo_automodel.components.config._arg_parser import parse_args_and_load_config
@@ -64,6 +66,7 @@ from nemo_automodel.components.models.lafa.model import LafaForCausalLM
 from nemo_automodel.components.models.lafa.settings import LafaStepSettings
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.models.lafa.warper_file import find_starting_warper
+from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.components.training.ema import EMAManager
 from nemo_automodel.components.training.rng import ScopedRNG
 from nemo_automodel.recipes._typed_config import RecipeConfig
@@ -191,7 +194,9 @@ class LafaSFTRecipe(DiffusionLMSFTRecipe):
         if settings.ema_decay > 0:
             self.ema = EMAManager(model, settings.ema_decay)
 
-    def _load_checkpoint_tracked_state(self, ckpt_dir: str) -> None:
+    def _load_checkpoint_tracked_state(
+        self, ckpt_dir: str
+    ) -> tuple[list[nn.Module] | None, list[Optimizer] | None, list[OptimizerParamScheduler] | None]:
         """Load the tracked state, after checking the checkpoint's EMA against this run's.
 
         The original re-initialises the EMA from the resumed weights when its file is missing; that would silently

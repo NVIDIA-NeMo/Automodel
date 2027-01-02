@@ -34,7 +34,7 @@ import logging
 from abc import ABC, abstractmethod
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import asdict, replace
-from typing import Dict, Tuple
+from typing import TYPE_CHECKING, Dict, Tuple
 
 import torch
 import torch.nn as nn
@@ -95,6 +95,10 @@ from nemo_automodel.components.models.lafa.settings import (
 from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.models.lafa.warper_fit import LafaMicroBatch, update_time_warper
 from nemo_automodel.recipes.dllm.lafa_settings import check_dllm_keys, read_training_settings
+
+if TYPE_CHECKING:
+    # train_lafa imports this module.
+    from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
 
 logger = logging.getLogger(__name__)
 
@@ -1694,7 +1698,7 @@ class LafaStrategy(DLLMStrategy):
         )
         return self._loss_fn
 
-    def _resolve_training(self, recipe, flow: LafaFlowSettings) -> None:
+    def _resolve_training(self, recipe: LafaSFTRecipe, flow: LafaFlowSettings) -> None:
         """Take the checkpoint's ``flow_config`` as the default of each training key, and rebuild the loss."""
         training = read_training_settings(self._dllm_cfg, flow)
         differences = training.differences(LafaTrainingSettings.from_flow(flow))
@@ -1711,7 +1715,7 @@ class LafaStrategy(DLLMStrategy):
         self._training = training
         recipe.dllm_loss_fn = self._build_loss()
 
-    def setup_extra(self, recipe) -> None:
+    def setup_extra(self, recipe: LafaSFTRecipe) -> None:
         """Check the model and the parallel setup, and read the model's flow settings.
 
         Lafa has no mask token, so a missing ``dllm.mask_token_id`` gets a placeholder, which nothing reads, to
@@ -1775,7 +1779,7 @@ class LafaStrategy(DLLMStrategy):
         )
 
     @staticmethod
-    def _check_data(recipe, block_size: int) -> None:
+    def _check_data(recipe: LafaSFTRecipe, block_size: int) -> None:
         """Gather the recipe's data settings for :func:`check_lafa_data_settings`."""
         loaders = {"training": recipe.dataloader, **{f"validation {k!r}": v for k, v in recipe.val_dataloaders.items()}}
         configs = {
@@ -1802,7 +1806,7 @@ class LafaStrategy(DLLMStrategy):
             raise RuntimeError("LafaStrategy.setup_extra must run before training.")
         return self._model_settings
 
-    def pre_step(self, recipe, batches) -> tuple[int, int]:
+    def pre_step(self, recipe: LafaSFTRecipe, batches: list[dict[str, torch.Tensor]]) -> tuple[int, int]:
         """Count the step's flow and AR tokens; the draws happen per micro-batch in :meth:`forward_backward`.
 
         Args:
@@ -1921,7 +1925,7 @@ class LafaStrategy(DLLMStrategy):
 
     def forward_backward(
         self,
-        recipe,
+        recipe: LafaSFTRecipe,
         idx: int,
         batch: dict,
         *,
