@@ -18,6 +18,8 @@ import torch
 from nemo_automodel.components.training.domain_mixture import (
     DomainMixture,
     DomainMixtureConfig,
+    DomainMixtureMilestoneConfig,
+    DomainMixtureScheduleConfig,
     DomainWeightConfig,
 )
 
@@ -38,6 +40,27 @@ def test_domain_mixture_builds_normalized_importance_weights():
     assert mixture.sampling_weights == pytest.approx((0.75, 0.25))
     assert mixture.objective_weights == pytest.approx((0.5, 0.5))
     assert mixture.loss_multipliers == pytest.approx((2.0 / 3.0, 2.0))
+    assert mixture.effective_sample_fraction == pytest.approx(0.75)
+    assert mixture.at_step(0) is mixture
+    assert mixture.at_step(50) is mixture
+
+
+def test_domain_mixture_effective_sample_fraction_extremes():
+    matched = DomainMixtureConfig(
+        domains=(
+            DomainWeightConfig(name="web", sampling_weight=0.8, objective_weight=0.8),
+            DomainWeightConfig(name="math", sampling_weight=0.2, objective_weight=0.2),
+        )
+    ).build()
+    zero_web = DomainMixtureConfig(
+        domains=(
+            DomainWeightConfig(name="web", sampling_weight=0.8, objective_weight=0.0),
+            DomainWeightConfig(name="math", sampling_weight=0.2, objective_weight=1.0),
+        )
+    ).build()
+
+    assert matched.effective_sample_fraction == pytest.approx(1.0)
+    assert zero_web.effective_sample_fraction == pytest.approx(0.2)
 
 
 def test_domain_mixture_expands_weights_and_counts_supervised_tokens():
@@ -122,3 +145,95 @@ def test_domain_mixture_validates_blend_at_construction(paths, blend, message):
             paths=paths,
             blend=blend,
         )
+
+
+@pytest.mark.parametrize(
+    "style, mid_web",
+    [
+        ("step", 0.8),
+        ("linear", 0.5),
+        ("cosine", 0.5),
+    ],
+)
+def test_domain_mixture_schedule_interpolates_reuses_knots_and_clamps(style, mid_web):
+    mixture = DomainMixtureConfig(
+        domains=(
+            DomainWeightConfig(name="web", sampling_weight=0.5, objective_weight=0.2),
+            DomainWeightConfig(name="code", sampling_weight=0.5, objective_weight=0.8),
+        ),
+        schedule=DomainMixtureScheduleConfig(
+            style=style,
+            milestones=(
+                DomainMixtureMilestoneConfig(step=10, objective_weights={"web": 8.0, "code": 2.0}),
+                DomainMixtureMilestoneConfig(step=20, objective_weights={"web": 0.2, "code": 0.8}),
+            ),
+        ),
+    ).build()
+
+    assert mixture.at_step(0) is mixture.schedule.knots[0]
+    assert mixture.at_step(5) is mixture.schedule.knots[0]
+    assert mixture.at_step(10) is mixture.schedule.knots[0]
+    assert mixture.at_step(20) is mixture.schedule.knots[1]
+    assert mixture.at_step(999) is mixture.schedule.knots[1]
+
+    mid = mixture.at_step(15)
+    assert mid.objective_weights == pytest.approx((mid_web, 1.0 - mid_web))
+    assert mid.loss_multipliers == pytest.approx((2.0 * mid_web, 2.0 * (1.0 - mid_web)))
+    if style == "cosine":
+        q1 = mixture.at_step(12)
+        assert 0.68 < q1.objective_weights[0] < 0.8
+
+
+@pytest.mark.parametrize(
+    "factory, message",
+    [
+        (lambda: DomainMixtureMilestoneConfig(step=-1, objective_weights={"web": 1.0}), "non-negative int"),
+        (lambda: DomainMixtureMilestoneConfig(step=True, objective_weights={"web": 1.0}), "non-negative int"),
+        (lambda: DomainMixtureMilestoneConfig(step=0, objective_weights={}), "non-empty mapping"),
+        (lambda: DomainMixtureMilestoneConfig(step=0, objective_weights={"web": -0.1}), "non-negative"),
+        (lambda: DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 0.0}), "positive weight sum"),
+        (
+            lambda: DomainMixtureScheduleConfig(
+                milestones=(DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 1.0}),)
+            ),
+            "at least two milestones",
+        ),
+        (
+            lambda: DomainMixtureScheduleConfig(
+                milestones=(
+                    DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 1.0}),
+                    DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 1.0}),
+                )
+            ),
+            "strictly increasing",
+        ),
+        (
+            lambda: DomainMixtureScheduleConfig(
+                milestones=(
+                    DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 1.0}),
+                    DomainMixtureMilestoneConfig(step=10, objective_weights={"web": 1.0}),
+                ),
+                **{"style": "quadratic"},
+            ),
+            "style must be one of",
+        ),
+        (
+            lambda: DomainMixtureConfig(
+                domains=(
+                    DomainWeightConfig(name="web", sampling_weight=1.0, objective_weight=1.0),
+                    DomainWeightConfig(name="code", sampling_weight=1.0, objective_weight=1.0),
+                ),
+                schedule=DomainMixtureScheduleConfig(
+                    milestones=(
+                        DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 1.0}),
+                        DomainMixtureMilestoneConfig(step=10, objective_weights={"web": 1.0, "code": 1.0}),
+                    )
+                ),
+            ),
+            "missing=\\['code'\\]",
+        ),
+    ],
+)
+def test_domain_mixture_schedule_rejects_invalid_configs(factory, message):
+    with pytest.raises(ValueError, match=message):
+        factory()

@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
+from typing import Literal, TypeAlias, get_args
 
 import torch
 
@@ -26,6 +28,7 @@ import torch
 #: Reserved, so a domain may not claim it (that would make the recipe both
 #: require and forbid ``validation_dataset_weighted``).
 WEIGHTED_AGGREGATE_NAME = "weighted"
+ScheduleStyle: TypeAlias = Literal["step", "linear", "cosine"]
 
 
 @dataclass(frozen=True)
@@ -37,7 +40,9 @@ class DomainWeightConfig:
             match the ``dataset_id`` assigned by the blended dataset.
         sampling_weight: Relative probability used to sample the domain.
         objective_weight: Relative contribution of the domain to the training
-            and validation objectives.
+            and validation objectives. When ``DomainMixtureConfig.schedule`` is
+            configured, milestones drive training weights while this field
+            remains the stationary ``weighted`` validation target.
         path: Explicit Megatron corpus prefix for this domain. Required by the
             training recipe to verify blend order; optional for standalone
             objective calculations. Names are never inferred from this path.
@@ -71,10 +76,72 @@ class DomainWeightConfig:
 
 
 @dataclass(frozen=True)
+class DomainMixtureMilestoneConfig:
+    """Target domain objective weights at a 0-indexed optimizer step.
+
+    Attributes:
+        step: Non-negative 0-indexed optimizer step for this milestone.
+        objective_weights: Mapping from domain name to non-negative relative
+            objective weight (must have a positive sum).
+    """
+
+    step: int
+    objective_weights: Mapping[str, float]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.step, bool) or not isinstance(self.step, int) or self.step < 0:
+            raise ValueError(f"domain_mixture.schedule milestone step must be a non-negative int, got {self.step!r}")
+        if not isinstance(self.objective_weights, Mapping) or not self.objective_weights:
+            raise ValueError("domain_mixture.schedule milestone objective_weights must be a non-empty mapping")
+        total = 0.0
+        for name, raw_weight in self.objective_weights.items():
+            weight = float(raw_weight)
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(
+                    f"domain_mixture.schedule objective_weight must be finite and non-negative for {name!r}, "
+                    f"got {raw_weight}"
+                )
+            total += weight
+        if total <= 0:
+            raise ValueError(f"domain_mixture.schedule milestone at step {self.step} must have a positive weight sum")
+
+
+@dataclass(frozen=True)
+class DomainMixtureScheduleConfig:
+    """Piecewise step-indexed schedule for domain objective weights.
+
+    Attributes:
+        milestones: Strictly increasing 0-indexed optimizer-step milestones.
+            Steps at or before the first milestone hold its weights; steps at
+            or after the final milestone clamp to its weights.
+        style: Interpolation style between consecutive milestones: ``"step"``
+            holds the left milestone until the next milestone step;
+            ``"linear"`` and ``"cosine"`` interpolate smoothly between knots.
+    """
+
+    milestones: tuple[DomainMixtureMilestoneConfig, ...]
+    style: ScheduleStyle = "linear"
+
+    def __post_init__(self) -> None:
+        valid_styles = get_args(ScheduleStyle)
+        if self.style not in valid_styles:
+            raise ValueError(f"domain_mixture.schedule.style must be one of {list(valid_styles)}, got {self.style!r}")
+        if len(self.milestones) < 2:
+            raise ValueError("domain_mixture.schedule.milestones must contain at least two milestones")
+        for prev, curr in zip(self.milestones, self.milestones[1:]):
+            if curr.step <= prev.step:
+                raise ValueError(
+                    "domain_mixture.schedule milestone steps must be strictly increasing, "
+                    f"got {[m.step for m in self.milestones]}"
+                )
+
+
+@dataclass(frozen=True)
 class DomainMixtureConfig:
     """Configuration for importance-weighted multi-domain pretraining."""
 
     domains: tuple[DomainWeightConfig, ...]
+    schedule: DomainMixtureScheduleConfig | None = None
 
     def __post_init__(self) -> None:
         if len(self.domains) < 2:
@@ -84,6 +151,17 @@ class DomainMixtureConfig:
             raise ValueError(f"domain_mixture domain names must be unique, got {names}")
         if sum(domain.objective_weight for domain in self.domains) <= 0:
             raise ValueError("domain_mixture objective weights must have a positive sum")
+        if self.schedule is not None:
+            expected = set(names)
+            for milestone in self.schedule.milestones:
+                actual = set(milestone.objective_weights)
+                if actual != expected:
+                    missing = sorted(expected - actual)
+                    extra = sorted(actual - expected)
+                    raise ValueError(
+                        f"domain_mixture.schedule milestone at step {milestone.step} must specify objective_weights "
+                        f"for every declared domain (missing={missing}, extra={extra})"
+                    )
 
     def build(self, *, blend: tuple[Sequence[str], Sequence[float]] | None = None) -> "DomainMixture":
         """Build the immutable runtime domain-mixture objective.
@@ -97,21 +175,59 @@ class DomainMixtureConfig:
         Returns:
             The domain-mixture objective with validated bindings when supplied.
         """
+        names = tuple(domain.name for domain in self.domains)
+        paths = tuple(domain.path.strip() if domain.path is not None else None for domain in self.domains)
         sampling_total = sum(domain.sampling_weight for domain in self.domains)
         objective_total = sum(domain.objective_weight for domain in self.domains)
         sampling_weights = tuple(domain.sampling_weight / sampling_total for domain in self.domains)
         objective_weights = tuple(domain.objective_weight / objective_total for domain in self.domains)
-        return DomainMixture(
+        schedule = None
+        if self.schedule is not None:
+            knots: list[DomainMixture] = []
+            for milestone in self.schedule.milestones:
+                milestone_total = sum(float(milestone.objective_weights[name]) for name in names)
+                milestone_weights = tuple(float(milestone.objective_weights[name]) / milestone_total for name in names)
+                knots.append(DomainMixture._from_normalized(names, paths, sampling_weights, milestone_weights))
+            schedule = _DomainObjectiveSchedule(
+                steps=tuple(milestone.step for milestone in self.schedule.milestones),
+                knots=tuple(knots),
+                style=self.schedule.style,
+            )
+        return DomainMixture._from_normalized(
+            names,
+            paths,
+            sampling_weights,
+            objective_weights,
             blend=blend,
-            names=tuple(domain.name for domain in self.domains),
-            paths=tuple(domain.path.strip() if domain.path is not None else None for domain in self.domains),
-            sampling_weights=sampling_weights,
-            objective_weights=objective_weights,
-            loss_multipliers=tuple(
-                objective_weight / sampling_weight
-                for objective_weight, sampling_weight in zip(objective_weights, sampling_weights)
-            ),
+            schedule=schedule,
         )
+
+
+@dataclass(frozen=True)
+class _DomainObjectiveSchedule:
+    """Stateless step-indexed schedule of runtime :class:`DomainMixture` objectives."""
+
+    steps: tuple[int, ...]
+    knots: tuple[DomainMixture, ...]
+    style: ScheduleStyle = "linear"
+
+    def at_step(self, step: int) -> "DomainMixture":
+        """Return the active :class:`DomainMixture` at 0-indexed optimizer ``step``."""
+        if step <= self.steps[0]:
+            return self.knots[0]
+        if step >= self.steps[-1]:
+            return self.knots[-1]
+        idx = bisect.bisect_right(self.steps, step) - 1
+        left, right = self.knots[idx], self.knots[idx + 1]
+        if self.style == "step" or step == self.steps[idx] or left.objective_weights == right.objective_weights:
+            return left
+        progress = (step - self.steps[idx]) / (self.steps[idx + 1] - self.steps[idx])
+        alpha = 0.5 * (1.0 - math.cos(math.pi * progress)) if self.style == "cosine" else progress
+        objective_weights = tuple(
+            (1.0 - alpha) * w_left + alpha * w_right
+            for w_left, w_right in zip(left.objective_weights, right.objective_weights)
+        )
+        return DomainMixture._from_normalized(left.names, left.paths, left.sampling_weights, objective_weights)
 
 
 @dataclass(frozen=True)
@@ -133,6 +249,8 @@ class DomainMixture:
     paths: tuple[str | None, ...] = field(default=(), kw_only=True)
     #: Construction-only validation input; not retained as runtime state.
     blend: InitVar[tuple[Sequence[str], Sequence[float]] | None] = field(default=None, kw_only=True)
+    #: Optional stateless per-step objective schedule.
+    schedule: _DomainObjectiveSchedule | None = field(default=None, kw_only=True)
     #: Per-device cache of ``loss_multipliers``. Excluded from eq/hash so the
     #: dataclass stays frozen-comparable; mutated in place, never rebound.
     _multiplier_cache: dict = field(default_factory=dict, compare=False, repr=False)
@@ -165,6 +283,40 @@ class DomainMixture:
                 "domain_mixture sampling weights must match the explicit weights in dataset.paths; "
                 f"got dataset weights {normalized} and domain_mixture weights {self.sampling_weights}"
             )
+
+    @classmethod
+    def _from_normalized(
+        cls,
+        names: tuple[str, ...],
+        paths: tuple[str | None, ...],
+        sampling_weights: tuple[float, ...],
+        objective_weights: tuple[float, ...],
+        *,
+        blend: tuple[Sequence[str], Sequence[float]] | None = None,
+        schedule: _DomainObjectiveSchedule | None = None,
+    ) -> "DomainMixture":
+        return cls(
+            names=names,
+            paths=paths,
+            sampling_weights=sampling_weights,
+            objective_weights=objective_weights,
+            loss_multipliers=tuple(
+                weight / sampling_weight for weight, sampling_weight in zip(objective_weights, sampling_weights)
+            ),
+            blend=blend,
+            schedule=schedule,
+        )
+
+    @property
+    def effective_sample_fraction(self) -> float:
+        """Nominal Kish effective sample fraction ``(sum_i q_i m_i)^2 / sum_i q_i m_i^2`` in ``(0, 1]``."""
+        mean_weight = sum(q * m for q, m in zip(self.sampling_weights, self.loss_multipliers))
+        second_moment = sum(q * m * m for q, m in zip(self.sampling_weights, self.loss_multipliers))
+        return (mean_weight * mean_weight) / second_moment
+
+    def at_step(self, step: int) -> "DomainMixture":
+        """Return the active :class:`DomainMixture` at 0-indexed optimizer ``step``."""
+        return self if self.schedule is None else self.schedule.at_step(step)
 
     def _multiplier_tensor(self, device: torch.device) -> torch.Tensor:
         """Return the multiplier vector on ``device``, building it at most once.

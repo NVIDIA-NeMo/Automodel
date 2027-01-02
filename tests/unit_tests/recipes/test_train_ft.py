@@ -2702,7 +2702,15 @@ class TestRunTrainOptimStepSetsMoEScale:
         monkeypatch.setattr(recipe, "_get_cp_group_size", lambda: cp_group_size)
 
         def mock_forward_backward_step(
-            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+            idx,
+            batch,
+            *,
+            loss_buffer,
+            num_label_tokens,
+            num_batches,
+            is_train=True,
+            num_loops=None,
+            domain_mixture=None,
         ):
             loss_buffer.append(torch.tensor(0.5))
 
@@ -2828,6 +2836,7 @@ class TestRunTrainOptimStepSetsMoEScale:
         max_grad_norm: float | None,
     ) -> None:
         """Full and partial accumulation windows synchronize once before normalization."""
+        from nemo_automodel.components.training.domain_mixture import DomainMixture
         from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 
         recipe = self._make_recipe(monkeypatch, pp_enabled=pp_enabled, dp_group_size=1)
@@ -2847,6 +2856,7 @@ class TestRunTrainOptimStepSetsMoEScale:
             num_batches: int,
             is_train: bool = True,
             num_loops: int | None = None,
+            domain_mixture: DomainMixture | None = None,
         ) -> None:
             """Accumulate one scalar loss in the tiny reference model.
 
@@ -2858,6 +2868,7 @@ class TestRunTrainOptimStepSetsMoEScale:
                 num_batches: Number of accumulated microbatches.
                 is_train: Whether this is a training step.
                 num_loops: Loop count of a looped model; ``None`` here.
+                domain_mixture: Active domain mixture; ``None`` here.
             """
             loss = model(torch.ones(1, 1)).sum()
             loss.backward()
@@ -2939,7 +2950,15 @@ class TestRunTrainOptimStepSetsMoEScale:
         seen_counts = []
 
         def forward_backward_step(
-            idx, batch, *, loss_buffer, num_label_tokens, num_batches, is_train=True, num_loops=None
+            idx,
+            batch,
+            *,
+            loss_buffer,
+            num_label_tokens,
+            num_batches,
+            is_train=True,
+            num_loops=None,
+            domain_mixture=None,
         ):
             seen_counts.append(num_label_tokens)
             loss_buffer.append(torch.tensor(0.5))
@@ -4044,6 +4063,115 @@ def test_domain_mixture_example_setup_smoke(monkeypatch):
     assert trainer.domain_mixture.names == ("web", "code")
     assert trainer.domain_mixture.paths == ("/data/web/processed_text_document", "/data/code/processed_text_document")
     assert set(trainer.val_dataloaders) == {"web", "code"}
+
+
+def test_domain_mixture_schedule_yaml_step_and_stationary_validation(monkeypatch):
+    from nemo_automodel.components.training.step_scheduler import StepScheduler
+
+    cfg = load_yaml_config(_DOMAIN_MIXTURE_EXAMPLE)
+    cfg.domain_mixture.schedule = ConfigNode(
+        {
+            "style": "linear",
+            "milestones": [
+                {"step": 0, "objective_weights": {"web": 0.9, "code": 0.1}},
+                {"step": 4, "objective_weights": {"web": 0.5, "code": 0.5}},
+            ],
+        }
+    )
+    typed_cfg = _patch_domain_mixture_example_setup(monkeypatch, cfg, MaskedCrossEntropy(fp32_upcast=False))
+    trainer = TrainFinetuneRecipeForNextTokenPrediction(typed_cfg)
+    trainer.setup()
+
+    scheduler = StepScheduler(
+        global_batch_size=2, local_batch_size=2, dp_size=1, dataloader=[0] * 12, max_steps=6, preemption_signal=None
+    )
+
+    class _TinyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(3, 4, bias=False)
+
+        def forward(self, input_ids):
+            return SimpleNamespace(logits=self.proj(input_ids))
+
+    linear = _TinyLM()
+    object.__setattr__(trainer, "step_scheduler", scheduler)
+    object.__setattr__(trainer, "model_parts", [linear])
+    object.__setattr__(trainer, "optimizer", [torch.optim.SGD(linear.parameters(), lr=0.0)])
+    object.__setattr__(trainer, "lr_schedulers", [])
+    trainer.distributed_config = SimpleNamespace(defer_fsdp_grad_sync=True)
+    trainer._dp_allreduce = lambda val, include_cp=False: val if isinstance(val, torch.Tensor) else torch.tensor(val)
+    trainer._get_dp_group_size = lambda include_cp=False: 1
+    trainer._get_cp_group_size = lambda: 1
+    trainer._get_dp_group = lambda include_cp=False: None
+    monkeypatch.setattr(trainer.checkpointer, "maybe_wait_for_staging", lambda: None)
+
+    captured_multipliers: list[tuple[float, float]] = []
+    orig_fb = trainer._forward_backward_step
+
+    def spy_fb(idx, batch, **kwargs):
+        captured_multipliers.append(kwargs["domain_mixture"].loss_multipliers)
+        return orig_fb(idx, batch, **kwargs)
+
+    monkeypatch.setattr(trainer, "_forward_backward_step", spy_fb)
+
+    def make_batch():
+        return [
+            {
+                "input_ids": torch.tensor([[[0.1, 0.2, 0.3]], [[0.4, -0.1, 0.2]]]),
+                "labels": torch.tensor([[1], [2]]),
+                "dataset_id": torch.tensor([0, 1]),
+            }
+        ]
+
+    trainer.timestamp = 0.0
+    epoch_iter = iter(scheduler)
+    next(epoch_iter)  # enters step 0
+    sample0 = trainer._run_train_optim_step(make_batch())
+    assert sample0.metrics["domain_mixture/web_objective_weight"] == pytest.approx(0.9)
+    assert sample0.metrics["domain_mixture/code_objective_weight"] == pytest.approx(0.1)
+    assert sample0.metrics["domain_mixture/effective_sample_fraction"] == pytest.approx(
+        1.0 / (0.9**2 / 0.7 + 0.1**2 / 0.3)
+    )
+
+    next(epoch_iter)  # completes step 0 and enters step 1 (mid-step checkpoint window)
+    saved_state = scheduler.state_dict()
+    resumed = StepScheduler(
+        global_batch_size=2, local_batch_size=2, dp_size=1, dataloader=[0] * 12, max_steps=6, preemption_signal=None
+    )
+    resumed.load_state_dict(saved_state)
+    object.__setattr__(trainer, "step_scheduler", resumed)
+    assert resumed.step == 2
+    sample2 = trainer._run_train_optim_step(make_batch())
+    assert sample2.metrics["domain_mixture/web_objective_weight"] == pytest.approx(0.7)
+    assert sample2.metrics["domain_mixture/code_objective_weight"] == pytest.approx(0.3)
+    assert captured_multipliers[1] == pytest.approx((1.0, 1.0))
+
+    logged_valid: dict[str, dict[str, float]] = {}
+    trainer.val_dataloaders = {"web": "dl_web", "code": "dl_code"}
+    trainer.metric_logger_valid = {"web": None, "code": None, "weighted": None}
+    monkeypatch.setattr(
+        trainer,
+        "_run_validation_epoch",
+        lambda loader: SimpleNamespace(
+            step=resumed.step,
+            metrics={"val_loss": 2.0 if loader == "dl_web" else 4.0, "num_label_tokens": 10},
+        ),
+    )
+    monkeypatch.setattr(
+        trainer, "log_val_metrics", lambda name, data, logger: logged_valid.__setitem__(name, data.metrics)
+    )
+    resumed.step = 1
+    val_losses = trainer._run_validation_loaders()
+    assert val_losses["weighted"] == pytest.approx(3.0)
+    assert logged_valid["weighted"]["val_loss"] == pytest.approx(3.0)
+    assert logged_valid["weighted"]["active_val_loss"] == pytest.approx(0.8 * 2.0 + 0.2 * 4.0)
+
+    # Exhausted-stream termination path passes completed_step = step_scheduler.step - 1 explicitly.
+    resumed.step = 4
+    val_losses_end = trainer._run_validation_loaders(step=resumed.step - 1)
+    assert val_losses_end["weighted"] == pytest.approx(3.0)
+    assert logged_valid["weighted"]["active_val_loss"] == pytest.approx(0.6 * 2.0 + 0.4 * 4.0)
 
 
 @pytest.mark.parametrize("missing_indices", [(0,), (0, 1)])

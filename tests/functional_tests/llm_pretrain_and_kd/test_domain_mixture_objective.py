@@ -26,7 +26,12 @@ from torch.nn.parallel import DistributedDataParallel
 
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
-from nemo_automodel.components.training.domain_mixture import DomainMixtureConfig, DomainWeightConfig
+from nemo_automodel.components.training.domain_mixture import (
+    DomainMixtureConfig,
+    DomainMixtureMilestoneConfig,
+    DomainMixtureScheduleConfig,
+    DomainWeightConfig,
+)
 from nemo_automodel.recipes.llm.train_ft import TrainFinetuneRecipeForNextTokenPrediction
 
 
@@ -48,6 +53,22 @@ def _mixture():
             DomainWeightConfig(name="web", sampling_weight=0.5, objective_weight=0.25),
             DomainWeightConfig(name="code", sampling_weight=0.5, objective_weight=0.75),
         )
+    ).build()
+
+
+def _scheduled_mixture():
+    return DomainMixtureConfig(
+        domains=(
+            DomainWeightConfig(name="web", sampling_weight=0.5, objective_weight=0.25),
+            DomainWeightConfig(name="code", sampling_weight=0.5, objective_weight=0.75),
+        ),
+        schedule=DomainMixtureScheduleConfig(
+            style="linear",
+            milestones=(
+                DomainMixtureMilestoneConfig(step=0, objective_weights={"web": 0.75, "code": 0.25}),
+                DomainMixtureMilestoneConfig(step=2, objective_weights={"web": 0.25, "code": 0.75}),
+            ),
+        ),
     ).build()
 
 
@@ -115,6 +136,33 @@ def _run_distributed_gradient_parity(rank: int, world_size: int, init_file: str)
         optimizer.step()
         reference_optimizer.step()
         torch.testing.assert_close(model.module.projection.weight, reference.projection.weight)
+
+        scheduled = _scheduled_mixture()
+        for step, expected_row_weights in ((0, (1.5, 0.5)), (1, (1.0, 1.0)), (5, (0.5, 1.5))):
+            optimizer.zero_grad()
+            reference_optimizer.zero_grad()
+            step_batch = {"input_ids": features, "labels": labels, "dataset_id": torch.tensor([rank])}
+            recipe._forward_backward_step(
+                0,
+                step_batch,
+                loss_buffer=[],
+                num_label_tokens=4,
+                num_batches=1,
+                is_train=True,
+                domain_mixture=scheduled.at_step(step),
+            )
+            step_per_token = F.cross_entropy(
+                reference(all_features).logits.reshape(-1, 4),
+                all_labels.reshape(-1),
+                reduction="none",
+            ).reshape_as(all_labels)
+            w0, w1 = expected_row_weights
+            step_ref_loss = (step_per_token * torch.tensor([[w0, w0], [w1, w1]])).sum() / 4
+            step_ref_loss.backward()
+            torch.testing.assert_close(model.module.projection.weight.grad, reference.projection.weight.grad)
+            optimizer.step()
+            reference_optimizer.step()
+            torch.testing.assert_close(model.module.projection.weight, reference.projection.weight)
         dist.barrier()
     finally:
         dist.destroy_process_group()

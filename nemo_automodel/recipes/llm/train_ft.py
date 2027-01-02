@@ -30,9 +30,10 @@ import inspect
 import logging
 import pathlib
 import time
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from nemo_automodel.components.training.batch import move_batch_to_device
 from nemo_automodel.shared.import_utils import safe_import
@@ -105,7 +106,7 @@ from nemo_automodel.components.models.common.packing import (
 from nemo_automodel.components.quantization.fp8 import build_fp8_config
 from nemo_automodel.components.speculative.mtp import compute_mtp_prefix_hits, simulated_accept_length
 from nemo_automodel.components.training.benchmark_summary import BenchmarkSummary
-from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME
+from nemo_automodel.components.training.domain_mixture import WEIGHTED_AGGREGATE_NAME, DomainMixture
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
 from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
 from nemo_automodel.components.training.rng import ScopedRNG, StatefulRNG
@@ -137,6 +138,19 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# Model input batches carry tensors, nested containers, and packing/format metadata.
+_BatchValue: TypeAlias = (
+    torch.Tensor
+    | str
+    | int
+    | float
+    | bool
+    | None
+    | Mapping[str, "_BatchValue"]
+    | list["_BatchValue"]
+    | tuple["_BatchValue", ...]
+)
 
 
 # ---------------------------
@@ -493,7 +507,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     magi = MagiState()
     # Standard next-token training does not enter a recipe-level autocast context.
     _forward_autocast_dtype: torch.dtype | None = None
-    domain_mixture = None
+    domain_mixture: DomainMixture | None = None
     # Set by setup() for a benchmark run (`benchmark: true` or --benchmark); None is an ordinary run.
     _benchmark_summary: BenchmarkSummary | None = None
     # OSFT: set in setup() when the config has an ``osft:`` section.
@@ -1142,17 +1156,22 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             total_validation_tokens += val_log_data.metrics["num_label_tokens"]
             self.log_val_metrics(val_name, val_log_data, self.metric_logger_valid[val_name])
         if self.domain_mixture is not None and val_losses:
+            eval_step = self.step_scheduler.step if step is None else step
             weighted_loss = self.domain_mixture.weighted_validation_loss(val_losses)
             val_losses[WEIGHTED_AGGREGATE_NAME] = weighted_loss
+            weighted_metrics = {
+                "val_loss": weighted_loss,
+                "lr": self.optimizer[0].param_groups[0]["lr"],
+                "num_label_tokens": total_validation_tokens,
+                "mem": torch.cuda.max_memory_allocated() / 1024**3,
+            }
+            if self.domain_mixture.schedule is not None:
+                active_mixture = self.domain_mixture.at_step(eval_step)
+                weighted_metrics["active_val_loss"] = active_mixture.weighted_validation_loss(val_losses)
             weighted_log_data = MetricsSample(
-                step=self.step_scheduler.step if step is None else step,
+                step=eval_step,
                 epoch=self.step_scheduler.epoch,
-                metrics={
-                    "val_loss": weighted_loss,
-                    "lr": self.optimizer[0].param_groups[0]["lr"],
-                    "num_label_tokens": total_validation_tokens,
-                    "mem": torch.cuda.max_memory_allocated() / 1024**3,
-                },
+                metrics=weighted_metrics,
             )
             self.log_val_metrics(
                 WEIGHTED_AGGREGATE_NAME,
@@ -1262,15 +1281,16 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
     # ------------------ helpers ------------------
     def _forward_backward_step(
         self,
-        idx,
-        batch,
+        idx: int,
+        batch: Mapping[str, _BatchValue],
         *,
-        loss_buffer,
-        num_label_tokens,
-        num_batches,
+        loss_buffer: list[torch.Tensor],
+        num_label_tokens: int | None,
+        num_batches: int,
         is_train: bool = True,
         num_loops: int | None = None,
-    ):
+        domain_mixture: DomainMixture | None = None,
+    ) -> None:
         """Run one local batch and accumulate its loss and optional gradients.
 
         Args:
@@ -1288,6 +1308,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             is_train: Whether to backpropagate the combined main and MTP loss.
             num_loops: The step's recurrent loop count for a looped LM (:meth:`_draw_num_loops`), passed to the
                 forward; ``None`` passes none.
+            domain_mixture: Active per-step domain mixture resolved by
+                ``_run_train_optim_step``; when omitted by direct callers,
+                resolves ``self.domain_mixture`` at ``step_scheduler.step``.
         """
         if self.pp_enabled and "_packed_seq_ids" in batch:
             # Flat Flash offsets span the whole local batch and cannot be split
@@ -1346,7 +1369,14 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         labels = batch.pop("labels")
         dataset_ids = batch.pop("dataset_id", None)
         loss_weights = None
-        if is_train and self.domain_mixture is not None:
+        if is_train and (domain_mixture is not None or self.domain_mixture is not None):
+            active_mixture = domain_mixture
+            if active_mixture is None:
+                active_mixture = (
+                    self.domain_mixture.at_step(self.step_scheduler.step)
+                    if self.domain_mixture.schedule is not None
+                    else self.domain_mixture
+                )
             if self.pp_enabled:
                 raise ValueError("domain_mixture does not currently support pipeline parallelism")
             if self._get_cp_group_size() > 1:
@@ -1360,7 +1390,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             # step, so skip the two blocking device syncs here: they sit before the
             # forward is enqueued and would cancel the batch's non_blocking prefetch
             # once per microbatch.
-            loss_weights = self.domain_mixture.loss_weights(dataset_ids, labels, validate_range=False)
+            loss_weights = active_mixture.loss_weights(dataset_ids, labels, validate_range=False)
         te_ctx = self.te_quantization.maybe_te_autocast() if self.te_quantization is not None else nullcontext()
 
         if self.pp_enabled:
@@ -1648,7 +1678,9 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
         num_label_tokens, num_tokens_in_batch, num_packs = self._dp_allreduce(token_counts).tolist()
 
         domain_label_counts = None
+        step_mixture = None
         if self.domain_mixture is not None:
+            step_mixture = self.domain_mixture.at_step(self.step_scheduler.step)
             # This runs between two data-parallel collectives, so a rank-local
             # raise would leave every peer blocked in all_reduce until the NCCL
             # watchdog fires. Collect the failure instead and all-reduce a flag so
@@ -1700,6 +1732,7 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
                 num_label_tokens=num_label_tokens,
                 num_batches=num_batches,
                 num_loops=num_loops,
+                domain_mixture=step_mixture,
             )
 
             if i == 0:
@@ -1803,11 +1836,15 @@ class TrainFinetuneRecipeForNextTokenPrediction(BaseRecipe):
             metrics["pack_fill"] = num_tokens_in_batch / (num_packs * self.pack_size)
         if num_loops is not None:
             metrics["num_loops"] = float(num_loops)
-        if domain_label_counts is not None:
+        if domain_label_counts is not None and step_mixture is not None:
             total_domain_labels = max(int(domain_label_counts.sum().item()), 1)
-            for name, count in zip(self.domain_mixture.names, domain_label_counts.tolist()):
+            for name, count, objective_weight in zip(
+                step_mixture.names, domain_label_counts.tolist(), step_mixture.objective_weights
+            ):
                 metrics[f"domain_mixture/{name}_label_tokens"] = count
                 metrics[f"domain_mixture/{name}_label_fraction"] = count / total_domain_labels
+                metrics[f"domain_mixture/{name}_objective_weight"] = objective_weight
+            metrics["domain_mixture/effective_sample_fraction"] = step_mixture.effective_sample_fraction
 
         return MetricsSample(
             step=self.step_scheduler.step,
