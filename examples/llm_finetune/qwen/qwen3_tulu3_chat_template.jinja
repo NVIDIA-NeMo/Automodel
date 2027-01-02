@@ -34,12 +34,12 @@
         {%- endif %}
         {{- '<|im_start|>' + message.role + '\n' }}
         {%- if reasoning_content %}
-            {% generation %}
+            {%- generation %}
             {{- '<think>\n' + reasoning_content.strip('\n') + '\n</think>\n\n' }}
-            {% endgeneration %}
+            {%- endgeneration %}
         {%- endif %}
 
-        {% generation %}
+        {%- generation %}
         {{- content.lstrip('\n') }}
         {%- if message.tool_calls %}
             {%- for tool_call in message.tool_calls %}
@@ -61,7 +61,7 @@
             {%- endfor %}
         {%- endif %}
         {{- '<|im_end|>\n' }}
-        {% endgeneration %}
+        {%- endgeneration %}
     {%- elif message.role == "tool" %}
         {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}
             {{- '<|im_start|>user' }}

@@ -17,7 +17,7 @@
         {{- '<|im_start|>' + message.role + '\n' + content + '<|im_end|>\n' }}
     {%- elif message.role == 'assistant' %}
         {{- '<|im_start|>assistant\n' }}
-        {% generation %}
+        {%- generation %}
         {%- if message.reasoning_content is string and message.reasoning_content | trim | length > 0 %}
             {{- '<think>\n' + message.reasoning_content.strip('\n') + '\n</think>\n\n' }}
         {%- endif %}
@@ -32,7 +32,7 @@
             {{- '}\n</tool_call>' }}
         {%- endfor %}
         {{- '<|im_end|>\n' }}
-        {% endgeneration %}
+        {%- endgeneration %}
     {%- elif message.role == 'tool' %}
         {%- if loop.first or messages[loop.index0 - 1].role != 'tool' %}
             {{- '<|im_start|>user' }}
