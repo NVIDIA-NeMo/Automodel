@@ -703,13 +703,27 @@ def _make_sampler(
     shuffle: bool,
     group_by_length: bool,
     batch_size: int,
+    balance_packed_ranks: bool = False,
 ) -> Sampler:
-    """Build the default map-style sampler (distributed, or length-grouped)."""
+    """Build the default map-style sampler (distributed, length-grouped, or packed-balanced)."""
+    if group_by_length and balance_packed_ranks:
+        raise ValueError("group_by_length and balance_packed_ranks are mutually exclusive")
     if group_by_length:
         from nemo_automodel.components.datasets.llm.length_grouped_sampler import LengthGroupedSampler
 
         return LengthGroupedSampler(
             dataset=dataset, batch_size=batch_size, seed=seed, num_replicas=dp_world_size, rank=dp_rank
+        )
+    if balance_packed_ranks:
+        from nemo_automodel.components.datasets.llm.packed_balanced_sampler import PackedBalancedSampler
+
+        return PackedBalancedSampler(
+            dataset=dataset,
+            batch_size=batch_size,
+            seed=seed,
+            num_replicas=dp_world_size,
+            rank=dp_rank,
+            shuffle=shuffle,
         )
     return StatefulDistributedSampler(
         dataset, seed=seed, drop_last=True, num_replicas=dp_world_size, rank=dp_rank, shuffle=shuffle
@@ -749,6 +763,7 @@ class ParallelAwareDataloader(StatefulDataLoader):
         seed: int = 42,
         shuffle: bool | None = None,
         group_by_length: bool = False,
+        balance_packed_ranks: bool = False,
         pp_enabled: bool = False,
         shuffle_buffer_size: int = 10000,
         num_workers: int = 0,
@@ -785,6 +800,7 @@ class ParallelAwareDataloader(StatefulDataLoader):
                 shuffle=True if shuffle is None else shuffle,
                 group_by_length=group_by_length,
                 batch_size=batch_size,
+                balance_packed_ranks=balance_packed_ranks,
             )
             loader_kwargs["batch_size"] = batch_size
             loader_kwargs["drop_last"] = pp_enabled or drop_last
@@ -812,6 +828,7 @@ class DataloaderConfig:
     dataset_build_schedule: DatasetBuildSchedule | None = None
     shuffle: bool | None = None
     group_by_length: bool = False
+    balance_packed_ranks: bool = False
     shuffle_buffer_size: int = 10000
     batch_size: int | None = 1
     seed: int = 42
@@ -982,6 +999,7 @@ class DataloaderConfig:
                     or self.collate_fn is not None
                     or self.shuffle is not None
                     or self.group_by_length
+                    or self.balance_packed_ranks
                     or self.shuffle_buffer_size != 10000
                     or self.num_workers != 0
                     or self.pin_memory
@@ -1077,6 +1095,7 @@ class DataloaderConfig:
                 seed=self.seed,
                 shuffle=self.shuffle,
                 group_by_length=self.group_by_length,
+                balance_packed_ranks=self.balance_packed_ranks,
                 pp_enabled=pp_enabled,
                 shuffle_buffer_size=self.shuffle_buffer_size,
                 num_workers=self.num_workers,

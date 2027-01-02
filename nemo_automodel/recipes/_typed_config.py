@@ -542,6 +542,7 @@ class RecipeConfig:
         config_fields = {
             "shuffle",
             "group_by_length",
+            "balance_packed_ranks",
             "shuffle_buffer_size",
             "batch_size",
             "num_workers",
@@ -561,6 +562,7 @@ class RecipeConfig:
             dataset_build_schedule=schedule if isinstance(dataset_config, ScheduledDatasetConfig) else None,
             shuffle=loader_kwargs.pop("shuffle", None),
             group_by_length=loader_kwargs.pop("group_by_length", False),
+            balance_packed_ranks=loader_kwargs.pop("balance_packed_ranks", False),
             shuffle_buffer_size=loader_kwargs.pop("shuffle_buffer_size", 10000),
             batch_size=loader_kwargs.pop("batch_size", schedule.local_batch_size),
             seed=self._raw.get("seed", 42),
