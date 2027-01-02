@@ -2199,8 +2199,15 @@ def nemotron_omni_collate_fn(
         Shifted input IDs, labels and attention mask of shape [batch, sequence]. Images
         have shape [images, channels, height, width] or a list of [channels, height, width]
         for unequal grids. Video frames have the same layout, padded per sample to complete
-        temporal groups. Image flags have shape [images, 1]. Audio features have shape
-        [clips, time, features] with an optional [clips, time] mask.
+        temporal groups. A video-only batch keeps pixel_values_videos. A batch with both
+        images and videos uses one pixel_values list in placeholder order across rows,
+        with each video shaped [1, frames, channels, height, width]. Image flags have
+        shape [entries, 1] with one entry per image tensor or video. Audio features
+        have shape [clips, time, features] with an optional [clips, time] mask.
+
+    Raises:
+        ValueError: If a sample holds a video but its image tensor count differs from
+            its image count, so the video's position among them is unknown.
     """
     conversations = _ensure_rgb([example["conversation"] for example in examples])
     tokenizer = processor.tokenizer
@@ -2210,6 +2217,7 @@ def nemotron_omni_collate_fn(
     sample_audio: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
     all_images: list[list[PILImage.Image]] = []
     all_videos: list[tuple[list[PILImage.Image], VideoMetadata] | None] = []
+    images_before_video: list[int] = []
     texts: List[str] = []
 
     for i, conversation in enumerate(conversations):
@@ -2217,6 +2225,7 @@ def nemotron_omni_collate_fn(
         audio = example.get("audio_path") or example.get("audio")
         conv_images: list[PILImage.Image] = []
         conv_video: tuple[list[PILImage.Image], VideoMetadata] | None = None
+        conv_images_before_video = 0
         text_conversation = []
         for message in conversation:
             content = message.get("content")
@@ -2254,6 +2263,7 @@ def nemotron_omni_collate_fn(
                             conv_video = (vid, metadata)
                         else:
                             raise ValueError(f"Unsupported video type: {type(vid)}")
+                        conv_images_before_video = len(conv_images)
                         text_parts.append(video_token)
                     elif t == "audio":
                         text_parts.append(_AUDIO_MARKER)
@@ -2271,6 +2281,7 @@ def nemotron_omni_collate_fn(
 
         all_images.append(conv_images)
         all_videos.append(conv_video)
+        images_before_video.append(conv_images_before_video)
         contents = [turn.get("content") or "" for turn in text_conversation]
         if any("<so_embedding>" in content for content in contents):
             raise ValueError("Reserved sound placeholder '<so_embedding>' in text. Use <|audio_1|> with audio.")
@@ -2408,6 +2419,20 @@ def nemotron_omni_collate_fn(
         "attention_mask": torch.stack(padded_attention_masks),
     }
 
+    def _sample_items(pv: _OmniPixels) -> list[torch.Tensor]:
+        """Split one sample's images or video frames.
+
+        Args:
+            pv: One [channels, height, width] tensor, a list of such tensors or
+                a stacked [items, channels, height, width] tensor.
+
+        Returns:
+            A fresh list of [channels, height, width] tensors in source order.
+        """
+        if isinstance(pv, torch.Tensor):
+            return list(pv.unbind(0)) if pv.dim() == 4 else [pv]
+        return list(pv)
+
     def _flatten_pv(per_sample_dict: dict[int, _OmniPixels]) -> list[torch.Tensor]:
         """Flatten images or frames in batch order.
 
@@ -2421,19 +2446,30 @@ def nemotron_omni_collate_fn(
         flat: List[torch.Tensor] = []
         for i in range(len(padded_input_ids)):
             pv = per_sample_dict.get(i)
-            if pv is None:
-                continue
-            if isinstance(pv, torch.Tensor):
-                if pv.dim() == 4:
-                    for k in range(pv.shape[0]):
-                        flat.append(pv[k])
-                else:
-                    flat.append(pv)
-            else:
-                flat.extend(pv)
+            if pv is not None:
+                flat.extend(_sample_items(pv))
         return flat
 
-    flat_images = _flatten_pv(sample_pixel_values)
+    if sample_pixel_values and sample_pixel_values_videos:
+        # Both modalities use the same context token. Keep each video together at
+        # its position among the images so the model can use the video embedder.
+        flat_images = []
+        for i in range(len(padded_input_ids)):
+            media = _sample_items(sample_pixel_values[i]) if i in sample_pixel_values else []
+            if i in sample_pixel_values_videos:
+                if len(media) != len(all_images[i]):
+                    raise ValueError(
+                        f"Sample {i} has {len(all_images[i])} images but the processor returned "
+                        f"{len(media)} image tensors, so its video cannot be placed among them."
+                    )
+                video = torch.stack(_sample_items(sample_pixel_values_videos[i])).unsqueeze(0)
+                media.insert(images_before_video[i], video)
+            flat_images.extend(media)
+        flat_video_frames = []
+    else:
+        flat_images = _flatten_pv(sample_pixel_values)
+        flat_video_frames = _flatten_pv(sample_pixel_values_videos)
+
     if flat_images:
         if all(t.shape == flat_images[0].shape for t in flat_images):
             result["pixel_values"] = torch.stack(flat_images).to(torch.bfloat16)
@@ -2442,7 +2478,6 @@ def nemotron_omni_collate_fn(
             result["pixel_values"] = [t.to(torch.bfloat16) for t in flat_images]
         result["image_flags"] = torch.ones(len(flat_images), 1, dtype=torch.long)
 
-    flat_video_frames = _flatten_pv(sample_pixel_values_videos)
     if flat_video_frames:
         if all(t.shape == flat_video_frames[0].shape for t in flat_video_frames):
             result["pixel_values_videos"] = torch.stack(flat_video_frames).to(torch.bfloat16)
