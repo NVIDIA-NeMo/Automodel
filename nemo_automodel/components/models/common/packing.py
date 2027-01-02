@@ -22,7 +22,7 @@ Neither path modifies Transformers globals.
 
 import inspect
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -56,6 +56,7 @@ class PackingCapabilities:
     ``uses_native_fa4`` is model setup information, not an emitted batch field.
     ``max_sequence_length`` is the configured decoder input-token limit per packed
     document, before batch flattening; it applies to either output format.
+    ``thd_padding`` is a CPU-only function bound to a layout, never to the model.
     """
 
     packed_mask_type: PackedMaskType
@@ -63,6 +64,7 @@ class PackingCapabilities:
     uses_native_fa4: bool = False
     return_document_ids: bool = False
     max_sequence_length: int | None = None
+    thd_padding: Callable[[int], tuple[int, int]] | None = None
 
     def prepare_attention_inputs(self, document_ids: torch.Tensor) -> dict[str, torch.Tensor | int]:
         """Convert native collator document IDs using the selected model interface.
@@ -220,6 +222,8 @@ def get_packing_capabilities(
         The input-token limit comes from the decoder's configured
         ``max_position_embeddings``, independently of attention layout.
     """
+    from nemo_automodel._transformers.model_capabilities import ModelCapabilities, query_capabilities
+
     model = getattr(model, "module", model)
     model = getattr(model, "_orig_mod", model)
     config = getattr(model, "config", None)
@@ -237,12 +241,16 @@ def get_packing_capabilities(
         mask_type = "flash_varlen"
     else:
         mask_type = model_mask_type or "block_causal"
+    thd_padding = None
+    if model is not None and query_capabilities(model, default=ModelCapabilities()).provides_thd_padding:
+        thd_padding = model.thd_padding
     return PackingCapabilities(
         packed_mask_type=mask_type,
         return_packed_sequence_metadata=requires_metadata or uses_native_fa4,
         return_document_ids=isinstance(model, DocumentAttentionMaskConsumer),
         uses_native_fa4=uses_native_fa4,
         max_sequence_length=max_sequence_length,
+        thd_padding=thd_padding,
     )
 
 

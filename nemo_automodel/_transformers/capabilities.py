@@ -197,6 +197,7 @@ class ModelSupports:
             "mtp_cp",
             "mtp_cp_pp",
             "cp_vision_frame_sharding",
+            "packed_mrope_cp",
             "gradient_checkpointing",
             "generate",
         )
@@ -346,6 +347,15 @@ class ModelSupports:
         except AttributeError:
             return False
         return capabilities.supports_cp_vision_frame_sharding
+
+    @property
+    def supports_packed_mrope_cp(self) -> bool:
+        """Model shards multi-axis positions and boundaries for contiguous packed documents under CP."""
+        try:
+            capabilities = query_capabilities(self._model)
+        except AttributeError:
+            return False
+        return capabilities.supports_packed_mrope_cp
 
     @property
     def supports_generate(self) -> bool:

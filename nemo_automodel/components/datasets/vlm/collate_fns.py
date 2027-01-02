@@ -1845,8 +1845,9 @@ def packed_sequence_thd_vlm_collater(
     padding_idx: int = 0,
     max_length: int | None = None,
     seq_lens_padding_value: int = -1000,
+    pack_alignment: int = 1,
 ) -> dict:
-    """Collater for neat-packed VLM sequences in THD (Transformer Engine) format.
+    """Collater for neat-packed VLM sequences in THD format.
 
     VLM counterpart of ``packed_sequence_thd_collater`` (text-only,
     ``datasets/utils.py``). Packs arrive with variable lengths (no pre-padding)
@@ -1869,6 +1870,7 @@ def packed_sequence_thd_vlm_collater(
             longest pack in the batch.
         seq_lens_padding_value: Sentinel to right-pad ragged ``seq_lens`` rows
             (default -1000); filtered downstream in ``process_input_for_thd``.
+        pack_alignment: Token multiple for a dynamic row, applied only at its tail.
 
     Returns:
         Dict with ``input_ids``/``labels`` ``[batch, seq]``, ``position_ids``
@@ -1885,7 +1887,9 @@ def packed_sequence_thd_vlm_collater(
     batch_max = max(
         x["input_ids"].shape[-1] if isinstance(x["input_ids"], torch.Tensor) else len(x["input_ids"]) for x in batch
     )
-    max_len = max_length if max_length is not None else batch_max
+    if pack_alignment < 1:
+        raise ValueError("pack_alignment must be positive")
+    max_len = max_length if max_length is not None else batch_max + (-batch_max % pack_alignment)
     if batch_max > max_len:
         raise ValueError(
             f"Packed VLM THD batch requires {batch_max} tokens, exceeding configured max_length={max_len}."

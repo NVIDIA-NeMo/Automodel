@@ -33,6 +33,13 @@ uses a longer row so each rank's queries and the global keys span multiple block
 It runs on SM90 and SM100-family (10.x/11.x) GPUs. On SM90+, Triton reads
 the global routes directly on the same long row.
 
+The image case runs the whole image-text model in BF16: a GatedDeltaNet
+layer, two flex QSA layers with three-axis rotary sections and the vision
+tower. The same packed image-text row, with an image across the rank edge,
+runs with document IDs and with the VLM THD collator's lengths. The production
+sharder slices the row; logits match the whole row and parameter gradients, the tower's
+included, match after the cross-rank sum.
+
 Run::
 
     torchrun --standalone --nproc-per-node=2 \
@@ -41,20 +48,32 @@ Run::
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
+from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
+from nemo_automodel.components.distributed.context_parallel.sharder import ContextParallelSharder
+from nemo_automodel.components.distributed.cp_vision_frame_shard import (
+    CpVisionFrameShardingConfig,
+    reset_cp_vision_group,
+    set_cp_vision_group,
+)
 from nemo_automodel.components.models.common import BackendConfig
-from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
+from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig, Qwen4MoeConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
     shard_batch_for_qwen3_8_flash_next_cp,
 )
 from nemo_automodel.components.models.qwen3_8_flash_next.layers import Qwen3_8_FlashNextQSAAttention
+from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
+from nemo_automodel.components.moe.parallelizer import apply_cp
+from nemo_automodel.components.training.batch import move_batch_to_device
 
 WORLD_SIZE = 2
 DTYPE = torch.bfloat16
@@ -62,6 +81,13 @@ DTYPE = torch.bfloat16
 OUTPUT_TOL = dict(rtol=2e-2, atol=2e-2)
 # Parameter gradients sum two bf16 partials across ranks; reduce in fp32 and allow more.
 PARAM_TOL = dict(rtol=5e-2, atol=5e-2)
+
+EOS, VISION_START, VISION_END, IMAGE = 500, 506, 507, 508
+MERGE = 2
+# Text lengths (int) and image patch grids (tuple) of every document of the packed image row. With five
+# pad slots the row has 64 slots: the first image's placeholders are slots 21-35, across the CP2 edge at 32.
+IMAGE_ROW = [[20, (1, 6, 10), 2], [1], [(1, 4, 4), 3], [2, (1, 4, 6)]]
+IMAGE_ROW_PADDING = 5
 
 
 def _config() -> Qwen3_8_FlashNextTextConfig:
@@ -118,6 +144,217 @@ def _document_relative_freqs(cu_seqlens: tuple[int, ...], rotary_width: int) -> 
         angles = torch.outer(positions, inv_freq)
         segments.append(torch.cat((angles.cos(), angles.sin()), dim=-1))
     return torch.cat(segments, dim=0).unsqueeze(0)
+
+
+def _image_text_model() -> Qwen3_8_FlashNextForConditionalGeneration:
+    """Build the image-text model: a GatedDeltaNet layer, two flex QSA layers and the vision tower."""
+    config = Qwen4MoeConfig(
+        text_config=dict(
+            model_type="qwen4_moe_text",
+            vocab_size=512,
+            hidden_size=64,
+            num_hidden_layers=3,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            layer_types=["linear_attention", "full_attention", "full_attention"],
+            linear_key_head_dim=16,
+            linear_value_head_dim=16,
+            linear_num_key_heads=4,
+            linear_num_value_heads=8,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_experts=4,
+            num_experts_per_tok=2,
+            hc_count=2,
+            hc_lowrank=4,
+            ple_layer_ids=[],
+            indexer_budget=8,
+            indexer_head_dim=16,
+            max_position_embeddings=4096,
+            # Rotary width 8: frequency slots 0 and 3 read the temporal axis, slot 1 height, slot 2 width.
+            rope_parameters={
+                "rope_theta": 10000000,
+                "rope_type": "default",
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+            dtype="float32",
+            bos_token_id=EOS,
+            eos_token_id=EOS,
+        ),
+        vision_config=dict(
+            model_type="qwen4_moe_vision",
+            depth=2,
+            hidden_size=16,
+            intermediate_size=32,
+            num_heads=2,
+            in_channels=3,
+            patch_size=2,
+            temporal_patch_size=2,
+            spatial_merge_size=MERGE,
+            num_position_embeddings=16,
+            out_hidden_size=64,
+            deepstack_visual_indexes=[],
+        ),
+        image_token_id=IMAGE,
+        video_token_id=509,
+        vision_start_token_id=VISION_START,
+        vision_end_token_id=VISION_END,
+    )
+    model = Qwen3_8_FlashNextForConditionalGeneration.from_config(
+        config,
+        backend=BackendConfig(
+            linear="torch",
+            attn="flex",
+            rms_norm="torch_fp32",
+            experts="torch",
+            dispatcher="torch",
+            gate_precision="float32",
+            rope_fusion=False,
+            enable_hf_state_dict_adapter=False,
+        ),
+    )
+    model.initialize_weights(buffer_device=torch.device("cpu"), dtype=DTYPE)
+    return model.eval()
+
+
+def _packed_image_row(model: Qwen3_8_FlashNextForConditionalGeneration) -> tuple[dict[str, torch.Tensor], int]:
+    """Lay the documents of ``IMAGE_ROW`` side by side as the multimodal packer does.
+
+    Returns:
+        The model inputs of one row: ``input_ids``, ``attention_mask`` and ``_packed_seq_ids`` [1, slots],
+        ``position_ids`` [3, 1, slots] built per document, ``pixel_values`` [patches, 24] and
+        ``image_grid_thw`` [images, 3]; and the number of real slots.
+    """
+    generator = torch.Generator().manual_seed(7)
+    ids, document_ids, positions, grids = [], [], [], []
+    for document, items in enumerate(IMAGE_ROW, start=1):
+        document_tokens: list[int] = []
+        document_grids = [item for item in items if isinstance(item, tuple)]
+        for item in items:
+            if isinstance(item, tuple):
+                frames, height, width = item
+                placeholders = frames * (height // MERGE) * (width // MERGE)
+                document_tokens += [VISION_START] + [IMAGE] * placeholders + [VISION_END]
+            else:
+                document_tokens += torch.randint(0, EOS, (item,), generator=generator).tolist()
+        tokens = torch.tensor([document_tokens])
+        document_positions, _ = model.model.get_rope_index(
+            tokens,
+            mm_token_type_ids=(tokens == IMAGE).long(),
+            image_grid_thw=torch.tensor(document_grids) if document_grids else None,
+        )
+        ids += document_tokens
+        document_ids += [document] * len(document_tokens)
+        positions.append(document_positions)
+        grids += document_grids
+    real = len(ids)
+    packed_ids = torch.tensor([document_ids + [0] * IMAGE_ROW_PADDING])
+    image_grid_thw = torch.tensor(grids)
+    inputs = {
+        "input_ids": torch.tensor([ids + [EOS] * IMAGE_ROW_PADDING]),
+        "attention_mask": packed_ids.clone(),
+        "_packed_seq_ids": packed_ids,
+        "position_ids": torch.cat(positions + [torch.zeros(3, 1, IMAGE_ROW_PADDING, dtype=torch.long)], dim=2),
+        "pixel_values": torch.randn(int(image_grid_thw.prod(-1).sum()), 24, generator=generator),
+        "image_grid_thw": image_grid_thw,
+    }
+    return inputs, real
+
+
+def _check_packed_image_cp_parity(mesh: DeviceMesh, device: torch.device, *, thd: bool) -> None:
+    """Compare this rank's slice of a packed image row with the whole row run in one process.
+
+    Args:
+        mesh: Device mesh with the ``cp`` dimension over the two ranks.
+        device: This rank's CUDA device.
+        thd: Collate the same documents with the VLM THD collator.
+    """
+    rank = dist.get_rank()
+    torch.manual_seed(1234)
+    whole = _image_text_model()
+    inputs, real = _packed_image_row(whole)
+    whole = whole.to(device)
+    sharded = copy.deepcopy(whole)
+    apply_cp(sharded, mesh["cp"])
+    if thd:
+        document_ids = inputs["_packed_seq_ids"][0, :real]
+        lengths = torch.bincount(document_ids)[1:]
+        sample = {
+            "input_ids": inputs["input_ids"][0, :real],
+            "labels": inputs["input_ids"][0, :real],
+            "attention_mask": document_ids,
+            "position_ids": inputs["position_ids"][:, 0, :real],
+            "seq_lens": lengths,
+            "seq_lens_padded": lengths,
+            "pixel_values": inputs["pixel_values"],
+            "image_grid_thw": inputs["image_grid_thw"],
+            "n_images": len(inputs["image_grid_thw"]),
+        }
+        inputs = packed_sequence_thd_vlm_collater([sample], padding_idx=EOS, max_length=real + IMAGE_ROW_PADDING)
+        labels = inputs.pop("labels")
+    else:
+        labels = inputs["input_ids"].clone()
+        labels[:, real:] = -100
+    labels = labels.to(device)
+    inputs = move_batch_to_device(inputs, device)
+    inputs["pixel_values"] = inputs["pixel_values"].to(DTYPE)
+
+    def token_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Sum the cross entropy of ``logits`` [1, slots, vocab] over ``targets`` [1, slots], per real slot."""
+        return (
+            F.cross_entropy(logits.float().flatten(0, 1), targets.flatten(), ignore_index=-100, reduction="sum") / real
+        )
+
+    with torch.compiler.set_stance("force_eager"):
+        whole_logits = whole(**inputs).logits
+        token_loss(whole_logits, labels).backward()
+        # The CP sharder slices the image feature indices alongside the text tokens.
+        batch = {**inputs, "labels": labels}
+        _, local = ContextParallelSharder(sharded, mesh, batch, padding_token_id=EOS).shard(batch)
+        local_labels = local.pop("labels")
+        # Frame sharding as the VLM recipe publishes it: the two ranks split the row's three images.
+        encoded_grids: list[torch.Tensor] = []
+        handle = sharded.model.visual.register_forward_pre_hook(
+            lambda _module, _args, kwargs: encoded_grids.append(kwargs["grid_thw"]), with_kwargs=True
+        )
+        token = set_cp_vision_group(
+            mesh["cp"].get_group(), config=CpVisionFrameShardingConfig(enabled=True, min_tokens=0, min_frames=0)
+        )
+        try:
+            local_logits = sharded(**local).logits
+        finally:
+            reset_cp_vision_group(token)
+            handle.remove()
+        token_loss(local_logits, local_labels).backward()
+
+    local_length = local_logits.shape[1]
+    start = rank * local_length
+    local_real = max(0, min(start + local_length, real) - start)
+    torch.testing.assert_close(local_logits[:, :local_real], whole_logits[:, start : start + local_real], **OUTPUT_TOL)
+    # Check for missing gradients together before entering per-parameter collectives.
+    grad_counts = torch.tensor([int(p.grad is not None) for p in sharded.parameters()], device=device)
+    dist.all_reduce(grad_counts)
+    for (name, reference), count in zip(whole.named_parameters(), grad_counts.tolist(), strict=True):
+        assert count == (WORLD_SIZE if reference.grad is not None else 0), name
+    whole_parameters = dict(whole.named_parameters())
+    tower_gradient = 0.0
+    for name, parameter in sharded.named_parameters():
+        reference = whole_parameters[name].grad
+        if parameter.grad is None:
+            continue
+        summed = parameter.grad.float()
+        dist.all_reduce(summed, group=dist.group.WORLD)
+        # BF16 partials summed over the ranks: bound the error relative to this parameter's gradient.
+        assert (summed - reference.float()).norm() <= 0.05 * reference.float().norm(), name
+        if name.startswith("model.visual."):
+            tower_gradient += float(summed.abs().sum())
+    assert tower_gradient > 0.0
+    # Each rank receives a subset of the real images, possibly followed by numeric padding.
+    assert len(encoded_grids) == 1
+    assert not torch.equal(encoded_grids[0], inputs["image_grid_thw"])
 
 
 def _fa4_supported(device: torch.device) -> bool:
@@ -276,7 +513,8 @@ def main() -> None:
         dist.destroy_process_group()
         sys.exit(1)
 
-    cp_mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("cp",))["cp"]
+    mesh = init_device_mesh("cuda", (world_size,), mesh_dim_names=("cp",))
+    cp_mesh = mesh["cp"]
     backends = ["flex"]
     if torch.cuda.get_device_capability(device)[0] >= 9:
         backends.append("triton")
@@ -292,6 +530,12 @@ def main() -> None:
         dist.barrier()
         if rank == 0:
             print(f"[ok] Qwen3.8-Flash-Next packed CP2 {attn} forward/backward matches packed CP1")
+    for packing_format in ("neat", "thd"):
+        _check_packed_image_cp_parity(mesh, device, thd=packing_format == "thd")
+        torch.cuda.synchronize()
+        dist.barrier()
+        if rank == 0:
+            print(f"[ok] Qwen3.8-Flash-Next {packing_format} image row CP2 forward/backward matches packed CP1")
     dist.destroy_process_group()
 
 

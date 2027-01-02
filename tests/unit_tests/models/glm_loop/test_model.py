@@ -264,6 +264,91 @@ def test_packed_boundaries_cannot_spill_into_another_batch_row(model):
         ContextParallelSharder(model=model, batch=data, device_mesh=None).shard(data)
 
 
+@pytest.mark.parametrize(
+    ("layout", "cp_size", "width", "expected"),
+    [
+        ("contiguous", 4, None, 12),
+        ("head_tail", 4, None, 16),
+        ("contiguous", 4, 12, 12),
+        ("contiguous", 4, 14, None),
+        ("head_tail", 4, 12, None),
+        ("head_tail", 1, None, 9),
+    ],
+)
+def test_thd_cp_aligns_only_the_pack_tail(model, monkeypatch, layout, cp_size, width, expected):
+    """Run two documents through the VLM planner, collator and GLM image sharder."""
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapperConfig
+    from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
+    from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
+    from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+    model.backend.cp_query_layout = layout
+    packing = get_packing_capabilities_for_models([model])
+    assert packing.thd_padding(4) == (1, 4 if layout == "contiguous" else 8)
+    docs = [torch.tensor([2, 39, 39, 3]), torch.tensor([4, 5, 6, 7, 8, 9, 10])]
+    samples = [{"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)} for ids in docs]
+    samples[0].update(pixel_values=torch.randn(8, 12), image_grid_thw=torch.tensor([[1, 2, 4]]))
+    raw = [{"_text_tokens": len(ids), "conversation": []} for ids in docs]
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=0))
+    monkeypatch.setattr(VlmDataloaderConfig, "_build_source", lambda *a, **kw: (raw, processor))
+    monkeypatch.setattr(PreTokenizedDatasetWrapperConfig, "build", lambda *a, **kw: samples)
+    config = VlmDataloaderConfig(
+        dataset_config=None,
+        pretokenization=PreTokenizedDatasetWrapperConfig(),
+        packing=NeatPackConfig(
+            pack_size=16, collate_max_length=width, packing_format="thd", balance_media_tokens=False
+        ),
+        num_workers=1,
+    )
+
+    def build():
+        return config.build(
+            pretrained_model_name_or_path="tiny",
+            dp_rank=0,
+            dp_world_size=1,
+            batch_size=1,
+            cp_size=cp_size,
+            packing_contract=packing,
+            thd_padding=packing.thd_padding,
+        ).dataloader
+
+    if expected is None:
+        with pytest.raises(ValueError, match="collate_max_length"):
+            build()
+        return
+    loader = build()
+    assert len(loader.dataset) == 1
+    sample = loader.dataset[0]
+    lengths = sample["seq_lens"]
+    assert sorted(lengths) == [3, 6]
+    assert sample["seq_lens_padded"] == lengths
+    batch = loader.collate_fn([sample])
+    assert batch["seq_lens"].tolist() == [lengths]
+    assert batch["seq_lens_padded"].tolist() == [[lengths[0], expected - lengths[0]]]
+    assert batch["input_ids"].shape == (1, expected)
+    assert (batch["labels"][0, 9:] == -100).all()
+    mesh = Mock()
+    mesh.size.return_value = cp_size
+    strategy = model.prepare_model_inputs_for_cp(batch)["cp_sharder"]
+    features = []
+    for rank in range(cp_size):
+        mesh.get_local_rank.return_value = rank
+        _, local, _ = strategy.shard_batch(mesh, None, dict(batch))
+        features.extend(local["image_feature_indices"].tolist())
+        assert local["input_ids"].numel() == expected // cp_size
+    assert sorted(features) == [0, 1]
+
+
+def test_thd_rejects_invalid_query_layout(model):
+    from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+    model.backend.cp_query_layout = "invalid"
+    with pytest.raises(ValueError, match="CP query layout"):
+        get_packing_capabilities_for_models([model]).thd_padding(4)
+
+
 def test_packed_image_documents_match_unpacked_and_isolate_gradients(model):
     # Images touch the end/start of adjacent documents and differ in aspect ratio. Global placeholder
     # counting alone cannot distinguish these two image runs or reset the second document's MRoPE.

@@ -22,6 +22,7 @@ the plain decoder-layer forward for the layer body.
 """
 
 import copy
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -606,3 +607,32 @@ def _mtp_cp_parity_worker(rank: int, world_size: int, store_path: str) -> None:
 @pytest.mark.timeout(120)
 def test_two_rank_context_parallel_mtp_matches_cp1(tmp_path: Path) -> None:
     mp.spawn(_mtp_cp_parity_worker, args=(2, str(tmp_path / "qwen3-8-flash-next-mtp-cp-gloo")), nprocs=2, join=True)
+
+
+def _preembedded_boundary_worker(rank, store_path):
+    from nemo_automodel.components.models.qwen3_8_flash_next.mtp import next_token_embeddings
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2)
+    try:
+        # Values stand for post-injection embeddings, not vocabulary IDs. Rank one's first
+        # token is inside an image. Its gradient must come from rank zero's last slot.
+        full = torch.arange(24.0).reshape(1, 8, 3)
+        ctx = SimpleNamespace(size=2, rank=rank, group=dist.group.WORLD, local_sequence_start=4 * rank,
+                              global_sequence_length=8, global_padding_mask=None, global_cu_seqlens=None)
+        for cut in (False, True):
+            ctx.global_cu_seqlens = torch.tensor([0, 4, 8]) if cut else None
+            local = full[:, rank * 4 : (rank + 1) * 4].clone().requires_grad_()
+            ref = full.clone().requires_grad_()
+            expected = next_token_embeddings(ref, cu_seqlens=ctx.global_cu_seqlens)
+            actual = next_token_embeddings(local, cp_context=ctx)
+            torch.testing.assert_close(actual, expected.chunk(2, dim=1)[rank])
+            actual.sum().backward()
+            expected.sum().backward()
+            torch.testing.assert_close(local.grad, ref.grad.chunk(2, dim=1)[rank])
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.timeout(60)
+def test_preembedded_mtp_boundary_value_and_gradient(tmp_path):
+    mp.spawn(_preembedded_boundary_worker, args=(str(tmp_path / "image-mtp"),), nprocs=2, join=True)

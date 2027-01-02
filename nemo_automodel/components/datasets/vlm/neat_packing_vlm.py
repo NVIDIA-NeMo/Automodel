@@ -439,7 +439,7 @@ def _build_packed_vlm_sample(
 ) -> dict:
     """Concatenate shifted VLM samples, including per-document alignment padding."""
     if has_mrope and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
 
     all_input_ids: list[int] = []
     all_labels: list[int] = []
@@ -672,7 +672,7 @@ class PackedDatasetWrapper(torch.utils.data.Dataset):
         self.get_rope_index = get_rope_index
         self.has_mrope = get_rope_index is not None
         if self.has_mrope and self.sequence_alignment > 1:
-            raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+            raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
         self.max_retries = max_retries
 
     def __len__(self):
@@ -772,7 +772,7 @@ class NeatPackConfig:
     attn_implementation: str | None = None
     """Deprecated packed-mask backend override retained for Python compatibility."""
     packing_format: Literal["neat", "thd"] = "neat"
-    """Packed collator format. ``thd`` emits Transformer Engine sequence metadata."""
+    """Packed collator format. ``thd`` emits real and padded document lengths."""
 
     raw_image_token_budget: int | None = None
     """Optional fixed planning cost for a raw image without precomputed media metadata."""
@@ -790,6 +790,8 @@ class NeatPackConfig:
         get_rope_index: Callable[..., tuple[torch.Tensor, torch.Tensor]] | None = None,
         processor: "ProcessorMixin | None" = None,
         cp_size: int = 1,
+        pad_each_document_to_multiple_of: int | None = None,
+        pad_pack_to_multiple_of: int = 1,
     ) -> "PackedDatasetWrapper":
         """Build a neat-packed VLM dataset from this config.
 
@@ -800,25 +802,39 @@ class NeatPackConfig:
                 ``len(dataset)`` when ``None``.
             get_rope_index: Optional ``model.get_rope_index`` callable for mRoPE support.
             processor: Optional HuggingFace processor for accurate media token estimation.
-            cp_size: Runtime context-parallel size. THD packing aligns every
-                document to ``2 * cp_size`` when greater than one.
+            cp_size: Used for legacy THD calls without explicit multiples.
+            pad_each_document_to_multiple_of: Align each document before binning. One keeps documents adjacent.
+            pad_pack_to_multiple_of: Reserve room to align the completed pack at its tail.
         """
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
-        sequence_alignment = 2 * cp_size if self.packing_format == "thd" and cp_size > 1 else 1
-        if sequence_alignment > 1:
-            if get_rope_index is not None:
-                raise NotImplementedError(
-                    "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented."
-                )
-            if self.collate_max_length is not None and self.collate_max_length % sequence_alignment != 0:
-                raise ValueError(
-                    "VLM THD collate_max_length must be divisible by 2 * cp_size, "
-                    f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
-                )
+        document_multiple = 1 if pad_each_document_to_multiple_of is None else pad_each_document_to_multiple_of
+        pack_multiple = pad_pack_to_multiple_of
+        legacy_te = pad_each_document_to_multiple_of is None and pack_multiple == 1 and self.packing_format == "thd"
+        if legacy_te and cp_size > 1:
+            # TE takes a head and a tail slice from every document on each rank.
+            document_multiple = pack_multiple = 2 * cp_size
+        if document_multiple < 1 or pack_multiple < 1:
+            raise ValueError("Padding multiples must be positive.")
+        if document_multiple > 1 and get_rope_index is not None:
+            raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
+        if self.collate_max_length is not None and self.collate_max_length % pack_multiple:
+            divisor = "2 * cp_size" if legacy_te else str(pack_multiple)
+            raise ValueError(
+                f"VLM THD collate_max_length must be divisible by {divisor}, got {self.collate_max_length}."
+            )
+        pack_size = self.pack_size
+        if document_multiple % pack_multiple:
+            # Reserve the tail before binning so rounding up cannot exceed the budget.
+            if self.collate_max_length is None:
+                pack_size -= pack_size % pack_multiple
+            else:
+                pack_size = min(pack_size, self.collate_max_length)
+            if pack_size < 1:
+                raise ValueError(f"No complete pack fits pack_size={self.pack_size}, alignment={pack_multiple}.")
         return neat_pack_dataset_vlm(
             dataset=dataset,
-            pack_size=self.pack_size,
+            pack_size=pack_size,
             padding_idx=padding_idx,
             drop_long_samples=self.drop_long_samples,
             max_packs=self.max_packs,
@@ -828,7 +844,7 @@ class NeatPackConfig:
             processor=processor,
             raw_image_token_budget=self.raw_image_token_budget,
             balance_media_tokens=self.balance_media_tokens,
-            sequence_alignment=sequence_alignment,
+            sequence_alignment=document_multiple,
         )
 
 
@@ -891,7 +907,7 @@ def neat_pack_dataset_vlm(
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if get_rope_index is not None and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Packed multi-axis mRoPE does not support padding between documents.")
 
     # A processor may count its own token expansion exactly using image headers.
     # Keep the generic resize/character heuristic for processors without it.

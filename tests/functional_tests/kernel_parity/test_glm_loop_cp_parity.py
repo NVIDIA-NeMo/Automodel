@@ -20,9 +20,6 @@ from nemo_automodel.components.models.glm_moe_dsa.optimized_kernels import (
     prepare_cudnn_dsa_packed_metadata,
 )
 
-_REAL = (2112, 136)
-_STORAGE = (2116, 148)
-
 
 def _run(
     attn: GlmLoopMLA,
@@ -57,7 +54,7 @@ def _relative(got: torch.Tensor, want: torch.Tensor) -> float:
     return ((got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-9)).item()
 
 
-def _worker(rank: int, rendezvous: str) -> None:
+def _worker(rank: int, rendezvous: str, layout: QueryLayout, lengths: tuple[int, int], slots: tuple[int, int]) -> None:
     dev = torch.device("cuda", rank)
     torch.cuda.set_device(dev)
     dist.init_process_group(
@@ -85,19 +82,18 @@ def _worker(rank: int, rendezvous: str) -> None:
             config,
             BackendConfig(attn="cudnn", linear="torch", rms_norm="torch_fp32", experts="torch", dispatcher="torch"),
         ).to(dev)
-        total = sum(_STORAGE)
+        total = sum(slots)
         a, b, dy = [torch.randn(total, 512).to(device=dev, dtype=torch.bfloat16) for _ in range(3)]
-        pos = torch.cat([torch.arange(n, device=dev) for n in _STORAGE])
+        pos = torch.cat([torch.arange(n, device=dev) for n in slots])
         angle = pos[:, None].float() * 8_000_000 ** (-torch.arange(0, 64, 2, device=dev).float() / 64)
         freq = torch.polar(torch.ones_like(angle), angle)
         all_rows = torch.arange(total, device=dev)
-        real = (all_rows < _REAL[0]) | ((all_rows >= _STORAGE[0]) & (all_rows < _STORAGE[0] + _REAL[1]))
-        cu = torch.tensor([0, _REAL[0], sum(_REAL)], dtype=torch.int32, device=dev)
-        padded = torch.tensor([0, _STORAGE[0], total], dtype=torch.int32, device=dev)
+        real = (all_rows < lengths[0]) | ((all_rows >= slots[0]) & (all_rows < slots[0] + lengths[1]))
+        cu = torch.tensor([0, lengths[0], sum(lengths)], dtype=torch.int32, device=dev)
+        padded = torch.tensor([0, slots[0], total], dtype=torch.int32, device=dev)
         full, selection, ref = _run(attn, a, b, dy, freq, cu, padded, all_rows, None)
         assert (selection[~real] == -1).all() and (full[~real] == 0).all()
         assert (ref[2][~real] == 0).all() and ref[2][real].abs().max() > 0
-        layout = "head_tail"
         rows = layout_indices_for_rank(layout, rank, 2, total, dev)
         actual, picks, grads = _run(attn, a, b, dy, freq, cu, padded, rows, layout)
         # Both ranks contribute adjoints to the shared parameter and to remote bank rows.
@@ -125,8 +121,18 @@ def _worker(rank: int, rendezvous: str) -> None:
     reason="requires two SM90+ GPUs with NCCL, cuDNN DSA and FlashMLA",
 )
 @pytest.mark.timeout(600)
-def test_dual_bank_cp_parity(tmp_path: Path) -> None:
-    mp.spawn(_worker, (str(tmp_path / "group"),), nprocs=2)
+@pytest.mark.parametrize(
+    ("layout", "lengths", "slots"),
+    [
+        ("head_tail", (2112, 136), (2116, 148)),  # Existing packs with per-document padding.
+        ("contiguous", (2113, 136), (2113, 137)),  # 2250 splits in two but not four.
+        ("head_tail", (2113, 136), (2113, 139)),  # 2252 splits into two pairs.
+    ],
+)
+def test_dual_bank_cp_parity(
+    tmp_path: Path, layout: QueryLayout, lengths: tuple[int, int], slots: tuple[int, int]
+) -> None:
+    mp.spawn(_worker, (str(tmp_path / "group"), layout, lengths, slots), nprocs=2)
 
 
 @pytest.mark.skipif(

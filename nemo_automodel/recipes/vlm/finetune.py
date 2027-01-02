@@ -440,9 +440,7 @@ def build_dataloader(
     )
 
     packing_contract = (
-        get_packing_capabilities(get_model_attn_implementation(model), model=model)
-        if model is not None
-        else DEFAULT_PACKED_SEQUENCE_CONTRACT
+        get_packing_capabilities(get_model_attn_implementation(model), model=model) if model is not None else None
     )
     if config.is_packed and config.output_format == "batched":
         if model is None:
@@ -460,7 +458,8 @@ def build_dataloader(
             batch_size=local_batch_size,
             dataset_build_context=FirstRankPerNode(),
             get_rope_index=get_rope_index,
-            packing_contract=packing_contract,
+            packing_contract=packing_contract if packing_contract is not None else DEFAULT_PACKED_SEQUENCE_CONTRACT,
+            thd_padding=packing_contract.thd_padding if packing_contract is not None else None,
             pp_n_microbatches=pp_n_microbatches,
             cp_size=cp_size,
         )
@@ -773,6 +772,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 dataset_build_context=dataset_build_context,
                 get_rope_index=get_rope_index,
                 packing_contract=packing_contract,
+                thd_padding=packing_contract.thd_padding,
                 ignore_index=_get_loss_ignore_index(self.loss_fn),
                 pp_n_microbatches=pp_n_microbatches,
                 cp_size=self.mesh_context.cp_size,
@@ -794,6 +794,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
                     dataset_build_context=validation_build_context,
                     get_rope_index=get_rope_index,
                     packing_contract=packing_contract,
+                    thd_padding=packing_contract.thd_padding,
                     cp_size=self.mesh_context.cp_size,
                 )
             self.val_dataloader = validation_build.dataloader
@@ -1069,8 +1070,9 @@ class FinetuneRecipeForVLM(BaseRecipe):
                     batch.pop(k, None)
         # THD packed VLM inputs (qkv_format='thd' from the packing collator) use TE
         # sequence metadata even without context parallelism (#3052). Standard
-        # one-dimensional RoPE can follow the generic TE CP partition. Multi-axis
-        # mRoPE still needs axis-aware sharding before it can use this path.
+        # one-dimensional RoPE can follow the generic TE CP partition. Packed multi-axis
+        # positions require a model-owned sharder for contiguous document boundaries.
+        model = self.model_parts[0]
         _use_te_vlm = batch.get("qkv_format", None) == "thd"
         position_ids = batch.get("position_ids")
         if (
@@ -1078,6 +1080,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
             and self.mesh_context.cp_size > 1
             and isinstance(position_ids, torch.Tensor)
             and position_ids.ndim == 3
+            and not model.supports.supports_packed_mrope_cp
         ):
             raise NotImplementedError(
                 "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented; "
@@ -1085,14 +1088,13 @@ class FinetuneRecipeForVLM(BaseRecipe):
             )
         _padding_id = getattr(getattr(getattr(self, "processor", None), "tokenizer", None), "pad_token_id", 0) or 0
         cp_sharder = ContextParallelSharder(
-            self.model_parts[0],
+            model,
             self.device_mesh,
             batch,
             padding_token_id=_padding_id,
             num_chunks=self.pp.pp_batch_size // self.pp.pp_microbatch_size if self.pp_enabled else 1,
             invoke_pre_embed=True,
         )
-        model = self.model_parts[0]
         ignore_index = _get_loss_ignore_index(getattr(self, "loss_fn", None))
         mtp_cp_enabled = _cp_active and not self.pp_enabled and model.supports.mtp_enabled
         mtp_cp_inputs = None

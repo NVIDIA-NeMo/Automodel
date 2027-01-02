@@ -59,6 +59,9 @@ class ModelCapabilities:
         supports_mtp_cp_pp: MTP training with context and pipeline parallelism.
         supports_cp_vision_frame_sharding: Frame-level vision-tower sharding over
             context-parallel ranks.
+        supports_packed_mrope_cp: Model-owned CP sharding of multi-axis positions
+            and boundaries for contiguous packed documents with no padding between them.
+        provides_thd_padding: The model supplies its CP sharder's THD padding requirements.
     """
 
     supports_tp: bool = False
@@ -69,6 +72,8 @@ class ModelCapabilities:
     supports_mtp_cp: bool = False
     supports_mtp_cp_pp: bool = False
     supports_cp_vision_frame_sharding: bool = False
+    supports_packed_mrope_cp: bool = False
+    provides_thd_padding: bool = False
 
 
 def _to_canonical(caps_obj) -> ModelCapabilities:
@@ -78,8 +83,7 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
     converts them to the canonical :class:`ModelCapabilities` so callers see a
     single, stable type.
     """
-    if isinstance(caps_obj, ModelCapabilities):
-        return caps_obj
+    native = caps_obj if isinstance(caps_obj, ModelCapabilities) else ModelCapabilities()
     return ModelCapabilities(
         supports_tp=bool(caps_obj.supports_tp),
         supports_cp=bool(caps_obj.supports_cp),
@@ -89,6 +93,8 @@ def _to_canonical(caps_obj) -> ModelCapabilities:
         supports_mtp_cp=bool(getattr(caps_obj, "supports_mtp_cp", False)),
         supports_mtp_cp_pp=bool(getattr(caps_obj, "supports_mtp_cp_pp", False)),
         supports_cp_vision_frame_sharding=bool(getattr(caps_obj, "supports_cp_vision_frame_sharding", False)),
+        supports_packed_mrope_cp=native.supports_packed_mrope_cp,
+        provides_thd_padding=native.provides_thd_padding,
     )
 
 
@@ -112,7 +118,7 @@ def _arch_from_config(config) -> str:
     return archs[0]
 
 
-def _dispatch(model_cls, config) -> ModelCapabilities:
+def _dispatch(model_cls, config, default: ModelCapabilities | None = None) -> ModelCapabilities:
     """Apply the static/dynamic capability rules for a resolved class."""
     # Capability attachment wraps models in a thin runtime subclass, while the
     # declaration remains on the original model class.
@@ -121,6 +127,8 @@ def _dispatch(model_cls, config) -> ModelCapabilities:
         None,
     )
     if capability_cls is None:
+        if default is not None:
+            return default
         raise AttributeError(
             f"{model_cls.__name__} declares no capabilities (neither nested "
             f"'ModelCapabilities' dataclass nor 'get_capabilities' classmethod)."
@@ -151,6 +159,7 @@ def query_capabilities(
     target: Union[str, "PretrainedConfig", nn.Module, type],
     *,
     trust_remote_code: bool = False,
+    default: ModelCapabilities | None = None,
 ) -> ModelCapabilities:
     """Resolve declared parallelism capabilities for a model.
 
@@ -172,6 +181,8 @@ def query_capabilities(
             registered NeMo model class.
         trust_remote_code: Forwarded to ``AutoConfig.from_pretrained`` when
             ``target`` is a string. Ignored otherwise.
+        default: Optional fallback for consumers without a model declaration.
+            Errors in declared capabilities still propagate.
 
     Returns:
         A :class:`ModelCapabilities` (canonical type, identical across all
@@ -190,26 +201,28 @@ def query_capabilities(
         config = AutoConfig.from_pretrained(target, trust_remote_code=trust_remote_code)
         arch = _arch_from_config(config)
         model_cls = _resolve_class_from_arch(arch)
-        return _dispatch(model_cls, config)
+        return _dispatch(model_cls, config, default)
 
     if isinstance(target, nn.Module):
         model_cls = type(target)
         config = getattr(target, "config", None)
-        return _dispatch(model_cls, config)
+        return _dispatch(model_cls, config, default)
 
     if isinstance(target, type):
         if not issubclass(target, nn.Module):
             raise TypeError(
                 f"query_capabilities() received class {target.__name__!r} which is not a torch.nn.Module subclass."
             )
-        return _dispatch(target, None)
+        return _dispatch(target, None, default)
 
     # Anything left that exposes 'architectures' is treated as an HF config.
     if hasattr(target, "architectures"):
         arch = _arch_from_config(target)
         model_cls = _resolve_class_from_arch(arch)
-        return _dispatch(model_cls, target)
+        return _dispatch(model_cls, target, default)
 
+    if default is not None:
+        return default
     raise TypeError(
         f"query_capabilities() expected a model id (str), a PretrainedConfig, "
         f"a model instance (nn.Module), or a registered model class. Got "

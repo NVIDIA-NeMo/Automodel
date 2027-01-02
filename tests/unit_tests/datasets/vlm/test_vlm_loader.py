@@ -677,7 +677,9 @@ def test_recipe_config_resolves_nested_vlm_video_processor():
     }
 
 
-def test_vlm_dataloader_selects_thd_collater(monkeypatch):
+@pytest.mark.parametrize("cp_size", [1, 4])
+@pytest.mark.parametrize("custom_contract", [False, True])
+def test_vlm_dataloader_selects_thd_collater(monkeypatch, cp_size, custom_contract):
     processor = DummyProcessor()
     packing_kwargs = {}
 
@@ -695,17 +697,30 @@ def test_vlm_dataloader_selects_thd_collater(monkeypatch):
         shuffle=False,
     )
 
+    # External implementations of the original structural contract have no CP methods.
+    contract = (
+        SimpleNamespace(
+            packed_mask_type="block_causal",
+            return_packed_sequence_metadata=False,
+            return_document_ids=False,
+            prepare_attention_inputs=None,
+            max_sequence_length=None,
+        )
+        if custom_contract
+        else DEFAULT_PACKED_SEQUENCE_CONTRACT
+    )
     result = config.build(
         pretrained_model_name_or_path="unused",
         dp_rank=0,
         dp_world_size=1,
         batch_size=2,
-        cp_size=4,
+        cp_size=cp_size,
+        packing_contract=contract,
     )
 
     assert result.dataloader.collate_fn.func is packed_sequence_thd_vlm_collater
     assert result.dataloader.collate_fn.keywords == {"padding_idx": 0, "max_length": None}
-    assert packing_kwargs["cp_size"] == 4
+    assert packing_kwargs["cp_size"] == cp_size
 
 
 def test_qwen3_vl_moe_recipe_preserves_te_document_boundaries(monkeypatch):

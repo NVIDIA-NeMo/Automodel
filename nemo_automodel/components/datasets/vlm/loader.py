@@ -362,6 +362,7 @@ class VlmDataloaderConfig:
         pp_n_microbatches: int | None = None,
         cp_size: int = 1,
         ignore_index: int = -100,
+        thd_padding: Callable[[int], tuple[int, int]] | None = None,
     ) -> VlmDataloaderBuild:
         """Build the processor, dataset wrappers, sampler, collator, and dataloader.
 
@@ -381,7 +382,9 @@ class VlmDataloaderConfig:
             pp_n_microbatches: Optional pipeline microbatch count used to pre-chunk media tensors.
             cp_size: Runtime context-parallel world size. Neat-packed CP uses
                 compact document IDs instead of a dense quadratic attention mask;
-                THD packing also accounts for per-document CP alignment.
+                THD uses the CP layout's padding requirements.
+            thd_padding: Given the CP size, return the document and pack length multiples.
+                Omit for TE's per-document head/tail split.
             ignore_index: Stream-backend label exclusion value. Native collators retain
                 their existing configured supervision policy.
 
@@ -411,6 +414,9 @@ class VlmDataloaderConfig:
             packing_contract = resolve_packing_contract(packing_contract, legacy_attn_implementation)
             tokenizer = getattr(processor, "tokenizer", None)
             padding_idx = getattr(tokenizer, "pad_token_id", 0) or 0
+            document_multiple, pack_multiple = None, 1
+            if self.packing.packing_format == "thd" and cp_size > 1 and thd_padding is not None:
+                document_multiple, pack_multiple = thd_padding(cp_size)
             dataset = self.packing.build(
                 dataset=dataset,
                 padding_idx=padding_idx,
@@ -418,14 +424,18 @@ class VlmDataloaderConfig:
                 get_rope_index=get_rope_index,
                 processor=processor,
                 cp_size=cp_size,
+                pad_each_document_to_multiple_of=document_multiple,
+                pad_pack_to_multiple_of=pack_multiple,
             )
             if self.packing.packing_format == "thd":
-                logger.info("Configured VLM THD packing (Transformer Engine, qkv_format=thd)")
+                logger.info("Configured VLM THD packing with document lengths")
                 collate_fn = partial(
                     packed_sequence_thd_vlm_collater,
                     padding_idx=padding_idx,
                     max_length=self.packing.collate_max_length,
                 )
+                if self.packing.collate_max_length is None and pack_multiple > 1:
+                    collate_fn = partial(collate_fn, pack_alignment=pack_multiple)
             else:
                 materialize_4d_mask = cp_size <= 1
                 if not materialize_4d_mask:

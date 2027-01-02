@@ -366,6 +366,25 @@ class TestMiMoV2FlashModel:
 # Causal-LM head
 # ---------------------------------------------------------------------------
 class TestMiMoV2FlashForCausalLM:
+    def test_te_cp_keeps_document_head_tail_partition(self, tiny_config, backend_config):
+        from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig
+        from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+
+        model = MiMoV2FlashForCausalLM(tiny_config, backend=backend_config)
+        model.backend.attn = "te"
+        ids = torch.arange(6)
+        sample = {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)}
+        packing = get_packing_capabilities_for_models([model])
+        assert packing.thd_padding is None
+        packed = NeatPackConfig(pack_size=16, packing_format="thd").build(
+            dataset=[sample, sample],
+            ds_raw=[{"_text_tokens": 6, "conversation": []}] * 2,
+            padding_idx=0,
+            cp_size=4,
+        )
+        assert packed[0]["seq_lens"] == [5, 5]
+        assert packed[0]["seq_lens_padded"] == [8, 8]
+
     def test_from_config_builds_model(self, tiny_config, backend_config):
         model = MiMoV2FlashForCausalLM.from_config(tiny_config, backend=backend_config)
         assert isinstance(model, MiMoV2FlashForCausalLM)

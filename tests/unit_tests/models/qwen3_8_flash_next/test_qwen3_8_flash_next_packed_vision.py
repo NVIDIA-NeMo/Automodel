@@ -24,13 +24,18 @@ and grids concatenated in document order, and ``_packed_seq_ids`` naming each sl
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from nemo_automodel._transformers.utils import resolve_get_rope_index
 from nemo_automodel.components.datasets.vlm.collate_fns import packed_sequence_thd_vlm_collater
-from nemo_automodel.components.datasets.vlm.neat_packing_vlm import _compute_mrope_position_ids
+from nemo_automodel.components.datasets.vlm.datasets import PreTokenizedDatasetWrapperConfig
+from nemo_automodel.components.datasets.vlm.loader import VlmDataloaderConfig
+from nemo_automodel.components.datasets.vlm.neat_packing_vlm import NeatPackConfig, _compute_mrope_position_ids
+from nemo_automodel.components.models.common.packing import get_packing_capabilities_for_models
+from nemo_automodel.components.models.qwen3_8_flash_next.cp import shard_batch_for_qwen3_8_flash_next_cp
 from nemo_automodel.components.models.qwen3_8_flash_next.model import Qwen3_8_FlashNextForConditionalGeneration
 from nemo_automodel.components.moe.layers import Gate
 from tests.unit_tests.models.qwen3_8_flash_next.test_qwen3_8_flash_next_vision import (
@@ -384,21 +389,91 @@ def test_packed_image_rows_reject_missing_positions_and_cut_images(
     inputs = dict(row.inputs)
     inputs["input_ids"] = row.inputs["input_ids"].clone()
     inputs["input_ids"][0, int((row.inputs["input_ids"][0] == _IMAGE).nonzero()[-1])] = 1
-    with pytest.raises(ValueError, match="image placeholder tokens but the images produce"):
+    with pytest.raises(ValueError, match="does not match its grid"):
         model(**inputs)
 
 
-@pytest.mark.parametrize("parallelism", ["context_parallel", "pipeline"])
-def test_packed_image_rows_stay_rejected_under_cp_and_pp(parallelism: str, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("layout", list(_LAYOUTS))
+@pytest.mark.parametrize("lengths", [True, False])
+def test_cp_sharder_builds_mrope_per_document(model, layout, lengths):
+    from unittest.mock import Mock
+
+    row = _pack(model, _LAYOUTS[layout])
+    batch = dict(row.inputs)
+    expected = batch.pop("position_ids")
+    if lengths:
+        batch.pop("_packed_seq_ids")
+        batch.pop("attention_mask")
+        batch["seq_lens"] = torch.tensor([[end - start for start, end in row.spans]])
+    batch["labels"] = batch["input_ids"].clone()
+    mesh = Mock()
+    mesh.size.return_value = 1
+    mesh.get_local_rank.return_value = 0
+    _, local, _ = shard_batch_for_qwen3_8_flash_next_cp(mesh, None, batch, image_token_id=_IMAGE, spatial_merge_size=2)
+    n = expected.shape[-1]
+    assert torch.equal(local["position_ids"][:, :, :n], expected)
+    index = local["image_feature_index"]
+    assert torch.equal(index[index >= 0], torch.arange(int((row.inputs["input_ids"] == _IMAGE).sum())))
+    assert local["padding_mask"][0, row.spans[-1][1] :].all()
+
+
+def test_packed_image_rows_stay_rejected_under_pp(monkeypatch: pytest.MonkeyPatch) -> None:
     model = _build_model()
     row = _pack(model, _LAYOUTS["image_at_document_edges"])
-    if parallelism == "context_parallel":
-        with pytest.raises(NotImplementedError, match="not supported with context parallelism"):
-            model.prepare_model_inputs_for_cp(dict(row.inputs))
-        monkeypatch.setattr(model, "_cp_enabled", True, raising=False)
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with context parallelism"):
-            model(**row.inputs)
-    else:
-        monkeypatch.setattr(model, "lm_head", None)
-        with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
-            model(**row.inputs)
+    monkeypatch.setattr(model, "lm_head", None)
+    with pytest.raises(NotImplementedError, match="image inputs are not supported with pipeline parallelism"):
+        model(**row.inputs)
+
+
+def test_vlm_loader_packs_contiguous_documents_for_both_cp_formats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Use the production planner, shift and collators on one image and one text document."""
+    model = _build_am(num_nextn_predict_layers=1)
+    rope = resolve_get_rope_index(model)
+    assert rope is not None
+    contract = get_packing_capabilities_for_models([model])
+    samples = []
+    for layout in ([[1, (1, 4, 4), 1]], [[6]]):
+        doc = _make_batch(layout, seed=11)
+        ids = doc.input_ids[0]
+        sample = {
+            "input_ids": ids,
+            "labels": ids.clone(),
+            "attention_mask": doc.attention_mask[0],
+            "mm_token_type_ids": doc.mm_token_type_ids[0],
+        }
+        if len(doc.image_grid_thw):
+            sample.update(pixel_values=doc.pixel_values, image_grid_thw=doc.image_grid_thw)
+        samples.append(sample)
+    raw = [{"_text_tokens": len(s["input_ids"]), "conversation": []} for s in samples]
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=_EOS))
+    monkeypatch.setattr(VlmDataloaderConfig, "_build_source", lambda *a, **kw: (raw, processor))
+    monkeypatch.setattr(PreTokenizedDatasetWrapperConfig, "build", lambda *a, **kw: samples)
+    rows = {}
+    for fmt in ("neat", "thd"):
+        config = VlmDataloaderConfig(
+            dataset_config=None,
+            pretokenization=PreTokenizedDatasetWrapperConfig(),
+            packing=NeatPackConfig(pack_size=14, collate_max_length=14, packing_format=fmt, balance_media_tokens=False),
+            num_workers=1,
+        )
+        loader = config.build(
+            pretrained_model_name_or_path="tiny",
+            dp_rank=0,
+            dp_world_size=1,
+            batch_size=1,
+            cp_size=4,
+            get_rope_index=rope,
+            packing_contract=contract,
+            thd_padding=contract.thd_padding,
+        ).dataloader
+        assert len(loader.dataset) == 1
+        row = loader.dataset[0]
+        assert sorted(row["seq_lens"]) == [5, 7]
+        assert row["seq_lens_padded"] == row["seq_lens"]
+        rows[fmt] = loader.collate_fn([row])
+    assert rows["thd"]["qkv_format"] == "thd"
+    lengths = rows["thd"]["seq_lens"]
+    assert (rows["thd"]["seq_lens_padded"] - lengths).tolist() == [[0, 2]]
+    assert rows["neat"]["_packed_seq_ids"][0, -2:].tolist() == [0, 0]
+    for key in ("input_ids", "labels", "position_ids", "pixel_values", "image_grid_thw"):
+        assert torch.equal(rows["thd"][key], rows["neat"][key]), key

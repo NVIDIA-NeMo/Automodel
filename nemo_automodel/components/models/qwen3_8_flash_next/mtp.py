@@ -37,7 +37,10 @@ from nemo_automodel.components.distributed.activation_checkpointing import unwra
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.common.mtp import MTPConfig, MTPModule
 from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
-from nemo_automodel.components.models.qwen3_8_flash_next.cp import Qwen3_8_FlashNextCPContext
+from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
+    Qwen3_8_FlashNextCPContext,
+    qwen3_8_flash_next_cp_all_gather,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.layers import (
     Qwen3_8_FlashNextDecoderLayer,
     Qwen3_8_FlashNextGroupedRMSNorm,
@@ -150,7 +153,12 @@ def next_token_embeddings(
         following_embeds = inputs_embeds.new_zeros(batch_size, 1, hidden_size)
     else:
         if following_embeds is None:
-            raise ValueError("Context-parallel MTP requires the embedding of the token after the local shard")
+            # Pre-embedded image/text streams cannot reconstruct a neighbour's visual feature
+            # from its raw token ID. Exchange one actual decoder embedding per rank. Keep the
+            # last rank in the differentiable collective too; the row-end mask zeros its slot.
+            first = qwen3_8_flash_next_cp_all_gather(inputs_embeds[:, :1], cp_context)
+            neighbour = (cp_context.rank + 1) % cp_context.size
+            following_embeds = first[:, neighbour : neighbour + 1]
         start, total_length = cp_context.local_sequence_start, cp_context.global_sequence_length
         padding_mask, cu_seqlens = cp_context.global_padding_mask, cp_context.global_cu_seqlens
     shifted = torch.cat((inputs_embeds[:, 1:], following_embeds.to(inputs_embeds.dtype)), dim=1)
