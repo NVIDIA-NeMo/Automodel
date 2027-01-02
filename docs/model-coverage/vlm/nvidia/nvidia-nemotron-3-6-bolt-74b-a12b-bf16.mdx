@@ -105,7 +105,7 @@ context parallelism (CP) of 8 and EP of 8. They require HybridEP and Transformer
 support for packed THD attention. Each text pack has 262,144 positions, or 32,768 per CP rank.
 
 - [Tulu-3](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture) uses a constant learning rate after warmup.
-  The 100-step schedule consumes 800 shuffled packs from a pool of 3,703.
+  The recipe defaults to 100 steps (800 packs). The full-epoch run below used a separate packing plan.
 - [Riemann-8K-SFT](https://huggingface.co/datasets/WaltonFuture/Riemann-8K-SFT) follows the
   [Dory reasoning example](/recipes-e2e-examples/dory2-riemann). The template supervises
   the assistant's reasoning, answer and end-of-turn token. The learning rate warms up for
@@ -114,8 +114,8 @@ support for packed THD attention. Each text pack has 262,144 positions, or 32,76
 <Warning>
 The text recipes use the VLM packer. With this processor it estimates lengths from
 message characters before formatting and tokenization. It skips conversations that do
-not fit after tokenization and per-conversation alignment. At a packing ratio of 0.9,
-eight Tulu-3 packs skipped 5,141 examples in total. Two packs of short conversations
+not fit after tokenization and per-conversation alignment. In an earlier 100-step Tulu-3 run with a packing ratio
+of 0.9, the packer skipped 5,141 examples across eight packs. Two packs of short conversations
 accounted for 4,503 of those skips. One additional example was filtered during planning.
 Check the pack warnings when changing data or tokenizer. Lowering `packed_sequence.packing_ratio`
 reserves more space. Riemann used 0.8 and logged no pack overflows across 866 planned packs.
@@ -145,13 +145,18 @@ The cause of that difference is unresolved.
 
 ### Packed Text
 
-![Tulu-3 training loss fluctuates across 100 steps. Riemann loss declines most rapidly in the first 50 of 217 steps.](./bolt-3-6-text-loss.png)
+For the full Tulu-3 epoch, we measured token lengths after applying the chat template.
+One conversation exceeded the 262,144-token limit. We grouped the remaining 939,342
+conversations into 3,704 packs, aligning each conversation to 128 positions. At eight
+packs per step, the epoch took 463 steps. The training logs showed no pack overflows.
+
+![Tulu-3 mean loss fell from 0.7703 over the first ten steps to 0.5927 over the last ten of 463 steps. Riemann loss declined fastest in the first 50 of 217 steps.](./bolt-3-6-text-loss.png)
 
 | Workflow | Steps | First 10 mean loss | Last 10 mean loss |
 | --- | ---: | ---: | ---: |
 | MedPix-VQA LoRA (earlier Hugging Face run) | 100 | 2.0493 | 1.4858 |
 | MedPix-VQA full SFT | 100 | 1.8075 | 1.3846 |
-| Tulu-3 SFT | 100 | 0.6788 | 0.6351 |
+| Tulu-3 SFT (1 epoch) | 463 | 0.7703 | 0.5927 |
 | Riemann math SFT | 217 | 0.9243 | 0.7475 |
 
 The text runs set `dataloader.num_workers` to 0 and `dataloader.persistent_workers` to `false`.
