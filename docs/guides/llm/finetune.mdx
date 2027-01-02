@@ -962,6 +962,27 @@ optimizer:
 
 Each parameter joins the group of the **first** override whose `pattern` matches its name; parameters matching no pattern keep the base learning rate. A pattern that matches nothing is skipped with a warning. Standard optimizers apply `lr_mult` and `wd_mult`. Dion-family configs (Muon, NorMuon, Dion, Dion2, Muown) now apply `lr_mult` and `wd_mult` as well; previously they ignored `param_group_overrides` with a warning. Their LR/WD multipliers apply to each group's base settings, including when no LR scheduler is configured; matrix layout groups remain separate. Dion-family configs separately expose `adamw_param_patterns` to select parameters for auxiliary AdamW before applying these multipliers.
 
+### PolarMuon
+
+`PolarMuonConfig` is Muon as Megatron-LM runs it with `muon_coefficient_type: polar_express` and
+`muon_scale_mode: spectral`. It needs no extra package and works at any FSDP2 and `ep_size` combination,
+including matrices whose rows do not divide evenly over the ranks.
+
+```yaml
+optimizer:
+  _target_: nemo_automodel.components.optim.optimizer.PolarMuonConfig
+  lr: 1.5e-5
+  weight_decay: 0.1
+  momentum: 0.9        # muon_momentum
+  ns_steps: 16         # muon_num_ns_steps
+  update_scale: 0.2    # muon_extra_scale_factor
+```
+
+Linear weights and grouped experts use Muon. Embeddings, the output head, routers, norms, biases and learned
+tables use AdamW at the same learning rate; `adamw_param_patterns` adds further parameters to them. Projections
+fused in one weight are orthogonalized separately when the model declares them (`matrix_row_splits`). Master
+weights and optimizer state are FP32, about 8 bytes per matrix element.
+
 ### Muown for Dense and MoE Weights
 
 [Muown](https://arxiv.org/abs/2605.10797) learns each output neuron's magnitude with Adam and its matrix direction with Muon. AutoModel implements these equations locally and uses the existing optional [Dion](https://github.com/microsoft/dion) dependency for parameter batching and asynchronous scheduling. FSDP2 matrix updates use all-to-all redistribution; AdamW scalar groups use the PyTorch fused implementation. The author's Muown repository is not a runtime dependency. Install Dion through `uv sync --extra dev`.

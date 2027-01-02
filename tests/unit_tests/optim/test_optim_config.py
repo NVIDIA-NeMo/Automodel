@@ -170,6 +170,8 @@ _OTHER_VALUE = {
     "epsilon": 1e-3,
     "adjust_lr": "rms_norm",
     "ns_steps": 3,
+    "momentum": 0.5,
+    "update_scale": 0.5,
     "ns_epsilon": 1e-3,
     "muon_update_scale": 0.5,
     "muon_beta2": 0.5,
@@ -186,7 +188,7 @@ _OTHER_VALUE = {
 def recorded_optimizer_calls(monkeypatch):
     """Replace every optimizer constructor the typed configs call with a recorder of ``(params, kwargs)``."""
     from nemo_automodel.components.optim import dion as optim_dion
-    from nemo_automodel.components.optim import muown
+    from nemo_automodel.components.optim import muown, polar_muon
     from nemo_automodel.components.optim import optimizer as optimizer_module
 
     calls = []
@@ -199,6 +201,7 @@ def recorded_optimizer_calls(monkeypatch):
     monkeypatch.setattr(torch.optim, "Adam", Recorder)
     monkeypatch.setattr(torch.optim, "AdamW", Recorder)
     monkeypatch.setattr(muown, "Muown", Recorder)
+    monkeypatch.setattr(polar_muon, "PolarMuon", Recorder)
     for module_name, class_names in (
         ("transformer_engine.pytorch.optimizers", ("FusedAdam",)),
         ("flashoptim", ("FlashAdamW",)),
