@@ -338,6 +338,69 @@ def test_metrics_invalid_json_args():
     assert m["has_call"] == 1.0
     assert m["args_json_valid"] == 0.0
     assert m["args_field_recall"] == 0.0
+    assert m["args_field_precision"] == 0.0
+    assert m["args_exact_match"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<tool_call>{"name": "get_status", "arguments": "{"}</tool_call>',
+        '<tool_call>{"name": "get_status", "arguments": ""}</tool_call>',
+        '<tool_call>{"name": "get_status", "arguments": []}</tool_call>',
+        '<tool_call>{"name": "get_status", "arguments": "[]"}</tool_call>',
+        '<tool_call>{"name": "get_status", "arguments": null}</tool_call>',
+        '<tool_call>{"name": "get_status", "arguments": 123}</tool_call>',
+        "<tool_call>not json</tool_call>",
+        "<tool_call><function=get_status><parameter=x>1</function></tool_call>",
+        "[TOOL_CALLS]get_status[ARGS]{",
+    ],
+)
+def test_metrics_invalid_args_with_empty_gt_score_zero(text):
+    gt = [{"name": "get_status", "arguments": {}}]
+    m = compute_sample_metrics(parse_tool_calls(text), gt)
+    assert m["has_call"] == 1.0
+    assert m["args_json_valid"] == 0.0
+    assert m["args_field_recall"] == 0.0
+    assert m["args_field_precision"] == 0.0
+    assert m["args_exact_match"] == 0.0
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_name"),
+    [
+        ('<tool_call>{"name": "get_status", "arguments": {}}</tool_call>', "get_status"),
+        ('<tool_call>{"name": "get_status", "arguments": "{}"}</tool_call>', "get_status"),
+        ("<tool_call><function=get_status></function></tool_call>", "get_status"),
+    ],
+)
+def test_metrics_valid_empty_args_with_empty_gt_still_perfect(text, expected_name):
+    gt = [{"name": expected_name, "arguments": {}}]
+    m = compute_sample_metrics(parse_tool_calls(text), gt)
+    assert m["has_call"] == 1.0
+    assert m["name_correct"] == 1.0
+    assert m["args_json_valid"] == 1.0
+    assert m["args_field_recall"] == 1.0
+    assert m["args_field_precision"] == 1.0
+    assert m["args_exact_match"] == 1.0
+
+
+def test_metrics_parallel_mixed_invalid_and_valid_empty_gt():
+    text = (
+        '<tool_call>{"name": "get_status", "arguments": []}</tool_call>\n'
+        '<tool_call>{"name": "ping", "arguments": {}}</tool_call>'
+    )
+    gt = [
+        {"name": "get_status", "arguments": {}},
+        {"name": "ping", "arguments": {}},
+    ]
+    m = compute_sample_metrics(parse_tool_calls(text), gt)
+    assert m["has_call"] == 1.0
+    assert m["name_correct"] == 1.0
+    assert m["args_json_valid"] == pytest.approx(0.5)
+    assert m["args_field_recall"] == pytest.approx(0.5)
+    assert m["args_field_precision"] == pytest.approx(0.5)
+    assert m["args_exact_match"] == pytest.approx(0.5)
 
 
 def test_metrics_no_pred_call():

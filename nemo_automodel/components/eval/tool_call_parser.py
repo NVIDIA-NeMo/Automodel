@@ -432,9 +432,11 @@ def _score_one_pair(pred: ParsedToolCall | None, gt: Mapping[str, JsonValue]) ->
 
     metrics["has_call"] = 1.0
     metrics["name_correct"] = 1.0 if pred.name == gt_name else 0.0
-    metrics["args_json_valid"] = 1.0 if pred.arguments_valid_json else 0.0
+    if not pred.arguments_valid_json:
+        return metrics
+    metrics["args_json_valid"] = 1.0
 
-    pred_keys = set(pred.arguments.keys()) if pred.arguments_valid_json else set()
+    pred_keys = set(pred.arguments.keys())
     gt_keys = set(gt_args.keys())
 
     if gt_keys:
@@ -447,7 +449,7 @@ def _score_one_pair(pred: ParsedToolCall | None, gt: Mapping[str, JsonValue]) ->
     else:
         metrics["args_field_precision"] = 1.0 if not gt_keys else 0.0
 
-    if pred.arguments_valid_json and pred.arguments == gt_args:
+    if pred.arguments == gt_args:
         metrics["args_exact_match"] = 1.0
     return metrics
 
@@ -472,9 +474,12 @@ def compute_sample_metrics(
     * ``has_call``: prediction exists at this position.
     * ``name_correct``: predicted call name equals GT name.
     * ``args_json_valid``: prediction had valid JSON arguments.
-    * ``args_field_recall``: fraction of GT argument keys present in pred.
-    * ``args_field_precision``: fraction of pred argument keys present in GT.
-    * ``args_exact_match``: pred arguments dict equals GT arguments dict.
+    * ``args_field_recall``: fraction of GT argument keys present in pred
+      (``0.0`` when predicted arguments are not a valid JSON object).
+    * ``args_field_precision``: fraction of pred argument keys present in GT
+      (``0.0`` when predicted arguments are not a valid JSON object).
+    * ``args_exact_match``: pred arguments dict equals GT arguments dict
+      (``0.0`` when predicted arguments are not a valid JSON object).
 
     Args:
         pred_calls: output of :func:`parse_tool_calls`.
