@@ -15,6 +15,7 @@
 
 import io
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -694,6 +695,44 @@ def test_image_sizes_and_ownership_survive_native_packing_and_collation():
     torch.testing.assert_close(media["image_grid_hws"][1], documents[1]["image_sizes"])
     assert documents[0]["pixel_values"].shape == (2, 3, 8, 8)
     assert documents[1]["pixel_values"].shape == (1, 3, 12, 4)
+
+
+class _BarrierDataset(_FakeDataset):
+    """Holds every sample fetch until ``parties`` fetches wait together; serial fetches time out."""
+
+    def __init__(self, samples, parties):
+        super().__init__(samples)
+        self._barrier = threading.Barrier(parties, timeout=10)
+
+    def __getitem__(self, idx):
+        self._barrier.wait()
+        return super().__getitem__(idx)
+
+
+def _assert_same_pack(actual, expected):
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(actual[key], value), key
+        else:
+            assert actual[key] == value, key
+
+
+def test_dataloader_materializes_the_packs_of_a_batch_concurrently_in_request_order():
+    from nemo_automodel.components.datasets.vlm.neat_packing_vlm import PackedDatasetWrapper
+
+    samples = [_make_vlm_sample(seq_len, has_image=seq_len % 2 == 0) for seq_len in (3, 4, 5, 6)]
+    bins = [[0], [1], [2], [3]]
+    serial = PackedDatasetWrapper(_FakeDataset(samples), bins=bins, pack_size=8)
+    # Each pack holds one sample, so the four fetches pass the barrier only when they run together.
+    concurrent = PackedDatasetWrapper(_BarrierDataset(samples, parties=4), bins=bins, pack_size=8)
+    order = [2, 0, 3, 1]
+    (batch,) = list(torch.utils.data.DataLoader(concurrent, batch_size=4, sampler=order, collate_fn=list))
+    assert len(batch) == len(order)
+    for pack, pack_idx in zip(batch, order):
+        _assert_same_pack(pack, serial[pack_idx])
+    (single,) = serial.__getitems__([3])
+    _assert_same_pack(single, serial[3])
 
 
 # Qwen2-VL-style processor geometry: 14px patches merged 2x2, i.e. 28px per token side.
