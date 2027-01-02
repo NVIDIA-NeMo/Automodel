@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import logging
+import math
 import sys
 import types
 from contextlib import nullcontext
@@ -21,8 +23,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 
+from nemo_automodel.components.checkpoint.checkpointing import save_losses
+from nemo_automodel.components.checkpoint.config import CheckpointingConfig
+from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
+from nemo_automodel.components.checkpoint.utils import read_checkpoint_pointer
 from nemo_automodel.components.config.loader import ConfigNode
 from nemo_automodel.components.datasets.vlm.pp_media import (
     VLM_PP_MEDIA_KEY,
@@ -32,7 +39,7 @@ from nemo_automodel.components.datasets.vlm.pp_media import (
     stage_vlm_media_for_pp,
 )
 from nemo_automodel.components.distributed.cp_vision_frame_shard import CpVisionFrameShardingConfig
-from nemo_automodel.components.loggers.metric_logger import MetricsSample
+from nemo_automodel.components.loggers.metric_logger import MetricLogger, MetricsSample
 from nemo_automodel.components.loss.masked_ce import MaskedCrossEntropy
 from nemo_automodel.components.models.common.packing import PackingCapabilities
 from nemo_automodel.components.models.qwen3_5.packing import HostTensor
@@ -51,6 +58,7 @@ from nemo_automodel.recipes.vlm.finetune import (
     _maybe_downgrade_loss_fn,
     build_model,
 )
+from nemo_automodel.recipes.vlm.kd import KnowledgeDistillationRecipeForVLM
 
 
 def build_optimizer(model, cfg_opt, distributed_config, device_mesh):
@@ -2617,6 +2625,66 @@ def _create_non_pp_recipe(model, device="cpu"):
     # test paths don't trip on the new attribute.
     recipe.__dict__["step_scheduler"] = SimpleNamespace(is_remote_logging_step=False)
     return recipe
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("recipe_cls", [FinetuneRecipeForVLM, KnowledgeDistillationRecipeForVLM])
+def test_empty_vlm_validation_preserves_best_checkpoint(recipe_cls, tmp_path, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 0)
+    dist.init_process_group("gloo", rank=0, world_size=1, store=dist.HashStore())
+    try:
+        model = nn.Embedding.from_pretrained(torch.zeros(4, 8))
+        recipe = recipe_cls(ConfigNode({"kd_loss_fn": {"_target_": "nemo_automodel.components.loss.kd_loss.KDLoss"}}))
+        recipe.dist_env = SimpleNamespace(device=torch.device("cpu"), is_main=True)
+        recipe.device_mesh = None
+        recipe.pp_enabled = False
+        recipe.model_parts = [model]
+        recipe.loss_fn = MaskedCrossEntropy()
+        recipe.optimizer = [SimpleNamespace(param_groups=[{"lr": 0.01}])]
+        recipe.step_scheduler = SimpleNamespace(step=0, epoch=0)
+        if recipe_cls is KnowledgeDistillationRecipeForVLM:
+            recipe.teacher_model = model
+            recipe._offload_teacher_model = False
+            recipe._setup_kd_state()
+
+        recipe.wandb_run = None
+        validation_log = tmp_path / "validation.jsonl"
+        lifecycle = CheckpointLifecycle(CheckpointingConfig(checkpoint_dir=str(tmp_path)), dist.group.WORLD)
+        valid = {"input": torch.arange(4).unsqueeze(0), "labels": torch.tensor([[1, 2, -100, 4]])}
+        masked = {**valid, "labels": torch.full_like(valid["labels"], -100)}
+
+        best_steps = []
+        losses = []
+        with MetricLogger(str(validation_log)) as recipe.metric_logger_valid:
+            for step, loader in enumerate(([valid], [masked], [], [valid], [valid])):
+                if step == 4:
+                    model.weight[[0, 1, 3], [1, 2, 4]] = 2.0
+                recipe.val_dataloader = loader
+                metrics = recipe._run_validation_loader(step=step)
+                losses.append(metrics["val_loss"])
+                path = str(tmp_path / f"epoch_0_step_{step}")
+                lifecycle.reserve(path)
+                save_losses({"train_loss": 1.0, **metrics}, path)
+                lifecycle.publish(path, best_val_metric=metrics["val_loss"], metric_key="val_loss")
+                best_steps.append(read_checkpoint_pointer(tmp_path, "LOWEST_VAL").name)
+
+        assert best_steps == ["epoch_0_step_0"] * 4 + ["epoch_0_step_4"]
+        records = [json.loads(line) for line in validation_log.read_text().splitlines()]
+        json.dumps(records, allow_nan=False)
+        assert [record["num_label_tokens"] for record in records] == [3, 0, 0, 3, 3]
+        assert [record["val_loss"] for record in records] == [losses[0], None, None, losses[3], losses[4]]
+        checkpoint_losses = [
+            json.loads((tmp_path / f"epoch_0_step_{step}" / "losses.json").read_text()) for step in range(len(losses))
+        ]
+        json.dumps(checkpoint_losses, allow_nan=False)
+        assert checkpoint_losses == [{"train_loss": 1.0, "val_loss": record["val_loss"]} for record in records]
+        ce_weight = 1.0 if recipe_cls is FinetuneRecipeForVLM else 1 - recipe.kd_ratio
+        assert losses[0] == losses[3] == pytest.approx(ce_weight * math.log(8))
+        assert math.isnan(losses[1]) and math.isnan(losses[2])
+        assert losses[4] == pytest.approx(ce_weight * math.log1p(7 * math.exp(-2)))
+    finally:
+        dist.destroy_process_group()
 
 
 class _DummyCPSubMesh:

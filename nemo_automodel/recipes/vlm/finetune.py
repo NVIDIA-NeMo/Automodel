@@ -29,6 +29,7 @@ import logging
 import pathlib
 import time
 from contextlib import contextmanager, nullcontext
+from copy import copy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypedDict
 
@@ -842,8 +843,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
             step: Completed optimizer-step index for terminal validation.
 
         Returns:
-            Validation loss used by checkpoint selection, or an empty mapping
-            when no validation loader is configured or PP is enabled.
+            Validation loss, with NaN for a pass without supervised tokens,
+            or an empty mapping when no validation loader is configured or PP is enabled.
         """
         if self.val_dataloader is None:
             return {}
@@ -853,6 +854,8 @@ class FinetuneRecipeForVLM(BaseRecipe):
         val_log_data = self._run_validation_epoch(self.val_dataloader)
         if step is not None:
             val_log_data.step = step
+        if val_log_data.metrics.get("num_label_tokens") == 0 and self.dist_env.is_main:
+            logger.warning("Validation at step %s found no supervised tokens", val_log_data.step)
         self.log_val_metrics(val_log_data)
         for model_part in self.model_parts:
             model_part.train()
@@ -1534,7 +1537,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         total_tokens = self._dp_allreduce(torch.LongTensor([total_tokens])).item()
         total_num_label_tokens = self._dp_allreduce(torch.LongTensor([total_num_label_tokens])).item()
 
-        val_loss = total_loss / max(total_tokens, 1e-8)
+        val_loss = total_loss / total_tokens if total_tokens else float("nan")
 
         return MetricsSample(
             step=self.step_scheduler.step,
@@ -1546,6 +1549,16 @@ class FinetuneRecipeForVLM(BaseRecipe):
                 "mem": torch.cuda.max_memory_allocated() / 1024**3,
             },
         )
+
+    def _log_validation_jsonl(self, log_data: MetricsSample) -> None:
+        if log_data.metrics.get("num_label_tokens") == 0:
+            # JSON has no NaN value. Preserve the numeric metric for checkpoint selection.
+            log_data = copy(log_data)
+            log_data.metrics = {
+                key: None if key in ("val_loss", "ce_loss", "kd_loss") else value
+                for key, value in log_data.metrics.items()
+            }
+        self.metric_logger_valid.log(log_data)
 
     def log_val_metrics(self, log_data):
         """Log metrics to wandb and other loggers
@@ -1572,8 +1585,7 @@ class FinetuneRecipeForVLM(BaseRecipe):
         if _HAS_MLFLOW and mlflow.active_run() is not None:
             mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
 
-        # JSONL validation log
-        self.metric_logger_valid.log(log_data)
+        self._log_validation_jsonl(log_data)
 
         logging.info(
             "[val] step {} | epoch {} | loss {:.4f} | lr {:.2e} | num_label_tokens {}".format(
