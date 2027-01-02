@@ -4003,10 +4003,12 @@ class TestEnsureDirs:
         group = object()
         with (
             patch("torch.distributed.is_initialized", return_value=True),
-            patch("torch.distributed.barrier") as barrier,
+            patch("torch.distributed.get_backend", return_value="gloo"),
+            patch("torch.distributed.all_reduce") as all_reduce,
         ):
             _ensure_dirs(str(tmp_path), process_group=group)
-        barrier.assert_called_once_with(group=group)
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs["group"] is group
 
     def test_each_rank_creates_node_local_directories(self, tmp_path):
         """Every rank creates directories that may live on node-local filesystems."""
@@ -4015,12 +4017,14 @@ class TestEnsureDirs:
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_rank", return_value=1),
+            patch("torch.distributed.get_backend", return_value="gloo"),
             patch("os.makedirs") as makedirs,
-            patch("torch.distributed.barrier") as barrier,
+            patch("torch.distributed.all_reduce") as all_reduce,
         ):
             _ensure_dirs(target, process_group=group)
         makedirs.assert_called_once_with(target, exist_ok=True)
-        barrier.assert_called_once_with(group=group)
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs["group"] is group
 
     def test_only_group_rank_zero_creates_shared_directories(self, tmp_path):
         """Nonzero group ranks avoid redundant metadata operations on shared filesystems."""
@@ -4029,12 +4033,14 @@ class TestEnsureDirs:
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_rank", return_value=1),
+            patch("torch.distributed.get_backend", return_value="gloo"),
             patch("os.makedirs") as makedirs,
-            patch("torch.distributed.barrier") as barrier,
+            patch("torch.distributed.all_reduce") as all_reduce,
         ):
             _ensure_shared_dirs(target, process_group=group)
         makedirs.assert_not_called()
-        barrier.assert_called_once_with(group=group)
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs["group"] is group
 
 
 def test_save_on_dp_ranks_creates_node_local_directory_on_each_writer_rank():
@@ -4048,15 +4054,19 @@ def test_save_on_dp_ranks_creates_node_local_directory_on_each_writer_rank():
 
     with (
         patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_backend", return_value="gloo"),
         patch("os.makedirs") as makedirs,
-        patch("torch.distributed.barrier") as barrier,
+        patch("torch.distributed.all_reduce") as all_reduce,
         patch("torch.save") as save,
     ):
         checkpointer.save_on_dp_ranks(state, "dataloader", "/tmp/checkpoint")
 
-    makedirs.assert_called_once_with("/tmp/checkpoint/dataloader", exist_ok=True)
-    barrier.assert_called_once_with(group=checkpointer.process_group)
-    save.assert_called_once_with({"state": torch.ones(1)}, "/tmp/checkpoint/dataloader/dataloader_dp_rank_1.pt")
+    makedirs.assert_called_once_with(os.path.join("/tmp/checkpoint", "dataloader"), exist_ok=True)
+    all_reduce.assert_called_once()
+    assert all_reduce.call_args.kwargs["group"] is checkpointer.process_group
+    save.assert_called_once_with(
+        {"state": torch.ones(1)}, os.path.join("/tmp/checkpoint", "dataloader", "dataloader_dp_rank_1.pt")
+    )
 
 
 def test_save_on_global_ranks_writes_one_file_per_process_rank():
@@ -4069,15 +4079,19 @@ def test_save_on_global_ranks_writes_one_file_per_process_rank():
     with (
         patch("torch.distributed.is_initialized", return_value=True),
         patch("torch.distributed.get_rank", return_value=3),
+        patch("torch.distributed.get_backend", return_value="gloo"),
         patch("os.makedirs") as makedirs,
-        patch("torch.distributed.barrier") as barrier,
+        patch("torch.distributed.all_reduce") as all_reduce,
         patch("torch.save") as save,
     ):
         checkpointer.save_on_global_ranks(state, "rng", "/tmp/checkpoint")
 
-    makedirs.assert_called_once_with("/tmp/checkpoint/rng", exist_ok=True)
-    barrier.assert_called_once_with(group=checkpointer.process_group)
-    save.assert_called_once_with({"state": torch.ones(1)}, "/tmp/checkpoint/rng/rng_global_rank_3.pt")
+    makedirs.assert_called_once_with(os.path.join("/tmp/checkpoint", "rng"), exist_ok=True)
+    all_reduce.assert_called_once()
+    assert all_reduce.call_args.kwargs["group"] is checkpointer.process_group
+    save.assert_called_once_with(
+        {"state": torch.ones(1)}, os.path.join("/tmp/checkpoint", "rng", "rng_global_rank_3.pt")
+    )
 
 
 def test_model_and_optimizer_saves_use_separate_plan_caches():
@@ -4984,7 +4998,7 @@ class TestSyncAsyncSave:
 
         assert mock_dcp.save.call_args.kwargs["process_group"] is ckptr.process_group
 
-    def test_peft_sync_barrier_uses_model_process_group(self):
+    def test_peft_sync_reduction_uses_model_process_group(self):
         ckptr = self._make_ckptr(is_async=False, is_peft=True)
         ckptr.process_group = object()
         sd = {"w": torch.ones(4)}
@@ -4992,12 +5006,15 @@ class TestSyncAsyncSave:
         with (
             patch("torch.distributed.is_initialized", return_value=True),
             patch("torch.distributed.get_rank", return_value=0),
-            patch("torch.distributed.barrier") as barrier,
+            patch("torch.distributed.get_backend", return_value="gloo"),
+            patch("torch.distributed.all_reduce") as all_reduce,
             patch("nemo_automodel.components.checkpoint.checkpointing._save_safetensors"),
         ):
             Checkpointer._do_save(ckptr, sd, "/tmp/step-100/model")
 
-        barrier.assert_called_once_with(group=ckptr.process_group)
+        all_reduce.assert_called_once()
+        assert all_reduce.call_args.kwargs["op"] == torch.distributed.ReduceOp.MAX
+        assert all_reduce.call_args.kwargs["group"] is ckptr.process_group
 
     def test_local_async_calls_dcp_async_save(self):
         """Local + async: dcp.async_save called, dcp.save NOT called."""

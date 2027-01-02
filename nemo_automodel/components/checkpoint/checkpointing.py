@@ -77,7 +77,11 @@ from nemo_automodel.components.checkpoint.conversion_mapping import (
     get_combined_key_mapping,
     requires_tensor_merging,
 )
-from nemo_automodel.components.checkpoint.lifecycle import CheckpointLifecycle
+from nemo_automodel.components.checkpoint.lifecycle import (
+    CheckpointLifecycle,
+    any_participant_reported,
+    run_coordinator_step,
+)
 from nemo_automodel.components.checkpoint.state_dict_adapter import CheckpointLoadPart, StateDictAdapter
 from nemo_automodel.components.checkpoint.stateful_wrappers import ModelState, OptimizerState
 from nemo_automodel.components.checkpoint.utils import (
@@ -2126,10 +2130,14 @@ class Checkpointer:
         is_model = _is_model_checkpoint_path(path)
         # PEFT saving is done on rank0 so it is a special case
         if self.config.is_peft and is_model:
-            if not torch.distributed.is_initialized() or torch.distributed.get_rank(group=self.process_group) == 0:
+            if not torch.distributed.is_initialized():
                 _save_safetensors(state_dict, _adapter_path(path))
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier(group=self.process_group)
+                return
+            run_coordinator_step(
+                lambda: _save_safetensors(state_dict, _adapter_path(path)),
+                description=f"save PEFT adapter checkpoint to {path}",
+                process_group=self.process_group,
+            )
             return
 
         ret = None
@@ -2757,6 +2765,33 @@ def _create_dirs(*dirs: str | None) -> None:
                     raise
 
 
+def _create_dirs_and_sync(
+    dirs: tuple[str | None, ...],
+    *,
+    coordinator_only: bool,
+    process_group: torch.distributed.ProcessGroup | None,
+) -> None:
+    """Create directories and propagate any creation failure across ``process_group``."""
+    is_dist_initialized = torch.distributed.is_initialized()
+    should_create = (
+        not coordinator_only or not is_dist_initialized or torch.distributed.get_rank(group=process_group) == 0
+    )
+    failure: BaseException | None = None
+    if should_create:
+        try:
+            _create_dirs(*dirs)
+        except BaseException as exc:  # noqa: B036
+            if not is_dist_initialized:
+                raise
+            failure = exc
+
+    if is_dist_initialized and any_participant_reported(failure is not None, process_group=process_group):
+        if failure is not None:
+            logger.error("Failed to create checkpoint directories %s", dirs, exc_info=failure)
+            raise failure
+        raise RuntimeError(f"Failed to create checkpoint directories {dirs}; see failing rank log for details.")
+
+
 def _ensure_dirs(*dirs: str | None, process_group: torch.distributed.ProcessGroup | None = None) -> None:
     """
     Create directories on all ranks and synchronize across ranks.
@@ -2765,9 +2800,7 @@ def _ensure_dirs(*dirs: str | None, process_group: torch.distributed.ProcessGrou
         *dirs: One or more directory paths that should exist.
         process_group: Ranks that must observe the directories before continuing.
     """
-    _create_dirs(*dirs)
-    if torch.distributed.is_initialized():
-        torch.distributed.barrier(group=process_group)
+    _create_dirs_and_sync(dirs, coordinator_only=False, process_group=process_group)
 
 
 def _ensure_shared_dirs(*dirs: str | None, process_group: torch.distributed.ProcessGroup | None = None) -> None:
@@ -2780,11 +2813,7 @@ def _ensure_shared_dirs(*dirs: str | None, process_group: torch.distributed.Proc
         *dirs: One or more shared directory paths that should exist.
         process_group: Ranks that must observe the directories before continuing.
     """
-    is_dist_initialized = torch.distributed.is_initialized()
-    if not is_dist_initialized or torch.distributed.get_rank(group=process_group) == 0:
-        _create_dirs(*dirs)
-    if is_dist_initialized:
-        torch.distributed.barrier(group=process_group)
+    _create_dirs_and_sync(dirs, coordinator_only=True, process_group=process_group)
 
 
 def _is_model_checkpoint_path(path: str) -> bool:

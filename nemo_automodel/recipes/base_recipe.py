@@ -367,8 +367,6 @@ class BaseRecipe:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
-        is_dist_initialized = torch.distributed.is_initialized()
-        is_rank_0 = not is_dist_initialized or torch.distributed.get_rank() == 0
         path = self.checkpointer.config.checkpoint_dir
         path = os.path.join(path, f"epoch_{epoch}_step_{step}")
 
@@ -377,7 +375,7 @@ class BaseRecipe:
 
         self.checkpointer.lifecycle.reserve(path)
 
-        if is_rank_0:
+        def write_losses() -> None:
             logger.info("Saving checkpoint to %s", path)
 
             def to_item(x):
@@ -396,8 +394,10 @@ class BaseRecipe:
                     loss_dict.update(val_loss)
             save_losses({k: to_item(v) for k, v in loss_dict.items()}, path)
 
-        if is_dist_initialized:
-            _dist_barrier(getattr(getattr(self, "mesh_context", None), "process_group", None))
+        self.checkpointer.lifecycle.run_coordinator_step(
+            write_losses,
+            description=f"write checkpoint losses to {path}",
+        )
 
         model, optimizer, scheduler, tokenizer, config = None, None, None, None, None
         step_scheduler = getattr(self, "step_scheduler", None)
@@ -494,9 +494,16 @@ class BaseRecipe:
             scheduler,
             optimizer_part_ids=self._get_optimizer_checkpoint_part_ids(),
         )
-        save_config(config.to_yaml_dict(use_orig_values=True), path)
-        if is_dist_initialized:
-            _dist_barrier(getattr(getattr(self, "mesh_context", None), "process_group", None))
+
+        def write_config() -> None:
+            if config is None:
+                raise ValueError("Cannot save checkpoint config because no tracked config was found.")
+            save_config(config.to_yaml_dict(use_orig_values=True), path)
+
+        self.checkpointer.lifecycle.run_coordinator_step(
+            write_config,
+            description=f"write checkpoint config to {path}",
+        )
 
         # Update latest symlink according to sync/async behavior
         if getattr(self.checkpointer.config, "is_async", False):
