@@ -468,11 +468,16 @@ class MoESplitExpertsStateDictMixin:
           - ``experts.base_layer.lora_B.weight`` (H, r*E)  -> (E, H, r)    = lora_gate_and_up_A
         """
         hf_expert_segment = re.escape(self._v5_peft_hf_expert_path_segment())
+        # Detect ParamWrapper keys
+        pw_pattern = re.compile(
+            rf"(?P<prefix>.*)layers\.(?P<layer>\d+)\.{hf_expert_segment}\."
+            rf"(?P<pw_suffix>(?:base_layer\.)?lora_[AB]\.weight)$"
+        )
+
         if self.moe_config.layer_configs:
-            # The ParamWrapper layout packs every expert of a layer into one tensor whose shape is
-            # resolved from a single global expert count; per-layer shapes are not supported yet.
-            segment = self._v5_peft_hf_expert_path_segment()
-            if any(".lora_" in key and segment in key for key in state_dict):
+            # Split experts have already been recombined into native LoRA tensors.
+            # Only fused ParamWrapper keys require a global expert count below.
+            if any(pw_pattern.match(key) for key in state_dict):
                 raise NotImplementedError("ParamWrapper expert-LoRA load is not supported with per-layer MoE shapes")
             return state_dict
         n_experts = self.moe_config.n_routed_experts
@@ -483,12 +488,6 @@ class MoESplitExpertsStateDictMixin:
         dim = getattr(self.moe_config, "dim", None)
         down_ambiguous = dim is not None and dim == moe_inter
         gate_up_ambiguous = dim is not None and dim == gate_up_width
-
-        # Detect ParamWrapper keys
-        pw_pattern = re.compile(
-            rf"(?P<prefix>.*)layers\.(?P<layer>\d+)\.{hf_expert_segment}\."
-            rf"(?P<pw_suffix>(?:base_layer\.)?lora_[AB]\.weight)$"
-        )
 
         # A checkpoint is written under exactly one layout, so any tensor whose
         # shapes distinguish the two generations identifies the layout for the

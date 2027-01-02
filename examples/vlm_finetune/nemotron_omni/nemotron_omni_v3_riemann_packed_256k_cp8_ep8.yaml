@@ -1,0 +1,165 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Text-only full SFT for a trusted local BF16 Omni V3 hybrid checkpoint.
+# Set OMNI_MODEL to a shared path containing the model, processor and tokenizer.
+# Requires HybridEP and 32 GPUs (CP8, DP4, EP8). Launch on each of eight nodes.
+#   export PYTORCH_ALLOC_CONF=expandable_segments:True
+#   torchrun --nnodes=8 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+#     --master-addr="$MASTER_ADDR" --master-port=29500 -m nemo_automodel.cli.app \
+#     examples/vlm_finetune/nemotron_omni/nemotron_omni_v3_riemann_packed_256k_cp8_ep8.yaml
+# Enable W&B with --wandb.enable true. Sharded checkpoints omit optimizer state.
+
+recipe: FinetuneRecipeForVLM
+
+step_scheduler:
+  global_batch_size: 4
+  local_batch_size: 1
+  ckpt_every_steps: 100
+  val_every_steps: 100000
+  num_epochs: 1
+  gc_every_steps: 10
+  validate_on_checkpoint: false
+
+dist_env:
+  backend: nccl
+  timeout_minutes: 60
+
+rng:
+  _target_: nemo_automodel.components.training.rng.StatefulRNG
+  seed: 1111
+  ranked: true
+
+model:
+  _target_: nemo_automodel.NeMoAutoModelForImageTextToText.from_pretrained
+  pretrained_model_name_or_path: ${OMNI_MODEL}
+  trust_remote_code: true
+  num_nextn_predict_layers: 0
+  torch_dtype: torch.bfloat16
+  backend:
+    _target_: nemo_automodel.components.models.common.BackendConfig
+    dispatcher: hybridep
+    # Per-layer expert counts need one HybridEP manager per layer.
+    dispatcher_share_token_dispatcher: false
+    # 262144 / CP8: allocate the HybridEP buffer once instead of growing it.
+    dispatcher_hybridep_max_tokens_per_rank: 32768
+    experts: torch_mm
+    attn: te
+    linear: te
+    rms_norm: torch_fp32
+    rope_fusion: false
+    fake_balanced_gate: false
+    enable_hf_state_dict_adapter: true
+
+processor:
+  _target_: transformers.AutoProcessor.from_pretrained
+  pretrained_model_name_or_path: ${OMNI_MODEL}
+  trust_remote_code: true
+
+checkpoint:
+  enabled: true
+  checkpoint_dir: vlm_checkpoints/nemotron_omni_v3_riemann_packed_256k_cp8_ep8
+  model_save_format: safetensors
+  save_consolidated: false
+  save_optimizer: false
+
+distributed:
+  strategy: fsdp2
+  tp_size: 1
+  cp_size: 8
+  # Reduce and shard gradients after every microbatch to bound accumulation memory.
+  defer_fsdp_grad_sync: false
+  pp_size: 1
+  ep_size: 8
+  sequence_parallel: false
+  activation_checkpointing: true
+  reshard_after_forward: true
+  moe:
+    reshard_after_forward: true
+
+freeze_config:
+  freeze_vision_tower: true
+  freeze_audio_tower: true
+  freeze_language_model: false
+
+loss_fn:
+  _target_: nemo_automodel.components.loss.linear_ce.FusedLinearCrossEntropy
+  impl: torch_compile
+
+dataset:
+  _target_: nemo_automodel.components.datasets.vlm.datasets.make_tulu3_dataset
+  path_or_dataset: WaltonFuture/Riemann-8K-SFT
+  split: train
+  truncate: false
+  inject_fake_images: false
+  # Riemann already includes <think> in the assistant text. Supervise through
+  # <|im_end|>, excluding the role header and the newline after the turn.
+  chat_template: |-
+    {%- for message in messages %}
+      {%- set body = message.content if message.content is string else message.content | map(attribute='text') | join('') %}
+      {{- '<|im_start|>' + message.role + '\n' }}
+      {%- if message.role == 'assistant' %}
+        {%- generation %}{{ (body | trim) + '<|im_end|>' }}{% endgeneration %}
+      {%- else %}
+        {{- body + '<|im_end|>' }}
+      {%- endif %}
+      {{- '\n' }}
+    {%- endfor %}
+    {%- if add_generation_prompt %}
+      {{- '<|im_start|>assistant\n<think>\n' }}
+    {%- endif %}
+
+# THD packing: 262144 slots per row; CP8 leaves 32768 slots per rank.
+# packing_format: thd is required for this hybrid Mamba+MoE backbone.
+packed_sequence:
+  pretokenize: true
+  packing_format: thd
+  pack_size: 262144
+  collate_max_length: 262144
+  # Leave room for math expressions that tokenize longer than the character estimate.
+  packing_ratio: 0.8
+  drop_long_samples: false
+
+dataloader:
+  _target_: torchdata.stateful_dataloader.StatefulDataLoader
+  num_workers: 4
+  persistent_workers: true
+  drop_last: true
+  shuffle: true
+
+optimizer:
+  _target_: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+  betas: [0.9, 0.95]
+  eps: 1e-8
+  lr: 2.0e-5
+  weight_decay: 0.0
+  master_weights: true
+  store_param_remainders: true
+  exp_avg_dtype: torch.float32
+  exp_avg_sq_dtype: torch.float32
+
+lr_scheduler:
+  lr_warmup_steps: 11
+  lr_decay_style: cosine
+  min_lr: 0.0
+
+wandb:
+  enable: false
+  project: ${WANDB_PROJECT,nemo_automodel}
+  group: nemotron_omni_v3
+  name: nemotron_omni_v3_riemann_packed_256k_cp8_ep8
+
+ci:
+  nemo_ci_schedule: skipped
+  cluster_tag: gb200

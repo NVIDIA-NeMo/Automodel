@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import io
 import logging
+import math
 import os
 import time
 from collections.abc import Sequence
@@ -439,7 +440,7 @@ def _build_packed_vlm_sample(
 ) -> dict:
     """Concatenate shifted VLM samples, including per-document alignment padding."""
     if has_mrope and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Aligned THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
     all_input_ids: list[int] = []
     all_labels: list[int] = []
@@ -672,7 +673,7 @@ class PackedDatasetWrapper(torch.utils.data.Dataset):
         self.get_rope_index = get_rope_index
         self.has_mrope = get_rope_index is not None
         if self.has_mrope and self.sequence_alignment > 1:
-            raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+            raise NotImplementedError("Aligned THD packing for multi-axis mRoPE VLMs is not yet implemented.")
         self.max_retries = max_retries
 
     def __len__(self):
@@ -777,7 +778,18 @@ class NeatPackConfig:
     raw_image_token_budget: int | None = None
     """Optional fixed planning cost for a raw image without precomputed media metadata."""
 
+    pad_to_multiple_of: int = 1
+    """Pad each THD document to this multiple, combined with context-parallel alignment."""
+
     def __post_init__(self) -> None:
+        if (
+            isinstance(self.pad_to_multiple_of, bool)
+            or not isinstance(self.pad_to_multiple_of, int)
+            or self.pad_to_multiple_of < 1
+        ):
+            raise ValueError("pad_to_multiple_of must be a positive integer")
+        if self.pad_to_multiple_of > 1 and self.packing_format != "thd":
+            raise ValueError("pad_to_multiple_of requires THD packing")
         if self.packing_format not in ("neat", "thd"):
             raise ValueError(f"Unsupported VLM packing_format {self.packing_format!r}; expected 'neat' or 'thd'")
 
@@ -806,15 +818,16 @@ class NeatPackConfig:
         if cp_size < 1:
             raise ValueError(f"cp_size must be at least 1, got {cp_size}.")
         sequence_alignment = 2 * cp_size if self.packing_format == "thd" and cp_size > 1 else 1
+        sequence_alignment = math.lcm(sequence_alignment, self.pad_to_multiple_of)
+        if self.pad_to_multiple_of > 1 and self.pack_size % sequence_alignment:
+            raise ValueError(f"pack_size must be divisible by the combined sequence alignment of {sequence_alignment}")
         if sequence_alignment > 1:
             if get_rope_index is not None:
-                raise NotImplementedError(
-                    "Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented."
-                )
+                raise NotImplementedError("Aligned THD packing for multi-axis mRoPE VLMs is not yet implemented.")
             if self.collate_max_length is not None and self.collate_max_length % sequence_alignment != 0:
                 raise ValueError(
-                    "VLM THD collate_max_length must be divisible by 2 * cp_size, "
-                    f"got collate_max_length={self.collate_max_length}, cp_size={cp_size}."
+                    "VLM THD collate_max_length must be divisible by the combined sequence alignment "
+                    f"of {sequence_alignment}, got {self.collate_max_length}."
                 )
         return neat_pack_dataset_vlm(
             dataset=dataset,
@@ -891,7 +904,7 @@ def neat_pack_dataset_vlm(
     if sequence_alignment < 1:
         raise ValueError(f"sequence_alignment must be at least 1, got {sequence_alignment}.")
     if get_rope_index is not None and sequence_alignment > 1:
-        raise NotImplementedError("Context-parallel THD packing for multi-axis mRoPE VLMs is not yet implemented.")
+        raise NotImplementedError("Aligned THD packing for multi-axis mRoPE VLMs is not yet implemented.")
 
     # A processor may count its own token expansion exactly using image headers.
     # Keep the generic resize/character heuristic for processors without it.

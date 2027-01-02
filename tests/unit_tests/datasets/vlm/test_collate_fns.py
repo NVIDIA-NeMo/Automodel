@@ -547,9 +547,12 @@ def test_dispatch_table(collate_mod):
     assert collate_mod.COLLATE_FNS["default"] is collate_mod.default_collate_fn
 
 
-def test_nemotron_omni_dispatch_registered(collate_mod):
-    """The v3 NemotronOmni processor key must dispatch to its collate fn."""
-    assert collate_mod.COLLATE_FNS["NemotronH_Nano_Omni_Reasoning_V3Processor"] is collate_mod.nemotron_omni_collate_fn
+@pytest.mark.parametrize(
+    "processor_name", ["NemotronH_Nano_Omni_Reasoning_V3Processor", "NemotronH_Omni_Reasoning_V3Processor"]
+)
+def test_nemotron_omni_dispatch_registered(collate_mod, processor_name):
+    """Both Omni V3 processor names require the media-aware collator."""
+    assert collate_mod.COLLATE_FNS[processor_name] is collate_mod.nemotron_omni_collate_fn
 
 
 class DummyNemotronOmniProcessor:
