@@ -222,6 +222,19 @@ def test_train_split_shuffles_and_windows_only_when_asked(stub_loader):
     assert dataset.selected == [1]
 
 
+def test_train_offset_applies_without_a_sample_cap(stub_loader):
+    ContextAwareRetrievalDatasetConfig(data_dir_list=["unused"], data_type="train", train_data_select_offset=1).build()
+
+    dataset = stub_loader["dataset"]
+    assert dataset.selected == list(range(1, len(dataset)))
+
+
+@pytest.mark.parametrize("offset", [-1, 2, 3])
+def test_train_offset_out_of_range_is_rejected(stub_loader, offset):
+    with pytest.raises(ValueError, match="train_data_select_offset must be"):
+        ContextAwareRetrievalDatasetConfig(data_dir_list=["unused"], train_data_select_offset=offset).build()
+
+
 def test_eval_split_is_neither_shuffled_nor_windowed(stub_loader):
     """Shuffling an eval split would make the reported metric depend on the seed."""
     ContextAwareRetrievalDatasetConfig(data_dir_list=["unused"], data_type="eval", do_shuffle=True).build()
