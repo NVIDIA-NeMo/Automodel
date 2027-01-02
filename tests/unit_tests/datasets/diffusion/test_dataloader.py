@@ -25,9 +25,10 @@ GPU tests are skipped when CUDA is not available.
 import json
 import tempfile
 from collections import Counter
-from itertools import islice
+from itertools import cycle, islice
 from pathlib import Path
 from typing import Dict, List
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -731,6 +732,50 @@ class TestSequentialBucketSamplerCPU:
 
 class TestSequentialBucketSamplerDistributedCPU:
     """CPU tests for SequentialBucketSampler distributed training support."""
+
+    @pytest.mark.parametrize(
+        ("world_size", "indices", "padded_size"),
+        [
+            (3, [11, 4, 9, 1, 7, 12, 5], 9),
+            (8, [11, 4], 8),
+            (8, list(range(64)), 64),
+            (8, list(range(65)), 72),
+            (8, list(range(256)), 256),
+            (8, list(range(257)), 264),
+        ],
+    )
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_rank_strides_reconstruct_padded_bucket(
+        self, world_size: int, indices: list[int], padded_size: int, shuffle: bool
+    ) -> None:
+        """Padding must cycle from the shuffled prefix, even across multiple wraps."""
+        dataset = Mock(
+            spec=TextToImageDataset,
+            sorted_bucket_keys=["bucket"],
+            bucket_groups={"bucket": {"indices": indices, "resolution": (512, 512)}},
+            calculator=None,
+        )
+        ranks = []
+        for rank in range(world_size):
+            sampler = SequentialBucketSampler(
+                dataset,
+                base_batch_size=2,
+                num_replicas=world_size,
+                rank=rank,
+                seed=17,
+                drop_last=False,
+                shuffle_buckets=False,
+                shuffle_within_bucket=shuffle,
+            )
+            sampler.set_epoch(2)
+            ranks.append([idx for batch in sampler for idx in batch])
+
+        expected = indices
+        if shuffle:
+            order = torch.randperm(len(indices), generator=torch.Generator().manual_seed(19))
+            expected = [indices[i] for i in order.tolist()]
+        interleaved = [idx for row in zip(*ranks, strict=True) for idx in row]
+        assert interleaved == list(islice(cycle(expected), padded_size))
 
     def test_multi_rank_same_batch_count(self, large_dataset):
         """Test all ranks get same number of batches."""

@@ -162,6 +162,34 @@ class SequentialBucketSampler(Sampler[List[int]]):
         # A loader can checkpoint again before the generator runs its first next().
         self._batches_yielded = self._batches_to_skip
 
+    def _rank_indices(self, indices: list[int], generator: torch.Generator) -> list[int]:
+        """Select this rank's stride of the shuffled, cyclically padded bucket."""
+        size = len(indices)
+        rank, world = self.rank, self.num_replicas
+        tail = size % world
+        # Only ranks missing an element in the last row need a cyclic prefix entry.
+        pad = (rank - tail) % size if tail and rank >= tail else None
+        if not self.shuffle_within_bucket:
+            local = indices[rank::world]
+            if pad is not None:
+                local.append(indices[pad])
+            return local
+
+        perm = torch.randperm(size, generator=generator)
+        # Keep the full Python permutation bounded, even when a rank needs padding.
+        # A list stride avoids a tensor slice and scalar read on short buckets.
+        if size <= 256:
+            order = perm.tolist()
+            positions = order[rank::world]
+            if pad is not None:
+                positions.append(order[pad])
+            return [indices[i] for i in positions]
+
+        local = [indices[i] for i in perm[rank::world].tolist()]
+        if pad is not None:
+            local.append(indices[perm[pad].item()])
+        return local
+
     def __iter__(self) -> Iterator[List[int]]:
         # Deterministic generator - SAME seed across all ranks
         g = torch.Generator()
@@ -183,30 +211,9 @@ class SequentialBucketSampler(Sampler[List[int]]):
         # 2. Iterate Buckets
         for key in current_bucket_keys:
             bucket = self.bucket_groups[key]
-            indices = bucket["indices"].copy()
-            resolution = bucket["resolution"]
-            batch_size = self._get_batch_size(resolution)
+            batch_size = self._get_batch_size(bucket["resolution"])
+            indices = self._rank_indices(bucket["indices"], g)
 
-            # 3. Deterministic Shuffle within bucket (same across all ranks)
-            if self.shuffle_within_bucket:
-                rand_indices = torch.randperm(len(indices), generator=g).tolist()
-                indices = [indices[i] for i in rand_indices]
-
-            # 4. Pad indices to ensure equal distribution across ranks
-            total_size = math.ceil(len(indices) / self.num_replicas) * self.num_replicas
-            padding_size = total_size - len(indices)
-            if padding_size > 0:
-                # Pad by cycling through indices to reach the required size.
-                # Simple slicing (indices[:padding_size]) fails when
-                # padding_size > len(indices), producing fewer elements than
-                # needed and causing uneven per-rank splits.
-                padding = [indices[i % len(indices)] for i in range(padding_size)]
-                indices = indices + padding
-
-            # 5. DDP Splitting: Subsample indices for this rank
-            indices = indices[self.rank :: self.num_replicas]
-
-            # 6. Yield Batches (Lazy Evaluation)
             for i in range(0, len(indices), batch_size):
                 batch = indices[i : i + batch_size]
 
