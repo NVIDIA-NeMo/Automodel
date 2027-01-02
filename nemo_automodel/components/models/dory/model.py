@@ -79,6 +79,7 @@ from nemo_automodel.components.models.dory._fixed_output_layout import _OutputGr
 from nemo_automodel.components.models.dory.attention_replay import AttentionReplay
 from nemo_automodel.components.models.dory.config import DoryConfig
 from nemo_automodel.components.models.dory.fixed_output import DoryFixedOutputStep
+from nemo_automodel.components.models.dory.head_exchange_cp import Halo, exchange_heads, exchange_tokens
 from nemo_automodel.components.models.dory.parallelization import PARALLELIZER
 from nemo_automodel.components.optim.hypersphere import UnitHypersphereWeights, normalize_hypersphere_weight_
 from nemo_automodel.components.training.loop_schedule import LoopScheduled
@@ -86,6 +87,7 @@ from nemo_automodel.shared.import_utils import UnavailableMeta, safe_import_from
 
 if TYPE_CHECKING:
     from transformer_engine.common.recipe import Recipe
+    from transformer_engine.pytorch.attention import DotProductAttention as TEDotProductAttention
 
 # Transformer Engine is optional: without it, ``backend.attn="te"`` and FP8 raise when used, and everything else runs
 # on PyTorch.
@@ -124,6 +126,7 @@ class PackedSequenceKwargs(TypedDict, total=False):
         cu_seqlens: int32 ``[documents + 1]`` cumulative document lengths (on the tokens' device).
         cu_seqlens_padded: int32 ``[documents + 1]`` cumulative padded document lengths.
         max_seqlen: Longest (padded) document length.
+        cp_halo: Overlap plan for sliding attention at document cuts.
     """
 
     attention_replay: dict[int, AttentionReplay]
@@ -131,6 +134,7 @@ class PackedSequenceKwargs(TypedDict, total=False):
     cu_seqlens: torch.Tensor
     cu_seqlens_padded: torch.Tensor
     max_seqlen: int
+    cp_halo: Halo
 
 
 class _DoryFusedOutput(TypedDict):
@@ -664,16 +668,21 @@ class DoryAttention(nn.Module):
         # context-parallel size (TE attention then exchanges K/V across the context-parallel group).
         self.tp_group: dist.ProcessGroup | None = None
         self.cp_size = 1
+        self.head_exchange_group: dist.ProcessGroup | None = None
         self.te_attn = None
         if self.attn_impl == "te":
-            self.te_attn = DotProductAttention(
-                num_attention_heads=self.num_heads,
-                kv_channels=self.head_dim,
-                num_gqa_groups=self.num_kv_heads,
-                attn_mask_type="causal",
-                softmax_scale=self.softmax_scale,
-                attention_dropout=0.0,
-            )
+            self.te_attn = self._make_te_attention()
+
+    def _make_te_attention(self, partitions: int = 1) -> TEDotProductAttention:
+        """Match the head counts of the tensors consumed by local TE attention."""
+        return DotProductAttention(
+            num_attention_heads=self.num_heads // partitions,
+            kv_channels=self.head_dim,
+            num_gqa_groups=self.num_kv_heads // partitions,
+            attn_mask_type="causal",
+            softmax_scale=self.softmax_scale,
+            attention_dropout=0.0,
+        )
 
     def ngpt_weights(self) -> list[tuple[torch.Tensor, int]]:
         """The projection weights kept on the unit hypersphere.
@@ -692,7 +701,7 @@ class DoryAttention(nn.Module):
         """Check the qualified local Hopper BF16 attention layout and rotary tables."""
         if (
             not self.training
-            or self.cp_size != 1
+            or (self.cp_size != 1 and self.head_exchange_group is None)
             or self.tp_group is not None
             or torch.compiler.is_compiling()
             or not ngpt_kernels.HAVE_TRITON
@@ -959,7 +968,19 @@ class DoryAttention(nn.Module):
 
         # TE handles packed THD and unpadded BSHD; left-padded BSHD (TE assumes right padding) and
         # KV-cached decoding use SDPA with an explicit mask.
-        if use_te:
+        if self.head_exchange_group is not None:
+            if self.window is None:
+                q, k, v = exchange_heads(self.head_exchange_group, q, k, v)
+                attended = self._core_attention_te(q, k, v, True, kwargs)
+                out = exchange_tokens(self.head_exchange_group, attended.view_as(q))
+            else:
+                halo = kwargs["cp_halo"]
+                local: PackedSequenceKwargs = {
+                    "cu_seqlens": halo.offsets,
+                    "max_seqlen": halo.longest,
+                }
+                out = halo.trim(self._core_attention_te(*halo.expand(q, k, v), True, local))
+        elif use_te:
             out = self._core_attention_te(q, k, v, is_thd, kwargs)
         else:
             if is_thd:
@@ -1707,6 +1728,12 @@ class DoryForCausalLM(
             operations. Sliding attention, uncheckpointed layers and inference keep their usual behavior.
         fuse_packed_rotary_norm: Opt in to fused rotary and query/key normalization for packed BF16 Hopper
             training on the Transformer Engine attention path. Other layouts use the standard operators.
+        head_exchange_cp: Assign each CP rank a contiguous block of the packed TE token stream. Supply
+            ``head_exchange_cp=True`` on each packed forward with CP active and shard the token dimension as
+            ``x.chunk(cp_size, dim=0)[rank]`` after padding. Keep global packed offsets. Full attention
+            exchanges heads and sliding attention exchanges boundary rows.
+            Leave disabled for the standard TE batch sharder. For grouped activation checkpointing with
+            repeated FSDP blocks, include the recurrent layers in ``fsdp_root_layers`` for replay.
         fsdp_root_layers: Blocks (``"16-55"``, ``"0,2,4-7"`` or a list of ids) that stay in the root FSDP unit instead
             of their own units. Must cover the recurrent block in every data-parallel run (more than one data-parallel
             rank) with a ``loop_schedule``: ranks may draw different loop counts, and FSDP2 parallelization raises
@@ -1746,6 +1773,7 @@ class DoryForCausalLM(
         max_pinned_checkpoint_bytes: int = 0,
         cache_full_attention: bool = False,
         fuse_packed_rotary_norm: bool = False,
+        head_exchange_cp: bool = False,
         fsdp_root_layers: str | int | Sequence[int | str] | None = None,
         logits_dtype: torch.dtype | None = None,
     ) -> None:
@@ -1771,6 +1799,8 @@ class DoryForCausalLM(
         self.max_pinned_checkpoint_bytes = max_pinned_checkpoint_bytes
         # ``None`` keeps the reference numerics (torch linears, SDPA); recipes read the resolved kernel selection.
         self.backend = backend if backend is not None else BackendConfig(attn="sdpa", linear="torch", rope_fusion=False)
+        self.head_exchange_cp = head_exchange_cp
+        self.head_exchange_group: dist.ProcessGroup | None = None
         self.loop_schedule = loop_schedule
         self.fsdp_root_layers = parse_layer_ids(fsdp_root_layers) if fsdp_root_layers is not None else []
         self.backbone = DoryBackbone(
@@ -2011,6 +2041,8 @@ class DoryForCausalLM(
         compute_logits: bool = True,
         num_loops: int | None = None,
         fixed_output_step: DoryFixedOutputStep | None = None,
+        head_exchange_cp: bool = False,
+        final_hidden_only: bool = False,
         **kwargs: Any,
     ) -> CausalLMOutputWithPast | _DoryFusedOutput:
         """Run the looped decoder and the LM head.
@@ -2038,6 +2070,8 @@ class DoryForCausalLM(
             fixed_output_step: Optional active packed training session with external loss and
                 ``compute_logits=False``. On a split the result includes the live recurrent boundary as
                 ``fixed_output_prefix``; fallback returns only the final state in ``hidden_states``.
+            head_exchange_cp: Confirm that the local embedding and position rows belong to this rank's contiguous block.
+            final_hidden_only: Return just the final hidden state when requesting hidden states for fused loss.
             **kwargs: Batch keys from the collater or ``generate``; only the packed-sequence metadata is read
                 (``qkv_format="thd"``, int32 ``cu_seqlens`` / ``cu_seqlens_padded``, possibly padded with ``-1000``,
                 and ``max_seqlen`` as an int or a one-element tensor). Typed ``Any`` because the set of keys and
@@ -2064,6 +2098,13 @@ class DoryForCausalLM(
                 "Packed (THD) sequences need backend.attn='te' (Transformer Engine attention); got "
                 f"backend.attn={self.backend.attn!r}. Set model.backend.attn: te or disable sequence packing."
             )
+        group = self.head_exchange_group
+        if group is not None and not is_thd:
+            raise ValueError("Head exchange requires packed THD sequences")
+        if head_exchange_cp != (group is not None):
+            raise ValueError("The batch head_exchange_cp flag must match the active Dory CP layout")
+        if group is not None and labels is not None and compute_logits:
+            raise ValueError("Shift targets before sharding and compute the loss on local rows")
         # Only the packed-sequence metadata reaches the blocks; other batch / generate keys are not used.
         packed: PackedSequenceKwargs = {}
         if inputs_embeds is None:
@@ -2083,6 +2124,23 @@ class DoryForCausalLM(
             if kwargs.get("max_seqlen") is not None:
                 # A one-element tensor (collated batches) or an int.
                 packed["max_seqlen"] = int(kwargs["max_seqlen"])
+            if group is not None:
+                if "cu_seqlens" not in packed:
+                    raise ValueError("Head exchange requires global cu_seqlens")
+                offsets = packed["cu_seqlens"].tolist()
+                if "cu_seqlens_padded" in packed and packed.pop("cu_seqlens_padded").tolist() != offsets:
+                    raise ValueError("Head exchange expects a single cumulative length vector including alignment rows")
+                if (
+                    len(offsets) < 2
+                    or offsets[0] != 0
+                    or any(a >= b for a, b in zip(offsets, offsets[1:]))
+                    or inputs_embeds.ndim != 2
+                    or offsets[-1] != inputs_embeds.size(0) * group.size()
+                    or positions.numel() != inputs_embeds.size(0)
+                ):
+                    raise ValueError("Packed offsets, local embeddings and positions disagree with the CP size")
+                if self.config.sliding_window is not None and "sliding_attention" in self.config.layer_types:
+                    packed["cp_halo"] = Halo(group, offsets, self.config.sliding_window, positions.device)
             attention_mask = None
         else:
             if use_cache and past_key_values is None:
@@ -2131,7 +2189,7 @@ class DoryForCausalLM(
             attention_mask=attention_mask,
             past_key_values=past_key_values if use_cache else None,
             num_loops=num_loops,
-            output_hidden_states=bool(output_hidden_states) and fixed_output_step is None,
+            output_hidden_states=bool(output_hidden_states) and fixed_output_step is None and not final_hidden_only,
             prefix_only=split_output,
             checkpoint_inputs=checkpoint_inputs,
             **packed,
@@ -2148,7 +2206,7 @@ class DoryForCausalLM(
                 }
             all_hidden = (hidden,)
         elif output_hidden_states:
-            all_hidden = all_hidden + (hidden,)
+            all_hidden = (hidden,) if final_hidden_only else all_hidden + (hidden,)
         logits = self.lm_head(hidden) if compute_logits else None
         if logits is not None and is_thd:
             logits = logits.unsqueeze(0)

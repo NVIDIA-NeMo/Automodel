@@ -44,7 +44,9 @@ without TE quantization.
 Context parallelism runs packed (THD) sequences through Transformer Engine attention: the batch is load-balanced
 across the context-parallel ranks (two chunks per document and rank), full-attention layers exchange K/V
 ring-wise (``p2p``) and sliding-window layers all-gather K/V (``all_gather``, the TE communication type that
-supports sliding windows). Unpacked (BSHD) inputs raise under context parallelism.
+supports sliding windows). With head exchange, each rank owns one equal-length interval of the global pack.
+Full attention exchanges head groups across the pack. Sliding attention exchanges only local window
+overlaps. Unpacked (BSHD) inputs raise under context parallelism.
 """
 
 from collections.abc import Callable, Sequence
@@ -172,18 +174,18 @@ def dory_tensor_parallel_plan(model: nn.Module) -> dict[str, ParallelStyle]:
 
 
 def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh) -> None:
-    """Point every Transformer Engine attention module of the model at the context-parallel group.
+    """Configure packed attention for the requested context-parallel layout.
 
     Args:
-        model: The Dory model; modified in place (each attention mixer's ``te_attn`` context-parallel group and
-            communication type, and its ``cp_size``).
+        model: The Dory model, modified in place. Contiguous blocks use explicit halo and head exchanges
+            around local TE attention. The default layout uses TE's built-in context parallelism.
         cp_mesh: 1-D context-parallel mesh.
 
     Returns:
         None.
 
     Raises:
-        ValueError: If the model does not use Transformer Engine attention (``backend.attn='te'``).
+        ValueError: If attention is not Transformer Engine or the heads cannot be split evenly for head exchange.
     """
     dory = cast("DoryForCausalLM", model)
     if dory.backend.attn != "te":
@@ -191,6 +193,19 @@ def _configure_context_parallel_attention(model: nn.Module, cp_mesh: DeviceMesh)
             "Dory context parallelism requires Transformer Engine attention (backend.attn='te') and packed sequences."
         )
     cp_group = cp_mesh.get_group()
+    if dory.head_exchange_cp:
+        size = cp_mesh.size()
+        if dory.config.num_attention_heads % size or dory.config.num_key_value_heads % size:
+            raise ValueError("The CP size for head exchange must evenly divide both query and key/value heads")
+        dory.head_exchange_group = cp_group
+        for layer in dory.backbone.layers:
+            if layer.is_attention:
+                attention = cast("DoryAttention", layer.mixer)
+                attention.head_exchange_group = cp_group
+                attention.cp_size = size
+                if attention.window is None:
+                    attention.te_attn = attention._make_te_attention(size)
+        return
     cp_ranks = dist.get_process_group_ranks(cp_group)
     cp_stream = torch.cuda.Stream()
     for layer in dory.backbone.layers:
@@ -307,6 +322,8 @@ class DoryModelParallelizer(ModelParallelizer):
         if dory.loop_schedule is not None and get_flat_mesh(device_mesh, "dp").size() > 1:
             _check_recurrent_block_is_root_owned(dory)
         if device_mesh[tp_mesh_name].size() > 1:
+            if dory.head_exchange_cp and "cp" in (device_mesh.mesh_dim_names or ()) and device_mesh["cp"].size() > 1:
+                raise ValueError("Head exchange uses the full local projection and requires tp_size=1")
             if sequence_parallel:
                 raise ValueError("Dory tensor parallelism does not support sequence_parallel=True.")
             if tp_shard_plan is not None:
