@@ -15,10 +15,12 @@
 import logging
 import warnings
 from collections.abc import Callable
+from typing import TypeVar
 
 import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils._pytree import tree_any_only, tree_map_only
 
 from nemo_automodel.components.distributed.activation_checkpointing import (
     apply_submodule_checkpointing,
@@ -26,6 +28,7 @@ from nemo_automodel.components.distributed.activation_checkpointing import (
     is_selective_activation_checkpointing,
 )
 from nemo_automodel.components.distributed.config import DDPConfig
+from nemo_automodel.components.distributed.multimodal_fsdp import supports_empty_forward
 from nemo_automodel.components.distributed.parallelizer import (
     _extract_model_layer_groups,
     _filter_layer_groups_for_activation_checkpointing,
@@ -34,6 +37,43 @@ from nemo_automodel.components.distributed.parallelizer import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_Input = TypeVar("_Input")
+_Output = TypeVar("_Output")
+
+
+class _AttachDDPParameter(torch.autograd.Function):
+    """Run a DDP parameter hook without materializing a local gradient."""
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx, output: torch.Tensor, parameter: torch.Tensor
+    ) -> torch.Tensor:
+        return output
+
+    @staticmethod
+    def backward(ctx: torch.autograd.function.FunctionCtx, grad: torch.Tensor) -> tuple[None, None]:
+        # A zero would make AdamW update the tower even on all-text steps.
+        return None, None
+
+
+def _keep_media_backward(model: torch.nn.Module, _args: tuple[_Input, ...], output: _Output) -> _Output:
+    """Let the reducer run when text-only input bypasses every trainable parameter."""
+    if not torch.is_grad_enabled():
+        return output
+    if tree_any_only(torch.Tensor, lambda t: t.requires_grad, output):
+        return output
+
+    # One parameter hook starts DDP's unused-parameter reduction. The loss
+    # can consume logits or hidden states, so keep both paths connected.
+    parameter = next(p for p in model.parameters() if p.requires_grad)
+
+    def attach(value: torch.Tensor) -> torch.Tensor:
+        """Preserve the shape and dtype of each output tensor."""
+        return _AttachDDPParameter.apply(value, parameter) if value.is_floating_point() else value
+
+    return tree_map_only(torch.Tensor, attach, output)
 
 
 def _resolve_ddp_device() -> torch.device:
@@ -110,14 +150,31 @@ def parallelize_ddp(
     model = model.to(device)
     if reapply_trainability is not None:
         reapply_trainability(model)
+
+    # A text-only rank can skip a trainable tower that a peer uses. DDP
+    # must discover unused parameters on each backward, even after no_sync.
+    media_params = {
+        p
+        for module in model.modules()
+        if supports_empty_forward(module)
+        for p in module.parameters()
+        if p.requires_grad
+    }
+    if media_params and all(not p.requires_grad or p in media_params for p in model.parameters()):
+        # Install before DDP inspects the output to determine which hooks will fire.
+        model.register_forward_hook(_keep_media_backward)
+    if media_params and config.static_graph:
+        logger.warning(
+            "Disabling DDP static_graph because trainable media modules may be skipped on text-only batches."
+        )
     return DDP(
         model,
         device_ids=[device] if device.type == "cuda" else None,
         broadcast_buffers=config.broadcast_buffers,
         bucket_cap_mb=config.bucket_cap_mb,
-        find_unused_parameters=config.find_unused_parameters,
+        find_unused_parameters=config.find_unused_parameters or bool(media_params),
         gradient_as_bucket_view=config.gradient_as_bucket_view,
-        static_graph=config.static_graph,
+        static_graph=config.static_graph and not media_params,
     )
 
 

@@ -1022,6 +1022,7 @@ class TestQwen3_5ModelParallelizer:
     @pytest.mark.parametrize(
         "frozen_multimodal_sharding, expected_ignored, expected_vision_sharded",
         [
+            ("tower", False, False),
             ("root", False, False),
             ("per_layer", False, True),
             ("replicate", True, False),
@@ -1039,7 +1040,7 @@ class TestQwen3_5ModelParallelizer:
         expected_ignored,
         expected_vision_sharded,
     ):
-        """Qwen3.5 applies all three frozen multimodal policies."""
+        """Qwen3.5 Dense keeps the frozen tower in the root by default and honors explicit policies."""
 
         class MockQwen35Inner(nn.Module):
             def __init__(self):
@@ -1499,7 +1500,7 @@ class TestFsdp2StrategyParallelizeIntegration:
         assert sig.parameters["dp_replicate_mesh_name"].default == "dp_replicate"
         assert sig.parameters["dp_shard_cp_mesh_name"].default == "dp_shard_cp"
         assert sig.parameters["tp_mesh_name"].default == "tp"
-        assert sig.parameters["frozen_multimodal_sharding"].default == "root"
+        assert sig.parameters["frozen_multimodal_sharding"].default == "tower"
 
 
 class TestSidecarExtensibility:
