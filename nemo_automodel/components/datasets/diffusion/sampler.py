@@ -165,27 +165,29 @@ class SequentialBucketSampler(Sampler[List[int]]):
     def _rank_indices(self, indices: list[int], generator: torch.Generator) -> list[int]:
         """Select this rank's stride of the shuffled, cyclically padded bucket."""
         size = len(indices)
-        order = None
-        if self.shuffle_within_bucket:
-            perm = torch.randperm(size, generator=generator)
-            # For short buckets, converting a few IDs costs less than a strided
-            # tensor slice and a possible scalar read for padding.
-            if size <= 64:
-                indices = [indices[i] for i in perm.tolist()]
-            else:
-                order = perm
+        rank, world = self.rank, self.num_replicas
+        tail = size % world
+        # Only ranks missing an element in the last row need a cyclic prefix entry.
+        pad = (rank - tail) % size if tail and rank >= tail else None
+        if not self.shuffle_within_bucket:
+            local = indices[rank::world]
+            if pad is not None:
+                local.append(indices[pad])
+            return local
 
-        if order is None:
-            local = indices[self.rank :: self.num_replicas]
-        else:
-            local = [indices[i] for i in order[self.rank :: self.num_replicas].tolist()]
+        perm = torch.randperm(size, generator=generator)
+        # Keep the full Python permutation bounded, even when a rank needs padding.
+        # A list stride avoids a tensor slice and scalar read on short buckets.
+        if size <= 256:
+            order = perm.tolist()
+            positions = order[rank::world]
+            if pad is not None:
+                positions.append(order[pad])
+            return [indices[i] for i in positions]
 
-        # Padding fills only the final row of ranks. When the bucket is smaller
-        # than the world, the prefix can wrap more than once.
-        tail = size % self.num_replicas
-        if tail and self.rank >= tail:
-            pos = (self.rank - tail) % size
-            local.append(indices[pos if order is None else order[pos].item()])
+        local = [indices[i] for i in perm[rank::world].tolist()]
+        if pad is not None:
+            local.append(indices[perm[pad].item()])
         return local
 
     def __iter__(self) -> Iterator[List[int]]:

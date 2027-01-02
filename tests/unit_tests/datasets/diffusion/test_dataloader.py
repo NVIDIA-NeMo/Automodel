@@ -735,7 +735,14 @@ class TestSequentialBucketSamplerDistributedCPU:
 
     @pytest.mark.parametrize(
         ("world_size", "indices", "padded_size"),
-        [(3, [11, 4, 9, 1, 7, 12, 5], 9), (8, [11, 4], 8), (8, list(range(64)), 64), (8, list(range(65)), 72)],
+        [
+            (3, [11, 4, 9, 1, 7, 12, 5], 9),
+            (8, [11, 4], 8),
+            (8, list(range(64)), 64),
+            (8, list(range(65)), 72),
+            (8, list(range(256)), 256),
+            (8, list(range(257)), 264),
+        ],
     )
     @pytest.mark.parametrize("shuffle", [False, True])
     def test_rank_strides_reconstruct_padded_bucket(
