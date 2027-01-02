@@ -459,11 +459,6 @@ def test_apply_chat_template_manual_mask_without_generation_kwd():
         {"role": "assistant", "content": "answer goes here"},
     ]
 
-    # Compute expected prompt length as used by the implementation
-    prompt_only = messages[:-1]
-    tokenized_prompt = tok.apply_chat_template(prompt_only, return_dict=True)
-    len_prompt_ids = len(tokenized_prompt["input_ids"])
-
     out = format_chat_template(
         tok,
         formatted_text=[m.copy() for m in messages],
@@ -478,15 +473,12 @@ def test_apply_chat_template_manual_mask_without_generation_kwd():
     assert len(out["input_ids"]) == len(out["labels"]) == len(out["attention_mask"])
     assert pad_info["labels"] == -100
 
-    # Since labels drop the first token (treated as BOS/SOT), expected ignored labels:
-    expected_ignored = max(0, len_prompt_ids - 1)
-    assert out["labels"].count(-100) == expected_ignored
-    # Sanity: there must be supervised tokens (assistant section)
-    assert expected_ignored < len(out["labels"])
-    # Number of supervised tokens (exclude -100) should equal number of assistant tokens.
-    assistant_tokens = sum(len(str(m["content"]).split()) for m in messages if m["role"] == "assistant")
-    num_supervised = sum(1 for v in out["labels"] if v != -100)
-    assert num_supervised == assistant_tokens
+    assert out["labels"] == [-100] * 4 + [
+        tok._id_for_token("answer"),
+        tok._id_for_token("goes"),
+        tok._id_for_token("here"),
+        tok.eos_token_id,
+    ]
 
 
 def test_apply_chat_template_manual_mask_raises_when_last_not_assistant():
@@ -537,8 +529,13 @@ def test_apply_chat_template_manual_mask_without_generation_kwd_multiturn_tool_c
         answer_only_loss_mask=True,
     )
 
-    num_supervised = sum(1 for value in out["labels"] if value != -100)
-    assert num_supervised == 4
+    assistant = tok._id_for_token("<assistant>")
+    assert out["labels"] == [-100] * 3 + [assistant] + [-100] * 3 + [
+        assistant,
+        tok._id_for_token("bring"),
+        tok._id_for_token("umbrella"),
+        tok.eos_token_id,
+    ]
 
 
 def test_apply_chat_template_warns_when_reasoning_content_is_unused(caplog):
