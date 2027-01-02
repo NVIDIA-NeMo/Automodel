@@ -188,6 +188,14 @@ on the same inputs with EPLB off and on. Balanced workloads may slow down
 because of the extra transfers.
 </Note>
 
+To use the existing Transformer Engine expert layers, select `experts: te`
+with blocking HybridEP dispatch and DeepEP transport. The original experts use
+`GroupedLinear`. The temporary experts use TE's `general_grouped_gemm` on
+their own rows. Use BF16, disable `te_grouped_tensor` and choose `none` or
+`combine` for `dispatcher_recompute_cache`. With TE experts,
+`eplb_prewarm_grad_reductions: true` also compiles the compact weight
+prefetch kernels at setup.
+
 ## Configure NCCL-EP
 
 NCCL-EP is an experimental, opt-in dispatcher for BF16 expert-parallel training

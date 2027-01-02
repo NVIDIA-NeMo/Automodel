@@ -720,7 +720,8 @@ class BackendConfig:
         mok: Mixture-of-Kittens tuning settings used when ``dispatcher="mok"``.
         eplb_replicas: Temporary expert slots per EP rank for dynamic training load balancing.
             Zero disables planning, transfers and placement state. CUDA training requires BF16, bias-free
-            torch_mm experts and a blocking flex dispatcher. Each planned visit uses its current routes.
+            torch_mm experts with blocking flex dispatch or TE GroupedLinear experts with HybridEP
+            and DeepEP transport. Each planned visit uses its current routes.
         eplb_trigger: "always" (default) plans every training forward using its current routes,
             including the first visit. "history" selects visits using the previous step's load,
             with a cold first step. Both modes reuse the visit's decision during activation recomputation.
@@ -728,7 +729,8 @@ class BackendConfig:
             quota solver within one NVLink domain. "deepep" selects the DeepEP planner. External
             planners can register additional names. Set eplb_replicas above zero to enable planning.
         eplb_prewarm_grad_reductions: Prewarm DeepEP gradient-reduction width specializations at
-            pool setup using a small view of its communication storage. Defaults to False.
+            pool setup using a small view of its communication storage. TE experts also prewarm
+            compact two-projection weight prefetch. Defaults to False.
         eplb_transport: Registered weight and gradient transport name. The default "deepep" uses DeepEP 2.6.
             External transports can register additional names. UltraEP transport requires
             its own planner and a single NVLink domain. With HybridEP dispatch this route needs the HybridEP
@@ -1115,14 +1117,25 @@ class BackendConfig:
             raise ValueError("eplb_min_excess must be a non-negative int32 row count")
         if self.eplb_min_excess and not self.eplb_replicas:
             raise ValueError("eplb_min_excess requires eplb_replicas")
+        if (
+            self.eplb_replicas
+            and self.experts == "te"
+            and (
+                self.dispatcher != "hybridep"
+                or self.eplb_transport != "deepep"
+                or self.te_grouped_tensor
+                or te_quantization is not None
+            )
+        ):
+            raise ValueError("TE EPLB requires BF16 GroupedLinear, HybridEP dispatch and DeepEP transport")
         if self.eplb_replicas and (
-            self.experts != "torch_mm"
+            self.experts not in ("torch_mm", "te")
             or self.dispatcher not in ("hybridep", "deepep", "uccl_ep", "nccl_ep")
             or self.benchmark_static_routing
             or self.dispatcher_async_dispatch
             or self.dispatcher_capacity_factor is not None
         ):
-            raise ValueError("eplb_replicas requires torch_mm and dynamic blocking flex dispatch")
+            raise ValueError("eplb_replicas requires torch_mm or te and dynamic blocking flex dispatch")
         sync_free_requested = self.dispatcher_capacity_factor is not None or self.dispatcher_equal_token_counts
         if sync_free_requested and self.dispatcher != "hybridep":
             raise ValueError(

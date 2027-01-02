@@ -4734,3 +4734,20 @@ def test_eplb_configured_traffic_cutoff(moe_config: MoEConfig, local_eplb_pool: 
     assert balancer.min_routes_per_rank == 8_192
     assert balancer._short_visit(8_192)
     assert not balancer._short_visit(8_193)
+
+
+@pytest.mark.parametrize("replicas", [0, 2])
+def test_te_replica_gemm_capability_at_initialization(moe_config, monkeypatch, replicas):
+    from nemo_automodel.components.models.common import BackendConfig
+    from nemo_automodel.components.moe import eplb_te
+    from nemo_automodel.components.moe.experts import GroupedExpertsTE
+
+    monkeypatch.setattr(eplb_te, "_has_grouped_gemm", True)
+    monkeypatch.setattr(eplb_te, "_gemm", None)
+    monkeypatch.setattr(GroupedExpertsTE, "_init_grouped_layers", lambda *args, **kwargs: None)
+    backend = BackendConfig(experts="te", dispatcher="hybridep", eplb_replicas=replicas)
+    if replicas:
+        with pytest.raises(ImportError, match="general_grouped_gemm"):
+            GroupedExpertsTE(moe_config, backend)
+    else:
+        GroupedExpertsTE(moe_config, backend)

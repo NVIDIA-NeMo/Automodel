@@ -30,7 +30,7 @@ from torch.distributed.tensor import DTensor
 
 from nemo_automodel.components.moe import swiglu_triton
 from nemo_automodel.components.moe.config import DEFAULT_EPLB_MIN_ROUTES_PER_RANK, MoEConfig, NcclEpConfig
-from nemo_automodel.components.moe.eplb_deepep import DeepEPEventGuard, Placement, VisitBalancer
+from nemo_automodel.components.moe.eplb_deepep import DeepEPEventGuard, Placement, ReplicaPool, VisitBalancer
 from nemo_automodel.components.moe.megatron.fused_a2a import hybridep_combine_output_cached
 from nemo_automodel.components.moe.megatron.moe_utils import (
     weighted_bias_geglu_impl,
@@ -1532,7 +1532,7 @@ def _update_eplb_layers(modules: list[nn.Module], reset: bool) -> None:
     """Commit independent EP groups in model traversal order, including pipeline-local parts."""
     online: dict[dist.ProcessGroup, list[VisitBalancer]] = {}
     for module in modules:
-        if not isinstance(module, GroupedExpertsDeepEP) or module.balancer is None:
+        if not isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsTE)) or module.balancer is None:
             raise TypeError("An EPLB step hook requires initialized grouped experts")
         if reset:
             module.balancer.reset()
@@ -2244,6 +2244,22 @@ class GroupedExpertsTE(nn.Module):
         self._nemo_ep_local_expert_params = True
 
         self.config = config
+        self.eplb_replicas = backend.eplb_replicas if backend is not None else 0
+        self.eplb_prewarm_grad_reductions = backend.eplb_prewarm_grad_reductions if backend is not None else False
+        self.eplb_use_history = backend is None or backend.eplb_trigger == "history"
+        self.eplb_transport = backend.eplb_transport if backend is not None else "deepep"
+        self.eplb_planner = backend.eplb_planner if backend is not None else "deepep"
+        self.eplb_min_routes_per_rank = (
+            backend.eplb_min_routes_per_rank if backend is not None else DEFAULT_EPLB_MIN_ROUTES_PER_RANK
+        )
+        self.eplb_min_excess = backend.eplb_min_excess if backend is not None else 0
+        self.balancer: VisitBalancer | None = None
+        if self.eplb_replicas and config.expert_bias:
+            raise ValueError("Expert replication does not support biased TE projections")
+        if self.eplb_replicas:
+            from nemo_automodel.components.moe.eplb_te import require_replica_gemm
+
+            require_replica_gemm()
         self.num_local_experts = config.n_routed_experts
         self.expert_bias = config.expert_bias
         self.dim = config.dim
@@ -2607,9 +2623,33 @@ class GroupedExpertsTE(nn.Module):
 
         self._init_grouped_layers(self.num_local_experts, first_expert=local_expert_indices_offset)
 
+        physical = self.num_local_experts
+        if self.eplb_replicas:
+            self.balancer = VisitBalancer(
+                ep_mesh.get_group(),
+                self.num_local_experts,
+                self.eplb_replicas,
+                (self.gate_up_linear.out_features, self.gate_up_linear.in_features),
+                (self.down_linear.out_features, self.down_linear.in_features),
+                planner=self.eplb_planner,
+                transport=self.eplb_transport,
+                prewarm_grad_reductions=self.eplb_prewarm_grad_reductions,
+                use_history=self.eplb_use_history,
+                min_routes_per_rank=self.eplb_min_routes_per_rank,
+                min_excess=self.eplb_min_excess,
+                compact_idle=False,
+                alignment=4,
+                equal_token_counts=self.dispatcher_equal_token_counts,
+            )
+            if self.eplb_prewarm_grad_reductions and isinstance(self.balancer.pool, ReplicaPool):
+                self.balancer.pool.warmup_compact_prefetch(self.num_local_experts)
+            if self.eplb_use_history:
+                register_step_hook(self, _update_eplb_layers)
+            physical = self.balancer.stride
+            max_num_local_experts = self.balancer.physical_width(max_num_local_experts or self.num_local_experts)
         token_dispatcher_config = TokenDispatcherConfig(
             moe_router_topk=self.config.n_activated_experts,
-            num_moe_experts=self.config.n_routed_experts,
+            num_moe_experts=physical * self.ep_size,
             moe_permute_fusion=True,
             moe_enable_deepep=True,
             moe_flex_dispatcher_backend=self.dispatcher_backend,
@@ -2629,10 +2669,10 @@ class GroupedExpertsTE(nn.Module):
             moe_benchmark_static_routing=self.static_routing,
         )
 
-        local_expert_indices = [local_expert_indices_offset + i for i in range(self.num_local_experts)]
+        local_expert_indices = [self.ep_rank * physical + i for i in range(physical)]
 
         self.token_dispatcher = MoEFlexTokenDispatcher(
-            num_local_experts=self.num_local_experts,
+            num_local_experts=physical,
             local_expert_indices=local_expert_indices,
             config=token_dispatcher_config,
             ep_group=ep_mesh.get_group(),
@@ -2681,7 +2721,15 @@ class GroupedExpertsTE(nn.Module):
             f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
         )
 
-        indices = indices.masked_fill(~token_mask.unsqueeze(-1), -1)
+        transfer = None
+        if self.balancer is not None and self.training:
+            if x.dtype != torch.bfloat16:
+                raise ValueError("Dynamic TE replicas require BF16 activations")
+            indices, transfer = _route_with_eplb(self.balancer, indices, token_mask)
+        elif self.balancer is not None:
+            indices = self.balancer.owner_ids(indices)
+        if transfer is None:
+            indices = indices.masked_fill(~token_mask.unsqueeze(-1), -1)
 
         (permuted_local_hidden_states, tokens_per_expert, permuted_probs) = self.token_dispatcher.token_permutation2(
             hidden_states=x,
@@ -2689,6 +2737,14 @@ class GroupedExpertsTE(nn.Module):
             token_probs=weights,
             token_indices=indices,
         )
+        if self.balancer is not None:
+            if self.training and torch._C._current_graph_task_id() < 0:
+                self.balancer.observe(
+                    permuted_local_hidden_states.size(0), tokens_per_expert, transfer, indices.numel()
+                )
+            if transfer is None or not transfer.width:
+                transfer = None
+                tokens_per_expert = tokens_per_expert[: self.num_local_experts]
         # Dispatcher autograd couples its outputs even when routing weights are frozen.
         # Preserve the router's gradient requirement before the expert activation.
         if not weights.requires_grad:
@@ -2739,7 +2795,26 @@ class GroupedExpertsTE(nn.Module):
             permuted_local_hidden_states, m_splits = padding(permuted_local_hidden_states, m_splits)
             permuted_probs, _ = padding(permuted_probs, actual_m_splits)
 
-        if sum(m_splits) > 0:
+        if transfer is not None:
+            from nemo_automodel.components.moe.eplb_te import prefetch_selected, project
+
+            if fp8_active:
+                raise ValueError("TE expert replication requires BF16 precision")
+            cast = next(self.gate_up_linear.parameters()).dtype != compute_dtype and not torch.is_autocast_enabled(
+                "cuda"
+            )
+            pending = prefetch_selected(transfer, self.gate_up_linear, self.down_linear)
+            try:
+                with torch.autocast("cuda", dtype=compute_dtype) if cast else nullcontext():
+                    output1 = project(self.gate_up_linear, 0, permuted_local_hidden_states, m_splits, transfer, pending)
+            except BaseException:
+                if pending is not None:
+                    pending.ticket.wait_on_error()
+                raise
+            output1 = self.expert_activation(output1, permuted_probs)
+            with torch.autocast("cuda", dtype=compute_dtype) if cast else nullcontext():
+                output2 = project(self.down_linear, 1, output1, m_splits, transfer)
+        elif sum(m_splits) > 0:
             # The native grouped-tensor API consumes device-side int64 split sizes.
             # Keep the host list for padding, unpadding, and the legacy TE path.
             grouped_m_splits = (

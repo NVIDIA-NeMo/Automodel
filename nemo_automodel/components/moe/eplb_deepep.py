@@ -304,6 +304,7 @@ class ReplicaPool:
             raise ImportError("DeepEP EPLB transport requires DeepEP 2.6 with EPBuffer and BufferAllocator")
         self.planners: dict[tuple[str, int], eplb.EPLBPlanner] = {}
         self._warmed_grad_width = 0
+        self._warmed_prefetch_width = 0
         missing = {"BufferAllocator", "topk_idx_t", "get_num_allocation_alignment"}.difference(vars(deep_ep))
         if missing:
             raise ImportError(f"DeepEP 2.6 EPLB transport is missing {', '.join(sorted(missing))}")
@@ -323,6 +324,23 @@ class ReplicaPool:
         self.rank = group.rank() % self.domain
         self.host = torch.empty((self.domain, slots), dtype=torch.int32, device="cpu", pin_memory=True)
         self.ready = torch.cuda.Event()
+
+    def warmup_compact_prefetch(self, local: int) -> None:
+        """Compile the two-projection prefetch for compact TE source widths once per shared pool."""
+        slots = self.weights[0].shape[0]
+        limit = 1 << (min(local, self.domain * slots) - 1).bit_length()
+        if limit <= self._warmed_prefetch_width:
+            return
+        # The DeepEP specialization includes the source width and weight count,
+        # but not bytes per row. Use aligned views of the existing LB region.
+        destinations = tuple(t.view(-1)[: slots * 16].view(slots, 16) for t in self.weights)
+        mapping = torch.full((self.domain, slots), -1, dtype=torch.int32, device=self.weights[0].device)
+        width = max(1, self._warmed_prefetch_width * 2)
+        while width <= limit:
+            sources = tuple(t.new_empty((width, 16)) for t in destinations)
+            self.buffer.lb_prefetch_weights(destinations, sources, mapping).wait()
+            self._warmed_prefetch_width = width
+            width *= 2
 
     def warmup_grad_reductions(self, local: int) -> None:
         """Collectively compile compact owner widths without moving expert gradients."""
@@ -459,7 +477,19 @@ class Placement:
         The shared staging tensors must not retain the autograd graph of a
         visit. DeepEP transfers first-order gradients only.
         """
-        if self.reduction is None:
+        selected = [weight_grad[i] for i in self.touched]
+        return self.reduce_selected(selected, weight_grad.shape[1:], replica_grad, projection)
+
+    @torch.no_grad()
+    def reduce_selected(
+        self,
+        sources: list[torch.Tensor],
+        shape: torch.Size,
+        replica_grad: torch.Tensor | None,
+        projection: int,
+    ) -> tuple[torch.Tensor, DeepEPEventGuard]:
+        """Accumulate remote contributions into the selected local gradients in compact order."""
+        if self.reduction is None or len(sources) != len(self.touched):
             raise RuntimeError("Missing EPLB reduction layout")
         staging = self.pool.grads[projection]
         if self.replicas < self.assigned:
@@ -467,9 +497,8 @@ class Placement:
         scratch = staging.new_empty((self.width, staging.shape[1]))
         # DeepEP accumulates in FP32. Convert only the touched experts directly
         # into its compact workspace, with no intermediate BF16 buffers.
-        rows = scratch[: len(self.touched)].view(len(self.touched), *weight_grad.shape[1:])
+        rows = scratch[: len(self.touched)].view(len(self.touched), *shape)
         destinations = list(rows.unbind())
-        sources = [weight_grad[i] for i in self.touched]
         if self.replicas:
             if replica_grad is None:
                 raise RuntimeError("Missing EPLB replica gradient")
@@ -481,7 +510,9 @@ class Placement:
         done.event = self.pool.buffer.lb_reduce_grads(staging, scratch, self.reduction)
         return rows, done
 
-    def prefetch(self, up: torch.Tensor, down: torch.Tensor) -> EventOverlap | DeepEPEventGuard | None:
+    def prefetch(
+        self, up: torch.Tensor, down: torch.Tensor, *, compact: bool = False
+    ) -> EventOverlap | DeepEPEventGuard | None:
         """Start the two-weight transfer once per forward visit."""
         if self.copies is not None:
             return None
@@ -491,7 +522,10 @@ class Placement:
             if self.native_plan is not None:
                 return self.pool.transfer.prefetch(self.native_plan, up, down, self.weight_pointers)
             pending = DeepEPEventGuard(up)
-            pending.event = self.pool.buffer.lb_prefetch_weights(self.pool.weights, (up, down), self.mapping)
+            mapping = self.reduction if compact else self.mapping
+            if mapping is None:
+                raise RuntimeError("Compact prefetch requires a resolved gradient map")
+            pending.event = self.pool.buffer.lb_prefetch_weights(self.pool.weights, (up, down), mapping)
             return pending
 
     def compute(

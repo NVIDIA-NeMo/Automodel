@@ -611,7 +611,10 @@ def _replay_eplb_placement_on_recompute(
     block: nn.Module, context_fn: Callable[[], tuple[AbstractContextManager, AbstractContextManager]]
 ) -> Callable[[], tuple[AbstractContextManager, AbstractContextManager]]:
     """Bind per-checkpoint placement records for blocks with replicated experts and pinned routing."""
-    if any(isinstance(module, GroupedExpertsDeepEP) and module.eplb_replicas for module in block.modules()):
+    if any(
+        isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsTE)) and module.eplb_replicas
+        for module in block.modules()
+    ):
         from nemo_automodel.components.moe.experts import eplb_placement_replay
 
         return eplb_placement_replay.checkpoint_context_fn(context_fn)
@@ -749,7 +752,10 @@ def _checkpoint_moe_block(
     if gate is not None:
         gate._gate_sac_enabled = True
     if router_policy is None:
-        if any(isinstance(module, GroupedExpertsDeepEP) and module.eplb_replicas for module in block.modules()):
+        if any(
+            isinstance(module, (GroupedExpertsDeepEP, GroupedExpertsTE)) and module.eplb_replicas
+            for module in block.modules()
+        ):
             raise ValueError(
                 "eplb_replicas needs the routing pinned across recomputation to preserve the replica plan. "
                 "Set distributed.moe.ignore_router_for_ac=true (the default) or use selective checkpointing."
