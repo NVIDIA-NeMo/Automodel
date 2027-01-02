@@ -658,6 +658,70 @@ def test_shard_thd_chunk_skips_missing_padding_mask(monkeypatch):
     assert torch.equal(local_indices, torch.arange(4))
 
 
+def test_make_cp_batch_for_te_shards_3d_mrope_position_ids_and_preserves_input_batch(monkeypatch):
+    """3D mRoPE position_ids ([n_rope, 1, total_tokens]) shard along dim -1 without mutating the input batch."""
+    from nemo_automodel.components.distributed.thd_utils import process_input_for_thd
+
+    cp_mesh = _DummySubMesh(size=2)
+
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]]),
+        "labels": torch.tensor([[2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13]]),
+        "position_ids": torch.arange(3 * 2 * 6).reshape(3, 2, 6),
+        "seq_lens": torch.tensor([[6], [6]]),
+        "seq_lens_padded": torch.tensor([[6], [6]]),
+    }
+    thd_batch = process_input_for_thd(batch)
+    orig_input_ids = thd_batch["input_ids"].clone()
+    orig_labels = thd_batch["labels"].clone()
+    orig_position_ids = thd_batch["position_ids"].clone()
+    orig_padding_mask = thd_batch["padding_mask"].clone()
+
+    local_partition = torch.tensor([0, 2, 5, 7, 10, 11], dtype=torch.long)
+
+    class MockTex:
+        @staticmethod
+        def thd_get_partitioned_indices(cu_seqlens_padded, total_tokens, cp_size, cp_rank):
+            return local_partition
+
+    import sys
+
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", MockTex)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+
+    result, local_indices = _cu._shard_thd_chunk_for_te(thd_batch, cp_mesh, "thd", -1000, 0)
+
+    assert torch.equal(local_indices, local_partition)
+    assert result["position_ids"].shape == (3, 1, len(local_partition))
+    assert torch.equal(result["position_ids"], orig_position_ids.index_select(-1, local_partition))
+    assert torch.equal(result["input_ids"], orig_input_ids.index_select(0, local_partition))
+    assert torch.equal(result["labels"], orig_labels.index_select(0, local_partition))
+    assert torch.equal(result["padding_mask"], orig_padding_mask.index_select(0, local_partition))
+
+    # Input batch dict must remain unmodified.
+    assert torch.equal(thd_batch["input_ids"], orig_input_ids)
+    assert torch.equal(thd_batch["labels"], orig_labels)
+    assert torch.equal(thd_batch["position_ids"], orig_position_ids)
+    assert torch.equal(thd_batch["padding_mask"], orig_padding_mask)
+
+
+def test_shard_thd_chunk_missing_cu_seqlens_raises_value_error(monkeypatch):
+    """Missing cu_seqlens raises the documented ValueError rather than KeyError."""
+    import sys
+
+    cp_mesh = _DummySubMesh(size=2)
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", object())
+
+    batch = {
+        "input_ids": torch.tensor([1, 2, 3, 4]),
+        "labels": torch.tensor([10, 20, 30, 40]),
+        "position_ids": torch.tensor([0, 1, 2, 3]),
+    }
+
+    with pytest.raises(ValueError, match="BSHD format is not supported"):
+        _cu._shard_thd_chunk_for_te(batch, cp_mesh, "thd", -1000, 0)
+
+
 def test_make_cp_batch_for_te_unsupported_format():
     """Test that unsupported qvk_format raises ValueError."""
     cp_mesh = _DummySubMesh(size=2)
