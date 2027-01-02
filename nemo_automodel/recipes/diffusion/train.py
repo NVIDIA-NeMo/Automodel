@@ -1267,8 +1267,10 @@ class TrainDiffusionRecipe(BaseRecipe):
                             }
                         )
 
+                val_losses = {}
                 if self.val_dataloader is not None and self.step_scheduler.is_val_step:
                     val_loss = self._run_validation_epoch(global_step)
+                    val_losses["val_loss"] = val_loss
                     if self.dist_env.is_main:
                         if self.wandb_run is not None:
                             self.wandb_run.log({"val_loss": val_loss}, step=global_step)
@@ -1282,7 +1284,7 @@ class TrainDiffusionRecipe(BaseRecipe):
                         )
 
                 if self.step_scheduler.is_ckpt_step:
-                    self.save_checkpoint(epoch, global_step, epoch_loss / num_steps)
+                    self.save_checkpoint(epoch, global_step, epoch_loss / num_steps, val_loss=val_losses)
 
             if num_steps == 0:
                 logging.info(f"[INFO] Epoch {epoch + 1} skipped (already completed in previous run)")

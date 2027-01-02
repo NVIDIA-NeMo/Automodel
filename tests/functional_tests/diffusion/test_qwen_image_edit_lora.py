@@ -256,8 +256,8 @@ def _run_training(output: Path, phase: str) -> None:
     original_save = recipe.save_checkpoint
     saved_checkpoints = []
 
-    def save_and_stop(epoch: int, step: int, train_loss: float) -> None:
-        original_save(epoch, step, train_loss)
+    def save_and_stop(epoch: int, step: int, train_loss: float, *, val_loss: dict[str, float] | None = None) -> None:
+        original_save(epoch, step, train_loss, val_loss=val_loss)
         assert math.isfinite(train_loss)
         checkpoint = phase_dir / "checkpoints" / f"epoch_{epoch}_step_{step}"
         for relative_path in (
