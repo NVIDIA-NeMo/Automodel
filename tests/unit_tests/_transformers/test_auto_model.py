@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 from nemo_automodel._transformers.auto_model import (
     _MAX_BUILD_RETRIES,
@@ -1050,7 +1051,7 @@ class TestGetCheckpointTensorDtypes:
             "norm.weight": torch.empty(2, dtype=torch.float32),
         }
 
-        result = _get_checkpoint_tensor_dtypes("ignored", object(), {"state_dict": state_dict})
+        result = _get_checkpoint_tensor_dtypes("ignored", PretrainedConfig(), {"state_dict": state_dict})
 
         assert result == {
             "linear.weight": torch.bfloat16,

@@ -253,6 +253,8 @@ class TestGetHfConfigUnrecognizedModelType:
 
 class TestCheckpointDtypeRestoration:
     def test_checkpoint_tensor_dtypes_come_from_provided_state_dict(self):
+        from transformers import PretrainedConfig
+
         from nemo_automodel.components.checkpoint.utils import _get_checkpoint_tensor_dtypes
 
         state_dict = {
@@ -260,7 +262,7 @@ class TestCheckpointDtypeRestoration:
             "norm.weight": torch.empty(2, dtype=torch.float32),
         }
 
-        result = _get_checkpoint_tensor_dtypes("ignored", object(), {"state_dict": state_dict})
+        result = _get_checkpoint_tensor_dtypes("ignored", PretrainedConfig(), {"state_dict": state_dict})
 
         assert result == {
             "linear.weight": torch.bfloat16,
