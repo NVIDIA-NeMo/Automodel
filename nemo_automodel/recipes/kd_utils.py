@@ -84,6 +84,14 @@ def configure_kd_teacher_packing(
         )
 
 
+def separate_validation_metrics(metrics: dict[str, Any]) -> dict[str, Any]:
+    """Prefix validation metrics with ``val/`` so they don't share a name with training metrics.
+
+    ``val_loss`` keeps its name, which training never uses.
+    """
+    return {k if k == "val_loss" else f"val/{k}": v for k, v in metrics.items()}
+
+
 def materialize_teacher_logits(
     logits: torch.Tensor,
     *,

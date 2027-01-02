@@ -87,6 +87,7 @@ from nemo_automodel.recipes.kd_utils import (
     configure_kd_teacher_packing,
     create_kd_distributed_setups,
     materialize_teacher_logits,
+    separate_validation_metrics,
 )
 from nemo_automodel.recipes.llm.train_ft import (
     _HAS_MLFLOW,
@@ -1248,6 +1249,9 @@ class KnowledgeDistillationRecipeForNextTokenPrediction(TrainFinetuneRecipeForNe
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(metrics, step=log_data.step)
+        # MLflow and Comet keep one series per name, so training and validation need different names.
+        if val_name == "default":
+            metrics = separate_validation_metrics(metrics)
         if _HAS_MLFLOW and mlflow.active_run() is not None:
             mlflow.log_metrics(to_float_metrics(metrics), step=log_data.step)
         if self.comet_logger is not None:

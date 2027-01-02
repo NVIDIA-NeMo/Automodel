@@ -81,6 +81,7 @@ from nemo_automodel.recipes.kd_utils import (
     configure_kd_teacher_packing,
     create_kd_distributed_setups,
     materialize_teacher_logits,
+    separate_validation_metrics,
 )
 from nemo_automodel.recipes.vlm.finetune import (
     _HAS_MLFLOW,
@@ -628,8 +629,10 @@ class KnowledgeDistillationRecipeForVLM(FinetuneRecipeForVLM):
         trackio_logger = getattr(self, "trackio_logger", None)
         if trackio_logger is not None:
             trackio_logger.log_metrics(log_data.to_dict(), step=log_data.step)
+        # MLflow keeps one series per name, so training and validation need different names.
         if _HAS_MLFLOW and mlflow.active_run() is not None:
-            mlflow.log_metrics(to_float_metrics(log_data.to_dict()), step=log_data.step)
+            metrics = separate_validation_metrics(log_data.metrics)
+            mlflow.log_metrics(to_float_metrics(metrics), step=log_data.step)
 
         self.metric_logger_valid.log(log_data)
 

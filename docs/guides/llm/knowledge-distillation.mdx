@@ -212,7 +212,9 @@ See [Run on a Cluster](/job-launchers/slurm-cluster) for the complete Slurm work
 
 Metrics such as `loss`, `ce_loss`, `kd_loss`, `lr`, and `tps` are
 logged to **WandB**, **Trackio**, **MLflow**, or **Comet** when the corresponding
-section is enabled.
+section is enabled. In MLflow and Comet, validation metrics other than `val_loss`
+start with `val/`, such as `val/ce_loss`, and those of a named validation set start
+with `val_<name>/`.
 
 ## Checkpoints and Inference
 
