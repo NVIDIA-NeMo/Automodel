@@ -37,6 +37,7 @@ def test_make_iterable_basic():
     with pytest.raises(ValueError):
         list(make_iterable(123))  # type: ignore[arg-type]
 
+
 def test_str_is_hf_repo_id():
     assert _str_is_hf_repo_id("allenai/c4") is True
     assert _str_is_hf_repo_id("some/local/path.json") is False
@@ -105,6 +106,7 @@ def test_column_mapped_dataset_basic_no_tokenizer(tmp_path: Path):
             answer_only_loss_mask=False,
         )
 
+
 def test_column_mapped_dataset_bad_mapping(tmp_path: Path):
     samples = [
         {"query": "Why is the sky blue?", "response": "Rayleigh scattering."},
@@ -124,6 +126,7 @@ def test_column_mapped_dataset_bad_mapping(tmp_path: Path):
             tokenizer=_DummyTokenizer(),
             answer_only_loss_mask=False,
         )
+
 
 def test_column_mapped_dataset_basic(tmp_path: Path):
     samples = [
@@ -148,6 +151,7 @@ def test_column_mapped_dataset_basic(tmp_path: Path):
     first = ds[0]
     del first["___PAD_TOKEN_IDS___"]
     assert set(first.keys()) == {"labels", "input_ids", "attention_mask"}
+
 
 @pytest.mark.skip
 def test_column_mapped_dataset_streaming(tmp_path: Path):
@@ -188,6 +192,7 @@ def test_column_mapped_dataset_streaming(tmp_path: Path):
 
     # But we can iterate and obtain the mapped columns
     first_two = list(itertools.islice(ds, 2))
+
 
 def test_limit_dataset_samples(tmp_path: Path):
     """
@@ -268,6 +273,7 @@ class _TokenizerChatButNoCallable(_TokenizerNoChat):  # noqa: D401
     chat_template = "<dummy>"
     apply_chat_template = "not callable"  # type: ignore[assignment]
 
+
 def test_has_chat_template_positive():
     """Tokenizer advertises *chat_template* and *apply_chat_template* is callable."""
 
@@ -287,6 +293,7 @@ def test_has_chat_template_negative_not_callable():
 
     tok = _TokenizerChatButNoCallable()
     assert _has_chat_template(tok) is False
+
 
 def test_check_all_values_equal_length_true():
     sample = {"a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]}
@@ -420,3 +427,41 @@ class TestColumnMappedGetitemBoundedLoop:
         monkeypatch.setattr(ds, "_apply_tokenizer", _patched_apply)
         result = ds[1]
         assert result["input_ids"] == good_result["input_ids"]
+
+
+def test_column_mapped_dataset_preserves_zero_pad_token_id(tmp_path: Path):
+    samples = [{"query": "Why is the sky blue?", "response": "Rayleigh scattering."}]
+    jsonl_path = tmp_path / "zero_pad.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as fp:
+        for row in samples:
+            fp.write(json.dumps(row) + "\n")
+
+    tok_zero = _DummyTokenizer()
+    assert tok_zero.pad_token_id == 0 and tok_zero.eos_token_id == 1
+    ds_zero = ColumnMappedTextInstructionDataset(
+        path_or_dataset_id=str(jsonl_path),
+        column_mapping={"question": "query", "answer": "response"},
+        tokenizer=tok_zero,
+        seq_length=12,
+        padding="max_length",
+        answer_only_loss_mask=False,
+    )
+    row = ds_zero[0]
+    assert len(row["input_ids"]) == 12
+    assert row["input_ids"][-1] == 0
+    assert row["attention_mask"][-1] == 0
+
+    tok_missing = _DummyTokenizer()
+    tok_missing.pad_token = None
+    tok_missing.pad_token_id = None
+    ds_missing = ColumnMappedTextInstructionDataset(
+        path_or_dataset_id=str(jsonl_path),
+        column_mapping={"question": "query", "answer": "response"},
+        tokenizer=tok_missing,
+        seq_length=12,
+        padding="max_length",
+        answer_only_loss_mask=False,
+    )
+    row_missing = ds_missing[0]
+    assert len(row_missing["input_ids"]) == 12
+    assert row_missing["input_ids"][-1] == 1

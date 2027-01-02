@@ -798,7 +798,9 @@ def make_agent_chat_dataset(
         dataset = dataset.filter(_has_assistant_message)
 
     eos_token_id = getattr(tokenizer, "eos_token_id", 0)
-    pad_token_id = _add_pad_token(tokenizer) or eos_token_id
+    pad_token_id = _add_pad_token(tokenizer)
+    if pad_token_id is None:
+        pad_token_id = eos_token_id
 
     if filter_overlong:
 

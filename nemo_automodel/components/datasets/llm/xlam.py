@@ -226,7 +226,9 @@ def make_xlam_dataset(
     dataset = load_dataset(dataset_name, split=split)
 
     eos_token_id = getattr(tokenizer, "eos_token_id", 0)
-    pad_token_id = _add_pad_token(tokenizer) or eos_token_id
+    pad_token_id = _add_pad_token(tokenizer)
+    if pad_token_id is None:
+        pad_token_id = eos_token_id
 
     fmt_fn = lambda x: _format_example(  # noqa: E731
         x,
