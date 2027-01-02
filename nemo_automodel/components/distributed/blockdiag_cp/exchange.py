@@ -262,8 +262,16 @@ def _needed_kv_a2a_plan(plan: dict, rank: int, world: int, local_len: int, dev):
         per-source receive counts, and the 1D int64 local token indices (with
         duplication) to gather into the send buffer.
     """
+    dev = torch.device(dev)
     s_first = plan["s_first"]
     real_end = plan["real_end"]
+    cache_key = (rank, world, local_len, dev, tuple(s_first), tuple(real_end))
+    cache = plan.setdefault("_a2a_plan_cache", {})
+    cached = cache.get(cache_key)
+    if cached is not None:
+        in_splits, out_splits, send_index = cached
+        return list(in_splits), list(out_splits), send_index
+
     base = rank * local_len
     in_splits, out_splits = [], []
     send_idx = []
@@ -279,6 +287,7 @@ def _needed_kv_a2a_plan(plan: dict, rank: int, world: int, local_len: int, dev):
         hi = min((s + 1) * local_len, real_end[rank])
         out_splits.append(max(0, hi - lo))
     send_index = torch.cat(send_idx) if send_idx else torch.empty(0, dtype=torch.long, device=dev)
+    cache[cache_key] = (list(in_splits), list(out_splits), send_index)
     return in_splits, out_splits, send_index
 
 

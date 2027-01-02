@@ -90,15 +90,17 @@ def _needed_only_preflight(
     key_len: int,
 ) -> tuple[bool, str | None]:
     """Collectively decide whether every CP rank can run the varlen kernel."""
-    cache_key = (backend, str(query_dtype), str(device), int(query_len), int(key_len))
-    cached = state.get("_needed_only_preflight")
-    if cached is not None and cached[0] == cache_key:
-        return cached[1], cached[2]
+    varlen_meta = state.get("varlen_meta")
+    cache_key = (id(group), backend, query_dtype, device, int(query_len), int(key_len), id(varlen_meta))
+    cache = state.setdefault("_needed_only_preflight_cache", {})
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
 
     local_reason = kernels._varlen_backend_unavailable_reason(backend, query_dtype, device)
     if local_reason is None:
         local_reason = kernels._varlen_metadata_unavailable_reason(
-            state.get("varlen_meta"),
+            varlen_meta,
             query_len=query_len,
             key_len=key_len,
             device=device,
@@ -112,18 +114,40 @@ def _needed_only_preflight(
     reason = None
     if not all_available:
         reason = local_reason or "varlen kernel is unavailable on at least one CP rank"
-    state["_needed_only_preflight"] = (cache_key, all_available, reason)
-    return all_available, reason
+    result = (all_available, reason)
+    cache[cache_key] = result
+    return result
 
 
-def _needed_only_kernel_succeeded_on_all_ranks(out, group, device, *, diagnostic=None) -> bool:
+def _needed_only_kernel_succeeded_on_all_ranks(
+    out,
+    group,
+    device,
+    *,
+    diagnostic=None,
+    verified_invariants: set | None = None,
+    invariant_key=None,
+) -> bool:
     """Make a rank-local varlen result safe to act on collectively.
 
     In particular, an all-padding rank returns a zero tensor without invoking
     FlashAttention/TE. It must nevertheless learn when a peer's real-token
     kernel returned ``None`` before either rank advances to another collective.
+
+    When ``verified_invariants`` and ``invariant_key`` are supplied by the
+    per-step state, the collective check runs once per distinct structural
+    configuration per step (e.g., layer 0) instead of repeating an
+    ``all_reduce`` and host sync on every subsequent identical layer and
+    activation-checkpoint recompute.
     """
     succeeded = out is not None
+    if (
+        succeeded
+        and verified_invariants is not None
+        and invariant_key is not None
+        and invariant_key in verified_invariants
+    ):
+        return True
     if torch.distributed.is_initialized() and torch.distributed.get_world_size(group) > 1:
         try:
             status = torch.tensor(int(succeeded), dtype=torch.int32, device=device)
@@ -145,6 +169,8 @@ def _needed_only_kernel_succeeded_on_all_ranks(out, group, device, *, diagnostic
             raise
         torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MIN, group=group)
         succeeded = bool(status.item())
+    if succeeded and verified_invariants is not None and invariant_key is not None:
+        verified_invariants.add(invariant_key)
     return succeeded
 
 
@@ -271,7 +297,6 @@ def cp_blockdiag_sdpa(
     doc_ids = step_state["doc_ids"]  # [B, S] full (padded) document ids; 0 == padding
     offset = step_state["row_offset"]  # global position of this rank's first local row
     seq_dim = 2
-    attn_backend, _ = _resolve_cp_varlen_config(step_state)
 
     # Needed-only KV exchange (opt-in via kv_exchange='halo' or 'a2a') lets each rank
     # attend only local + required boundary K/V instead of the full all-gathered sequence.
@@ -290,6 +315,7 @@ def cp_blockdiag_sdpa(
         query_dtype=query.dtype,
         dropout_p=dropout_p,
     )
+    attn_backend, _ = _resolve_cp_varlen_config(step_state)
     global _KV_EXCHANGE_PATH_LOGGED
     if not _KV_EXCHANGE_PATH_LOGGED:
         _KV_EXCHANGE_PATH_LOGGED = True
@@ -332,11 +358,32 @@ def cp_blockdiag_sdpa(
                 attn_backend,
                 dropout_p,
             )
+        te_scale = round(float(scale), 10) if (attn_backend == "te" and scale is not None) else None
+        invariant_key = (
+            id(group),
+            path,
+            attn_backend,
+            query.dtype,
+            key.dtype,
+            value.dtype,
+            query.device,
+            key.device,
+            value.device,
+            tuple(query.shape),
+            tuple(key.shape),
+            tuple(value.shape),
+            float(dropout_p),
+            te_scale,
+            id(gm),
+        )
+        verified = step_state.setdefault("_needed_only_verified", set())
         if _needed_only_kernel_succeeded_on_all_ranks(
             out,
             group,
             query.device,
             diagnostic=gm.get("_needed_only_diagnostic") if gm is not None else None,
+            verified_invariants=verified,
+            invariant_key=invariant_key,
         ):
             assert out is not None
             return out
