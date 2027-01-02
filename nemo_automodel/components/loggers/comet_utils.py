@@ -15,16 +15,27 @@
 from __future__ import annotations
 
 import logging
-from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from collections.abc import Mapping, Sequence
+from types import BuiltinFunctionType, FunctionType, MethodType, TracebackType
+from typing import TYPE_CHECKING, Self, TypeAlias
 
 import torch
 import torch.distributed as dist
 
 if TYPE_CHECKING:
+    from comet_ml import Experiment
+
     from nemo_automodel.components.config.loader import ConfigNode
+    from nemo_automodel.components.loggers.mlflow_utils import MetricValue
 
 logger = logging.getLogger(__name__)
+
+# A class or function that ConfigNode resolved from a dotted path (_target_, *_fn).
+ResolvedTarget: TypeAlias = type | FunctionType | BuiltinFunctionType | MethodType
+# A value of a resolved config tree (ConfigNode.to_dict), which keeps those objects instead of their paths.
+ConfigValue: TypeAlias = (
+    "str | int | float | bool | None | ResolvedTarget | Sequence[ConfigValue] | Mapping[str, ConfigValue]"
+)
 
 
 class CometLogger:
@@ -60,7 +71,7 @@ class CometLogger:
             raise ImportError("comet_ml is not installed. Please install it with: uv add comet_ml")
 
         self.comet_ml = comet_ml
-        self.experiment = None
+        self.experiment: Experiment | None = None
 
         if dist.is_initialized() and dist.get_rank() == 0:
             init_kwargs = {"project_name": project_name, "auto_metric_logging": auto_metric_logging, **kwargs}
@@ -78,7 +89,7 @@ class CometLogger:
 
             logger.info(f"Comet experiment: {self.experiment.url}")
 
-    def log_params(self, params: dict[str, Any]) -> None:
+    def log_params(self, params: dict[str, ConfigValue]) -> None:
         """Log parameters to Comet.
 
         Args:
@@ -89,18 +100,20 @@ class CometLogger:
 
         self.experiment.log_parameters(params)
 
-    def log_metrics(self, metrics: dict[str, Any], step: int | None = None) -> None:
+    def log_metrics(self, metrics: Mapping[str, MetricValue], step: int | None = None) -> None:
         """Log metrics to Comet.
 
         Args:
-            metrics: Dictionary of metrics to log
+            metrics: Metric name to value. A tensor may have any shape ``[...]``; one with several
+                elements must have a floating-point dtype and is logged as its mean. Values that are
+                not numbers or tensors are skipped.
             step: Step number for the metrics (optional)
         """
         if not dist.get_rank() == 0 or self.experiment is None:
             return
 
         try:
-            float_metrics = {}
+            float_metrics: dict[str, float] = {}
             for key, value in metrics.items():
                 if isinstance(value, torch.Tensor):
                     float_metrics[key] = value.item() if value.numel() == 1 else float(value.mean().item())
