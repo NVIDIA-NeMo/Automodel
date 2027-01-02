@@ -40,6 +40,7 @@ from nemo_automodel.components.config.loader import load_yaml_config
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.lafa.config import LafaConfig
 from nemo_automodel.components.models.lafa.model import LafaForCausalLM
+from nemo_automodel.components.models.lafa.time_warper import LafaTimeWarper
 from nemo_automodel.components.utils.model_utils import apply_parameter_freezing, parse_freeze_config
 from nemo_automodel.recipes.dllm.export_lafa import export_lafa_checkpoint
 from nemo_automodel.recipes.dllm.train_lafa import LafaSFTRecipe
@@ -93,9 +94,7 @@ def _write_inputs(root: Path) -> None:
         "{% if add_generation_prompt %}{{ '<s> assistant ' }}{% endif %}"
     )
     fast.save_pretrained(root / "model")
-    row = {
-        "messages": [{"role": "user", "content": "w1 w2 w3"}, {"role": "assistant", "content": "w4 w5 w6 w7 w8 w9"}]
-    }
+    row = {"messages": [{"role": "user", "content": "w1 w2 w3"}, {"role": "assistant", "content": "w4 w5 w6 w7 w8 w9"}]}
     (root / "data.jsonl").write_text("\n".join([json.dumps(row)] * 8))
 
 
@@ -238,14 +237,41 @@ def test_the_export_of_a_recipe_checkpoint_predicts_as_the_run_did(tmp_path: Pat
     source = checkpoint / "model" / "consolidated"
     exported = {"raw": out} if expected["ema"] is None else {"ema": out, "raw": out / "raw"}
     for variant, directory in exported.items():
-        torch.testing.assert_close(
-            _logits(directory, directory), _logits(expected[variant], source), atol=0, rtol=0
-        )
+        torch.testing.assert_close(_logits(directory, directory), _logits(expected[variant], source), atol=0, rtol=0)
         assert (directory / "tokenizer.json").is_file() and (directory / "time_warper.pt").is_file()
     if expected["ema"] is None:
         assert not (out / "raw").exists()
     else:
         assert not torch.equal(_logits(out, out), _logits(out / "raw", out / "raw")), "the average is not the weights"
+
+
+@pytest.mark.parametrize(
+    ("loaded_warper", "dllm_extra", "start_step"),
+    [
+        pytest.param(True, "", 0, id="loaded_warper"),
+        pytest.param(False, "", 500, id="model_default"),
+        pytest.param(True, "  time_warp_start_step: 7", 7, id="yaml"),
+    ],
+)
+def test_the_export_records_the_warp_start_step_the_run_used(
+    tmp_path: Path, loaded_warper: bool, dllm_extra: str, start_step: int
+):
+    _write_inputs(tmp_path)
+    config_file = tmp_path / "model" / "config.json"
+    config = json.loads(config_file.read_text())
+    config["flow_config"]["time_warp_start_step"] = 500
+    config_file.write_text(json.dumps(config))
+    if loaded_warper:
+        warper = tmp_path / "start_warper.pt"
+        torch.save(LafaTimeWarper(num_bins=10, block_size=4, per_position=True).state_dict(), warper)
+        dllm_extra = f"  time_warp_init_path: {warper}\n{dllm_extra}"
+    mp.spawn(_train_and_save, args=(str(tmp_path), f"  ema_decay: 0.5\n{dllm_extra}", ""), nprocs=1)
+    (checkpoint,) = (tmp_path / "checkpoints").glob("epoch_0_step_*")
+
+    out = export_lafa_checkpoint(checkpoint, tmp_path / "export", dtype=torch.float32)
+
+    for name in ("config.json", "raw/config.json", "export_manifest.json"):
+        assert json.loads((out / name).read_text())["flow_config"]["time_warp_start_step"] == start_step, name
 
 
 def test_the_recipe_refuses_a_model_subfolder(tmp_path: Path):

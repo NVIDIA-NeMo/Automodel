@@ -987,6 +987,7 @@ def test_running_the_module_as_a_script_trains_with_the_lafa_recipe(monkeypatch)
     def setup(self):
         calls.append("setup")
         self.step_settings = SimpleNamespace(embed_norm_project=False)
+        self.dllm_strategy = SimpleNamespace(time_warp_start_step=0)
 
     monkeypatch.setattr(DiffusionLMSFTRecipe, "__init__", init)
     monkeypatch.setattr(DiffusionLMSFTRecipe, "setup", setup)

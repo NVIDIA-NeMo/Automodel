@@ -187,7 +187,9 @@ def test_setup_captures_the_norms_and_warns_of_an_ema_that_never_starts(monkeypa
 
     monkeypatch.setattr(DiffusionLMSFTRecipe, "setup", parent_setup)
     monkeypatch.setattr(DiffusionLMSFTRecipe, "load_checkpoint", lambda self, restore_from=None: None)
-    recipe.cfg = SimpleNamespace(get=lambda key, default=None: dllm if key == "dllm" else default)
+    recipe.cfg = SimpleNamespace(
+        get=lambda key, default=None: dllm if key == "dllm" else default, set_by_dotted=lambda key, value: None
+    )
 
     with caplog.at_level(logging.WARNING):
         recipe.setup()

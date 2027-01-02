@@ -1655,6 +1655,11 @@ class LafaStrategy(DLLMStrategy):
         """``"noise"``: the flow losses divide by the step's flow tokens."""
         return "noise"
 
+    @property
+    def time_warp_start_step(self) -> int:
+        """The first step that samples the time warper, as :meth:`setup_extra` resolved it."""
+        return self._training.time_warp_start_step
+
     def create_loss_fn(self, dllm_cfg: dict) -> nn.Module:
         """Read Lafa's training settings from the ``dllm`` section and build :class:`LafaLoss`.
 

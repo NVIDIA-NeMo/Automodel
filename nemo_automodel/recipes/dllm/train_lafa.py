@@ -40,7 +40,8 @@ each micro-batch. The recipe keeps what outlives a micro-batch:
 - the seeded generators of each sample's draws, from the step and the sample's place in the global batch, so a
   sample's noise and times do not depend on the parallel topology and a resumed run draws the same;
 - Lafa's losses in each step's metrics, next to ``loss`` and ``dllm_loss``: ``flow_ce_loss``, and ``ar_loss`` and
-  ``denoise_mse_loss`` when they are on.
+  ``denoise_mse_loss`` when they are on;
+- the warp start step the run resolved, in the ``config.yaml`` of its checkpoints, which the export reads.
 
 Usage: ``automodel <config.yaml>`` with ``recipe: LafaSFTRecipe``.
 """
@@ -112,6 +113,9 @@ class LafaSFTRecipe(DiffusionLMSFTRecipe):
         its loaded weights, before the first step.
         """
         super().setup()
+        # A loaded time warper moves the start to step 0 without the YAML saying so. The checkpoints save this config,
+        # and the export records what it says.
+        self.cfg.set_by_dotted("dllm.time_warp_start_step", self.dllm_strategy.time_warp_start_step)
         self.flow_seed = int(self.cfg.get("seed", 42))
         if self.step_settings.embed_norm_project:
             capture_embedding_row_norms(self.model_parts[0])
@@ -305,7 +309,6 @@ class LafaSFTRecipe(DiffusionLMSFTRecipe):
         totals = self._dp_allreduce(torch.stack(list(components.values())), include_cp=True).tolist()
         sample.metrics.update(zip(components, totals, strict=True))
         return sample
-
 
 def main(config_path: str | None = None) -> None:
     """Train from the command line. ``automodel <config.yaml>`` runs this file when it starts several processes.
